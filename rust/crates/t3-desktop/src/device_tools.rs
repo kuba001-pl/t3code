@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext, Context, ElementId, Entity, FontWeight, InteractiveElement,
     IntoElement, ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Window, deferred, div, px,
+    Window, deferred, div,
 };
 use serde_json::{Value, json};
 
@@ -1180,7 +1180,7 @@ impl DevicePanel {
             .items_center()
             .justify_between()
             .gap_1()
-            .w(px(width))
+            .w(dp(width))
             .h(dp(24.))
             .px(dp(7.))
             .rounded(dp(6.))
@@ -1213,7 +1213,7 @@ impl DevicePanel {
         let popup = open.then(|| {
             let mut list = crate::menu::surface(theme)
                 .id("device-tools-choice")
-                .min_w(px(width))
+                .min_w(dp(width))
                 .flex()
                 .flex_col()
                 .on_mouse_down_out(cx.listener(move |this, _, _, cx| {

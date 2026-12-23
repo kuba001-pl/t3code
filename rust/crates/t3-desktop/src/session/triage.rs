@@ -120,6 +120,7 @@ impl Session {
                                 attachments: Vec::new(),
                                 reply: None,
                                 fresh: false,
+                                compact: false,
                                 delivery: Delivery::Auto,
                             },
                         });

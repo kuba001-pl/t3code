@@ -369,6 +369,11 @@ fn run(
                                 key,
                                 expanded: false,
                                 ..
+                            }
+                            | Row::Attempt {
+                                key,
+                                expanded: false,
+                                ..
                             },
                         ) => vec![key.clone()],
                         ("group", Row::Group { group, .. }) if !group.open => {

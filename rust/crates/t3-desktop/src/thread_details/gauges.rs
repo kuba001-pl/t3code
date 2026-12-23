@@ -453,8 +453,11 @@ fn disk_gauge(sample: &Value, pressure: &Value) -> Option<Gauge> {
 }
 
 /// `ContextWindowSnapshot`, as far as the card shows it.
-struct ContextUsage {
-    used: f64,
+pub struct ContextUsage {
+    pub used: f64,
+    pub updated_at: Option<String>,
+    /// How long the provider keeps the conversation cached, in milliseconds.
+    pub cache_ttl: Option<f64>,
     max: Option<f64>,
     input: Option<f64>,
     cached: Option<f64>,
@@ -464,7 +467,7 @@ struct ContextUsage {
 
 /// `deriveLatestContextWindowSnapshot`: the newest report of the thread's own provider
 /// conversation, unless it compacted its context since.
-fn context_usage(detail: &ThreadDetail) -> Option<ContextUsage> {
+pub fn context_usage(detail: &ThreadDetail) -> Option<ContextUsage> {
     let active = detail.thread.active_provider_thread_id.as_deref();
     let ours = |id: &Value| active.is_none() || id.as_str() == active;
     let rewound: Vec<&str> = (detail.runs.iter())
@@ -506,6 +509,8 @@ fn context_usage(detail: &ThreadDetail) -> Option<ContextUsage> {
         if reported.is_none_or(|reported| at.is_some_and(|at| at > reported)) {
             return Some(ContextUsage {
                 used: item["afterTokenCount"].as_f64()?,
+                updated_at: at.map(str::to_owned),
+                cache_ttl: None,
                 max,
                 input: None,
                 cached: None,
@@ -518,6 +523,8 @@ fn context_usage(detail: &ThreadDetail) -> Option<ContextUsage> {
     let number = |name: &str| usage[name].as_f64();
     Some(ContextUsage {
         used: number("usedTokens")?.max(0.),
+        updated_at: reported.map(str::to_owned),
+        cache_ttl: number("promptCacheTtlMs").filter(|_| live.is_some()),
         max,
         input: number("inputTokens"),
         cached: number("cachedInputTokens").filter(|cached| *cached > 0.),
@@ -527,7 +534,7 @@ fn context_usage(detail: &ThreadDetail) -> Option<ContextUsage> {
 }
 
 /// `formatContextWindowTokens`.
-fn tokens(value: f64) -> String {
+pub fn tokens(value: f64) -> String {
     let tenths = |value: f64| {
         let text = format!("{value:.1}");
         text.strip_suffix(".0").map_or(text.clone(), str::to_owned)

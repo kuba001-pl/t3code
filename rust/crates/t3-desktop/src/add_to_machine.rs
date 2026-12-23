@@ -672,7 +672,7 @@ fn boxed(input: &Entity<InputState>, tall: bool, theme: &Theme, window: &Window,
     let focused = input.focus_handle(cx).is_focused(window);
     field(theme, None)
         .w_full()
-        .h(px(height))
+        .h(dp(height))
         .when(tall, |frame| frame.px(dp(11.)))
         .when(focused, |frame| focus_ring(frame, theme))
         .child(

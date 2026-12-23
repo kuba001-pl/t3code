@@ -933,6 +933,24 @@ impl TerminalDrawer {
         self.focus_active(window, cx);
     }
 
+    /// Shows a terminal the server started, like a setup script's.
+    pub fn reveal(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread) = self.thread_id(cx).filter(|_| self.available(cx)) else {
+            return;
+        };
+        self.unsuppress(&thread, id);
+        let state = self.threads.entry(thread).or_default();
+        if state.contains(id) {
+            state.active = id.to_owned();
+            state.open = true;
+        } else {
+            state.add_group(id.to_owned());
+        }
+        self.persist(cx);
+        cx.notify();
+        self.focus_active(window, cx);
+    }
+
     pub fn new_terminal(&mut self, owner: Owner, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread_id) = self.thread_id(cx) else {
             return;

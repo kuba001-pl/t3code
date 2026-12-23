@@ -6,7 +6,7 @@
 pub mod commit;
 pub mod default_branch;
 mod feeds;
-mod gauges;
+pub mod gauges;
 pub mod git;
 pub mod git_logic;
 pub mod items;

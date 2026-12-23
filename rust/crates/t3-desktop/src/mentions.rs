@@ -366,7 +366,7 @@ impl Item {
                 thread_id, title, ..
             } => format!("{} ", thread_reference(thread_id, title)),
             ItemKind::Model { instance_id, model } => format!("model:{instance_id}/{model} "),
-            ItemKind::Command("model" | "clear") => return None,
+            ItemKind::Command("model" | "clear" | "usage-limits") => return None,
             ItemKind::Command(name) => format!("/{name} "),
             ItemKind::ProviderCommand(name) => format!("/{name} "),
             ItemKind::Skill { name, .. } => format!("${name} "),

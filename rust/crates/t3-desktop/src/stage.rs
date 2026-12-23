@@ -8,6 +8,7 @@ use std::sync::{Arc, LazyLock};
 use gpui_kit::{App, Image, ImageFormat, Img, Styled, img, px};
 use serde_json::Value;
 
+use crate::i18n::t;
 use crate::prefs::dp;
 use crate::session::Session;
 use crate::theme::Appearance;
@@ -84,11 +85,33 @@ pub fn mark(channel: Option<Channel>, appearance: Appearance, cx: &mut App) -> M
         "dev-artwork" => Some(Channel::Dev),
         _ => channel,
     };
-    let theme = crate::theme_half(appearance, cx);
-    if theme.is_some_and(|id| COLORS[id.as_str()].is_null()) {
+    if theme_lacks_art(appearance, cx) {
         return channel.map_or(Mark::None, Mark::Pill);
     }
     artwork.map_or(Mark::None, Mark::Artwork)
+}
+
+fn theme_lacks_art(appearance: Appearance, cx: &mut App) -> bool {
+    let theme = crate::theme_half(appearance, cx);
+    theme.is_some_and(|id| COLORS[id.as_str()].is_null())
+}
+
+/// `environmentIdentificationDescription`.
+pub fn description(channel: Option<Channel>, appearance: Appearance, cx: &mut App) -> &'static str {
+    let mode = crate::settings::store::client_value("environmentIdentificationMode", cx);
+    let art = match mode.as_str().unwrap_or("artwork") {
+        "none" | "pill" => false,
+        "nightly-artwork" | "dev-artwork" => true,
+        _ => channel.is_some(),
+    };
+    match (art && theme_lacks_art(appearance, cx), channel.is_some()) {
+        (true, true) => {
+            t("Only built-in themes show artwork, so this theme shows the version pill.")
+        }
+        (true, false) => t("Only built-in themes show artwork."),
+        (false, true) => t("Choose how Dev and Nightly environments are identified."),
+        (false, false) => t("Show Dev or Nightly artwork in the sidebar header."),
+    }
 }
 
 /// The art's `--stage-*` colours of T3 Code and of each theme that has its own, from `index.css`.

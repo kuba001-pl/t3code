@@ -373,6 +373,7 @@ impl Session {
             attachments: Vec::new(),
             reply,
             fresh: false,
+            compact: false,
             delivery: Delivery::Auto,
         };
         let timeout = cx.spawn(async move |this, cx| {

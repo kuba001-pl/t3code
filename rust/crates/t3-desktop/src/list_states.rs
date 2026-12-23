@@ -6,7 +6,7 @@ use gpui_kit::{
     AnyElement, FontWeight, IntoElement, ParentElement, SharedString, Stateful, Styled, div,
     relative, svg,
 };
-use gpui_kit::{Div, InteractiveElement as _, px};
+use gpui_kit::{Div, InteractiveElement as _};
 
 use crate::i18n::t;
 use crate::prefs::dp;
@@ -146,7 +146,7 @@ pub fn ghost(rows: usize, caption: Option<SharedString>, theme: &Theme) -> AnyEl
     const TITLES: [f32; 7] = [0.6, 0.4, 0.5, 2. / 3., 0.4, 0.6, 0.5];
     const DETAILS: [f32; 7] = [0.4, 1. / 3., 0.4, 0.25, 1. / 3., 0.4, 1. / 3.];
     let ink = theme.muted_foreground.opacity(0.15);
-    let bar = move |height: f32| div().h(px(height)).rounded(dp(4.)).bg(ink);
+    let bar = move |height: f32| div().h(dp(height)).rounded(dp(4.)).bg(ink);
     let caption = caption.map(|caption| {
         div()
             .px_3()

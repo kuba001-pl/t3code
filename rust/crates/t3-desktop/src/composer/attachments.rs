@@ -78,8 +78,8 @@ pub(super) struct Attachments {
     surface: Option<Surface>,
     /// Enter was pressed before everything was uploaded: the message goes once it is.
     pub held: bool,
-    /// It was the opposite of what Enter does (`submit_as`).
-    pub held_other: bool,
+    /// How it was sent.
+    pub held_as: super::Intent,
     menu: bool,
     offline: bool,
 }
@@ -334,7 +334,7 @@ impl Composer {
         let (mut images, mut files) = (Vec::new(), Vec::new());
         for file in saved.unread {
             let context = file.context_id();
-            match file.attachment() {
+            match DraftStore::attachment(&file, cx) {
                 Some(file) if file.image => images.push(file),
                 Some(file) => files.push(file),
                 None => gone.push(context),
@@ -429,6 +429,7 @@ impl Composer {
                 files: unread,
                 home,
                 picks,
+                stashed: None,
             };
             DraftStore::put(key, stored, cx);
             return;
@@ -748,6 +749,18 @@ impl Composer {
         .detach();
     }
 
+    /// Images of a stashed prompt, back in the open draft.
+    pub(super) fn prepare_restored(
+        &mut self,
+        images: Vec<Attachment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(key) = self.draft_key().filter(|_| !images.is_empty()) {
+            self.prepare(key, images, false, window, cx);
+        }
+    }
+
     fn prepared(
         &mut self,
         key: &str,
@@ -1022,7 +1035,7 @@ impl Composer {
     pub(super) fn send_held(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.attachments.held && self.attachments_ready(cx) {
             self.attachments.held = false;
-            self.submit_as(self.attachments.held_other, window, cx);
+            self.submit_as(self.attachments.held_as, window, cx);
         }
     }
 
@@ -1065,9 +1078,14 @@ impl Composer {
     }
 
     /// Holds a send whose attachments are still on their way, starting failed ones again.
-    pub(super) fn hold(&mut self, other: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn hold(
+        &mut self,
+        intent: super::Intent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.attachments.held = true;
-        self.attachments.held_other = other;
+        self.attachments.held_as = intent;
         let failed: Vec<String> = self
             .attached(cx)
             .iter()

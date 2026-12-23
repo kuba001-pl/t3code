@@ -17,6 +17,7 @@ use t3_client::t3_protocol::thread::{TurnItem, TurnItemBody};
 use crate::force_stop;
 use crate::i18n::t;
 use crate::prefs::dp;
+use crate::sent_message::{Origin, Sender};
 use crate::session::queue::{self, Queue, Queued};
 use crate::session::{Session, ThreadModel};
 use crate::settings::widgets::{ghost_button, ghost_muted_button, kbd};
@@ -518,29 +519,52 @@ impl End<'_> {
         let guest = queued.guest().map(|guest| {
             crate::guest_share::message_name(guest["name"].as_str().unwrap_or(t("Guest")), theme)
         });
-        let bubble = div()
+        let origin = queued.message.map(Origin::queued);
+        let from = origin.map_or(Sender::You, |origin| origin.sender());
+        let folds = matches!(from, Sender::Agent | Sender::Automation);
+        let fold = format!("queued-sender:{run}");
+        let open = !folds || self.model.read(cx).expanded.contains(&fold);
+        let header = origin.filter(|_| folds).map(|origin| {
+            let session = self.session.read(cx);
+            origin.header(fold, &self.model, session, theme, cx)
+        });
+        let body = div()
+            .id(key("queued-body", run))
             .flex()
             .flex_col()
             .gap_2()
+            .when(folds, |body| {
+                body.max_h(dp(384.)).overflow_y_scroll().px_3().pb_2()
+            })
+            .children(images)
+            .children(text);
+        let bubble = div()
+            .flex()
+            .flex_col()
             .min_w_0()
             .max_w(gpui_kit::relative(0.8))
+            .when(folds && open, Styled::w_full)
             .rounded(radius_2xl())
             .border_1()
             .border_dashed()
             .border_color(edge)
-            .px_3()
-            .py_2()
+            .when(!folds, |bubble| bubble.px_3().py_2())
             .text_sm()
             .line_height(dp(20.))
             .text_color(if editing { theme.foreground } else { muted })
-            .children(images)
-            .children(text);
+            .children(header)
+            .when(open, |bubble| bubble.child(body));
         let sent = queued.message.map(|message| {
-            crate::message_footer::sent_at(&message.created_at, theme)
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
                 .mr_1()
                 .px_1()
                 .invisible()
                 .group_hover(GROUP, Styled::visible)
+                .children(origin.and_then(|origin| origin.link(&self.session, theme, cx)))
+                .child(crate::message_footer::sent_at(&message.created_at, theme))
         });
         let mut controls = div()
             .flex()
@@ -591,6 +615,9 @@ impl End<'_> {
             .items_end()
             .w_full()
             .gap_1()
+            .when(from == Sender::App, |column| {
+                column.child(crate::sent_message::app_line(theme))
+            })
             .children(guest)
             .child(bubble)
             .child(controls)

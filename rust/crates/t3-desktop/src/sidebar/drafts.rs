@@ -31,6 +31,10 @@ impl Sidebar {
         let mut block: Vec<AnyElement> = SavedDrafts::rows(cx)
             .into_iter()
             .filter(|row| !session.shell.threads.contains_key(&row.id))
+            .filter(|row| {
+                let projects = self.arrangement.projects.as_ref();
+                projects.is_none_or(|projects| projects.contains(&row.home.project))
+            })
             .filter_map(|row| {
                 let active = open.as_ref() == Some(&row.id);
                 self.draft_row(row, active, session, theme, cx)

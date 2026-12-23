@@ -48,6 +48,8 @@ pub(super) enum Key {
 pub(super) enum Gesture {
     Pressed(Key, Point<Pixels>),
     Dragging(Box<Drag>),
+    /// Folders own their order: a thread only moves to another project's folder.
+    Carrying(super::folders::Carried),
     /// Escape ended the drag; the release that follows is not a click.
     Cancelled,
 }
@@ -822,9 +824,29 @@ impl Sidebar {
             if (event.position - at).magnitude() < f64::from(ACTIVATION) {
                 return;
             }
+            if crate::prefs::folders() {
+                self.hide_card();
+                self.gesture = Some(match key {
+                    Key::Thread(id) if self.can_carry(&id, cx) => {
+                        Gesture::Carrying(self.aim_carried(&id, event.position, cx))
+                    }
+                    _ => Gesture::Cancelled,
+                });
+                cx.notify();
+                return;
+            }
             self.gesture = self
                 .pick_up(key, at, cx)
                 .map(|drag| Gesture::Dragging(Box::new(drag)));
+        }
+        if let Some(Gesture::Carrying(carried)) = &self.gesture {
+            let thread = carried.thread.clone();
+            self.gesture = Some(Gesture::Carrying(self.aim_carried(
+                &thread,
+                event.position,
+                cx,
+            )));
+            cx.notify();
         }
         if let Some(Gesture::Dragging(drag)) = &mut self.gesture {
             drag.pointer = event.position;
@@ -918,6 +940,13 @@ impl Sidebar {
     /// Whether the release belonged to a drag, and is no click.
     fn released(&mut self, cx: &mut Context<Self>) -> bool {
         let pressed = matches!(self.gesture, Some(Gesture::Pressed(..)));
+        self.gesture = match self.gesture.take() {
+            Some(Gesture::Carrying(carried)) => {
+                self.drop_carried(carried, cx);
+                None
+            }
+            gesture => gesture,
+        };
         let drag = self.end_drag();
         self.gesture = None;
         cx.notify();
@@ -1069,6 +1098,13 @@ impl Sidebar {
             .absolute()
             .size_0(),
         )
+    }
+
+    pub(super) fn carried(&self) -> Option<&super::folders::Carried> {
+        match &self.gesture {
+            Some(Gesture::Carrying(carried)) => Some(carried),
+            _ => None,
+        }
     }
 
     pub(super) fn dragging(&self) -> Option<&Drag> {

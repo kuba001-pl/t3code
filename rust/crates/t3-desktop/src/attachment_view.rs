@@ -40,6 +40,8 @@ pub enum Origin {
     Sent(Sent),
     /// A picture a preview already drew, with the size it counts as.
     Shown(Arc<RenderImage>, [f32; 2]),
+    /// A picture a message or a tool call points at.
+    Linked(crate::pictures::Source),
 }
 
 #[derive(Clone)]
@@ -84,6 +86,16 @@ impl Item {
         }
     }
 
+    pub fn linked(source: crate::pictures::Source, name: String) -> Self {
+        Self {
+            image: true,
+            name,
+            mime: String::new(),
+            size: 0,
+            origin: Origin::Linked(source),
+        }
+    }
+
     /// The file's preview, for the kinds that have one.
     fn document(&self, cx: &App) -> Option<preview::Source> {
         let kind = preview::kind_of(&self.name, Some(&self.mime))?;
@@ -91,7 +103,7 @@ impl Item {
         let (local, key) = match &self.origin {
             Origin::Draft(id, _) => (true, id.clone()),
             Origin::Sent(sent) => (session.on_this_machine(), sent.id.clone()),
-            Origin::Shown(..) => return None,
+            Origin::Shown(..) | Origin::Linked(_) => return None,
         };
         let item = self.clone();
         Some(preview::Source {
@@ -125,8 +137,13 @@ impl Item {
             .client()
             .cloned()
             .zip(session.media().map(|(base, _)| base.clone()));
+        let linked = match &origin {
+            Origin::Linked(source) => Some(source.bytes(cx)),
+            _ => None,
+        };
         let read = bridge::spawn(async move {
             match origin {
+                Origin::Linked(_) => linked?.await.map(Into::into),
                 Origin::Draft(_, source) => source.read().await,
                 Origin::Sent(sent) => {
                     let (client, base) = access?;
@@ -214,6 +231,8 @@ pub struct Lightbox {
     items: Vec<Item>,
     index: usize,
     picture: Picture,
+    /// The size the picture counts as, where that is not its pixels.
+    natural: Option<[f32; 2]>,
     zoom: f32,
     /// How far the zoomed image is scrolled under its viewport.
     pan: Point<Pixels>,
@@ -244,6 +263,7 @@ impl Lightbox {
             items: event.items.clone(),
             index: event.index,
             picture: Picture::Loading,
+            natural: None,
             zoom: 1.,
             pan: Point::default(),
             drag: None,
@@ -275,20 +295,19 @@ impl Lightbox {
             return;
         }
         let read = self.items[self.index].read(cx);
+        let svg = cx.svg_renderer();
+        self.natural = None;
         self.task = Some(cx.spawn(async move |this, cx| {
             let bytes = read.await;
             let picture = cx
-                .background_spawn(async move {
-                    let image = attachments::decode(&bytes?)?;
-                    Some(if image.width().max(image.height()) > VIEWER_EDGE {
-                        attachments::render_image(&image.thumbnail(VIEWER_EDGE, VIEWER_EDGE))
-                    } else {
-                        attachments::render_image(&image)
-                    })
-                })
+                .background_spawn(
+                    async move { crate::pictures::decode(&bytes?, VIEWER_EDGE, &svg) },
+                )
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.picture = picture.map_or(Picture::Failed, Picture::Ready);
+                this.natural = picture.as_ref().map(|picture| picture.natural);
+                this.picture =
+                    picture.map_or(Picture::Failed, |picture| Picture::Ready(picture.image));
                 cx.notify();
             });
         }));
@@ -309,7 +328,11 @@ impl Lightbox {
         let pixels = image.size(0);
         let [width, height] = match &self.items[self.index].origin {
             Origin::Shown(_, natural) => *natural,
-            _ => [pixels.width.0 as f32, pixels.height.0 as f32],
+            // What was scaled down for memory shows as large as that.
+            _ => match self.natural {
+                Some(natural) if natural[0] < pixels.width.0 as f32 => natural,
+                _ => [pixels.width.0 as f32, pixels.height.0 as f32],
+            },
         };
         let view = window.viewport_size();
         let (view_w, view_h) = (f32::from(view.width), f32::from(view.height));
@@ -503,7 +526,7 @@ fn media_button(
         })
         .child(icon(
             glyph,
-            px(size),
+            dp(size),
             gpui_kit::white().opacity(if filled { 1. } else { 0.9 }),
         ))
 }
@@ -815,7 +838,7 @@ impl FilePreview {
         let item = &self.item;
         let draft = match &item.origin {
             Origin::Draft(id, _) => Some(id.clone()),
-            Origin::Sent(_) | Origin::Shown(..) => None,
+            Origin::Sent(_) | Origin::Shown(..) | Origin::Linked(_) => None,
         };
         // `in-data-[preview-panel-mode=inline]`: sent files show in the right panel.
         let inline = draft.is_none();

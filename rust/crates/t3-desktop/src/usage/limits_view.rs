@@ -365,7 +365,7 @@ fn resets(account: &Account, limit: &Limit, now: i64, theme: &Theme) -> Option<D
     )
 }
 
-fn pace_icon(pace: Pace, id: String, theme: &Theme) -> impl IntoElement + use<> {
+pub(super) fn pace_icon(pace: Pace, id: String, theme: &Theme) -> impl IntoElement + use<> {
     let (glyph, label) = match pace {
         Pace::Ahead => (
             "trending-up",
@@ -583,7 +583,7 @@ impl UsageView {
                     let window = Limit::new(window);
                     let share = displayed(window.left(), show_used);
                     let word = if show_used { "used" } else { "left" };
-                    let resets = (window.resets_in(self.limits.now, "resets in"))
+                    let resets = (window.resets_text(self.limits.now))
                         .map_or_else(String::new, |resets| format!(" · {resets}"));
                     div()
                         .flex()

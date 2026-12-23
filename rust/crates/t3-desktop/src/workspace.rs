@@ -154,6 +154,14 @@ impl Workspace {
             "composer.host" => strip.toggle_run_on(window, cx),
             "composer.mode" => strip.toggle_permissions(window, cx),
             "composer.workspace" if strip.offers_workspaces(cx) => strip.toggle_menu(window, cx),
+            "composer.previousWorktree" => {
+                if strip.use_previous_worktree(cx) {
+                    let composer = self.composer.clone();
+                    window.defer(cx, move |window, cx| {
+                        composer.update(cx, |composer, cx| composer.focus(window, cx));
+                    });
+                }
+            }
             "composer.branch" if strip.offers_branches(cx) => {
                 strip.toggle_picker(false, window, cx);
             }
@@ -172,7 +180,7 @@ impl Workspace {
         let stack = window.context_stack();
         let within = |name: &str| stack.iter().any(|context| context.contains(name));
         let chat = self.session.read(cx).page == crate::session::Page::Chat;
-        if self.is_covered() || within(t("Terminal")) || !chat {
+        if self.is_covered() || within("Terminal") || !chat {
             return;
         }
         let keys = &event.keystroke;
@@ -186,7 +194,7 @@ impl Workspace {
                 open
             });
             let stops = !found
-                && (!within(crate::i18n::meaning(0x853f_8ef3_cf7e_ddc8, "Input"))
+                && (!within("Input")
                     || self
                         .composer
                         .update(cx, |composer, cx| composer.is_empty_and_focused(window, cx)))
@@ -226,8 +234,9 @@ impl Workspace {
                 cx,
             )
         });
-        composer.update(cx, |composer, _| {
+        composer.update(cx, |composer, cx| {
             composer.context_strip = Some(branch_toolbar.clone().into());
+            composer.follow_toolbar(&branch_toolbar, cx);
         });
         let thread_view = cx.new(|cx| {
             let mut view = ThreadView::new(session.clone(), composer.clone(), cx);
@@ -523,6 +532,24 @@ impl Workspace {
         cx.subscribe_in(
             &session,
             window,
+            |this, _, event: &crate::worktree_setup::OpenSetupTerminal, window, cx| {
+                this.terminal
+                    .update(cx, |drawer, cx| drawer.reveal(&event.0, window, cx));
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, event: &crate::session::tasks::OpenAutomation, window, cx| {
+                let task = this.session.read(cx).task(&event.0).cloned();
+                this.open_automation(task, window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
             |this, _, _: &crate::session::OpenWorkflowRuns, window, cx| {
                 if let Some(view) = &this.workflows {
                     view.update(cx, |view, cx| {
@@ -599,10 +626,19 @@ impl Workspace {
             &session,
             window,
             |this, _, event: &crate::session::RequestThreadMove, window, cx| {
-                let thread = event.0.clone();
+                let (thread, project) = (event.thread.clone(), event.project.clone());
                 this.show_thread_dialog(window, cx, |session, window, cx| {
-                    crate::thread_move::MoveDialog::new(session, thread, window, cx)
+                    crate::thread_move::MoveDialog::new(session, thread, project, window, cx)
                 });
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, event: &crate::session::FindInOpenThread, window, cx| {
+                this.thread_view_entity
+                    .update(cx, |view, cx| view.find_at(&event.0, window, cx));
             },
         )
         .detach();
@@ -1138,17 +1174,24 @@ impl Workspace {
             Request::Subagents => self.right_panel.update(cx, |panel, cx| {
                 panel.open(crate::right_panel::Surface::Subagents, cx);
             }),
-            Request::Automations(task) => {
-                self.open_settings("/settings/scheduled-tasks", window, cx);
-                if let (Some(task), Some(settings)) = (task.clone(), self.settings.clone()) {
-                    settings.update(cx, |settings, cx| {
-                        crate::settings::pages::scheduled_tasks::edit(settings, task, cx);
-                    });
-                }
-            }
+            Request::Automations(task) => self.open_automation(task.clone(), window, cx),
             Request::Compose(task) => self
                 .composer
                 .update(cx, |composer, cx| composer.append_task(task, window, cx)),
+        }
+    }
+
+    fn open_automation(
+        &mut self,
+        task: Option<serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings("/settings/scheduled-tasks", window, cx);
+        if let (Some(task), Some(settings)) = (task, self.settings.clone()) {
+            settings.update(cx, |settings, cx| {
+                crate::settings::pages::scheduled_tasks::edit(settings, task, cx);
+            });
         }
     }
 

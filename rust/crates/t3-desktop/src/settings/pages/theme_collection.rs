@@ -60,7 +60,7 @@ fn circle(saved: &Value, mode: Appearance, size: f32, theme: &Theme) -> gpui_kit
     let colors = palette::colors_for(saved, mode).unwrap_or_default();
     div()
         .flex_none()
-        .size(px(size))
+        .size(dp(size))
         .rounded_full()
         .border(dp(2. * size / 56.))
         .border_color(theme.background)

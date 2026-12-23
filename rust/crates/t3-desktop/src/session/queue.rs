@@ -11,6 +11,7 @@ use t3_client::t3_protocol::thread::{
 };
 
 use super::{Outgoing, Session};
+use crate::composer::Intent;
 use crate::i18n::t;
 
 /// How a message reaches a thread that may be at work.
@@ -632,9 +633,10 @@ impl Session {
             attachments: Vec::new(),
             reply: None,
             fresh: false,
+            compact: false,
             delivery: Delivery::Auto,
         };
-        self.send(message, None, cx);
+        self.send(message, None, Intent::Foreground, cx);
     }
 
     /// `interruptThreadTurn` with nothing running: ends the last run's background work, or the

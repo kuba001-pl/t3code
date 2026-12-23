@@ -33,6 +33,8 @@ impl Grouping {
 
 /// The projects of one repository, as one entry.
 pub struct Group<'a> {
+    /// What a saved choice of this entry is kept under.
+    pub key: String,
     pub label: String,
     /// The checkout a new thread starts in unless one is asked for.
     pub representative: &'a ProjectShell,
@@ -375,12 +377,25 @@ pub fn groups<'a>(session: &'a Session, cx: &App) -> Vec<Group<'a>> {
             let at = default(&members, true).or_else(|| default(&members, false));
             let representative = members[at.unwrap_or(0)];
             Group {
+                key: if key.starts_with('\0') {
+                    format!("project:{}", members[0].id)
+                } else {
+                    key.clone()
+                },
                 label: label(&key, representative, &members),
                 representative,
                 members,
             }
         })
         .collect()
+}
+
+/// The groups in the sidebar's order: `pickableProjectGroups`, then the archived ones.
+pub fn listed<'a>(session: &'a Session, cx: &App) -> Vec<Group<'a>> {
+    let mut groups = groups(session, cx);
+    sort(&mut groups, session, cx);
+    groups.sort_by_key(|group| (group.is_archived(), !group.is_pinned()));
+    groups
 }
 
 /// The name of every project that shares its group with another; the rest go by their own title.
@@ -420,7 +435,7 @@ pub fn sort(groups: &mut [Group], session: &Session, cx: &App) {
     let time = |stamp: &str| crate::time::parse_iso_ms(stamp).unwrap_or(i64::MIN);
     let mut latest: HashMap<&ProjectId, i64> = HashMap::new();
     for thread in session.shell.threads.values() {
-        if thread.archived_at.is_some() || !thread.is_listed() {
+        if thread.archived_at.is_some() || !session.shell.family.is_listed(thread) {
             continue;
         }
         let used = thread

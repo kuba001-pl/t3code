@@ -32,34 +32,40 @@ pub(super) struct Stored {
     pub home: Option<DraftHome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub picks: Option<Picks>,
+    /// Set for a prompt in the stash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stashed: Option<Stashed>,
+}
+
+/// When and where a prompt was put aside (`PromptStashEntry`).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Stashed {
+    pub at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct StoredFile {
-    id: String,
-    image: bool,
-    name: String,
+    pub id: String,
+    pub image: bool,
+    pub name: String,
     mime: String,
     size: u64,
     #[serde(default)]
     pasted_text: bool,
-    path: PathBuf,
+    pub path: PathBuf,
 }
 
 impl StoredFile {
     /// The attachment as it was, unless its file is gone.
-    pub fn attachment(self) -> Option<Attachment> {
-        if !self.path.is_file() {
+    pub fn attachment(self, source: Source) -> Option<Attachment> {
+        if matches!(&source, Source::Path(path) if !path.is_file()) {
             return None;
         }
-        let mut attachment = Attachment::new(
-            self.image,
-            self.name,
-            self.mime,
-            self.size,
-            Source::Path(self.path),
-        );
+        let mut attachment = Attachment::new(self.image, self.name, self.mime, self.size, source);
         // Its references in the text name it by this id.
         attachment.id = self.id;
         attachment.pasted_text = self.pasted_text;
@@ -117,6 +123,14 @@ pub(super) struct DraftStore {
 
 impl Global for DraftStore {}
 
+/// Bumped with every change of the stash, which every composer shows.
+#[derive(Default)]
+pub(super) struct StashChanges(u64);
+
+impl Global for StashChanges {}
+
+const STASH: &str = "stash:";
+
 fn index(dir: &Path) -> PathBuf {
     dir.join("drafts.json")
 }
@@ -166,8 +180,10 @@ impl DraftStore {
     /// The drafts of the last run; later ones are written as they change.
     pub fn open(cx: &mut App) -> BTreeMap<String, Stored> {
         let store = Self::read(credentials::config_dir());
-        let drafts = store.drafts.clone();
+        let mut drafts = store.drafts.clone();
+        drafts.retain(|key, _| !key.starts_with(STASH));
         cx.set_global(store);
+        cx.set_global(StashChanges::default());
         cx.on_app_quit(|cx| {
             if let Some(write) = cx.global_mut::<Self>().take_write() {
                 write.run();
@@ -212,6 +228,59 @@ impl DraftStore {
         Self::schedule(cx);
     }
 
+    /// The stash, newest first.
+    pub fn stash(cx: &App) -> Vec<(&str, &Stored)> {
+        let Some(store) = cx.try_global::<Self>() else {
+            return Vec::new();
+        };
+        let mut entries: Vec<_> = (store.drafts.range(STASH.to_owned()..))
+            .take_while(|(key, _)| key.starts_with(STASH))
+            .map(|(key, stored)| (key.as_str(), stored))
+            .collect();
+        let at = |stored: &Stored| stored.stashed.as_ref().map(|stashed| stashed.at.clone());
+        entries.sort_by_cached_key(|(_, stored)| std::cmp::Reverse(at(stored)));
+        entries
+    }
+
+    pub fn stash_len(cx: &App) -> usize {
+        cx.try_global::<Self>().map_or(0, |store| {
+            let entries = store.drafts.range(STASH.to_owned()..);
+            entries
+                .take_while(|(key, _)| key.starts_with(STASH))
+                .count()
+        })
+    }
+
+    /// The entry's key; `None` when there is nowhere to keep it.
+    pub fn put_aside(draft: &Draft, stashed: Stashed, cx: &mut App) -> Option<String> {
+        let key = format!("{STASH}{}", uuid::Uuid::new_v4());
+        let store = cx.global_mut::<Self>();
+        store.set(&key, draft);
+        store.drafts.get_mut(&key)?.stashed = Some(stashed);
+        Self::schedule(cx);
+        cx.global_mut::<StashChanges>().0 += 1;
+        Some(key)
+    }
+
+    /// What a stored file holds, which the disk may not have yet.
+    pub fn source(path: &Path, cx: &App) -> Source {
+        let store = cx.try_global::<Self>();
+        match store.and_then(|store| store.blobs.get(path)) {
+            Some(bytes) => Source::Bytes(bytes.clone()),
+            None => Source::Path(path.to_owned()),
+        }
+    }
+
+    pub fn attachment(file: &StoredFile, cx: &App) -> Option<Attachment> {
+        file.clone().attachment(Self::source(&file.path, cx))
+    }
+
+    pub fn take_stashed(key: &str, cx: &mut App) -> Option<Stored> {
+        let taken = Self::take(key, cx);
+        cx.global_mut::<StashChanges>().0 += 1;
+        taken
+    }
+
     fn set(&mut self, key: &str, draft: &Draft) {
         if draft.is_empty() {
             self.drafts.remove(key);
@@ -243,6 +312,7 @@ impl DraftStore {
             files: files.collect(),
             home: draft.home.cloned(),
             picks: draft.picks.cloned(),
+            stashed: None,
         };
         self.drafts.insert(key.to_owned(), stored);
     }
@@ -329,7 +399,9 @@ mod tests {
         assert!(draft.is(&stored));
         let path = stored.files[0].path.clone();
         assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3]);
-        let back = stored.files[0].clone().attachment().unwrap();
+        let file = stored.files[0].clone();
+        let source = Source::Path(file.path.clone());
+        let back = file.attachment(source).unwrap();
         assert_eq!(back.context_id(), image.context_id());
 
         // Sent: the entry and its bytes both go.

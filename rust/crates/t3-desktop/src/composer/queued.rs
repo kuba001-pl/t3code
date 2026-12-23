@@ -34,6 +34,10 @@ impl Editing {
     pub fn key(&self) -> String {
         format!("{PREFIX}{}", self.run)
     }
+
+    pub fn is_plain(&self) -> bool {
+        super::stash::is_plain(&self.sent)
+    }
 }
 
 impl Composer {
@@ -71,6 +75,7 @@ impl Composer {
             attachments: Vec::new(),
             reply,
             fresh: false,
+            compact: false,
             delivery: Delivery::Auto,
         };
         let attachments = message.attachments.clone();

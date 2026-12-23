@@ -996,6 +996,30 @@ pub fn render(
         })
         .into_any_element();
 
+    let stage = crate::stage::channel(view.session.read(cx));
+    let described = crate::stage::description(stage, theme.appearance, cx);
+    let none = crate::i18n::meaning(0xba30_0074_2703_0d21, "None");
+    let (nightly, dev) = (t("Nightly artwork"), t("Dev artwork"));
+    let pill = ("pill", t("Version pill"));
+    let identified = match stage {
+        Some(crate::stage::Channel::Dev) => choices(&[
+            ("artwork", dev),
+            ("nightly-artwork", nightly),
+            pill,
+            ("none", none),
+        ]),
+        Some(crate::stage::Channel::Nightly) => choices(&[
+            ("artwork", nightly),
+            ("dev-artwork", dev),
+            pill,
+            ("none", none),
+        ]),
+        None => choices(&[
+            ("artwork", none),
+            ("nightly-artwork", nightly),
+            ("dev-artwork", dev),
+        ]),
+    };
     let contrast = view.slider_control(
         "appearance-contrast",
         "appearanceContrast",
@@ -1039,33 +1063,11 @@ pub fn render(
                     .child(panel),
             )
             .render(theme),
-        // `environmentIdentificationOptions`: debug builds are this client's "Dev" stage
-        // (`sidebar.rs` draws the Dev art), so "artwork" reads as that channel's art.
         view.select_row(
             "environment-identification",
-            if cfg!(debug_assertions) {
-                t("Choose how Dev and Nightly environments are identified.")
-            } else {
-                t("Show Dev or Nightly artwork in the sidebar header.")
-            },
+            described,
             "environmentIdentificationMode",
-            if cfg!(debug_assertions) {
-                choices(&[
-                    ("artwork", t("Dev artwork")),
-                    ("nightly-artwork", t("Nightly artwork")),
-                    ("pill", t("Version pill")),
-                    ("none", crate::i18n::meaning(0xba30_0074_2703_0d21, "None")),
-                ])
-            } else {
-                choices(&[
-                    (
-                        "artwork",
-                        crate::i18n::meaning(0xba30_0074_2703_0d21, "None"),
-                    ),
-                    ("nightly-artwork", t("Nightly artwork")),
-                    ("dev-artwork", t("Dev artwork")),
-                ])
-            },
+            identified,
             160.,
             theme,
             cx,

@@ -530,6 +530,18 @@ pub trait Tipped: gpui_kit::StatefulInteractiveElement + ParentElement {
         )
     }
 
+    /// The same with quieter lines under its first.
+    fn tip_lines(self, text: impl Into<SharedString>, details: Vec<String>) -> Self {
+        with_tip(
+            self,
+            TipContent {
+                text: text.into(),
+                details: details.into_iter().map(Into::into).collect(),
+                left: None,
+            },
+        )
+    }
+
     /// A tooltip `gap` to the left of the control, with quieter lines under its first.
     fn tip_left(self, gap: f32, text: impl Into<SharedString>, details: Vec<String>) -> Self {
         with_tip(
@@ -566,7 +578,7 @@ fn with_tip<E: gpui_kit::StatefulInteractiveElement + ParentElement>(
 /// CSS mask's curve, as two straight pieces.
 pub fn top_fade(background: Hsla) -> Div {
     let piece = |from: f32, to: f32, height: f32| {
-        div().h(px(height)).bg(gpui_kit::linear_gradient(
+        div().h(dp(height)).bg(gpui_kit::linear_gradient(
             180.,
             gpui_kit::linear_color_stop(background.opacity(from), 0.),
             gpui_kit::linear_color_stop(background.opacity(to), 1.),
@@ -659,8 +671,8 @@ pub fn edge_fades(
                     ));
                 }
             };
-            paint(0., bounds.top(), scrolled.min(px(size)));
-            let below = (max - scrolled).min(px(size));
+            paint(0., bounds.top(), scrolled.min(dp(size)));
+            let below = (max - scrolled).min(dp(size));
             paint(180., bounds.bottom() - below, below);
         },
     )

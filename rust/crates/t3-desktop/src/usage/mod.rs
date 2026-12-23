@@ -3,6 +3,7 @@
 
 pub mod access;
 mod chart;
+pub mod compact;
 mod format;
 mod header;
 mod limits;

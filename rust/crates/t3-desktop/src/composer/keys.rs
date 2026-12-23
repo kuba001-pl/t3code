@@ -17,7 +17,11 @@ use crate::session::Selection;
 pub struct Run(pub String);
 
 /// The commands [`Run`] runs.
-pub const COMMANDS: [&str; 6] = [
+pub const COMMANDS: [&str; 10] = [
+    "composer.stash",
+    "composer.increaseEffort",
+    "composer.decreaseEffort",
+    "composer.previousWorktree",
     "modelPicker.toggle",
     "composer.host",
     "composer.effort",
@@ -164,6 +168,9 @@ impl Composer {
     ) -> bool {
         let draft = matches!(self.session.read(cx).selection, Selection::Draft { .. });
         match command {
+            "composer.stash" => self.stash_command(window, cx),
+            "composer.increaseEffort" => self.step_effort(true, cx),
+            "composer.decreaseEffort" => self.step_effort(false, cx),
             "modelPicker.toggle" | "composer.effort" => {
                 self.set_picker_open(!self.picker_open, window, cx);
             }

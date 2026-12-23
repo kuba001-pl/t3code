@@ -7,8 +7,12 @@ use gpui_kit::{AnyElement, App, IntoElement, ParentElement, Pixels, Styled, Wind
 
 use crate::toast::cubic_bezier;
 
-/// `panelAnimationDurationMs`: zero turns the movement off.
+/// `panelAnimationDurationMs`: zero turns the movement off, as
+/// does a system that asks for less of it.
 pub fn panel_duration(cx: &mut App) -> Duration {
+    if cx.reduce_motion() {
+        return Duration::ZERO;
+    }
     let saved = crate::settings::store::client_value("panelAnimationDurationMs", cx);
     Duration::from_millis(saved.as_u64().unwrap_or_default().min(400))
 }

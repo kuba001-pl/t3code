@@ -156,6 +156,8 @@ pub struct Row {
     /// The narrow layout (`@container/settings-row` under 32rem): the control on its own line
     /// under the title, full width, 12px below.
     pub stacked: bool,
+    /// A row inside another (`px-0 py-2`).
+    pub nested: bool,
 }
 
 impl Row {
@@ -170,12 +172,31 @@ impl Row {
             children: None,
             disabled: false,
             stacked: false,
+            nested: false,
         }
     }
 
     pub fn stacked(mut self) -> Self {
         self.stacked = true;
         self
+    }
+
+    /// Rows on a rule under this one.
+    pub fn with_nested(self, rows: Row, theme: &Theme) -> Self {
+        self.children(
+            div()
+                .my_2()
+                .border_l_2()
+                .border_color(theme.border.opacity(0.6))
+                .pl_3()
+                .child(
+                    Row {
+                        nested: true,
+                        ..rows
+                    }
+                    .render(theme),
+                ),
+        )
     }
 
     pub fn title_element(mut self, element: impl IntoElement) -> Self {
@@ -238,6 +259,7 @@ impl Row {
             .px_4()
             .pt_3()
             .pb(if has_children { dp(4.) } else { dp(12.) })
+            .when(self.nested, |row| row.px_0().py_2())
             .when(self.disabled, |row| row.opacity(0.64))
             .child(
                 div()
@@ -443,7 +465,7 @@ pub fn select_trigger(
         .items_center()
         .justify_between()
         .gap(dp(4.))
-        .w(px(width))
+        .w(dp(width))
         .h(dp(28.))
         .pl(dp(9.))
         .pr(dp(5.))
@@ -518,7 +540,7 @@ pub fn outline_button_with(
         .items_center()
         .justify_center()
         .gap(dp(if small { 4. } else { 6. }))
-        .h(px(height))
+        .h(dp(height))
         .px(px(pad))
         .rounded(radius())
         .border_1()
@@ -575,8 +597,8 @@ fn ghost_colored(
         .items_center()
         .justify_center()
         .gap_1()
-        .h(px(height))
-        .when(square, |button| button.w(px(height)))
+        .h(dp(height))
+        .when(square, |button| button.w(dp(height)))
         .when(!square, Styled::px_2)
         .rounded(radius())
         .text_xs()
@@ -800,7 +822,7 @@ pub fn field(theme: &Theme, width: Option<f32>) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .when_some(width, |field, width| field.w(px(width)))
+        .when_some(width, |field, width| field.w(dp(width)))
         .h(dp(28.))
         .px(dp(10.))
         .rounded(radius())

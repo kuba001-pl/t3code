@@ -58,6 +58,7 @@ mod open_vsx;
 mod palette;
 mod peer_links;
 mod permissions;
+mod pictures;
 mod plan_card;
 mod pr_detail;
 mod prefs;
@@ -74,6 +75,7 @@ mod sent_attachments;
 mod sent_message;
 mod session;
 mod settings;
+mod shine;
 mod side_chat;
 mod sidebar;
 mod snooze;
@@ -107,8 +109,8 @@ mod welcome;
 mod work_log;
 mod workflows;
 mod workspace;
+mod worktree_setup;
 
-use crate::i18n::t;
 use crate::prefs::dp;
 use gpui_kit::{
     App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowAppearance, WindowBounds,
@@ -224,7 +226,7 @@ pub fn set_appearance_mode(mode: AppearanceMode, cx: &mut App) {
 pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static str>)> {
     let mac = cfg!(target_os = "macos");
     let pick = |mac_key: &'static str, other: &'static str| if mac { mac_key } else { other };
-    let terminal = Some(t("Terminal"));
+    let terminal = Some("Terminal");
     let not_terminal = Some("!Terminal");
     let usage = Some(usage::CONTEXT);
     vec![
@@ -258,6 +260,7 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
             not_terminal,
         ),
         (pick("cmd-u", "ctrl-u"), "usage.open", not_terminal),
+        (pick("cmd-s", "ctrl-s"), "composer.stash", not_terminal),
         (
             pick("cmd-shift-b", "ctrl-shift-b"),
             "threadPanel.toggle",
@@ -334,6 +337,11 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
         (
             pick("cmd-shift-g", "ctrl-shift-g"),
             "composer.branch",
+            not_terminal,
+        ),
+        (
+            pick("cmd-shift-l", "ctrl-shift-l"),
+            "composer.previousWorktree",
             not_terminal,
         ),
     ]

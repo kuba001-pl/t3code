@@ -873,7 +873,7 @@ fn card(id: &'static str, width: f32, theme: &Theme) -> Stateful<Div> {
         .flex()
         .flex_col()
         .w_full()
-        .max_w(px(width))
+        .max_w(dp(width))
         .max_h_full()
         .rounded(radius_2xl())
         .border_1()

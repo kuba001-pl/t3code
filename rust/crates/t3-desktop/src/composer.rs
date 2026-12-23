@@ -3,12 +3,16 @@
 //! the attachments, and the pending question's options above it.
 
 mod attachments;
+mod banners;
+mod compact;
 mod draft_store;
 mod handoff;
 pub mod keys;
 mod lists;
 mod queued;
 mod rich;
+mod stash;
+mod suggestion;
 pub use attachments::{ConfirmRemoveImage, DraftRow, SavedDraft, SavedDrafts, draft_written};
 
 use std::collections::{HashMap, HashSet};
@@ -28,7 +32,9 @@ use gpui_kit::{
 use t3_client::store::{
     DraftAnswer, build_answers, is_option_selected, set_custom_answer, toggle_option,
 };
-use t3_client::t3_protocol::common::{ModelSelection, OptionValue, RuntimeMode, ThreadId};
+use t3_client::t3_protocol::common::{
+    ModelSelection, OptionSelection, OptionValue, RuntimeMode, ThreadId,
+};
 use t3_client::t3_protocol::config::{
     ProviderOptionDescriptor, ServerProvider, ServerProviderModel,
 };
@@ -66,6 +72,19 @@ const TERMINAL_TEXT_MAX_CHARS: usize = 64_000;
 const CHOOSE_PLACEHOLDER: &str = "Choose an option above";
 const CHOSEN_PLACEHOLDER: &str =
     "Type your own answer, or leave this blank to use the selected option";
+
+/// What becomes of the page once a message is sent (`ComposerSubmissionIntent`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Intent {
+    #[default]
+    Foreground,
+    /// A new draft opens and the message is worked on behind it.
+    Background,
+    /// The next thread of the list opens.
+    Next,
+    /// The opposite of the "Follow-up behavior" setting, for a running turn.
+    Alternate,
+}
 
 pub struct Composer {
     session: Entity<Session>,
@@ -117,8 +136,12 @@ pub struct Composer {
     /// Failed moves hidden here until the machine clears them, and an answer to one on its way.
     dismissed_handoffs: HashSet<String>,
     handoff_busy: bool,
+    banners: banners::Banners,
     child_approvals: Entity<crate::approval::ChildApprovals>,
     attachments: attachments::Attachments,
+    stash: stash::Stash,
+    suggestion: suggestion::Suggestion,
+    compact: compact::Compact,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -145,9 +168,11 @@ impl Composer {
                         } => this.pressed_enter(*secondary, window, cx),
                         InputEvent::Change => {
                             this.cancel_hold(cx);
+                            this.close_stash();
                             this.typed_answer(cx);
                             this.sync_chips(cx);
                             this.follow_mentions(cx);
+                            this.reveal_mismatch(cx);
                             cx.notify();
                         }
                         _ => {}
@@ -162,6 +187,7 @@ impl Composer {
                 cx.observe_global::<crate::settings::store::ClientSettings>(|this, cx| {
                     this.sync_chips(cx);
                 }),
+                cx.observe_global::<draft_store::StashChanges>(|_, cx| cx.notify()),
                 cx.observe(&permissions, |_, _, cx| cx.notify()),
                 // Whatever changed the draft, the copy on disk follows.
                 cx.observe_self(|this, cx| this.note_draft(cx)),
@@ -187,6 +213,7 @@ impl Composer {
                     window,
                     |this, _, _: &SelectionChanged, window, cx| {
                         this.picker_open = false;
+                        this.close_stash();
                         this.close_permissions(cx);
                         this.end_edit(true, window, cx);
                         this.switch_draft(window, cx);
@@ -210,11 +237,21 @@ impl Composer {
                 ),
                 cx.observe_in(&session, window, |this, _, window, cx| {
                     this.follow_connection(window, cx);
+                    this.follow_suggestion(cx);
+                    this.await_compaction(cx);
+                    this.await_reset(cx);
+                    this.follow_limits(cx);
+                    this.reveal_mismatch(cx);
                     cx.notify();
                 }),
                 cx.observe_in(&thread, window, |this, _, window, cx| {
                     this.follow_edit(window, cx);
                     this.session.update(cx, Session::settle_picks);
+                    this.follow_suggestion(cx);
+                    this.await_compaction(cx);
+                    this.await_reset(cx);
+                    this.follow_limits(cx);
+                    this.reveal_mismatch(cx);
                     cx.notify();
                 }),
                 {
@@ -274,7 +311,11 @@ impl Composer {
             fresh: HashSet::new(),
             dismissed_handoffs: HashSet::new(),
             handoff_busy: false,
+            banners: banners::Banners::default(),
             attachments: attachments::Attachments::default(),
+            stash: stash::Stash::default(),
+            suggestion: suggestion::Suggestion::default(),
+            compact: compact::Compact::default(),
             _subscriptions: subscriptions,
         };
         composer.switch_draft(window, cx);
@@ -585,6 +626,15 @@ impl Composer {
                 description: t("Start a fresh session; earlier messages stay visible").into(),
             });
         }
+        let limits = trigger.start == 0 && self.usage_limits_offered(cx);
+        if limits {
+            items.push(mentions::Item {
+                id: "slash:usage-limits".into(),
+                kind: mentions::ItemKind::Command("usage-limits"),
+                label: "/usage-limits".into(),
+                description: "Show this provider's usage limits".into(),
+            });
+        }
         let provider = self.effective_model(cx).and_then(|model| {
             session
                 .providers
@@ -606,7 +656,10 @@ impl Composer {
                     return None;
                 }
                 // T3's own `/clear` replaces the provider's; `/compact` needs the server's say.
-                if (name == "clear" && fresh) || name == "compact" {
+                if (name == "clear" && fresh)
+                    || name == "compact"
+                    || (name == "usage-limits" && limits)
+                {
                     return None;
                 }
                 let description = command["description"]
@@ -908,6 +961,9 @@ impl Composer {
             match item.kind {
                 mentions::ItemKind::Command("model") => self.set_picker_open(true, window, cx),
                 mentions::ItemKind::Command("clear") => self.set_fresh(true, cx),
+                mentions::ItemKind::Command("usage-limits") => {
+                    self.open_usage_limits(cx);
+                }
                 _ => {}
             }
             cx.notify();
@@ -941,28 +997,28 @@ impl Composer {
         }
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
+        if self.stash_key(keystroke, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let taken = match keystroke.key.as_str() {
             "v" if modifiers.control && !modifiers.alt && !modifiers.platform => {
                 self.paste(modifiers.shift, window, cx)
             }
             "escape" if !self.mentions.open() => {
                 let editing = self.editing.is_some();
-                self.cancel_hold(cx) || {
+                self.dismiss_suggestion(cx) || self.cancel_hold(cx) || {
                     self.end_edit(false, window, cx);
                     editing
                 }
             }
-            "enter" if modifiers.control && modifiers.shift && !modifiers.alt => {
-                self.steer_next(cx);
-                true
-            }
-            "up" if modifiers.alt && !modifiers.control && !modifiers.shift => {
-                self.input.read(cx).cursor() == 0 && self.edit_latest(window, cx)
+            "tab" | "right" if !modifiers.modified() && !self.mentions.open() => {
+                self.accept_suggestion(window, cx)
             }
             key @ ("up" | "down") if !modifiers.modified() && !self.mentions.open() => {
                 self.step_history(key == "up", window, cx)
             }
-            _ => false,
+            _ => self.send_key(keystroke, window, cx),
         };
         if taken {
             cx.stop_propagation();
@@ -1208,6 +1264,46 @@ impl Composer {
         self.session
             .update(cx, |session, cx| session.pick_model(model, cx));
         cx.notify();
+    }
+
+    fn pick_effort(&mut self, id: &str, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let Some(mut model) = self.effective_model(cx) else {
+            return;
+        };
+        let descriptor = Self::catalog(session, &model)
+            .and_then(|(_, model)| effort_id(model))
+            .map(str::to_owned);
+        let Some(descriptor) = descriptor else { return };
+        let options = model.options.get_or_insert_default();
+        options.retain(|option| option.id != descriptor);
+        options.push(OptionSelection {
+            id: descriptor,
+            value: OptionValue::String(id.to_owned()),
+        });
+        self.select_model(model, cx);
+    }
+
+    /// `composer.increaseEffort` and `composer.decreaseEffort`, going around at the ends.
+    pub(super) fn step_effort(&mut self, up: bool, cx: &mut Context<Self>) {
+        if self.editing.is_some() || self.pending_question(cx).is_some() {
+            return;
+        }
+        let session = self.session.read(cx);
+        let next = self.effective_model(cx).and_then(|selection| {
+            let (_, model) = Self::catalog(session, &selection)?;
+            let (_, options) = effort_descriptor(model)?;
+            let chosen = chosen_effort(&selection);
+            let at = options.iter().position(|(id, _, is_default)| {
+                chosen.as_deref().map_or(*is_default, |chosen| chosen == id)
+            })?;
+            let count = options.len();
+            let next = (at + if up { 1 } else { count - 1 }) % count;
+            (next != at).then(|| options[next].0.clone())
+        });
+        if let Some(next) = next {
+            self.pick_effort(&next, cx);
+        }
     }
 
     fn close_permissions(&self, cx: &mut Context<Self>) {
@@ -1456,18 +1552,66 @@ impl Composer {
     /// Enter or the primary button: answer the pending question (or go to its next one), or
     /// send the prompt. The text stays until the send is on its way, and comes back if it fails.
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.submit_as(false, window, cx);
+        self.submit_as(Intent::Foreground, window, cx);
     }
 
     /// The "Send shortcut" setting: Enter may only start a new line, always or in a prompt that
     /// has several (`composerRequiresModifier`).
-    fn pressed_enter(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let needed = match crate::settings::store::client_value("sendShortcut", cx).as_str() {
+    fn needs_modifier(&self, cx: &mut Context<Self>) -> bool {
+        match crate::settings::store::client_value("sendShortcut", cx).as_str() {
             Some("mod-enter") => true,
             Some("mod-enter-multiline") => self.input.read(cx).value().contains('\n'),
             _ => false,
+        }
+    }
+
+    /// The commands a key may run in the text box; true when it did.
+    fn send_key(
+        &mut self,
+        keystroke: &gpui_kit::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let modifiers = keystroke.modifiers;
+        if !modifiers.modified() {
+            return false;
+        }
+        let draft = matches!(self.session.read(cx).selection, Selection::Draft { .. });
+        let running = self.is_running(cx);
+        let empty = self.input.read(cx).value().is_empty() && self.attached(cx).is_empty();
+        let needs_modifier = self.needs_modifier(cx);
+        let command = crate::keybindings::composer_command(
+            keystroke,
+            |condition| match condition {
+                "composerFocus" | "editableFocus" => true,
+                "composerEmpty" => empty,
+                "draftThreadRoute" => draft,
+                "turnRunning" => running,
+                "composerRequiresModifier" => needs_modifier,
+                "isMac" => cfg!(target_os = "macos"),
+                _ => false,
+            },
+            cx,
+        );
+        let intent = match command.as_deref() {
+            Some("composer.sendAlternate") if running => Intent::Alternate,
+            Some("composer.sendBackground") if draft => Intent::Background,
+            Some("composer.sendAndNewThread") if !draft => Intent::Background,
+            Some("composer.sendAndNextThread") if !draft => Intent::Next,
+            Some("thread.editQueuedMessage") => {
+                return self.input.read(cx).cursor() == 0 && self.edit_latest(window, cx);
+            }
+            Some("thread.steerQueuedMessage") if self.steer_next(cx) => return true,
+            Some(command) if command != "thread.steerQueuedMessage" => return false,
+            _ if keystroke.key != "enter" || modifiers.shift || modifiers.alt => return false,
+            _ => Intent::Foreground,
         };
-        if needed && !secondary {
+        self.submit_as(intent, window, cx);
+        true
+    }
+
+    fn pressed_enter(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.needs_modifier(cx) && !secondary {
             if self.edit_list(lists::enter, window, cx) {
                 return;
             }
@@ -1475,12 +1619,12 @@ impl Composer {
                 .update(cx, |input, cx| input.insert("\n", window, cx));
             return;
         }
-        self.submit_as(secondary, window, cx);
+        self.submit_as(Intent::Foreground, window, cx);
     }
 
-    /// With `other`, a message for a running turn does the opposite of the "Follow-up behavior"
-    /// setting; on an empty composer it sends the next queued message.
-    pub fn submit_as(&mut self, other: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// On an empty composer the alternate send goes for the next queued message.
+    pub fn submit_as(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
+        let other = intent == Intent::Alternate;
         let session = self.session.read(cx);
         // A new thread is being launched from this draft; one send makes one thread.
         if session.thread.read(cx).busy {
@@ -1491,6 +1635,12 @@ impl Composer {
             && let Some(prompt) = crate::session::side_chat::parse_command(&text)
             && self.submit_side_chat(prompt, window, cx)
         {
+            return;
+        }
+        if text.trim().eq_ignore_ascii_case("/usage-limits") && self.usage_limits_offered(cx) {
+            if self.open_usage_limits(cx) {
+                self.set_text("", window, cx);
+            }
             return;
         }
         self.typed_answer(cx);
@@ -1542,7 +1692,7 @@ impl Composer {
         }
         if !self.attachments_ready(cx) {
             if self.session.read(cx).can_send() {
-                self.hold(other, window, cx);
+                self.hold(intent, window, cx);
             }
             return;
         }
@@ -1552,6 +1702,7 @@ impl Composer {
             attachments: self.attached(cx).to_vec(),
             reply: self.reply.clone(),
             fresh: self.is_fresh(cx),
+            compact: self.compacts_before(&text, cx),
             delivery: self.session.read(cx).delivery(other, cx),
             text,
         };
@@ -1561,7 +1712,7 @@ impl Composer {
         }
         let sent = self
             .session
-            .update(cx, |session, cx| session.send(message, model, cx));
+            .update(cx, |session, cx| session.send(message, model, intent, cx));
         if sent {
             // Before the text: its references leave with it, and would park their files.
             self.take_attachments(cx);
@@ -1601,7 +1752,7 @@ impl Composer {
             return true;
         }
         if !self.attachments_ready(cx) {
-            self.hold(false, window, cx);
+            self.hold(Intent::Foreground, window, cx);
             return true;
         }
         let model = self.effective_model(cx);
@@ -1612,6 +1763,7 @@ impl Composer {
                 attachments,
                 reply: self.reply.clone(),
                 fresh: false,
+                compact: false,
                 delivery: Delivery::Auto,
             },
             model,
@@ -1626,19 +1778,23 @@ impl Composer {
         true
     }
 
-    /// "Send into the current turn", for the first queued message.
-    fn steer_next(&mut self, cx: &mut Context<Self>) {
+    /// "Send into the current turn", for the first queued message; false when there is none.
+    fn steer_next(&mut self, cx: &mut Context<Self>) -> bool {
         self.session.update(cx, |session, cx| {
             let model = session.thread.read(cx);
-            let next = model.detail.as_ref().and_then(|detail| {
-                let queue = Queue::of(detail);
-                let next = queue.runs.first().filter(|next| queue.can_send(next))?;
-                Some(next.run.id.clone())
-            });
-            if let Some(run) = next.filter(|_| session.can_send()) {
+            let Some(detail) = &model.detail else {
+                return false;
+            };
+            let queue = Queue::of(detail);
+            let Some(first) = queue.runs.first() else {
+                return false;
+            };
+            let run = queue.can_send(first).then(|| first.run.id.clone());
+            if let Some(run) = run.filter(|_| session.can_send()) {
                 session.send_queued(&run, cx, |_| {});
             }
-        });
+            true
+        })
     }
 
     pub fn interrupt(&mut self, cx: &mut Context<Self>) {
@@ -2051,13 +2207,25 @@ impl Composer {
                     .child(row),
             );
         };
+        // The machine's come first, then what needs the user (`ComposerBannerGroup`).
+        if let Some((row, tint)) = self.recovery_notice(theme, cx) {
+            attach(row, tint);
+        }
         if let Some((row, tint)) = self.connection_banner(theme, cx) {
             attach(row, tint);
+        }
+        let plain = Tint::none(theme);
+        for row in [
+            self.fallback_notice(theme, cx),
+            self.limits_notice(theme, cx),
+        ] {
+            if let Some(row) = row {
+                attach(row, plain);
+            }
         }
         if let Some((row, tint)) = self.clone_notice(theme, cx) {
             attach(row, tint);
         }
-        let plain = Tint::none(theme);
         let answering = self.active_question(cx).is_some();
         if !answering && self.is_fresh(cx) {
             attach(
@@ -2105,6 +2273,9 @@ impl Composer {
                 ),
                 plain,
             );
+        }
+        if let Some(row) = self.mismatch_notice(theme, cx) {
+            attach(row, plain);
         }
         notices
     }
@@ -2391,18 +2562,36 @@ impl Composer {
         match effort {
             Some((_, (_, options))) => {
                 let chosen = current.as_ref().and_then(chosen_effort);
-                let mut list = div().flex().flex_col().p_2();
-                for (id, label, is_default) in options {
+                let mut list = div()
+                    .flex()
+                    .flex_col()
+                    .gap(dp(2.))
+                    .px_2()
+                    .pt(dp(10.))
+                    .pb(dp(6.));
+                for (index, (id, label, is_default)) in options.into_iter().enumerate() {
                     let selected = chosen.as_deref().map_or(is_default, |chosen| chosen == id);
                     list = list.child(
                         div()
+                            .id(("effort", index))
                             .flex()
                             .items_center()
-                            .h(dp(33.))
+                            .gap_2()
+                            .h(dp(32.))
                             .px_2()
+                            .rounded(dp(4.))
                             .text_sm()
-                            .child(div().flex_1().child(label))
-                            .children(selected.then(|| icon("check", dp(14.), theme.foreground))),
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .on_click(cx.listener(move |this, _, _, cx| this.pick_effort(&id, cx)))
+                            .child(div().flex_1().min_w_0().truncate().child(label))
+                            .children(selected.then(|| icon("check", dp(14.), theme.foreground)))
+                            .children((is_default && !selected).then(|| {
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground.opacity(0.7))
+                                    .child(crate::i18n::meaning(0x32cf_7644_d9c2_ba41, "Default"))
+                            })),
                     );
                 }
                 effort_column = effort_column.child(list);
@@ -2516,6 +2705,18 @@ impl Composer {
 
 /// One effort option: `(id, label, is_default)`.
 type EffortOption = (String, String, bool);
+
+fn effort_id(model: &ServerProviderModel) -> Option<&str> {
+    let descriptors = model.capabilities.as_ref()?.option_descriptors.as_ref()?;
+    descriptors.iter().find_map(|descriptor| match descriptor {
+        ProviderOptionDescriptor::Select { id, .. }
+            if id == "reasoningEffort" || id == "effort" =>
+        {
+            Some(id.as_str())
+        }
+        _ => None,
+    })
+}
 
 /// The model's effort picker: header label and options.
 fn effort_descriptor(model: &ServerProviderModel) -> Option<(String, Vec<EffortOption>)> {
@@ -2880,7 +3081,7 @@ fn stop_button(theme: &Theme, size: f32, disabled: bool, cx: &Context<Composer>)
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(size))
+        .size(dp(size))
         .rounded_full()
         .bg(destructive.opacity(0.9))
         .when_else(
@@ -3011,11 +3212,22 @@ impl Render for Composer {
             (true, Delivery::Queue) => t("Queue message"),
         };
         let resume = self.resume_state(cx);
-        let follow_up = if resume.is_some() {
-            t("Resume thread")
-        } else {
-            follow_up
-        };
+        let compactable = self
+            .compactable(cx)
+            .filter(|_| resume.is_none() && question.is_none());
+        let draft_text = self.input.read(cx).value();
+        let follow_up =
+            if let Some(tokens) = compactable.filter(|_| self.compacts_before(&draft_text, cx)) {
+                let tokens = crate::thread_details::gauges::tokens(tokens);
+                crate::i18n::once(tr!(
+                    "Summarize {tokens} tokens of history, then send",
+                    tokens
+                ))
+            } else if resume.is_some() {
+                t("Resume thread")
+            } else {
+                follow_up
+            };
         let sendable = can_send && (has_text || resume == Some(false));
         let glyph = match session.delivery(window.modifiers().secondary(cx), cx) {
             _ if self.editing.is_some() => "check",
@@ -3127,7 +3339,13 @@ impl Render for Composer {
                     if left.is_some_and(|left| left < STOP_CLICK_GUARD) {
                         return;
                     }
-                    this.submit_as(event.modifiers().secondary(cx), window, cx);
+                    let other = event.modifiers().secondary(cx) && this.is_running(cx);
+                    let intent = if other {
+                        Intent::Alternate
+                    } else {
+                        Intent::Foreground
+                    };
+                    this.submit_as(intent, window, cx);
                 }))
                 .into_any_element()
         };
@@ -3201,7 +3419,8 @@ impl Render for Composer {
                 + effort_bars.map_or(0., |bars| 4. + bars.width());
             let model = 40. + text(&model_name).min(224.) + effort;
             let submit = if question.is_some() { 105. } else { 32. };
-            let row = self.width.min(f32::from(chat_width())) - 18.;
+            let compact = compactable.map_or(0., |_| 110.);
+            let row = self.width.min(f32::from(chat_width())) - 18. - compact;
             model
                 + 40.
                 + mode_chip.map_or(0., |(label, _)| text(label))
@@ -3249,6 +3468,9 @@ impl Render for Composer {
                         })),
                 );
 
+        let suggestion = (self.input.read(cx).value().is_empty())
+            .then(|| self.offered_suggestion(cx))
+            .flatten();
         let card = card_surface(&theme)
             .child(
                 // `px-4 pt-4 pb-2` around the editor; the textarea's own inset (4px at its
@@ -3273,7 +3495,10 @@ impl Render for Composer {
                                         .right(dp(4.))
                                         .line_height(body_line())
                                         .text_color(theme.muted_foreground)
-                                        .child(self.placeholder),
+                                        .child(match &suggestion {
+                                            Some(text) => self.suggestion_hint(text, &theme, cx),
+                                            None => self.placeholder.into_any_element(),
+                                        }),
                                 )
                             })
                             .child(self.editor(cx)),
@@ -3357,6 +3582,11 @@ impl Render for Composer {
                     }))
                     .child(div().w(dp(8.)))
                     .children(previous)
+                    .children(compactable.and_then(|tokens| {
+                        let named = self.width >= 480.;
+                        let toggle = self.compact_toggle(tokens, named, &theme, cx)?;
+                        Some(div().flex_none().mr(dp(8.)).child(toggle))
+                    }))
                     .child(
                         ghost_icon_button("voice", "mic", &theme)
                             .when(!dictation, |button| button.opacity(0.64)),
@@ -3399,7 +3629,9 @@ impl Render for Composer {
         };
 
         let this = cx.entity();
+        let badge = self.stash_badge(&theme, cx);
         div()
+            .on_key_up(cx.listener(|this, _, _, _| this.key_released()))
             // Ctrl turns the send button into the other action while it is held.
             .when(running && has_text, |composer| {
                 composer.on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
@@ -3438,24 +3670,28 @@ impl Render for Composer {
                     .w_full()
                     .max_w(chat_width())
                     .relative()
-                    .when(!is_draft, |column| {
-                        column
-                            .child(self.child_approvals.clone())
-                            .children(self.notices(false, &theme, cx))
-                    })
-                    .children(notice.map(|notice| {
-                        div()
-                            .mb_2()
-                            .px_3()
-                            .py_2()
-                            .rounded(radius())
-                            .bg(theme.destructive.opacity(0.12))
-                            .text_xs()
-                            .text_color(theme.error_foreground)
-                            .child(notice)
-                    }))
-                    .children(question.as_ref().map(|(request, questions, index)| {
-                        self.question_banner(request, questions, *index, &theme, cx)
+                    .child(dock(badge, |dock| {
+                        dock.when(!is_draft, |column| {
+                            column
+                                .child(self.child_approvals.clone())
+                                .children(self.notices(false, &theme, cx))
+                        })
+                        .children(notice.map(|notice| {
+                            div()
+                                .mb_2()
+                                .px_3()
+                                .py_2()
+                                .rounded(radius())
+                                .bg(theme.destructive.opacity(0.12))
+                                .text_xs()
+                                .text_color(theme.error_foreground)
+                                .child(notice)
+                        }))
+                        .children(question.as_ref().map(
+                            |(request, questions, index)| {
+                                self.question_banner(request, questions, *index, &theme, cx)
+                            },
+                        ))
                     }))
                     .child(
                         div()
@@ -3487,6 +3723,9 @@ impl Render for Composer {
                                         },
                                     ))
                             }))
+                            .children(self.stash_drawer(&theme, window, cx).map(|drawer| {
+                                div().absolute().top_0().left_0().right_0().child(drawer)
+                            }))
                             .child(card),
                     )
                     .when(keeps_strip, |column| {
@@ -3509,6 +3748,18 @@ impl Render for Composer {
             )
             .into_any_element()
     }
+}
+
+/// `ComposerBanner.Dock`: the banners, and the stash's badge at their right.
+fn dock(
+    badge: Option<AnyElement>,
+    banners: impl FnOnce(gpui_kit::Div) -> gpui_kit::Div,
+) -> gpui_kit::Div {
+    let Some(badge) = badge else {
+        return banners(div().flex().flex_col());
+    };
+    let column = banners(div().flex().flex_col().flex_1().min_w_0().mr(dp(-18.)));
+    div().flex().items_end().child(column).child(badge)
 }
 
 /// The model picker's Favorites tab (`selectedInstanceId === "favorites"` on the web).

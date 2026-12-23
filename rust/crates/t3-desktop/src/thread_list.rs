@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 use t3_client::store::ShellState;
-use t3_client::t3_protocol::common::ThreadId;
+use t3_client::t3_protocol::common::{ProjectId, ThreadId};
 use t3_client::t3_protocol::shell::{ThreadShell, ThreadStatus};
 
 use crate::{snooze, thread_order};
@@ -121,9 +121,10 @@ pub fn drop_keys(
     (thread_order::pinned_keys(visible.into_iter()), keys)
 }
 
-/// In the list at all: not a subagent, side chat or workflow step, archived or deleted.
-fn visible(thread: &ThreadShell) -> bool {
-    thread.is_listed() && thread.archived_at.is_none() && thread.deleted_at.is_none()
+/// In the list at all: not a subagent, side chat or workflow step, a
+/// task shown under its parent, archived or deleted.
+fn visible(shell: &ShellState, thread: &ThreadShell) -> bool {
+    shell.family.is_listed(thread) && thread.archived_at.is_none() && thread.deleted_at.is_none()
 }
 
 /// `filterVisibleThreadListThreads`: a thread that moved to another machine is left out only while
@@ -137,9 +138,12 @@ fn listed(shell: &ShellState) -> Vec<&ThreadShell> {
             && handoff["threadId"]
                 .as_str()
                 .and_then(|id| shell.threads.get(id))
-                .is_some_and(|there| there.id != thread.id && visible(there))
+                .is_some_and(|there| there.id != thread.id && visible(shell, there))
     };
-    let threads = shell.threads.values().filter(|thread| visible(thread));
+    let threads = shell
+        .threads
+        .values()
+        .filter(|thread| visible(shell, thread));
     threads.filter(|thread| !continues_here(thread)).collect()
 }
 
@@ -182,18 +186,41 @@ fn is_working(thread: &ThreadShell) -> bool {
         )
 }
 
+/// What the settings and the project filter make of the list.
+#[derive(Clone, Default, PartialEq)]
+pub struct Arrangement {
+    /// The server's Thread groups setting.
+    pub grouped: bool,
+    pub working_shelf: bool,
+    /// Active threads go by the user's latest message instead of their places.
+    pub folders: bool,
+    /// The projects the list is narrowed to.
+    pub projects: Option<HashSet<ProjectId>>,
+}
+
+impl Arrangement {
+    pub fn current(session: &crate::session::Session, cx: &gpui_kit::App) -> Self {
+        Self {
+            grouped: session.lists_groups(),
+            working_shelf: crate::prefs::working_shelf(),
+            folders: crate::prefs::folders(),
+            projects: crate::sidebar::scoped_projects(session, cx),
+        }
+    }
+}
+
 impl Shelves {
-    /// `grouped` is the server's Thread groups setting, `working_shelf` the client's Working
-    /// section.
-    pub fn of(
-        shell: &ShellState,
-        query: &str,
-        now_ms: i64,
-        grouped: bool,
-        working_shelf: bool,
-    ) -> Self {
+    pub fn of(shell: &ShellState, now_ms: i64, arrangement: &Arrangement) -> Self {
+        let &Arrangement {
+            grouped,
+            working_shelf,
+            folders,
+            ref projects,
+        } = arrangement;
         let mut visible = listed(shell);
-        visible.retain(|thread| query.is_empty() || thread.title.to_lowercase().contains(query));
+        if let Some(projects) = projects {
+            visible.retain(|thread| projects.contains(&thread.project_id));
+        }
         visible.sort_by_key(|thread| std::cmp::Reverse(last_send(thread)));
         let mut shelves = Self::default();
         let (mut pinned, mut active) = (Vec::new(), Vec::new());
@@ -228,7 +255,9 @@ impl Shelves {
             active = stay;
         }
         thread_order::sort_pinned(&mut pinned, grouped);
-        thread_order::sort_active(&mut active, &visible, grouped);
+        if !folders {
+            thread_order::sort_active(&mut active, &visible, grouped);
+        }
         let ids = |rows: Vec<&ThreadShell>| rows.into_iter().map(|row| row.id.clone()).collect();
         shelves.pinned = ids(pinned);
         shelves.active = ids(active);
@@ -317,9 +346,14 @@ mod tests {
             ("d", Some("g"), false),
             ("e", Some("h"), true),
         ]);
-        let plain = Shelves::of(&shell, "", 0, false, true);
+        let arrangement = |grouped| Arrangement {
+            grouped,
+            working_shelf: true,
+            ..Default::default()
+        };
+        let plain = Shelves::of(&shell, 0, &arrangement(false));
         assert_eq!(plain.active, ["a", "b", "c", "d"]);
-        let grouped = Shelves::of(&shell, "", 0, true, true);
+        let grouped = Shelves::of(&shell, 0, &arrangement(true));
         assert_eq!(grouped.pinned, ["e", "c"]);
         assert_eq!(grouped.active, ["d", "b", "a"]);
         let leaving = ["b".to_owned(), "d".to_owned()];

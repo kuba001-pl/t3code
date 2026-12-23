@@ -64,6 +64,8 @@ pub struct Machine {
     pub long_away: bool,
     /// The repositories it is cloning (`subscribeProjectClones`).
     pub clones: Vec<Value>,
+    /// The icons of the MCP servers T3 serves, by lowercase name, once asked for.
+    pub(super) tool_server_icons: Option<HashMap<String, String>>,
 }
 
 /// `EnvironmentMachineKind`, with `ENVIRONMENT_MACHINE_KIND_LABELS`.
@@ -111,6 +113,7 @@ impl Machine {
             reconnect_warning: false,
             long_away: false,
             clones: Vec::new(),
+            tool_server_icons: None,
         }
     }
 
@@ -805,7 +808,7 @@ impl Session {
         let time = |stamp: &str| crate::time::parse_iso_ms(stamp).unwrap_or(i64::MIN);
         let mut used: HashMap<&ProjectId, i64> = HashMap::new();
         for thread in self.shell.threads.values() {
-            if thread.is_listed() && thread.archived_at.is_none() {
+            if self.shell.family.is_listed(thread) && thread.archived_at.is_none() {
                 let sent = thread.extra.get("latestUserMessageAt");
                 let at = time(sent.and_then(Value::as_str).unwrap_or(&thread.updated_at));
                 let latest = used.entry(&thread.project_id).or_insert(at);

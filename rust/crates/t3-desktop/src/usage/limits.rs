@@ -108,6 +108,18 @@ impl Window {
         })
     }
 
+    /// `formatResetsIn`.
+    pub fn resets_text(&self, now: i64) -> Option<String> {
+        Some(match self.resets_at()? - now {
+            left @ 60_000.. => tr!("resets in {duration}", duration = duration(left)),
+            _ => return self.resets_in(now, ""),
+        })
+    }
+
+    pub fn pace(&self, now: i64) -> Option<Pace> {
+        Some(pace(self.used, self.elapsed(now)?))
+    }
+
     /// `WINDOW_KIND_ORDER`, and Antigravity's own.
     fn order(&self, driver: &str) -> (u8, String, u8, String) {
         if driver == "antigravity" {
@@ -602,6 +614,23 @@ pub fn pools(accounts: Vec<Account>, now: i64) -> Vec<Agent> {
         Agent { driver, pools }
     });
     agents.collect()
+}
+
+/// `withOrderedWindows`: an account's own windows, in order and by the names they show.
+pub fn ordered(account: &Account, now: i64) -> Vec<Window> {
+    let members = std::slice::from_ref(account);
+    let pools = shown(&account.driver, pool_windows(&account.driver, members, now));
+    let windows = pools.into_iter().filter_map(|pool| {
+        let own = &account.windows;
+        let reported = own.iter().find(|window| {
+            window.id == pool.id || (window.kind == pool.kind && account.driver == "codex")
+        });
+        Some(Window {
+            label: pool.label,
+            ..reported?.clone()
+        })
+    });
+    windows.collect()
 }
 
 fn pool_windows(driver: &str, accounts: &[Account], now: i64) -> Vec<Pool> {

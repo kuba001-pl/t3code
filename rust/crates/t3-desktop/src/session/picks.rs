@@ -175,7 +175,7 @@ impl Session {
     /// What a new draft in `project` starts with (`useNewThreadHandler`).
     pub(super) fn seed_draft(&self, draft: &str, project: &ProjectId, cx: &mut Context<Self>) {
         let model = self
-            .default_model(project)
+            .starting_model(project)
             .or_else(|| self.carried_model(cx))
             .or_else(|| last_model(cx));
         let workspace = self.default_workspace(project, None);
@@ -189,7 +189,7 @@ impl Session {
     /// A draft that moves takes what was picked for it, and the new project's defaults for the
     /// rest (`seedDraftModelSelection`, `retargetDraftWorkspace`).
     pub(super) fn retarget_draft(&self, draft: &str, project: &ProjectId, cx: &mut Context<Self>) {
-        let model = self.default_model(project).or_else(|| last_model(cx));
+        let model = self.starting_model(project).or_else(|| last_model(cx));
         let default = self.default_workspace(project, None);
         let mut consult = false;
         edit(draft, cx, |picks| {
@@ -221,7 +221,14 @@ impl Session {
         (own.clone(), settings[key].clone())
     }
 
-    fn default_model(&self, project: &ProjectId) -> Option<ModelSelection> {
+    /// The project's default model, or the one chosen for when that is out of usage.
+    fn starting_model(&self, project: &ProjectId) -> Option<ModelSelection> {
+        let default = self.default_model(project)?;
+        let fallback = self.fallback_for(project, default.clone());
+        Some(fallback.map_or(default, |fallback| fallback.selection))
+    }
+
+    pub(super) fn default_model(&self, project: &ProjectId) -> Option<ModelSelection> {
         let machine = self.machine_of_project(project);
         let (own, general) = self.project_setting(project, "defaultModelSelection");
         [own, general]

@@ -126,6 +126,7 @@ impl MoveDialog {
     pub fn new(
         session: Entity<Session>,
         thread: ThreadId,
+        project: Option<ProjectId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -140,7 +141,7 @@ impl MoveDialog {
             session,
             thread,
             search,
-            picked: None,
+            picked: project.map(Target::Project),
             pending: false,
             error: None,
             stops: [cx.focus_handle(), cx.focus_handle()],

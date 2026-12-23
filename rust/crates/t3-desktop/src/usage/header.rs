@@ -106,7 +106,7 @@ fn icon_button(
         .tab_index(0)
         .focus_visible(move |style| style.shadow(vec![ring]))
         .hover(move |style| style.bg(hover))
-        .child(icon(name, px(size), theme.muted_foreground))
+        .child(icon(name, dp(size), theme.muted_foreground))
         .tip(label)
 }
 

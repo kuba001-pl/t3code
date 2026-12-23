@@ -97,14 +97,28 @@ pub fn labs(
     let skipped_runs = view
         .bool("workflowsEnabled", cx)
         .then(|| skipped_runs(view, theme, window, cx));
-    let mut beta = vec![
-        view.switch_row(
-            "boring-sidebar",
-            t("Group sidebar threads into project folders. Pinned threads stay on top, and Snoozed and Settled stay below the folders."),
-            "boringSidebarEnabled",
+    let folders = view.bool("boringSidebarEnabled", cx).then(|| {
+        view.switch_settings(
+            "boring-sidebar-multiline",
+            t("Show folder threads on two lines: the title, then the items you place on the sidebar thread card in Appearance."),
+            "boringSidebarMultilineRows",
             theme,
             cx,
-        ),
+        )
+    });
+    let sidebar = view.switch_settings(
+        "boring-sidebar",
+        t("Group sidebar threads into project folders. Pinned threads stay on top, and Snoozed and Settled stay below the folders."),
+        "boringSidebarEnabled",
+        theme,
+        cx,
+    );
+    let sidebar = match folders {
+        Some(folders) => sidebar.with_nested(folders, theme),
+        None => sidebar,
+    };
+    let mut beta = vec![
+        sidebar.render(theme),
         view.switch_row(
             "thread-groups",
             t("Keep this machine's related threads together in the sidebar, with threads from other projects and machines. Its agents can read and change groups. Turn it on for each machine. While off, its threads keep their groups but nothing shows them."),

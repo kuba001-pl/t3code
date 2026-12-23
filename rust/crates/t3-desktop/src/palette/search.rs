@@ -186,6 +186,8 @@ pub(super) struct Query {
     /// In double quotes: its words together, as typed.
     exact: bool,
     filler_optional: bool,
+    /// Threads picked for the same words before come first.
+    picks: bool,
 }
 
 fn is_filler(token: &[char]) -> bool {
@@ -220,7 +222,14 @@ impl Query {
             filler_optional: tokens.iter().any(|token| !is_filler(token)),
             tokens,
             exact,
+            picks: true,
         })
+    }
+
+    /// For a list filter, where a pick would move rows unexplained.
+    pub fn without_picks(mut self) -> Self {
+        self.picks = false;
+        self
     }
 
     /// `pickedQuery`: as the server keeps it with the thread picked for it.
@@ -577,7 +586,7 @@ fn match_exact(query: &Query, fields: &[Weighted]) -> Option<FieldsMatch> {
 
 /// Why a thread is listed when its title does not show it.
 #[derive(Clone)]
-pub(super) struct Hint {
+pub struct Hint {
     pub label: &'static str,
     /// The text is a message, the user's own or an agent's.
     pub message: Option<bool>,
@@ -914,6 +923,9 @@ fn usage(thread: &ThreadShell, now: f64) -> f64 {
 
 /// `activePick`: when the thread was last picked for this query, and whether for exactly it.
 fn picked(thread: &ThreadShell, query: &Query, now: f64) -> Option<(f64, bool)> {
+    if !query.picks {
+        return None;
+    }
     let typed = query.picked();
     let picks = thread.extra.get("opens")?["picks"].as_array()?;
     picks

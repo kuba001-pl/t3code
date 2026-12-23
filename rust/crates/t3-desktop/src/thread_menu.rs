@@ -150,7 +150,10 @@ pub fn run(
         }),
         ThreadAct::MoveToProject => {
             session.update(cx, |_, cx| {
-                cx.emit(crate::session::RequestThreadMove(thread_id));
+                cx.emit(crate::session::RequestThreadMove {
+                    thread: thread_id,
+                    project: None,
+                });
             });
             return None;
         }

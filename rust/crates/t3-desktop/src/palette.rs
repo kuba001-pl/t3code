@@ -35,7 +35,7 @@ use crate::settings::ThemeCard;
 use crate::theme::{Appearance, AppearanceMode, Theme, radius, radius_2xl};
 use crate::thread_menu::{self, ThreadAct};
 use crate::ui::{Tipped as _, icon, provider_icon, theme};
-pub use messages::FindAt;
+pub use messages::{FindAt, Host as MessageHost, Messages, look as look_in_messages};
 use search::Query;
 
 /// `RECENT_THREAD_LIMIT`.
@@ -300,7 +300,7 @@ pub struct Palette {
     hosts: Option<(ServerKey, Value)>,
     source: Option<Source>,
     found: Option<Found>,
-    messages: messages::Messages,
+    messages: Messages,
     highlight: Option<String>,
     /// Typing or opening a submenu drops the row highlight until an arrow key brings it back
     /// (`clearTypedHighlight`); Enter still runs the first row.
@@ -377,7 +377,7 @@ impl Palette {
             hosts: None,
             source: None,
             found: None,
-            messages: messages::Messages::default(),
+            messages: Messages::default(),
             highlight: None,
             highlight_cleared: false,
             scroll: ScrollHandle::new(),
@@ -2630,6 +2630,92 @@ pub(crate) fn searchable(thread: &ThreadShell) -> bool {
             != Some("departed")
 }
 
+/// `searchThreadList`: the threads of a list whose names match, best first.
+pub fn rank_names(session: &Session, threads: Vec<ThreadId>, typed: &str) -> Vec<ThreadId> {
+    /// Keeps the list bounded when a query matches a large project's name.
+    const LIMIT: usize = 50;
+    let Some(query) = Query::new(typed).map(Query::without_picks) else {
+        return Vec::new();
+    };
+    let now = crate::time::now_ms();
+    let several = session.has_several_machines();
+    let ranked = search::rank(&[threads], |id, typos| {
+        let thread = session.shell.threads.get(id)?;
+        let project = project_title(session, thread);
+        let place = several.then(|| location(session, thread.server).1);
+        let place = place.as_deref();
+        search::score_thread(&query, thread, project, place, now, typos).map(|m| (m, false))
+    });
+    let items = ranked.into_iter().flat_map(|group| group.items);
+    items.map(|(id, _)| id).take(LIMIT).collect()
+}
+
+/// The thread's pull request and its color, where the search names it.
+pub fn named_pull_request(
+    session: &Session,
+    thread: &ThreadShell,
+    typed: &str,
+    theme: &Theme,
+) -> Option<gpui_kit::Div> {
+    let query = Query::new(typed)?;
+    search::names_pull_request(&query, thread)
+        .then(|| pull_request_number(session, thread, theme))?
+}
+
+fn pull_request_number(
+    session: &Session,
+    thread: &ThreadShell,
+    theme: &Theme,
+) -> Option<gpui_kit::Div> {
+    let pr = session.pr_badge(thread, true, theme)?;
+    let settled = thread.settled_override.as_deref() == Some("settled");
+    let tone = if settled {
+        theme.secondary_label
+    } else {
+        pr.tone
+    };
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap(dp(2.))
+            .text_xs()
+            .text_color(tone)
+            .child(icon(pr.glyph, dp(12.), tone))
+            .child(pr.text),
+    )
+}
+
+/// `ThreadSearchMatchExcerpt` and `SearchMatchHintLine`: why a row matched.
+pub fn hint_line(hint: &search::Hint, theme: &Theme) -> gpui_kit::Div {
+    let start = hint.label.len() + 2;
+    let marked = hint.ranges.iter().map(|range| {
+        let mark = HighlightStyle {
+            color: Some(theme.foreground),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
+        (start + range.start..start + range.end, mark)
+    });
+    let label = HighlightStyle {
+        color: Some(match hint.message {
+            Some(true) => theme.info_foreground,
+            Some(false) => theme.success_foreground,
+            None => theme.muted_foreground.opacity(0.7),
+        }),
+        ..Default::default()
+    };
+    div()
+        .truncate()
+        .text_xs()
+        .line_height(dp(16.))
+        .text_color(theme.muted_foreground.opacity(0.85))
+        .child(
+            StyledText::new(format!("{}: {}", hint.label, hint.text))
+                .with_highlights(std::iter::once((0..start - 1, label)).chain(marked)),
+        )
+}
+
 /// `threadRecentUse`: the later of the user's last message and the last open.
 pub(crate) fn recent_use(thread: &ThreadShell) -> i64 {
     let field = |name: &str| thread.extra.get(name).and_then(Value::as_str);
@@ -2889,25 +2975,9 @@ impl Palette {
                 .into_any_element()
         });
         let names_pr = matches!(detail, Detail::Thread { names_pr: true, .. });
-        let number = (names_pr
-            .then(|| session.pr_badge(thread, true, theme))
-            .flatten())
-        .map(|pr| {
-            let settled = thread.settled_override.as_deref() == Some("settled");
-            let tone = if settled {
-                theme.secondary_label
-            } else {
-                pr.tone
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap(dp(2.))
-                .text_xs()
-                .text_color(tone)
-                .child(icon(pr.glyph, dp(12.), tone))
-                .child(pr.text)
-        });
+        let number = names_pr
+            .then(|| pull_request_number(session, thread, theme))
+            .flatten();
         let machine = (thread.server != session.primary().key).then(|| {
             let machine = session.machine(thread.server);
             div()
@@ -3015,38 +3085,7 @@ impl Palette {
         let below = match &item.detail {
             Detail::Thread {
                 hint: Some(hint), ..
-            } => {
-                let start = hint.label.len() + 2;
-                let marked = hint.ranges.iter().map(|range| {
-                    let mark = HighlightStyle {
-                        color: Some(theme.foreground),
-                        font_weight: Some(FontWeight::SEMIBOLD),
-                        ..Default::default()
-                    };
-                    (start + range.start..start + range.end, mark)
-                });
-                let label = HighlightStyle {
-                    color: Some(match hint.message {
-                        Some(true) => theme.info_foreground,
-                        Some(false) => theme.success_foreground,
-                        None => meta,
-                    }),
-                    ..Default::default()
-                };
-                Some(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .line_height(dp(16.))
-                        .text_color(theme.muted_foreground.opacity(0.85))
-                        .child(
-                            StyledText::new(format!("{}: {}", hint.label, hint.text))
-                                .with_highlights(
-                                    std::iter::once((0..start - 1, label)).chain(marked),
-                                ),
-                        ),
-                )
-            }
+            } => Some(hint_line(hint, theme)),
             Detail::Machines(places) => Some(
                 div()
                     .truncate()

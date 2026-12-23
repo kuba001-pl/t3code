@@ -14,11 +14,14 @@ use gpui_kit::{
 use t3_client::t3_protocol::thread::{ItemStatus, TurnItem};
 
 use super::detail::Fetched;
+use super::glyph::{self, Glyph, Picture};
 use super::panel::{Panel, panel};
 use super::{Phase, body, fields, kind, phase, text};
 use crate::i18n::t;
+use crate::pictures::{self, Source};
 use crate::prefs::{code_size, dp};
-use crate::session::{Session, ThreadModel};
+use crate::session::{Machine, Session, ThreadModel};
+use crate::shine;
 use crate::subagents::Intent;
 use crate::subagents::card::{Card, Cards};
 use crate::theme::Theme;
@@ -87,15 +90,14 @@ fn failed_ink(theme: &Theme) -> Hsla {
 
 /// One line: a 24px slot with the icon, the label, and what follows it.
 struct Line {
-    icon: &'static str,
-    icon_ink: Hsla,
+    glyph: Glyph,
     label: AnyElement,
     trailing: Vec<AnyElement>,
     wraps: bool,
 }
 
 impl Line {
-    fn draw(self) -> Div {
+    fn draw(self, theme: &Theme, window: &mut Window, cx: &mut App) -> Div {
         div()
             .flex()
             .min_h(dp(24.))
@@ -110,15 +112,7 @@ impl Line {
             })
             .text_sm()
             .line_height(line_height())
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(dp(24.))
-                    .child(icon(self.icon, dp(16.), self.icon_ink)),
-            )
+            .child(self.glyph.draw(theme, window, cx))
             .child(div().flex().flex_1().min_w_0().child(self.label))
             .children(self.trailing)
     }
@@ -174,6 +168,9 @@ struct Entry {
     id: SharedString,
     key: String,
     icon: &'static str,
+    picture: Option<Picture>,
+    /// The picture the call opened.
+    image: Option<(Source, String)>,
     label: String,
     ink: Ink,
     failed: bool,
@@ -216,7 +213,9 @@ fn is_warning(item: &TurnItem) -> bool {
 }
 
 impl Entry {
-    fn read(model: &ThreadModel, at: usize, lone: bool, open: bool) -> Option<Self> {
+    fn read(place: &Place, at: usize, lone: bool, open: bool, cx: &App) -> Option<Self> {
+        let model = place.model.read(cx);
+        let machine: &Machine = place.session.read(cx);
         let detail = model.detail.as_ref()?;
         let row = detail.rows.get(at)?;
         let item = &row.item;
@@ -256,10 +255,13 @@ impl Entry {
         } else {
             Ink::Note
         };
-        let repeats = body::repeats_label(item, &label);
+        let image = super::viewed_image(item)
+            .filter(|_| !matches!(phase(item), Phase::Running | Phase::Failed))
+            .and_then(|path| image_of(&path, model, machine));
+        let repeats = image.is_none() && body::repeats_label(item, &label);
         let answer = super::answer_preview(item);
         let opens = error.is_none()
-            && (answer.is_some() || body::has_detail(item))
+            && (answer.is_some() || image.is_some() || body::has_detail(item))
             // Whether a label that says it all is cut off only shows once it is laid out; short
             // ones never are.
             && (!repeats || open || label.chars().count() > 80);
@@ -292,6 +294,10 @@ impl Entry {
             } else {
                 super::icon(item)
             },
+            picture: (!matches!(ink, Ink::Warning | Ink::Severe))
+                .then(|| glyph::of(item, machine, place.theme.is_dark()))
+                .flatten(),
+            image: image.filter(|_| open),
             label,
             ink,
             failed,
@@ -384,6 +390,9 @@ impl Entry {
                     .into_any_element(),
             );
         }
+        if self.failed && self.picture.is_some() {
+            trailing.push(failure_mark(theme));
+        }
         if self.opens {
             let glyph = if self.open {
                 "chevron-down"
@@ -405,19 +414,29 @@ impl Entry {
             );
         }
         let line = Line {
-            icon: self.icon,
-            icon_ink,
+            glyph: Glyph {
+                name: self.icon,
+                ink: icon_ink,
+                picture: self.picture,
+            },
             label: label.into_any_element(),
             trailing,
             wraps: self.wraps,
         }
-        .draw();
+        .draw(theme, window, cx);
         let header = if self.opens {
             disclosure(line, &self.id, theme, place.toggle(self.key))
         } else {
             line.id(ElementId::from(self.id.clone()))
         };
         let error = self.error.map(|error| failure(&self.id, error, theme));
+        let image = self.image.map(|(source, name)| {
+            let id = SharedString::from(format!("{}/image", self.id));
+            let shown = (source.clone(), name.clone());
+            let open = move |cx: &mut App| pictures::open(vec![shown.clone()], &shown.0, cx);
+            let picture = pictures::framed(id, Some(&source), &name, 256., open, theme, window, cx);
+            div().ml(dp(30.)).mt_1().child(picture)
+        });
         let panel = self
             .panel
             .map(|panel| panel.draw(&self.id, place, window, cx));
@@ -428,9 +447,110 @@ impl Entry {
             .when(!inside, |row| row.py(dp(2.)))
             .child(track(header, hover))
             .children(error)
+            .children(image)
             .children(panel)
             .into_any_element()
     }
+}
+
+/// The picture at `path`, and its name.
+fn image_of(path: &str, model: &ThreadModel, machine: &Machine) -> Option<(Source, String)> {
+    let (file, name) = super::image_file(path, &model.workspace_root)?;
+    let thread = model.thread_id.as_ref()?;
+    Some((Source::file(machine.key, thread, &file), name))
+}
+
+/// A picture cannot turn red, so a failed call gets a mark.
+fn failure_mark(theme: &Theme) -> AnyElement {
+    icon("x", dp(12.), failed_ink(theme)).into_any_element()
+}
+
+/// `ViewedImagesTimelineRow`.
+fn viewed(
+    images: &[(usize, bool)],
+    place: &Place,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    let shown: Vec<(Source, String, bool)> = {
+        let model = place.model.read(cx);
+        let machine: &Machine = place.session.read(cx);
+        let detail = model.detail.as_ref()?;
+        let read = images.iter().filter_map(|&(at, pending)| {
+            let path = super::viewed_image(&detail.rows.get(at)?.item)?;
+            let (source, name) = image_of(&path, model, machine)?;
+            Some((source, name, pending))
+        });
+        read.collect()
+    };
+    let ready = shown.iter().filter(|(.., pending)| !pending);
+    let gallery: Rc<Vec<(Source, String)>> = Rc::new(
+        ready
+            .map(|(of, name, _)| (of.clone(), name.clone()))
+            .collect(),
+    );
+    let mut strip = div().flex().flex_wrap().items_start().gap_2().px(dp(2.));
+    for (nth, (source, name, pending)) in shown.iter().enumerate() {
+        let id = SharedString::from(format!("viewed-{}-{nth}", place.row));
+        let (gallery, own) = (gallery.clone(), source.clone());
+        let open = move |cx: &mut App| pictures::open(gallery.to_vec(), &own, cx);
+        let source = (!pending).then_some(source);
+        strip = strip.child(pictures::framed(
+            id,
+            source,
+            name,
+            160.,
+            open,
+            &place.theme,
+            window,
+            cx,
+        ));
+    }
+    Some(strip.into_any_element())
+}
+
+/// `AttemptFoldTimelineRow`.
+fn attempt(key: &str, expanded: bool, place: &Place) -> AnyElement {
+    let theme = &place.theme;
+    let chevron = if expanded {
+        "chevron-down"
+    } else {
+        "chevron-right"
+    };
+    let (ring, over) = (ring(theme), theme.muted.opacity(0.35));
+    let toggle = place.toggle(key.to_owned());
+    div()
+        .id(ElementId::from(SharedString::from(key.to_owned())))
+        .flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .rounded(dp(6.))
+        .border_1()
+        .border_color(theme.border.opacity(0.6))
+        .bg(theme.muted.opacity(0.2))
+        .px(dp(10.))
+        .py_2()
+        .cursor_pointer()
+        .hover(move |style| style.bg(over))
+        .tab_index(0)
+        .focus_visible(move |style| style.shadow(vec![ring]))
+        .child(icon(chevron, dp(14.), theme.muted_foreground))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.foreground.opacity(0.8))
+                .child(t("Superseded attempt")),
+        )
+        .child(
+            div()
+                .text_size(dp(11.))
+                .text_color(theme.muted_foreground)
+                .child(t("Cut off by a steer")),
+        )
+        .on_click(move |_, _, cx| toggle(cx))
+        .into_any_element()
 }
 
 /// What a run failed with, under its row.
@@ -465,7 +585,7 @@ fn failure(id: &SharedString, error: Failure, theme: &Theme) -> Div {
 pub fn render(row: &Row, place: &Place, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     Some(match row {
         Row::Entry { item, lone, open } => {
-            Entry::read(place.model.read(cx), *item, *lone, *open)?.draw(false, place, window, cx)
+            Entry::read(place, *item, *lone, *open, cx)?.draw(false, place, window, cx)
         }
         Row::Group {
             group,
@@ -475,16 +595,22 @@ pub fn render(row: &Row, place: &Place, window: &mut Window, cx: &mut App) -> Op
             let theme = &place.theme;
             let id = SharedString::from(group.key.clone());
             let (is_hovered, hover) = hovered(&id, window, cx);
-            let at = place
-                .model
-                .read(cx)
-                .detail
-                .as_ref()
-                .and_then(|detail| detail.rows.get(*group.entries.first()?))
-                .map(|row| when(&row.item).to_owned());
+            let (at, picture) = {
+                let detail = place.model.read(cx).detail.as_ref()?;
+                let rows = group.entries.iter().filter_map(|&at| detail.rows.get(at));
+                let items: Vec<&TurnItem> = rows.map(|row| &row.item).collect();
+                let machine: &Machine = place.session.read(cx);
+                (
+                    items.first().map(|item| when(item).to_owned()),
+                    glyph::of_group(&items, machine, theme.is_dark()),
+                )
+            };
             let line = Line {
-                icon,
-                icon_ink: muted(theme.icon_muted, theme),
+                glyph: Glyph {
+                    name: icon,
+                    ink: muted(theme.icon_muted, theme),
+                    picture,
+                },
                 label: div()
                     .flex_1()
                     .truncate()
@@ -498,7 +624,7 @@ pub fn render(row: &Row, place: &Place, window: &mut Window, cx: &mut App) -> Op
                     .collect(),
                 wraps: false,
             }
-            .draw()
+            .draw(theme, window, cx)
             .px(dp(2.))
             .py(dp(2.));
             let header = disclosure(line, &id, theme, place.toggle(group.key.clone()));
@@ -515,19 +641,39 @@ pub fn render(row: &Row, place: &Place, window: &mut Window, cx: &mut App) -> Op
         } => live(group, *shown, *thought, *active, place, window, cx)?,
         Row::Thinking { label, group } => {
             let theme = &place.theme;
+            // Nothing thinks while an approval waits.
+            let waits = place.model.read(cx).detail.as_ref().is_some_and(|detail| {
+                let mut cards = detail.pending_cards();
+                cards.any(|(request, _)| !request.is_question())
+            });
+            let label = label.clone().unwrap_or_else(|| t("Thinking").into());
+            let base = muted(theme.icon_muted, theme);
+            let (label, ink) = if waits {
+                (gpui_kit::StyledText::new(label), base)
+            } else {
+                let (label, light) = shine::label(
+                    label,
+                    (shine::Kind::Line, 30.),
+                    theme.secondary_label,
+                    theme.foreground,
+                    window,
+                    cx,
+                );
+                let over = light.map(|light| light.ink(f32::from(dp(12.)), base, theme.foreground));
+                (label, over.unwrap_or(base))
+            };
             let line = Line {
-                icon: "brain",
-                icon_ink: muted(theme.icon_muted, theme),
+                glyph: ("brain", ink).into(),
                 label: div()
                     .flex_1()
                     .truncate()
                     .text_color(theme.secondary_label)
-                    .child(label.clone().unwrap_or_else(|| t("Thinking").into()))
+                    .child(label)
                     .into_any_element(),
                 trailing: Vec::new(),
                 wraps: false,
             }
-            .draw()
+            .draw(theme, window, cx)
             .px(dp(2.))
             .py(dp(2.));
             match group {
@@ -546,6 +692,8 @@ pub fn render(row: &Row, place: &Place, window: &mut Window, cx: &mut App) -> Op
                 }
             }
         }
+        Row::Images(images) => viewed(images, place, window, cx)?,
+        Row::Attempt { key, expanded, .. } => attempt(key, *expanded, place),
         Row::Subagents { items, open } => {
             let cards: Vec<_> = items
                 .iter()
@@ -582,8 +730,9 @@ fn live(
     cx: &mut App,
 ) -> Option<AnyElement> {
     let theme = &place.theme;
-    let (line, thought) = {
+    let (label, glyph, thought, failed) = {
         let model = place.model.read(cx);
+        let machine: &Machine = place.session.read(cx);
         let detail = model.detail.as_ref()?;
         let item = &detail.rows.get(shown)?.item;
         let thought_line = thought
@@ -606,24 +755,36 @@ fn live(
         } else {
             theme.icon_muted
         };
-        let line = Line {
-            icon: super::icon(item),
-            icon_ink: muted(icon_ink, theme),
-            label: div()
-                .min_w_0()
-                .truncate()
-                .text_color(theme.secondary_label)
-                .child(label)
-                .into_any_element(),
-            trailing: Vec::new(),
-            wraps: false,
+        let glyph = Glyph {
+            name: super::icon(item),
+            ink: muted(icon_ink, theme),
+            picture: glyph::of(item, machine, theme.is_dark()),
         };
-        (line, thought_line)
+        (label, glyph, thought_line, failed)
+    };
+    let label = if active && !failed {
+        let inks = (theme.secondary_label, theme.foreground);
+        shine::label(label, (shine::Kind::Tool, 0.), inks.0, inks.1, window, cx).0
+    } else {
+        gpui_kit::StyledText::new(label)
+    };
+    let line = Line {
+        trailing: (failed && glyph.picture.is_some())
+            .then(|| failure_mark(theme))
+            .into_iter()
+            .collect(),
+        glyph,
+        label: div()
+            .min_w_0()
+            .truncate()
+            .text_color(theme.secondary_label)
+            .child(label)
+            .into_any_element(),
+        wraps: false,
     };
     let thought = thought.map(|thought| {
         Line {
-            icon: "brain",
-            icon_ink: muted(theme.icon_muted, theme),
+            glyph: ("brain", muted(theme.icon_muted, theme)).into(),
             label: div()
                 .min_w_0()
                 .line_clamp(4)
@@ -633,7 +794,7 @@ fn live(
             trailing: Vec::new(),
             wraps: true,
         }
-        .draw()
+        .draw(theme, window, cx)
         .px(dp(2.))
         .py(dp(2.))
     });
@@ -642,7 +803,7 @@ fn live(
         .flex()
         .flex_col()
         .children(thought)
-        .child(line.draw().px(dp(2.)).py(dp(2.)));
+        .child(line.draw(theme, window, cx).px(dp(2.)).py(dp(2.)));
     Some(
         div()
             .child(disclosure(
@@ -686,7 +847,7 @@ fn entries(group: &Group, place: &Place, window: &mut Window, cx: &mut App) -> O
         let mut column = div().flex().flex_col().pl_4();
         for &at in &group.entries {
             let open = group.opened.contains(&at);
-            let entry = Entry::read(place.model.read(cx), at, false, open);
+            let entry = Entry::read(place, at, false, open, cx);
             column = column.child(
                 div()
                     .min_h(dp(GROUPED_ROW))
@@ -764,7 +925,7 @@ fn scrolling(
                 return div().into_any_element();
             };
             let open = group.opened.contains(&at);
-            let entry = Entry::read(place.model.read(cx), at, false, open);
+            let entry = Entry::read(&place, at, false, open, cx);
             div()
                 .relative()
                 .pb(px(0.))

@@ -62,7 +62,11 @@ pub(super) fn fold_key(section: Section, group: &Group) -> (String, bool) {
 }
 
 /// `resolveProjectFolderDot`: what a folded group has to say.
-fn dot(threads: &[&ThreadShell], family: &Family, theme: &Theme) -> Option<gpui_kit::Hsla> {
+pub(super) fn dot(
+    threads: &[&ThreadShell],
+    family: &Family,
+    theme: &Theme,
+) -> Option<gpui_kit::Hsla> {
     let indicators: Vec<_> = threads.iter().map(|t| family.indicator(t)).collect();
     let any = |test: fn(&ThreadIndicator) -> bool| indicators.iter().any(test);
     if any(|indicator| indicator.needs_attention()) {

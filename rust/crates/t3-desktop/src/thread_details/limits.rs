@@ -101,9 +101,12 @@ fn gauge(window: &Value, account: Option<&str>, show_used: bool, now: i64) -> Ga
         _ => t("On pace"),
     });
     let mut details: Vec<String> = account.map(str::to_owned).into_iter().collect();
-    details.extend(
-        (pace.zip(time_left)).map(|(pace, left)| format!("{pace} · {left}% of the window left")),
-    );
+    details.extend((pace.zip(time_left)).map(|(pace, left)| {
+        format!(
+            "{pace} · {}",
+            tr!("{timeLeft}% of the window left", timeLeft = left)
+        )
+    }));
     if let Some((iso, at)) = resets.zip(resets_at).filter(|(_, at)| *at > now) {
         details.push(tr!(
             "Resets in {duration} · {time}",

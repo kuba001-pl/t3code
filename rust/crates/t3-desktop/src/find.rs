@@ -510,6 +510,11 @@ impl ThreadFind {
                     hides,
                     expanded: false,
                     ..
+                }
+                | Row::Attempt {
+                    hides,
+                    expanded: false,
+                    ..
                 } => detail.rows[hides.clone()]
                     .iter()
                     .find(|row| matches!(row.item.body, TurnItemBody::AssistantMessage { .. }))

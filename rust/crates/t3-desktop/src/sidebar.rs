@@ -6,13 +6,16 @@
 mod drafts;
 mod drag;
 mod drop;
+mod folders;
 mod groups;
 mod hover_card;
 mod pressure;
+mod scope;
+mod search;
 mod status;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -35,13 +38,14 @@ use crate::project_groups::Grouping;
 use crate::project_icon::{icon_size, project_icon, project_icon_with};
 use crate::session::{Selection, Session};
 use crate::theme::{TOPBAR_HEIGHT, Theme};
-use crate::thread_list::Shelves;
+use crate::thread_list::{Arrangement, Shelves};
 use crate::thread_menu::Entry;
 use crate::thread_rename::Rename;
 use crate::ui::{Tipped, icon, provider_icon, theme};
 use crate::{ToggleSidebar, snooze, time};
 
-/// `rounded-md`.
+pub use folders::order_in_folders;
+pub use scope::projects as scoped_projects;
 
 pub struct Sidebar {
     session: Entity<Session>,
@@ -52,7 +56,19 @@ pub struct Sidebar {
     /// The listed threads by shelf, sorted; rebuilt when the shell, the settings or the search
     /// change, or a snooze wakes.
     shelves: Shelves,
-    shelves_for: Option<(u64, u64, String, Grouping, bool)>,
+    shelves_for: Option<(u64, u64, Grouping, Option<String>, Arrangement)>,
+    arrangement: Arrangement,
+    /// The project folders, while the setting asks for them.
+    folders: Vec<folders::Folder>,
+    /// The folders that list every thread.
+    whole_folders: HashSet<String>,
+    /// Where the last paint put each folder's header.
+    folder_places: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    /// The projects the list is narrowed to, and the menu that picks them.
+    scope_keys: Vec<String>,
+    picked: scope::Picked,
+    scope_menu: Option<scope::ScopeMenu>,
+    found: search::Search,
     /// `project_groups::shared_names`, rebuilt with the shelves.
     project_names: HashMap<ProjectId, String>,
     /// Rebuilds the shelves at the next snooze wake.
@@ -187,15 +203,19 @@ impl Sidebar {
             cx.observe(&session, |this: &mut Self, session, cx| {
                 let seen = session_key(session.read(cx));
                 if seen != this.seen {
+                    if seen.2 != this.seen.2 {
+                        this.widen_scope(cx);
+                    }
                     this.seen = seen;
                     cx.notify();
                 }
             }),
-            cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
+            cx.subscribe(&search, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => this.search_typed(cx),
+                InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                _ => {}
             }),
+            cx.observe_global::<crate::settings::store::ClientSettings>(|_, cx| cx.notify()),
             cx.observe_global::<SavedDrafts>(|_, cx| cx.notify()),
         ];
         let seen = session_key(session.read(cx));
@@ -209,6 +229,14 @@ impl Sidebar {
             snoozed_open: false,
             shelves: Shelves::default(),
             shelves_for: None,
+            arrangement: Arrangement::default(),
+            folders: Vec::new(),
+            whole_folders: HashSet::new(),
+            folder_places: Rc::default(),
+            scope_keys: Vec::new(),
+            picked: scope::Picked::default(),
+            scope_menu: None,
+            found: search::Search::default(),
             project_names: HashMap::new(),
             wake_timer: None,
             tick: None,
@@ -315,19 +343,21 @@ impl Sidebar {
             )
     }
 
-    fn search_row(&self, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
+    fn search_row(
+        &self,
+        theme: &Theme,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let hover = theme.sidebar_row_hover;
-        let icon_button = |id: &'static str, name: &'static str| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(dp(28.))
-                .rounded(dp(6.))
-                .cursor_pointer()
-                .hover(move |style| style.bg(hover))
-                .child(icon(name, dp(16.), theme.sidebar_icon))
+        let has_projects = !self.session.read(cx).shell.projects.is_empty();
+        let shortcut = |command, default| {
+            let spec = crate::keybindings::shortcut(command, default, cx)?;
+            Some(crate::keybindings::label(&spec))
+        };
+        let label = match shortcut("chat.new", "mod+shift+o") {
+            Some(shortcut) => tr!("New thread ({shortcut})", shortcut),
+            None => t("New thread").to_owned(),
         };
         div()
             .flex()
@@ -336,47 +366,62 @@ impl Sidebar {
             .h(dp(32.))
             .mx(dp(8.))
             .mt(dp(8.))
-            .gap(dp(12.))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .h(dp(32.))
-                    .px_2()
-                    .rounded(dp(6.))
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(icon("search", dp(16.), theme.sidebar_icon))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.search).appearance(false).px_0()),
-                    ),
-            )
+            .gap_1()
+            .child(self.search_field(theme, window, cx))
             .child(
                 div()
                     .flex()
                     .flex_none()
-                    .when(!self.session.read(cx).shell.projects.is_empty(), |row| {
-                        row.child(icon_button("projects", "folder"))
-                    })
+                    .when(has_projects, |row| row.child(self.scope_trigger(theme, cx)))
                     .child(
                         // `handleNewThread`: what `chat.new` does; Shift keeps the current project.
-                        icon_button("new-thread", "square-pen").on_click(
-                            |event: &gpui_kit::ClickEvent, window, cx| {
-                                if event.modifiers().shift {
-                                    window.dispatch_action(Box::new(crate::NewLocalThread), cx);
-                                } else {
-                                    window.dispatch_action(Box::new(crate::NewThread), cx);
-                                }
-                            },
-                        ),
+                        div()
+                            .id("new-thread")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(dp(28.))
+                            .rounded(dp(6.))
+                            .child(icon("square-pen", dp(16.), theme.sidebar_icon))
+                            .tip(label)
+                            .when(!has_projects, |button| button.opacity(0.5))
+                            .when(has_projects, |button| {
+                                button
+                                    .cursor_pointer()
+                                    .hover(move |style| style.bg(hover))
+                                    .on_click(cx.listener(Self::press_new_thread))
+                            }),
                     ),
             )
+    }
+
+    /// A list narrowed to one project already says where the next thread belongs.
+    fn press_new_thread(
+        &mut self,
+        event: &gpui_kit::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.modifiers().shift {
+            window.dispatch_action(Box::new(crate::NewLocalThread), cx);
+            return;
+        }
+        let target = (!crate::prefs::folders() && self.scope_keys.len() == 1)
+            .then(|| {
+                let session = self.session.read(cx);
+                let current = session.current_project(cx);
+                let chosen = scope::chosen(session, cx);
+                let only = chosen.first()?;
+                let current = current.filter(|id| only.contains(id));
+                Some(current.unwrap_or_else(|| only.representative.id.clone()))
+            })
+            .flatten();
+        match target {
+            Some(project) => self
+                .session
+                .update(cx, |session, cx| session.start_draft(project, cx)),
+            None => window.dispatch_action(Box::new(crate::NewThread), cx),
+        }
     }
 
     fn open_row_menu(
@@ -1060,7 +1105,7 @@ impl Sidebar {
                 .text_xs()
                 .text_color(muted)
                 .hover(move |style| style.text_color(foreground))
-                .child(icon(glyph, px(size), muted))
+                .child(icon(glyph, dp(size), muted))
         };
         let thread_id = thread.id.clone();
         let session = self.session.clone();
@@ -1493,21 +1538,29 @@ impl Sidebar {
     }
 
     /// The shelves for this frame, rebuilt when the shell, the search or a snooze wake changes.
-    fn refresh_shelves(&mut self, query: String, cx: &mut Context<Self>) {
+    fn refresh_shelves(&mut self, cx: &mut Context<Self>) {
+        self.read_scope(cx);
         let session = self.session.read(cx);
+        let order = crate::settings::store::held_value("sidebarProjectSortOrder", cx);
+        let arrangement = Arrangement::current(session, cx);
         let key = (
             session.shell_version,
             session.config_version,
-            query,
             Grouping::current(cx),
-            crate::prefs::working_shelf(),
+            order.as_str().map(str::to_owned),
+            arrangement.clone(),
         );
         if self.shelves_for.as_ref() == Some(&key) {
             return;
         }
-        let grouped = session.lists_groups();
-        self.shelves = Shelves::of(&session.shell, &key.2, time::now_ms(), grouped, key.4);
+        self.shelves = Shelves::of(&session.shell, time::now_ms(), &arrangement);
+        self.folders = if arrangement.folders {
+            folders::folders(session, &self.shelves.active, cx)
+        } else {
+            Vec::new()
+        };
         self.project_names = crate::project_groups::shared_names(session, cx);
+        self.arrangement = arrangement;
         self.shelves_for = Some(key);
         let Some(wake) = self.shelves.next_wake_ms else {
             self.wake_timer = None;
@@ -1583,15 +1636,15 @@ impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.session.update(cx, Session::fetch_issue_states);
         let theme = theme(cx).clone();
-        let query = self.search.read(cx).value().trim().to_lowercase();
-        self.refresh_shelves(query.clone(), cx);
+        self.refresh_shelves(cx);
+        self.refresh_search(cx);
         let toggled = crate::thread_groups::toggled(cx);
         let pressure = self.pressure_notice(&theme, cx);
         let header = self.header(&theme, crate::theme::is_mobile(window), cx);
         let session = self.session.read(cx);
         let issues = (session.machines.iter()).any(|machine| machine.supports("issues"));
         let now = time::now();
-        let searching = !query.is_empty();
+        let searching = self.is_searching(cx);
         let threads = |ids: &[ThreadId]| -> Vec<&ThreadShell> {
             ids.iter()
                 .filter_map(|id| session.shell.threads.get(id))
@@ -1623,7 +1676,12 @@ impl Render for Sidebar {
         } else {
             self.draft_block(session, &theme, cx)
         };
-        if listed == 0 && drafts.is_empty() && !searching {
+        let nothing = if self.scope_keys.is_empty() {
+            listed == 0
+        } else {
+            listed == settled.len()
+        };
+        if nothing && self.folders.is_empty() && drafts.is_empty() && !searching {
             list = list.child(
                 div()
                     .flex()
@@ -1635,10 +1693,38 @@ impl Render for Sidebar {
                     .text_xs()
                     .line_height(dp(16.))
                     .text_color(theme.muted_foreground.opacity(0.6))
-                    .child(if session.shell.projects.is_empty() {
-                        t("No projects yet")
-                    } else {
-                        t("No threads yet")
+                    .child(match self.picked.names.as_slice() {
+                        _ if session.shell.projects.is_empty() => t("No projects yet").to_owned(),
+                        [] => t("No threads yet").to_owned(),
+                        [only] if settled.is_empty() => {
+                            tr!("No threads in {project} yet", project = only)
+                        }
+                        [only] => tr!("No active threads in {project}", project = only),
+                        _ if settled.is_empty() => t("No threads in these projects yet").to_owned(),
+                        _ => t("No active threads in these projects").to_owned(),
+                    })
+                    .when(!self.picked.names.is_empty(), |empty| {
+                        let hover = theme.sidebar_row_hover;
+                        let lit = theme.sidebar_foreground;
+                        empty.child(
+                            div()
+                                .id("sidebar-all-projects")
+                                .px(dp(10.))
+                                .py_1()
+                                .rounded(dp(6.))
+                                .border_1()
+                                .border_color(theme.sidebar_border)
+                                .text_size(dp(11.))
+                                .line_height(dp(16.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.sidebar_muted_foreground)
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(hover).text_color(lit))
+                                .child(t("Show all projects"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_all_projects(cx);
+                                })),
+                        )
                     })
                     .when(session.shell.projects.is_empty(), |empty| {
                         let hover = theme.sidebar_row_hover;
@@ -1688,12 +1774,18 @@ impl Render for Sidebar {
                 .flex_none()
                 .child(probed(false, |probes| &probes.start)),
         );
-        if let Some(drag) = self.dragging() {
+        if searching {
+            list = list.children(self.found_rows(&rows, cx));
+        } else if let Some(drag) = self.dragging() {
             list = list.children(self.drag_list(drag, &rows, cx));
         } else {
             list = list
                 .children(self.section(&pinned, Section::Pinned, &rows, cx))
-                .children(self.section(&active, Section::Active, &rows, cx))
+                .children(if self.arrangement.folders {
+                    self.folder_list(&rows, cx)
+                } else {
+                    self.section(&active, Section::Active, &rows, cx)
+                })
                 .child(
                     div()
                         .relative()
@@ -1706,8 +1798,8 @@ impl Render for Sidebar {
             (Section::Snoozed, &snoozed, self.snoozed_open),
             (Section::Settled, &settled, self.settled_open),
         ] {
-            // A drag draws the shelves itself.
-            if self.dragging().is_some() {
+            // A drag draws the shelves itself, and a search looks through them.
+            if searching || self.dragging().is_some() {
                 continue;
             }
             // The Settled header shows even when empty (`settled-header` is always listed).
@@ -1749,7 +1841,7 @@ impl Render for Sidebar {
             .border_r_1()
             .border_color(theme.sidebar_border)
             .child(header)
-            .child(self.search_row(&theme, cx))
+            .child(self.search_row(&theme, window, cx))
             .child(div().h(dp(8.)).flex_none())
             .child(
                 div()
@@ -1770,6 +1862,7 @@ impl Render for Sidebar {
                 |probes| &probes.origin,
             )))
             .children(self.drag_layer(&rows, cx))
+            .children(self.carried_ghost(&theme, cx))
             .children(self.drag_listener(cx))
             .child(
                 div()

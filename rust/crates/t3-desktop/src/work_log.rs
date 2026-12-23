@@ -5,6 +5,7 @@ mod ansi;
 mod body;
 pub mod command;
 pub mod detail;
+mod glyph;
 mod panel;
 pub mod replies;
 pub mod row;
@@ -513,6 +514,52 @@ pub fn read_paths(item: &TurnItem) -> Vec<String> {
         collect_paths(input, &mut paths, 1);
     }
     paths
+}
+
+/// The picture a call opened (`viewedImagePathOf`): what the client could draw, by its name.
+pub fn viewed_image(item: &TurnItem) -> Option<String> {
+    let drawable = |path: &str| {
+        let path = path.trim();
+        let scheme = path.split_once("://").map(|(scheme, _)| scheme);
+        let lower = path.to_lowercase();
+        let known = [
+            ".avif", ".bmp", ".gif", ".ico", ".heic", ".heif", ".jfif", ".jpeg", ".jpg", ".png",
+            ".svg", ".tif", ".tiff", ".webp",
+        ];
+        (path.len() <= 4096
+            && !path.contains(['\r', '\n'])
+            && scheme
+                .is_none_or(|scheme| scheme.eq_ignore_ascii_case("file") || scheme.contains('/'))
+            && known.iter().any(|ending| lower.ends_with(ending)))
+        .then(|| path.to_owned())
+    };
+    if let Some(path) = text(item, "viewedImagePath") {
+        return drawable(path);
+    }
+    match read_paths(item).as_slice() {
+        [path] if action(item) == Action::Read => drawable(path),
+        _ => None,
+    }
+}
+
+/// Where the path a call was given leads (`resolveViewedImageAsset`), and the file's name.
+pub fn image_file(path: &str, root: &str) -> Option<(String, String)> {
+    let full = if path
+        .get(..5)
+        .is_some_and(|start| start.eq_ignore_ascii_case("file:"))
+    {
+        let file = url::Url::parse(path).ok()?.to_file_path().ok()?;
+        file.to_string_lossy().into_owned()
+    } else if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
+        path.to_owned()
+    } else if path.starts_with("~/") {
+        return None;
+    } else {
+        let relative = path.strip_prefix("./").unwrap_or(path);
+        format!("{}/{relative}", root.trim_end_matches('/'))
+    };
+    let name = full.rsplit(['/', '\\']).next().unwrap_or(&full).to_owned();
+    Some((full, name))
 }
 
 /// The files an edit touched.

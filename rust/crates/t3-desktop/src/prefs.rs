@@ -25,6 +25,8 @@ static BLUE_ORANGE: AtomicBool = AtomicBool::new(false);
 static EFFORT_BARS: AtomicBool = AtomicBool::new(false);
 static MATH: AtomicBool = AtomicBool::new(true);
 static WORKING_SHELF: AtomicBool = AtomicBool::new(true);
+static FOLDERS: AtomicBool = AtomicBool::new(false);
+static FOLDER_LINES: AtomicBool = AtomicBool::new(false);
 static CLOCK: AtomicU8 = AtomicU8::new(0);
 static TOOL_CALLS: AtomicU8 = AtomicU8::new(0);
 static TERMINAL_SIZE: AtomicU32 = AtomicU32::new(CODE_SIZE.to_bits());
@@ -142,9 +144,19 @@ pub fn math() -> bool {
     MATH.load(Ordering::Relaxed)
 }
 
-/// The sidebar's Working section.
+/// The sidebar's Working section. Folders already separate the work, so they go without it.
 pub fn working_shelf() -> bool {
-    WORKING_SHELF.load(Ordering::Relaxed)
+    WORKING_SHELF.load(Ordering::Relaxed) && !folders()
+}
+
+/// `boringSidebarEnabled`: the sidebar's threads in project folders.
+pub fn folders() -> bool {
+    FOLDERS.load(Ordering::Relaxed)
+}
+
+/// `boringSidebarMultilineRows`.
+pub fn folder_lines() -> bool {
+    FOLDER_LINES.load(Ordering::Relaxed)
 }
 
 /// A 12-hour clock or not, where the setting says so.
@@ -204,6 +216,8 @@ pub fn apply(cx: &mut App) {
     };
     let blue_orange = text("diffColorScheme") == "blue-orange";
     let shelf = values.get("sidebarWorkingShelfEnabled") != Some(&Value::Bool(false));
+    let on = |key: &str| values.get(key) == Some(&Value::Bool(true));
+    let (folders, folder_lines) = (on("boringSidebarEnabled"), on("boringSidebarMultilineRows"));
     let math = values.get("mathRenderingEnabled") != Some(&Value::Bool(false));
     let bars = text("effortDisplay") == "bars";
     let language = text("language").to_owned();
@@ -256,6 +270,8 @@ pub fn apply(cx: &mut App) {
     changed |= TOOL_CALLS.swap(tool_calls, Ordering::Relaxed) != tool_calls;
     changed |= BLUE_ORANGE.swap(blue_orange, Ordering::Relaxed) != blue_orange;
     changed |= WORKING_SHELF.swap(shelf, Ordering::Relaxed) != shelf;
+    changed |= FOLDERS.swap(folders, Ordering::Relaxed) != folders;
+    changed |= FOLDER_LINES.swap(folder_lines, Ordering::Relaxed) != folder_lines;
     changed |= MATH.swap(math, Ordering::Relaxed) != math;
     changed |= EFFORT_BARS.swap(bars, Ordering::Relaxed) != bars;
     changed |= swap(&TERMINAL_SIZE, size);

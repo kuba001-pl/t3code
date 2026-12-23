@@ -244,7 +244,7 @@ impl Frame {
                 .flex_col()
                 .max_w(px(self.width))
                 .map(|card| match self.max_height {
-                    Some(height) => card.max_h(px(height)),
+                    Some(height) => card.max_h(dp(height)),
                     None => card.max_h_full(),
                 })
                 .child(

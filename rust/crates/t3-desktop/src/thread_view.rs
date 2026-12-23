@@ -13,9 +13,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, ElementId, Entity, ExternalPaths, FontWeight,
     InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, StyleRefinement, Styled, Window, div, list, px,
+    StatefulInteractiveElement, StyleRefinement, Styled, StyledText, Window, div, list, px,
 };
 use serde_json::Value;
+use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ProjectShell;
 use t3_client::t3_protocol::thread::{TurnItem, TurnItemBody};
 
@@ -62,6 +63,8 @@ pub struct ThreadView {
     pub over_details_toggle: Rc<Cell<bool>>,
     /// What this view reads from the session; other session changes don't redraw it.
     seen: SessionView,
+    /// The thread and its `facts` when it was last searched for prompts of scheduled tasks.
+    tasks_at: (Option<ThreadId>, u64),
     /// The room a device floating over the chat takes.
     pub insets: crate::device_float::ChatInsets,
     /// The composer's height as last laid out, which the floating device avoids.
@@ -133,7 +136,11 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) -> Self {
         let model = session.read(cx).thread.clone();
-        cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        cx.observe(&model, |this, model, cx| {
+            this.follow_tasks(&model, cx);
+            cx.notify();
+        })
+        .detach();
         cx.observe(&session, |this, session, cx| {
             let seen = SessionView::of(session.read(cx));
             if seen != this.seen {
@@ -163,8 +170,27 @@ impl ThreadView {
             right_panel_open: false,
             details_open: false,
             over_details_toggle: Rc::default(),
+            tasks_at: Default::default(),
             seen,
         }
+    }
+
+    /// Prompts of scheduled tasks go by the tasks' names.
+    fn follow_tasks(&mut self, model: &Entity<ThreadModel>, cx: &mut Context<Self>) {
+        let model = model.read(cx);
+        let at = (model.thread_id.clone(), model.facts);
+        if self.tasks_at == at {
+            return;
+        }
+        let wanted = model
+            .detail
+            .as_ref()
+            .is_some_and(crate::session::tasks::wanted);
+        self.tasks_at = at;
+        self.session.update(cx, |session, cx| {
+            session.follow_tasks(wanted, cx);
+            session.load_tool_server_icons(cx);
+        });
     }
 
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1029,6 +1055,17 @@ fn render_row(
         };
         Some(fold_row(key, label, sent, *expanded, &place, window, cx))
     });
+    let is_working = matches!(drawn, Some(Row::Working { .. }));
+    let preparing = (is_working && model.read(cx).prepares_worktree())
+        .then(|| crate::worktree_setup::preparing_label(&theme, window, cx));
+    let chip = is_working
+        .then(|| crate::worktree_setup::chip(model, session, &theme, window, cx))
+        .flatten();
+    let setup = crate::worktree_setup::under(ix, model, session, &theme, window, cx);
+    // The setup says what goes on.
+    let hushed = matches!(drawn, Some(Row::Thinking { group: None, .. }))
+        && (model.read(cx).setup_speaks() || model.read(cx).prepares_worktree());
+    let drawn = drawn.filter(|_| !hushed);
     let work = drawn.and_then(|row| work_log::row::render(&row, &place, window, cx));
     let now = {
         let state = model.read(cx);
@@ -1095,8 +1132,11 @@ fn render_row(
                 .and_then(time::parse_iso_ms)
                 .map(|started| time::now_ms() - started);
             let label = match elapsed {
-                Some(elapsed) => tr!("Working for {}", _ = time::format_timer(elapsed)),
-                None => t("Working...").to_owned(),
+                _ if preparing.is_some() => preparing.unwrap_or_else(|| StyledText::new("")),
+                Some(elapsed) => {
+                    StyledText::new(tr!("Working for {}", _ = time::format_timer(elapsed)))
+                }
+                None => StyledText::new(t("Working...")),
             };
             (
                 div()
@@ -1112,7 +1152,8 @@ fn render_row(
                             .px_1()
                             .text_sm()
                             .text_color(theme.muted_foreground)
-                            .child(label),
+                            .child(label)
+                            .children(chip),
                     )
                     .into_any_element(),
                 dp(6.),
@@ -1137,6 +1178,8 @@ fn render_row(
         | Row::Group { .. }
         | Row::Live { .. }
         | Row::Thinking { .. }
+        | Row::Images { .. }
+        | Row::Attempt { .. }
         | Row::Subagents { .. } => (
             work.unwrap_or_else(|| div().into_any_element()),
             px(match (model.rows().get(ix + 1), row) {
@@ -1211,8 +1254,10 @@ fn render_row(
         Some(origin) => content_lane(div().pt_2().child(origin).child(content)),
         None => content_lane(content).when(ix == 0, |lane| lane.pt(dp(24.))),
     };
+    let setup = setup.map(|card| content_lane(card).pb_2());
     div()
         .child(lane.pb(bottom))
+        .children(setup)
         .child(after.draw())
         .pb(end)
         .into_any_element()
@@ -1665,7 +1710,7 @@ fn context_change(
 
 /// `ThreadStatusLine`: the open thread is snoozed or settled, with the way back.
 fn status_line(
-    thread_id: &t3_client::t3_protocol::common::ThreadId,
+    thread_id: &ThreadId,
     session: &Entity<Session>,
     theme: &Theme,
     cx: &App,
@@ -1846,7 +1891,7 @@ fn user_message(
     let from = crate::sent_message::sender(item);
     if matches!(from, Sender::Agent | Sender::Automation) {
         let (bubble, open, opens) =
-            crate::sent_message::folded(item, sent, markdown, model, session, theme, cx);
+            crate::sent_message::folded(item, markdown, model, session, theme, cx);
         let footer = crate::message_footer::user(item, sent, rewind, session, theme, cx);
         return div()
             .group(crate::message_footer::GROUP)

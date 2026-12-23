@@ -282,6 +282,15 @@ fn cover(image: &DynamicImage, edge: u32) -> Arc<RenderImage> {
     render_image(&image.thumbnail_exact(side(image.width()), side(image.height())))
 }
 
+/// A small picture of a stored image, for a row of the stash.
+pub fn thumbnail(source: Source) -> Option<Arc<RenderImage>> {
+    let bytes = match source {
+        Source::Bytes(bytes) => bytes,
+        Source::Path(path) => std::fs::read(path).ok()?.into(),
+    };
+    Some(cover(&decode(&bytes)?, 32))
+}
+
 pub struct Prepared {
     pub name: String,
     pub mime: String,

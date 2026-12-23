@@ -603,6 +603,19 @@ impl SettingsView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.switch_settings(id, description, key, theme, cx)
+            .render(theme)
+    }
+
+    /// [`Self::switch_row`] before it is drawn, for a row with others under it.
+    pub fn switch_settings(
+        &self,
+        id: &str,
+        description: impl IntoElement,
+        key: &'static str,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Row {
         // Off for all, when the machines in scope disagree: the next press turns it on for all.
         let mixed = self.mixed(key, cx);
         let checked = !mixed && self.bool(key, cx);
@@ -620,7 +633,6 @@ impl SettingsView {
             .description_element(description)
             .reset(self.reset_for(id, key, theme, cx))
             .control(control)
-            .render(theme)
     }
 
     pub fn switch(
@@ -847,12 +859,12 @@ impl SettingsView {
                 .collect();
             let list = crate::ui::popup(theme)
                 .id(SharedString::from(format!("{id}-popup")))
-                .min_w(px(width))
+                .min_w(dp(width))
                 .p_1()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                 .children(rows);
             // Above the trigger where there is no room below it.
-            let trigger = gpui_kit::size(px(width), dp(if tall { 32. } else { 28. }));
+            let trigger = gpui_kit::size(dp(width), dp(if tall { 32. } else { 28. }));
             let trigger = gpui_kit::Bounds::new(gpui_kit::Point::default(), trigger);
             // `align="end"` in a settings row, else `align="start"`.
             let (anchor, corner) = match tall {

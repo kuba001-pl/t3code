@@ -969,7 +969,7 @@ impl PrDetail {
                 .flex_none()
                 .gap_1()
                 .font_family(mono_font())
-                .text_size(px(size))
+                .text_size(dp(size))
                 .line_height(dp(16.))
                 .when(additions > 0 || deletions > 0, |stat| {
                     stat.child(div().text_color(addition).child(format!("+{additions}")))

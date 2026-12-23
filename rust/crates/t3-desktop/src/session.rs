@@ -38,6 +38,7 @@ mod arrange;
 mod cache;
 pub mod clones;
 pub mod diagnosis;
+pub mod fallback;
 pub mod grants;
 mod hosted;
 pub mod machine;
@@ -45,10 +46,13 @@ pub mod picks;
 pub mod queue;
 pub mod rewind;
 pub mod side_chat;
+pub mod tasks;
+mod tool_icons;
 pub mod triage;
 
 use crate::attachments::Attachment;
 use crate::bridge::{self, Batch, Pump};
+use crate::composer::Intent;
 use crate::environments;
 use crate::i18n::t;
 use crate::prefs::dp;
@@ -109,6 +113,8 @@ pub struct Outgoing {
     pub reply: Option<Value>,
     /// Starts a fresh provider session (`/clear`).
     pub fresh: bool,
+    /// The history is compacted first, and the message waits behind that.
+    pub compact: bool,
     pub delivery: queue::Delivery,
 }
 
@@ -178,6 +184,7 @@ pub struct Session {
     pub observed_prs: HashMap<String, PrObservation>,
     /// The state of each thread's first linked issue, by [`issue_key`]; `None` until it answers.
     issue_states: HashMap<String, Option<Value>>,
+    tasks: Option<tasks::Tasks>,
     /// Project favicons being fetched, by `project_icon::favicon_key`.
     favicon_loading: HashSet<String>,
     /// The clones a toast was shown for, by project, and those the user is following in the
@@ -302,9 +309,17 @@ impl EventEmitter<RequestThreadGroup> for Session {}
 impl EventEmitter<crate::subagents::OpenSubagent> for Session {}
 
 /// Opens "Move thread to project" (`openThreadWorkspaceDialog`).
-pub struct RequestThreadMove(pub ThreadId);
+pub struct RequestThreadMove {
+    pub thread: ThreadId,
+    /// The project picked already.
+    pub project: Option<ProjectId>,
+}
+
+/// Opens find in the thread that opens.
+pub struct FindInOpenThread(pub crate::palette::FindAt);
 
 impl EventEmitter<RequestThreadMove> for Session {}
+impl EventEmitter<FindInOpenThread> for Session {}
 
 /// Opens "Add to another machine" for a project (`openAddProjectToMachine`).
 pub struct RequestAddToMachine {
@@ -394,6 +409,7 @@ impl Session {
             copies: HashMap::new(),
             observed_prs: HashMap::new(),
             issue_states: HashMap::new(),
+            tasks: None,
             undo: None,
             undo_claims_shortcut: false,
             draft_group: None,
@@ -718,6 +734,28 @@ impl Session {
         self.open_draft(id, home, cx);
     }
 
+    /// A draft like the open one, for what comes after it
+    /// (`resolveBackgroundDraftWorkspaceOptions`): on its branch, in no worktree yet.
+    fn follow_up_draft(&mut self, cx: &mut Context<Self>) {
+        let Some((_, home)) = self.open_draft_home() else {
+            return;
+        };
+        let workspace = self.picks(cx).and_then(|picks| picks.workspace.clone());
+        let id = new_id();
+        self.seed_draft(&id, &home.project, cx);
+        if let Some(workspace) = workspace {
+            picks::edit(&id, cx, |picks| {
+                picks.workspace = Some(picks::Workspace {
+                    worktree_path: None,
+                    start_from_origin: workspace.new_worktree && workspace.start_from_origin,
+                    ..workspace
+                });
+            });
+        }
+        let created_at = crate::time::now_ms();
+        self.open_draft(id, DraftHome { created_at, ..home }, cx);
+    }
+
     /// The open draft: its thread to be, and where it starts.
     pub fn open_draft_home(&self) -> Option<(ThreadId, DraftHome)> {
         let Selection::Draft { project, id } = &self.selection else {
@@ -911,6 +949,7 @@ impl Session {
         &mut self,
         message: Outgoing,
         model: Option<ModelSelection>,
+        intent: Intent,
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.can_send() {
@@ -949,7 +988,18 @@ impl Session {
                 if let Some(context) = message.context.clone() {
                     dispatch.extra.insert("context".into(), context);
                 }
-                message.delivery.mark(&mut dispatch, message.fresh);
+                let compaction = message.compact.then(|| {
+                    let mut compaction = MessageDispatch::new(thread_id.clone(), "/compact");
+                    compaction.model_selection = dispatch.model_selection.clone();
+                    let kind = json!("onReturn");
+                    compaction.extra.insert("idleCompaction".into(), kind);
+                    compaction
+                });
+                let delivery = match compaction {
+                    Some(_) => queue::Delivery::Queue,
+                    None => message.delivery,
+                };
+                delivery.mark(&mut dispatch, message.fresh);
                 if message.fresh {
                     dispatch.extra.insert("freshContext".into(), true.into());
                 }
@@ -957,13 +1007,38 @@ impl Session {
                 let mode = self
                     .compatible_runtime_mode(provider.map(|model| model.instance_id.as_str()), cx)
                     .1;
+                // Taken now: the turn this starts can move the thread in the list.
+                let next = match intent {
+                    Intent::Next => Some(self.next_thread(std::slice::from_ref(&thread_id), cx)),
+                    Intent::Background => Some(None),
+                    Intent::Foreground | Intent::Alternate => None,
+                };
                 let send = move |this: &mut Self, cx: &mut Context<Self>| {
-                    this.dispatch(Command::MessageDispatch(dispatch), cx, move |_, cx| {
-                        cx.emit(DraftRestored {
-                            selection,
-                            message,
-                            focus: false,
-                        });
+                    let command = Command::MessageDispatch(dispatch);
+                    let finish = move |this: &mut Self, sent: bool, cx: &mut Context<Self>| {
+                        if !sent {
+                            cx.emit(DraftRestored {
+                                selection,
+                                message,
+                                focus: false,
+                            });
+                        } else if this.selection == selection
+                            && let Some(next) = next
+                        {
+                            this.go_to(next, cx);
+                        }
+                    };
+                    let Some(compaction) = compaction else {
+                        this.dispatch_then(command, cx, finish);
+                        return;
+                    };
+                    let compaction = Command::MessageDispatch(compaction);
+                    this.dispatch_then(compaction, cx, move |this, sent, cx| {
+                        if sent {
+                            this.dispatch_then(command, cx, finish);
+                        } else {
+                            finish(this, false, cx);
+                        }
                     });
                 };
                 if self
@@ -1006,7 +1081,7 @@ impl Session {
                 if self.thread.read(cx).busy {
                     return false;
                 }
-                self.launch(project_id, message, model, cx);
+                self.launch(project_id, message, model, intent == Intent::Background, cx);
                 true
             }
             Selection::None => false,
@@ -1018,6 +1093,7 @@ impl Session {
         project_id: ProjectId,
         message: Outgoing,
         model: ModelSelection,
+        background: bool,
         cx: &mut Context<Self>,
     ) {
         let Some((client, epoch)) = self.machine_of_project(&project_id).commands() else {
@@ -1057,8 +1133,13 @@ impl Session {
                 .into_iter()
                 .collect(),
         };
-        self.thread
-            .update(cx, |thread, cx| thread.set_busy(true, cx));
+        let home = self.open_draft_home();
+        if background {
+            self.follow_up_draft(cx);
+        } else {
+            self.thread
+                .update(cx, |thread, cx| thread.set_busy(true, cx));
+        }
         let request = bridge::spawn(resend_after_socket_loss(client, epoch, move |client| {
             let launch = launch.clone();
             async move { client.launch_thread(&launch).await }
@@ -1066,8 +1147,10 @@ impl Session {
         cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| {
-                this.thread
-                    .update(cx, |thread, cx| thread.set_busy(false, cx));
+                if !background {
+                    this.thread
+                        .update(cx, |thread, cx| thread.set_busy(false, cx));
+                }
                 match result {
                     // Open the new thread only if the user is still on the draft that made it.
                     Some(Ok(launched)) if this.selection == draft => {
@@ -1093,9 +1176,31 @@ impl Session {
                         this.visit_open_thread(cx);
                         cx.emit(SelectionChanged);
                     }
-                    Some(Ok(_)) => {}
+                    Some(Ok(launched)) => {
+                        picks::forget(&launched.thread_id, cx);
+                        if background {
+                            started_in_background(launched.thread_id, cx);
+                        }
+                    }
                     Some(Err(error)) => {
-                        this.notice = Some(error.to_string().into());
+                        let reason = error.to_string();
+                        if this.selection == draft {
+                            this.notice = Some(reason.into());
+                        } else if let Some((id, home)) = home {
+                            let title = if background {
+                                t("Background task failed")
+                            } else {
+                                t("Could not start thread")
+                            };
+                            let session = cx.entity();
+                            let toast = crate::toast::Toast::new(crate::toast::Kind::Error, title)
+                                .description(reason)
+                                .action(t("Open draft"), move |cx| {
+                                    let (id, home) = (id.clone(), home.clone());
+                                    session.update(cx, |this, cx| this.open_draft(id, home, cx));
+                                });
+                            crate::toast::show(toast, cx);
+                        }
                         cx.emit(DraftRestored {
                             selection: draft,
                             message,
@@ -1237,9 +1342,23 @@ impl Session {
         cx: &mut Context<Self>,
         on_failure: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
     ) {
+        self.dispatch_then(command, cx, |this, sent, cx| {
+            if !sent {
+                on_failure(this, cx);
+            }
+        });
+    }
+
+    /// `done` learns whether the machine took the command.
+    fn dispatch_then(
+        &mut self,
+        command: Command,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
+    ) {
         let machine = self.machine_of_thread(command.thread_id());
         let Some((client, epoch)) = machine.commands() else {
-            on_failure(self, cx);
+            done(self, false, cx);
             return;
         };
         let request = bridge::spawn(resend_after_socket_loss(client, epoch, move |client| {
@@ -1247,13 +1366,15 @@ impl Session {
             async move { client.dispatch(&command).await }
         }));
         cx.spawn(async move |this, cx| {
-            if let Some(Err(error)) = request.await {
-                let _ = this.update(cx, |this, cx| {
+            let Some(result) = request.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                let sent = result.is_ok();
+                if let Err(error) = result {
                     this.notice = Some(error.to_string().into());
-                    on_failure(this, cx);
                     cx.notify();
-                });
-            }
+                }
+                done(this, sent, cx);
+            });
         })
         .detach();
     }
@@ -1401,14 +1522,29 @@ impl Session {
         if !leaving.contains(thread_id) {
             return;
         }
+        let next = self.next_thread(leaving, cx);
+        self.go_to(next, cx);
+    }
+
+    /// Opens a thread, or a new draft beside the open one.
+    fn go_to(&mut self, next: Option<ThreadId>, cx: &mut Context<Self>) {
+        if let Some(next) = next {
+            self.select_thread(next, cx);
+        } else if let Some(project) = self.current_project(cx) {
+            self.start_draft(project, cx);
+        }
+    }
+
+    /// The thread the list goes to when the open one leaves it with `leaving`.
+    fn next_thread(&self, leaving: &[ThreadId], cx: &mut Context<Self>) -> Option<ThreadId> {
+        let Selection::Thread(thread_id) = &self.selection else {
+            return None;
+        };
         let grouped = self.lists_groups();
-        let shelves = crate::thread_list::Shelves::of(
-            &self.shell,
-            "",
-            crate::time::now_ms(),
-            grouped,
-            crate::prefs::working_shelf(),
-        );
+        let arrangement = crate::thread_list::Arrangement::current(self, cx);
+        let now = crate::time::now_ms();
+        let mut shelves = crate::thread_list::Shelves::of(&self.shell, now, &arrangement);
+        crate::sidebar::order_in_folders(self, &mut shelves, cx);
         let toggled = grouped.then(|| crate::thread_groups::toggled(cx));
         let hidden = |id: &ThreadId| {
             toggled.as_ref().is_some_and(|toggled| {
@@ -1419,19 +1555,7 @@ impl Session {
                     .is_some_and(|group| toggled.contains(&group.id))
             })
         };
-        match shelves.neighbour(thread_id, leaving, hidden) {
-            Some(next) => self.select_thread(next, cx),
-            None => {
-                if let Some(project) = self
-                    .shell
-                    .threads
-                    .get(thread_id)
-                    .map(|t| t.project_id.clone())
-                {
-                    self.start_draft(project, cx);
-                }
-            }
-        }
+        shelves.neighbour(thread_id, leaving, hidden)
     }
 
     pub fn settle_all(&mut self, threads: Vec<ThreadId>, cx: &mut Context<Self>) {
@@ -2575,6 +2699,7 @@ pub struct ThreadModel {
     /// Repaints what counts seconds once a second, only while something is at work.
     ticker: Option<Task<()>>,
     pub end: crate::thread_end::State,
+    pub setup: crate::worktree_setup::State,
     /// The thread's file in the machine's cache.
     kept_at: Option<std::path::PathBuf>,
     /// Writes that file a while after a change; set while one waits.
@@ -2610,6 +2735,7 @@ impl ThreadModel {
             keep: None,
             working_drawn: std::cell::Cell::new(false),
             end: crate::thread_end::State::default(),
+            setup: crate::worktree_setup::State::default(),
         }
     }
 
@@ -2844,6 +2970,8 @@ impl ThreadModel {
                 .follow(detail, &self.timeline.rows, self.client.as_ref(), cx);
         }
         self.ensure_ticker(cx);
+        let client = self.client.clone();
+        self.follow_setup(client.as_ref(), cx);
         if let Some(message) = self.wanted.take() {
             self.show_message(message, cx);
         }
@@ -3159,4 +3287,18 @@ fn issue_key(link: &Value) -> String {
     ["tracker", "host", "scope", "key"]
         .map(|field| link[field].as_str().unwrap_or_default().to_lowercase())
         .join(" ")
+}
+
+fn started_in_background(thread: ThreadId, cx: &mut Context<Session>) {
+    let session = cx.entity();
+    let toast = crate::toast::Toast::new(crate::toast::Kind::Success, t("Started in background"))
+        .timeout(Duration::from_secs(5))
+        .action(
+            crate::i18n::meaning(0x8165_e9cb_b12d_15bc, "Open"),
+            move |cx| {
+                let thread = thread.clone();
+                session.update(cx, |this, cx| this.select_thread(thread, cx));
+            },
+        );
+    crate::toast::show(toast, cx);
 }

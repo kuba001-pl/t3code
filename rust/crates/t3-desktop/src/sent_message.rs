@@ -4,16 +4,18 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Div, Entity, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, canvas, div, linear_color_stop,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, canvas, div, linear_color_stop,
     linear_gradient, relative,
 };
 use t3_client::store::ThreadDetail;
 use t3_client::t3_protocol::common::{Actor, CreationSource, ThreadId};
-use t3_client::t3_protocol::thread::{ItemStatus, TurnItem, TurnItemBody};
+use t3_client::t3_protocol::serde_util::Extra;
+use t3_client::t3_protocol::thread::{ConversationMessage, ItemStatus, TurnItem, TurnItemBody};
 
 use crate::find::Within;
 use crate::i18n::t;
 use crate::prefs::dp;
+use crate::session::tasks::OpenAutomation;
 use crate::session::{Session, ThreadModel};
 use crate::settings::widgets::ghost_muted_button;
 use crate::theme::{Theme, radius_2xl};
@@ -39,38 +41,177 @@ fn after_legacy_prefix(text: &str) -> Option<&str> {
         .or_else(|| rest.strip_prefix("\r\n"))
 }
 
-pub fn sender(item: &TurnItem) -> Sender {
-    let TurnItemBody::UserMessage {
-        created_by,
-        creation_source,
-        message_id,
-        text,
-        extra,
-        ..
-    } = &item.body
-    else {
-        return Sender::You;
-    };
-    let given = |key: &str| extra.get(key).is_some_and(|value| !value.is_null());
-    let agent = *created_by == Actor::Agent;
-    let guest = extra
-        .get("context")
-        .is_some_and(|context| context["guest"].is_object());
-    let legacy = || {
-        (agent || message_id.starts_with("scheduled-task-message:"))
-            && after_legacy_prefix(text).is_some()
-    };
-    if guest {
-        Sender::Guest
-    } else if given("scheduledTaskId") || legacy() {
-        Sender::Automation
-    } else if !agent {
-        Sender::You
-    } else if *creation_source == CreationSource::Server {
-        Sender::App
-    } else {
-        Sender::Agent
+/// What a prompt says about who sent it, in the timeline or in the queue.
+#[derive(Clone, Copy)]
+pub struct Origin<'a> {
+    pub id: &'a str,
+    pub text: &'a str,
+    created_by: Actor,
+    source: CreationSource,
+    extra: &'a Extra,
+}
+
+impl<'a> Origin<'a> {
+    pub fn of(item: &'a TurnItem) -> Option<Self> {
+        let TurnItemBody::UserMessage {
+            created_by,
+            creation_source,
+            message_id,
+            text,
+            extra,
+            ..
+        } = &item.body
+        else {
+            return None;
+        };
+        Some(Self {
+            id: message_id,
+            text,
+            created_by: *created_by,
+            source: *creation_source,
+            extra,
+        })
     }
+
+    pub fn queued(message: &'a ConversationMessage) -> Self {
+        Self {
+            id: &message.id,
+            text: &message.text,
+            created_by: message.created_by,
+            source: message.creation_source,
+            extra: &message.extra,
+        }
+    }
+
+    fn task(&self) -> Option<&'a str> {
+        self.extra.get("scheduledTaskId")?.as_str()
+    }
+
+    /// `resolveUserMessagePresentation`.
+    pub fn sender(&self) -> Sender {
+        let agent = self.created_by == Actor::Agent;
+        let guest = self
+            .extra
+            .get("context")
+            .is_some_and(|context| context["guest"].is_object());
+        let legacy = || {
+            (agent || self.id.starts_with("scheduled-task-message:"))
+                && after_legacy_prefix(self.text).is_some()
+        };
+        if guest {
+            Sender::Guest
+        } else if self.task().is_some() || legacy() {
+            Sender::Automation
+        } else if !agent {
+            Sender::You
+        } else if self.source == CreationSource::Server {
+            Sender::App
+        } else {
+            Sender::Agent
+        }
+    }
+
+    /// The thread another agent's prompt came from: its id, and its title where it is known.
+    fn thread(&self, session: &Session) -> (Option<ThreadId>, Option<String>) {
+        let id = self.extra.get("senderThreadId").and_then(|id| id.as_str());
+        let shell = id.and_then(|id| session.shell.threads.get(id));
+        let linked = self.extra.get("linkedSender");
+        let linked = linked.and_then(|sender| sender["title"].as_str());
+        let title = shell.map(|shell| shell.title.as_str()).or(linked);
+        let title = title.map(str::trim).filter(|title| !title.is_empty());
+        (
+            shell.map(|shell| shell.id.clone()),
+            title.map(str::to_owned),
+        )
+    }
+
+    /// "Open thread" or "Open automation", where there is one.
+    pub fn link(&self, session: &Entity<Session>, theme: &Theme, cx: &App) -> Option<AnyElement> {
+        let session = session.clone();
+        let id = format!("open-sender-{}", self.id);
+        if self.sender() == Sender::Automation {
+            let task = self.task()?.to_owned();
+            let open = link(id, t("Open automation"), true, theme);
+            let open = open.text_xs().on_click(move |_, _, cx| {
+                session.update(cx, |_, cx| cx.emit(OpenAutomation(task.clone())));
+            });
+            return Some(open.into_any_element());
+        }
+        let thread = self.thread(session.read(cx)).0?;
+        let open = link(id, t("Open thread"), true, theme);
+        let open = open.text_xs().on_click(move |_, _, cx| {
+            session.update(cx, |session, cx| session.select_thread(thread.clone(), cx));
+        });
+        Some(open.into_any_element())
+    }
+
+    /// `FoldedMessageHeader`: who sent it and its first line. `key` is its place in `expanded`.
+    pub fn header(
+        &self,
+        key: String,
+        model: &Entity<ThreadModel>,
+        session: &Session,
+        theme: &Theme,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let open = model.read(cx).expanded.contains(&key);
+        let automation = self.sender() == Sender::Automation;
+        let (glyph, label, whole) = match self.thread(session).1 {
+            _ if automation => ("calendar-clock", t("Automation").to_owned(), true),
+            Some(title) => ("messages-square", title, false),
+            None => {
+                let agent = crate::i18n::meaning(0x5582_0110_6503_9481, "Agent");
+                ("messages-square", agent.to_owned(), true)
+            }
+        };
+        let text = after_legacy_prefix(self.text).unwrap_or(self.text);
+        let line = text.lines().find(|line| !line.trim().is_empty());
+        let named = self.task().and_then(|task| session.task_title(task));
+        let summary = match named {
+            Some(title) => title.to_owned(),
+            None => crate::chips::with_labels(line.unwrap_or_default().trim()).to_string(),
+        };
+        let muted = theme.muted_foreground;
+        let ring = crate::work_log::ring(theme);
+        let model = model.clone();
+        div()
+            .id(SharedString::from(key.clone()))
+            .flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap(dp(6.))
+            .px_3()
+            .py_2()
+            .rounded(radius_2xl())
+            .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(move |style| style.shadow(vec![ring.clone()]))
+            .child(icon(glyph, dp(16.), muted).flex_none())
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(muted)
+                    .when(!whole, |label| label.max_w(relative(0.5)).truncate())
+                    .child(label),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(summary))
+            .child(
+                icon(
+                    if open { "chevron-up" } else { "chevron-down" },
+                    dp(14.),
+                    muted,
+                )
+                .flex_none(),
+            )
+            .on_click(move |_, _, cx| {
+                model.update(cx, |model, cx| model.toggle(key.clone(), cx));
+            })
+    }
+}
+
+pub fn sender(item: &TurnItem) -> Sender {
+    Origin::of(item).map_or(Sender::You, |origin| origin.sender())
 }
 
 /// How a prompt joins the user's own prompts right above and below it.
@@ -163,29 +304,9 @@ fn fold_key(item: &TurnItem) -> String {
     format!("sender:{}", item.base.id)
 }
 
-/// The thread another agent's prompt came from: its id, and its title where it is known.
-fn origin(item: &TurnItem, session: &Session) -> (Option<ThreadId>, Option<String>) {
-    let TurnItemBody::UserMessage { extra, .. } = &item.body else {
-        return (None, None);
-    };
-    let id = extra.get("senderThreadId").and_then(|id| id.as_str());
-    let shell = id.and_then(|id| session.shell.threads.get(id));
-    let linked = extra
-        .get("linkedSender")
-        .and_then(|sender| sender["title"].as_str());
-    let title = shell.map(|shell| shell.title.as_str()).or(linked);
-    let title = title.map(str::trim).filter(|title| !title.is_empty());
-    (
-        shell.map(|shell| shell.id.clone()),
-        title.map(str::to_owned),
-    )
-}
-
-/// `FoldedMessageHeader` with the prompt under it once opened. The second is the "Open thread"
-/// link for the footer.
+/// `FoldedMessageHeader` with the prompt under it once opened. The last is the footer's link.
 pub fn folded(
     item: &TurnItem,
-    text: &str,
     markdown: Option<Within>,
     model: &Entity<ThreadModel>,
     session: &Entity<Session>,
@@ -194,55 +315,8 @@ pub fn folded(
 ) -> (Div, bool, Option<AnyElement>) {
     let key = fold_key(item);
     let open = model.read(cx).expanded.contains(&key);
-    let (thread, title) = origin(item, session.read(cx));
-    let automation = sender(item) == Sender::Automation;
-    let (glyph, label, whole) = match title {
-        _ if automation => ("calendar-clock", t("Automation").to_owned(), true),
-        Some(title) => ("messages-square", title, false),
-        None => ("messages-square", t("Agent").to_owned(), true),
-    };
-    let text = after_legacy_prefix(text).unwrap_or(text);
-    let line = text.lines().find(|line| !line.trim().is_empty());
-    let summary = crate::chips::with_labels(line.unwrap_or_default().trim());
-    let muted = theme.muted_foreground;
-    let toggle = {
-        let (model, key) = (model.clone(), key.clone());
-        move |_: &gpui_kit::ClickEvent, _: &mut gpui_kit::Window, cx: &mut App| {
-            model.update(cx, |model, cx| model.toggle(key.clone(), cx));
-        }
-    };
-    let ring = crate::work_log::ring(theme);
-    let header = div()
-        .id(SharedString::from(key))
-        .flex()
-        .w_full()
-        .min_w_0()
-        .items_center()
-        .gap(dp(6.))
-        .px_3()
-        .py_2()
-        .rounded(radius_2xl())
-        .cursor_pointer()
-        .tab_index(0)
-        .focus_visible(move |style| style.shadow(vec![ring.clone()]))
-        .child(icon(glyph, dp(16.), muted).flex_none())
-        .child(
-            div()
-                .flex_none()
-                .text_color(muted)
-                .when(!whole, |label| label.max_w(relative(0.5)).truncate())
-                .child(label),
-        )
-        .child(div().flex_1().min_w_0().truncate().child(summary))
-        .child(
-            icon(
-                if open { "chevron-up" } else { "chevron-down" },
-                dp(14.),
-                muted,
-            )
-            .flex_none(),
-        )
-        .on_click(toggle);
+    let origin = Origin::of(item);
+    let header = origin.map(|origin| origin.header(key, model, session.read(cx), theme, cx));
     let bubble = div()
         .max_w(relative(0.8))
         .min_w_0()
@@ -252,7 +326,7 @@ pub fn folded(
         .text_sm()
         .line_height(dp(20.))
         .text_color(theme.foreground)
-        .child(header)
+        .children(header)
         .when(open, |bubble| {
             bubble.child(
                 div()
@@ -264,16 +338,7 @@ pub fn folded(
                     .children(markdown),
             )
         });
-    let opens = thread.filter(|_| !automation).map(|thread| {
-        let session = session.clone();
-        let id = format!("open-sender-{}", item.base.id);
-        link(id, t("Open thread"), true, theme)
-            .text_xs()
-            .on_click(move |_, _, cx| {
-                session.update(cx, |session, cx| session.select_thread(thread.clone(), cx));
-            })
-            .into_any_element()
-    });
+    let opens = origin.and_then(|origin| origin.link(session, theme, cx));
     (bubble, open, opens)
 }
 

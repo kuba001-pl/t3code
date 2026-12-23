@@ -460,6 +460,18 @@ impl BranchToolbar {
         self.status.branch().flatten()
     }
 
+    /// `resolveLocalCheckoutBranchMismatch`: the branch the open thread last ran on, the one the
+    /// project's checkout is on now, and that checkout.
+    pub fn mismatch(&self) -> Option<(&ThreadId, String, String, String)> {
+        let thread = self.thread.as_ref()?;
+        if self.new_worktree || self.worktree_path.is_some() || self.switching.is_some() {
+            return None;
+        }
+        let ran_on = self.picked.clone().filter(|branch| !branch.is_empty())?;
+        let current = self.current().filter(|branch| *branch != ran_on)?;
+        Some((thread, ran_on, current, self.cwd.clone()?))
+    }
+
     /// The draft's branch (`activeThreadBranch`): the worktree base, the existing worktree's
     /// branch, or what a pick on the checkout set.
     fn thread_branch(&self) -> Option<String> {
@@ -752,6 +764,46 @@ impl BranchToolbar {
             self.publish(cx);
         }
         cx.notify();
+    }
+
+    /// The branch and folder of the project's last worktree (`resolvePreviousWorktreeSeed`).
+    fn previous_worktree(&self, cx: &App) -> Option<(Option<String>, String)> {
+        if self.started(cx) || !self.offers_workspaces(cx) {
+            return None;
+        }
+        let session = self.session.read(cx);
+        let project = session.current_project(cx)?;
+        let threads = session.shell.threads.values();
+        let latest = threads
+            .filter(|thread| thread.project_id == project && thread.archived_at.is_none())
+            .filter_map(|thread| {
+                let path = thread
+                    .worktree_path
+                    .clone()
+                    .filter(|path| !path.is_empty())?;
+                let at = crate::time::parse_iso_ms(&thread.updated_at)?;
+                (Some(&path) != self.worktree_path.as_ref())
+                    .then(|| (at, thread.branch.clone(), path))
+            })
+            .max_by_key(|(at, _, _)| *at)?;
+        Some((latest.1, latest.2))
+    }
+
+    /// Starts the draft in it; false when there is none.
+    pub fn use_previous_worktree(&mut self, cx: &mut Context<Self>) -> bool {
+        self.menu_open = false;
+        let Some((branch, path)) = self.previous_worktree(cx) else {
+            return false;
+        };
+        self.new_worktree = false;
+        self.chosen = branch;
+        self.worktree_path = Some(path);
+        self.explicit = true;
+        self.start_from_origin = false;
+        self.follow_status(cx);
+        self.publish(cx);
+        cx.notify();
+        true
     }
 
     /// Closes every menu but the machine one, which opens instead.
@@ -1117,16 +1169,28 @@ impl BranchToolbar {
         }
     }
 
+    fn choose_workspace(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index == 2 {
+            self.use_previous_worktree(cx);
+        } else {
+            self.set_new_worktree(index == 1, cx);
+        }
+    }
+
     fn on_menu_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
             "down" | "up" => {
-                let at = self.menu_highlight.unwrap_or(0);
-                self.menu_highlight = Some(1 - at.min(1));
+                let count = 2 + usize::from(self.previous_worktree(cx).is_some());
+                let step = if event.keystroke.key == "down" {
+                    1
+                } else {
+                    count - 1
+                };
+                self.menu_highlight = Some((self.menu_highlight.unwrap_or(0) + step) % count);
                 cx.notify();
             }
             "enter" | "space" => {
-                let new_worktree = self.menu_highlight == Some(1);
-                self.set_new_worktree(new_worktree, cx);
+                self.choose_workspace(self.menu_highlight.unwrap_or(0), cx);
             }
             "escape" => {
                 self.menu_open = false;
@@ -1427,34 +1491,45 @@ impl BranchToolbar {
     }
 
     fn workspace_menu(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let option = |index: usize, icon_name: &'static str, label: &'static str| {
-            let selected = usize::from(self.new_worktree) == index;
-            let highlighted = self.menu_highlight == Some(index);
-            div()
-                .id(("workspace-option", index))
-                .flex()
-                .items_center()
-                .gap(dp(6.))
-                .h(dp(29.))
-                .px_2()
-                .rounded(dp(4.))
-                .cursor_pointer()
-                .text_sm()
-                .text_color(theme.foreground)
-                .when(selected, |row| row.bg(theme.foreground.opacity(0.08)))
-                .when(highlighted, |row| row.bg(theme.accent))
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    if *hovered {
-                        this.menu_highlight = Some(index);
-                        cx.notify();
-                    }
-                }))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_new_worktree(index == 1, cx);
-                }))
-                .child(icon(icon_name, dp(12.), theme.muted_foreground))
-                .child(label)
-        };
+        let previous = self.previous_worktree(cx);
+        let option =
+            |index: usize, icon_name: &'static str, label: &'static str, branch: Option<String>| {
+                let selected = usize::from(self.new_worktree) == index;
+                let highlighted = self.menu_highlight == Some(index);
+                div()
+                    .id(("workspace-option", index))
+                    .flex()
+                    .items_center()
+                    .gap(dp(6.))
+                    .h(dp(29.))
+                    .px_2()
+                    .rounded(dp(4.))
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(theme.foreground)
+                    .when(selected, |row| row.bg(theme.foreground.opacity(0.08)))
+                    .when(highlighted, |row| row.bg(theme.accent))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.menu_highlight = Some(index);
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.choose_workspace(index, cx);
+                    }))
+                    .child(icon(icon_name, dp(12.), theme.muted_foreground))
+                    .child(match branch {
+                        Some(branch) => div().flex().flex_col().min_w_0().child(label).child(
+                            div()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(middle_truncate(branch)),
+                        ),
+                        None => div().child(label),
+                    })
+            };
         popup(theme)
             .id("workspace-menu")
             .track_focus(&self.menu_focus)
@@ -1478,8 +1553,12 @@ impl BranchToolbar {
                     .text_color(theme.muted_foreground)
                     .child(t("Workspace")),
             )
-            .child(option(0, "folder", t("Current checkout")))
-            .child(option(1, "folder-git-2", t("New worktree")))
+            .child(option(0, "folder", t("Current checkout"), None))
+            .child(option(1, "folder-git-2", t("New worktree"), None))
+            .children(previous.map(|(branch, _)| {
+                let height = if branch.is_some() { 45. } else { 29. };
+                option(2, "history", t("Previous worktree"), branch).h(dp(height))
+            }))
             .into_any_element()
     }
 
