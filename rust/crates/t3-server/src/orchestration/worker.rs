@@ -1153,7 +1153,7 @@ async fn start_run(
     will_retry: bool,
 ) -> Result<(), String> {
     let starts = &orchestrator.providers.starts;
-    let cancelled = starts.begin(run_id);
+    let cancelled = starts.begin(run_id, thread_id);
     let lock = orchestrator.engine.thread_lock(thread_id);
     let _guard = lock.lock().await;
     let started = tokio::select! {

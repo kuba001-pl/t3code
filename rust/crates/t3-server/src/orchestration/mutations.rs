@@ -3456,11 +3456,11 @@ pub fn decide_queue_resume(
         );
     }
     if events.is_empty() {
-        events.push(thread_event(
+        events.push(Event::new(
             cmd.thread_id,
             "thread.metadata-updated",
             now,
-            thread,
+            canonical_thread(thread),
         ));
     }
     Ok(Plan {
