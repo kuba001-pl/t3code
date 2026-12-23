@@ -18,6 +18,7 @@ use super::glyph::{self, Glyph, Picture};
 use super::panel::{Panel, panel};
 use super::{Phase, body, fields, kind, phase, text};
 use crate::i18n::t;
+use crate::mcp_sign_in::Notice;
 use crate::pictures::{self, Source};
 use crate::prefs::{code_size, dp};
 use crate::session::{Machine, Session, ThreadModel};
@@ -181,6 +182,7 @@ struct Entry {
     opens: bool,
     at: Option<String>,
     link: Option<(&'static str, String)>,
+    sign_in: Option<Notice>,
     error: Option<Failure>,
     panel: Option<Panel>,
 }
@@ -307,6 +309,7 @@ impl Entry {
             opens,
             at: (kind(item) != "system_notice").then(|| when(item).to_owned()),
             link,
+            sign_in: Notice::of(item).filter(|_| ink == Ink::Warning || ink == Ink::Severe),
             error,
             panel,
         })
@@ -339,7 +342,10 @@ impl Entry {
             .child(
                 div()
                     .min_w_0()
-                    .when(self.answer.is_none(), Styled::flex_1)
+                    .when(
+                        self.answer.is_none() && self.sign_in.is_none(),
+                        Styled::flex_1,
+                    )
                     .when(!self.wraps, Styled::truncate)
                     .when(matches!(self.ink, Ink::Warning | Ink::Severe), |label| {
                         label.font_weight(FontWeight::MEDIUM)
@@ -354,6 +360,14 @@ impl Entry {
                     .text_color(answer_ink)
                     .child(answer)
             }));
+        let label = match &self.sign_in {
+            Some(notice) => {
+                let actions =
+                    crate::mcp_sign_in::actions(notice, &self.id, &place.session, theme, cx);
+                label.children(actions)
+            }
+            None => label,
+        };
         let mut trailing: Vec<AnyElement> = Vec::new();
         if let Some(at) = &self.at
             && (is_hovered || self.error.is_some())
@@ -585,6 +599,17 @@ fn failure(id: &SharedString, error: Failure, theme: &Theme) -> Div {
 pub fn render(row: &Row, place: &Place, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     Some(match row {
         Row::Entry { item, lone, open } => {
+            let notice = {
+                let detail = place.model.read(cx).detail.as_ref()?;
+                let item = &detail.rows.get(*item)?.item;
+                fields(item).contains_key("mcpSignIn").then(|| item.clone())
+            };
+            let card = notice.and_then(|item| {
+                crate::mcp_sign_in::card(&item, &place.session, &place.theme, window, cx)
+            });
+            if card.is_some() {
+                return card;
+            }
             Entry::read(place, *item, *lone, *open, cx)?.draw(false, place, window, cx)
         }
         Row::Group {

@@ -185,6 +185,7 @@ pub struct Session {
     /// The state of each thread's first linked issue, by [`issue_key`]; `None` until it answers.
     issue_states: HashMap<String, Option<Value>>,
     tasks: Option<tasks::Tasks>,
+    pub sign_ins: crate::mcp_sign_in::Held,
     /// Project favicons being fetched, by `project_icon::favicon_key`.
     favicon_loading: HashSet<String>,
     /// The clones a toast was shown for, by project, and those the user is following in the
@@ -410,6 +411,7 @@ impl Session {
             observed_prs: HashMap::new(),
             issue_states: HashMap::new(),
             tasks: None,
+            sign_ins: crate::mcp_sign_in::Held::default(),
             undo: None,
             undo_claims_shortcut: false,
             draft_group: None,

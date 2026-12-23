@@ -47,6 +47,7 @@ mod linked_items;
 mod list_states;
 mod locale;
 mod math;
+mod mcp_sign_in;
 mod mentions;
 mod menu;
 mod message_footer;

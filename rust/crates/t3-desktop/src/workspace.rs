@@ -532,6 +532,16 @@ impl Workspace {
         cx.subscribe_in(
             &session,
             window,
+            |this, _, event: &crate::mcp_sign_in::RequestSignIn, window, cx| {
+                this.show_thread_dialog(window, cx, |session, window, cx| {
+                    crate::mcp_sign_in::SignInDialog::new(session, event, window, cx)
+                });
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
             |this, _, event: &crate::worktree_setup::OpenSetupTerminal, window, cx| {
                 this.terminal
                     .update(cx, |drawer, cx| drawer.reveal(&event.0, window, cx));
