@@ -339,6 +339,7 @@ impl ArchiveView {
                 div()
                     .id(("archive-row", index))
                     .flex()
+                    .w_full()
                     .items_center()
                     .h(px(ROW))
                     .border_b_1()
@@ -460,6 +461,7 @@ fn opened(path: &str, answer: Answered, cx: &mut Context<ArchiveView>) -> Opened
     let bytes: Arc<[u8]> = bytes.into();
     let source = Source {
         unavailable: None,
+        save: None,
         name: path.to_owned(),
         kind: Kind::Image,
         local: true,

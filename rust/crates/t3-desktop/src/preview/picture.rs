@@ -269,11 +269,11 @@ impl Render for PictureView {
                     .overflow_scroll()
                     .child(
                         canvas(
-                            move |bounds, _, cx| {
+                            move |bounds, window, cx| {
                                 // The pane's size, for the fit scale; a change re-renders once.
                                 if viewport.get() != Some(bounds.size) {
                                     viewport.set(Some(bounds.size));
-                                    let _ = view.update(cx, |_, cx| cx.notify());
+                                    super::redraw(&view, window, cx);
                                 }
                             },
                             |_, (), _, _| {},

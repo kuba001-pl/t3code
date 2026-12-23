@@ -1,0 +1,391 @@
+//! Painting the matches in the messages' text views, and in the code cards inside them.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
+
+use gpui_kit::base::text::{CaretAffinity, RangeHighlight, RenderedText, TextViewState as State};
+use gpui_kit::{
+    AnyElement, App, Bounds, Element, ElementId, Entity, GlobalElementId, InspectorElementId,
+    IntoElement, LayoutId, Pixels, Point, ScrollHandle, SharedString, WeakEntity, Window, rgb,
+};
+
+use super::query::Query;
+
+/// The text views drawn while find is open, by message.
+type Texts = Rc<RefCell<HashMap<String, WeakEntity<State>>>>;
+
+/// Where the selected match is.
+struct Seat {
+    state: WeakEntity<State>,
+    /// Its start in the text's source.
+    source: usize,
+    sideways: Option<ScrollHandle>,
+}
+
+/// The selected match's line, as last painted.
+pub struct Spot {
+    pub line: Bounds<Pixels>,
+    /// Scrolls the code the match is in.
+    pub sideways: Option<ScrollHandle>,
+}
+
+/// What the rows paint: a new one for every change of the query or the selected match.
+pub struct Painting {
+    query: Option<Query>,
+    entry: String,
+    occurrence: usize,
+    dark: bool,
+    seat: RefCell<Option<Seat>>,
+    texts: Texts,
+}
+
+impl Painting {
+    pub fn blank() -> Self {
+        Self {
+            query: None,
+            entry: String::new(),
+            occurrence: 0,
+            dark: false,
+            seat: RefCell::default(),
+            texts: Texts::default(),
+        }
+    }
+
+    /// Paints `query` in the rows of `self`, with one match selected.
+    pub fn with(&self, query: Query, entry: String, occurrence: usize, dark: bool) -> Self {
+        Self {
+            query: Some(query),
+            entry,
+            occurrence,
+            dark,
+            seat: RefCell::default(),
+            texts: self.texts.clone(),
+        }
+    }
+
+    pub fn cleared(&self) -> Self {
+        Self {
+            texts: self.texts.clone(),
+            ..Self::blank()
+        }
+    }
+
+    pub fn entry(&self) -> &str {
+        &self.entry
+    }
+
+    pub fn place(&self, cx: &App) -> Option<Spot> {
+        let seat = self.seat.borrow();
+        let seat = seat.as_ref()?;
+        let state = seat.state.upgrade()?;
+        let line = state
+            .read(cx)
+            .bounds_for_source_offset(seat.source, CaretAffinity::Downstream)?;
+        Some(Spot {
+            line,
+            sideways: seat.sideways.clone(),
+        })
+    }
+
+    /// How many matches of `query` a message has above `point`.
+    pub fn above(&self, query: &Query, entry: &str, point: Point<Pixels>, cx: &App) -> usize {
+        let Some(state) = self.texts.borrow().get(entry).and_then(WeakEntity::upgrade) else {
+            return 0;
+        };
+        let state = state.read(cx);
+        let Some(hit) = state.source_offset_for_point(point) else {
+            return 0;
+        };
+        let text = state.rendered_text();
+        let Some(below) = text.range_for_source(hit.offset()..text.source().len()) else {
+            return 0;
+        };
+        hits(query, &text).partition_point(|hit| hit.end <= below.start)
+    }
+
+    fn colors(&self, selected: bool) -> (gpui_kit::Hsla, gpui_kit::Hsla) {
+        let (background, ink) = match (selected, self.dark) {
+            (true, _) => (0xee_a5_2b, 0x21_18_0a),
+            (false, true) => (0x8c_6c_1f, 0xf5_f5_f5),
+            (false, false) => (0xff_de_8b, 0x21_18_0a),
+        };
+        (rgb(background).into(), rgb(ink).into())
+    }
+}
+
+fn hits(query: &Query, text: &RenderedText) -> Vec<Range<usize>> {
+    let drawn = text.as_str();
+    text.runs()
+        .into_iter()
+        .flat_map(|run| {
+            let start = run.start;
+            query
+                .hits(&drawn[run])
+                .into_iter()
+                .map(move |hit| hit.start + start..hit.end + start)
+        })
+        .collect()
+}
+
+/// Where the character at `at` of the drawn text comes from in the source.
+fn source_of(text: &RenderedText, at: usize) -> usize {
+    let source = text.source();
+    let (mut low, mut high) = (0, source.len());
+    // The shortest start of the source that draws past `at`.
+    while low < high {
+        let middle = source.floor_char_boundary(low.midpoint(high));
+        let next = source.ceil_char_boundary(middle + 1);
+        let draws = text
+            .range_for_source(0..next)
+            .is_some_and(|drawn| drawn.end > at);
+        if draws {
+            high = middle;
+        } else {
+            low = next;
+        }
+    }
+    low.min(source.len())
+}
+
+/// What one text view paints.
+#[derive(Default)]
+struct Painted {
+    by: Option<Rc<Painting>>,
+    text: Option<RenderedText>,
+    hits: Rc<[Range<usize>]>,
+}
+
+/// One message's matches, for the code cards inside it.
+pub struct InCard {
+    painting: Rc<Painting>,
+    text: RenderedText,
+    hits: Rc<[Range<usize>]>,
+    /// The selected match, when it is in this message.
+    selected: Option<usize>,
+}
+
+fn paint(
+    id: &str,
+    state: &Entity<State>,
+    painting: &Rc<Painting>,
+    selected: Option<usize>,
+    sideways: Option<&ScrollHandle>,
+    window: &mut Window,
+    cx: &mut App,
+) -> InCard {
+    let painted = window.use_keyed_state(SharedString::from(format!("{id}/found")), cx, |_, _| {
+        Painted::default()
+    });
+    let text = state.read(cx).rendered_text();
+    let last = painted.read(cx);
+    let is_painted = last.text.as_ref() == Some(&text)
+        && last.by.as_ref().is_some_and(|by| Rc::ptr_eq(by, painting));
+    let found = if is_painted {
+        last.hits.clone()
+    } else {
+        let found: Rc<[Range<usize>]> = painting
+            .query
+            .as_ref()
+            .map_or_else(Vec::new, |query| hits(query, &text))
+            .into();
+        let highlights = found.iter().enumerate().map(|(index, range)| {
+            let (background, ink) = painting.colors(selected == Some(index));
+            RangeHighlight::new(range.clone(), background).ink(ink)
+        });
+        state.update(cx, |state, cx| {
+            state.set_hit_testable(true, cx);
+            // The ranges are the text's own, so they are never refused.
+            let _ = state.set_range_highlights(highlights, cx);
+        });
+        if let Some(hit) = selected.and_then(|selected| found.get(selected)) {
+            *painting.seat.borrow_mut() = Some(Seat {
+                state: state.downgrade(),
+                source: source_of(&text, hit.start),
+                sideways: sideways.cloned(),
+            });
+        }
+        painted.update(cx, |painted, _| {
+            *painted = Painted {
+                by: Some(painting.clone()),
+                text: Some(text.clone()),
+                hits: found.clone(),
+            };
+        });
+        found
+    };
+    InCard {
+        painting: painting.clone(),
+        text,
+        hits: found,
+        selected,
+    }
+}
+
+fn unpaint(id: &str, state: &Entity<State>, window: &mut Window, cx: &mut App) {
+    let painted = window.use_keyed_state(SharedString::from(format!("{id}/found")), cx, |_, _| {
+        Painted::default()
+    });
+    if painted.read(cx).by.is_some() {
+        painted.update(cx, |painted, _| *painted = Painted::default());
+        state.update(cx, |state, cx| {
+            state.set_hit_testable(false, cx);
+            state.clear_range_highlights(cx);
+        });
+    }
+}
+
+fn text_state(id: &str, source: &str, window: &mut Window, cx: &mut App) -> Entity<State> {
+    let state = window.use_keyed_state(SharedString::from(format!("{id}/text")), cx, |_, cx| {
+        State::markdown(source, cx)
+    });
+    state.update(cx, |state, cx| state.set_text(source, cx));
+    state
+}
+
+/// The text view state of a message, with its matches painted while find is open.
+pub fn message_text(
+    id: &str,
+    source: &str,
+    entry: &str,
+    painting: Option<&Rc<Painting>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Entity<State>, Option<InCard>) {
+    let state = text_state(id, source, window, cx);
+    let Some(painting) = painting else {
+        unpaint(id, &state, window, cx);
+        return (state, None);
+    };
+    painting
+        .texts
+        .borrow_mut()
+        .insert(entry.to_owned(), state.downgrade());
+    let selected = (entry == painting.entry).then_some(painting.occurrence);
+    let within = paint(id, &state, painting, selected, None, window, cx);
+    (state, Some(within))
+}
+
+impl InCard {
+    /// Which of the matches in the card drawn from `source` is the selected one.
+    fn selected_in(&self, source: Range<usize>) -> Option<usize> {
+        let selected = self.selected?;
+        let hit = self.hits.get(selected)?;
+        let card = self.text.range_for_source(source)?;
+        let first = self.hits.partition_point(|hit| hit.start < card.start);
+        (card.contains(&hit.start)).then(|| selected - first)
+    }
+}
+
+thread_local! {
+    static MESSAGE: RefCell<Option<Rc<InCard>>> = const { RefCell::new(None) };
+}
+
+/// Whether the selected match is in the card drawn from `source`.
+pub fn is_selected(source: Option<Range<usize>>) -> bool {
+    MESSAGE.with_borrow(|message| {
+        let place = message.as_ref().zip(source);
+        place.is_some_and(|(message, source)| message.selected_in(source).is_some())
+    })
+}
+
+/// The text view state of a code card's text, with the matches of the message it is in.
+pub fn card_text(
+    id: &str,
+    text: &str,
+    source: Option<Range<usize>>,
+    sideways: &ScrollHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<State> {
+    let state = text_state(id, text, window, cx);
+    let message = MESSAGE.with_borrow(Clone::clone);
+    let Some(message) = message else {
+        unpaint(id, &state, window, cx);
+        return state;
+    };
+    let selected = source.and_then(|source| message.selected_in(source));
+    paint(
+        id,
+        &state,
+        &message.painting,
+        selected,
+        Some(sideways),
+        window,
+        cx,
+    );
+    state
+}
+
+/// Draws a message so that the cards inside it know its matches.
+pub struct Within {
+    message: Option<Rc<InCard>>,
+    child: AnyElement,
+}
+
+impl Within {
+    pub fn new(message: Option<InCard>, child: impl IntoElement) -> Self {
+        Self {
+            message: message.map(Rc::new),
+            child: child.into_any_element(),
+        }
+    }
+
+    fn run<R>(&mut self, draw: impl FnOnce(&mut AnyElement) -> R) -> R {
+        let outer = MESSAGE.replace(self.message.clone());
+        let result = draw(&mut self.child);
+        MESSAGE.set(outer);
+        result
+    }
+}
+
+impl Element for Within {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.run(|child| child.request_layout(window, cx)), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.run(|child| {
+            child.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut (),
+        (): &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.run(|child| child.paint(window, cx));
+    }
+}

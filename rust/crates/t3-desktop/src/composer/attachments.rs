@@ -1258,7 +1258,7 @@ impl Composer {
             let row = |id: &'static str, glyph: &'static str, label: &'static str| {
                 crate::menu::row(id, theme)
                     .child(crate::menu::glyph(glyph, theme.muted_foreground))
-                    .child(label)
+                    .child(crate::menu::Name(label.into()))
             };
             deferred(
                 div()

@@ -696,7 +696,7 @@ impl ThreadDetails {
             body = body.child(
                 menu::row(("details-git-item", index), theme)
                     .child(div().mx(px(-2.)).child(mark))
-                    .child(item.label.clone())
+                    .child(menu::Name(item.label.clone().into()))
                     .map(|row| match item.disabled.clone() {
                         Some(reason) => row.opacity(0.64).cursor_not_allowed().tip(reason),
                         None => {
@@ -718,7 +718,7 @@ impl ThreadDetails {
             body = body.child(
                 menu::row("details-git-publish", theme)
                     .child(div().mx(px(-2.)).child(glyph("cloud-upload")))
-                    .child("Publish repository...")
+                    .child(menu::Name("Publish repository...".into()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_menu(cx);
                         cx.emit(Request::Publish(folder.clone()));

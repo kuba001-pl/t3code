@@ -235,6 +235,10 @@ impl Machine {
         self.server_config["scratchWorkspaceRoot"].as_str()
     }
 
+    pub fn finds_in_threads(&self) -> bool {
+        self.server_config["threadFind"] == Value::Bool(true)
+    }
+
     /// `isScratchProject`: the "No project" project lives at the scratch workspace root.
     pub fn is_scratch_project(&self, project: &ProjectShell) -> bool {
         self.scratch_root().is_some_and(|root| {

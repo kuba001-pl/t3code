@@ -92,12 +92,12 @@ impl Render for FontView {
         self.draw(hex(theme.foreground, theme.background), window, cx);
         let view = cx.entity().downgrade();
         let measure = canvas(
-            move |bounds, _, cx| {
+            move |bounds, window, cx| {
                 let width = f32::from(bounds.size.width);
                 let _ = view.update(cx, |this, cx| {
                     if (this.width - width).abs() > 0.5 {
                         this.width = width;
-                        cx.notify();
+                        super::redraw(&cx.entity().downgrade(), window, cx);
                     }
                 });
             },

@@ -355,11 +355,11 @@ impl Render for TablePreview {
         frame
             .child(
                 canvas(
-                    move |bounds, _, cx| {
+                    move |bounds, window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             if this.bounds != bounds {
                                 this.bounds = bounds;
-                                cx.notify();
+                                crate::preview::redraw(&cx.entity().downgrade(), window, cx);
                             }
                         });
                     },

@@ -818,7 +818,7 @@ impl FilesPanel {
     }
 
     /// A workspace file read whole over a signed asset URL (`workspaceAssetResource`).
-    fn document(&self, path: &str, cwd: &str, kind: Kind, cx: &App) -> preview::Source {
+    fn document(&self, path: &str, cwd: &str, kind: Kind, cx: &Context<Self>) -> preview::Source {
         let session = self.session.read(cx);
         let absolute = format!("{}/{path}", cwd.trim_end_matches('/'));
         let resource = match &session.selection {
@@ -829,12 +829,20 @@ impl FilesPanel {
         };
         let machine = session.saved.id.as_deref().unwrap_or(&session.saved.label);
         let session = self.session.downgrade();
+        let files = cx.entity().downgrade();
         preview::Source {
             name: model::name_of(path).to_owned(),
             kind,
             local: self.session.read(cx).on_this_machine(),
             key: format!("{machine}:{absolute}"),
             unavailable: (kind == Kind::Image).then_some("Unable to load workspace image."),
+            save: (kind == Kind::Pdf).then(|| {
+                let (files, path) = (files.clone(), path.to_owned());
+                let save: preview::Save = Rc::new(move |cx| {
+                    let _ = files.update(cx, |files, cx| files.download(&path, cx));
+                });
+                save
+            }),
             read: Rc::new(move |limit, cx| {
                 let access = session.read_with(cx, |session, _| {
                     let (base, _) = session.media()?;

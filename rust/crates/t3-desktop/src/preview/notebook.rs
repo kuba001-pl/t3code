@@ -4,11 +4,12 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use gpui_kit::base::TextView;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Div, FocusHandle, InteractiveElement, IntoElement,
     ListAlignment, ListState, ObjectFit, ParentElement, Render, RenderImage, ScrollHandle,
-    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, px,
+    StatefulInteractiveElement, StyleRefinement, Styled, StyledImage, Window, div, img, px,
 };
 use serde_json::json;
 use t3_preview::protocol::{CellKind, Notebook, NotebookCell, NotebookOutput};
@@ -146,8 +147,20 @@ impl NotebookView {
                 .child(text.to_owned())
         };
         match output {
-            // An HTML output shows the plain text a notebook keeps beside it: there is no browser.
-            NotebookOutput::Text(plain) | NotebookOutput::Html(plain) => frame.child(text(plain)),
+            NotebookOutput::Text(plain) => frame.child(text(plain)),
+            NotebookOutput::Html(html) => {
+                let id = gpui_kit::ElementId::from(format!("notebook-html-{}-{}", at.0, at.1));
+                let view = inert(TextView::html(id, html.clone())).style(html_style(theme));
+                frame.child(
+                    div()
+                        .p_4()
+                        .bg(theme.card)
+                        .text_size(px(15.))
+                        .line_height(px(24.75))
+                        .text_color(theme.foreground)
+                        .child(view),
+                )
+            }
             NotebookOutput::Image(_) => {
                 let images = self.ready.get(&at.0).map(|cell| cell.images.as_slice());
                 let image = images.and_then(|images| images.get(at.1)?.clone());
@@ -184,7 +197,10 @@ impl NotebookView {
         let source: Option<AnyElement> = if cell.kind == CellKind::Markdown {
             let id = ("notebook-markdown", index);
             let text = crate::thread_view::chat_markdown(id, cell.source.clone(), theme)
-                .markdown_extensions(crate::code_block::extensions());
+                .markdown_extensions(crate::code_block::extensions())
+                // `makeInert`: inline code reads as the text around it.
+                .inline_code_style(StyleRefinement::default().bg(gpui_kit::transparent_black()));
+            let text = inert(text);
             Some(div().px_4().py_3().text_sm().child(text).into_any_element())
         } else if cell.source.trim().is_empty() {
             None
@@ -228,6 +244,37 @@ impl NotebookView {
             .children(source)
             .children(outputs.map(|(at, output)| self.output((index, at), output, theme)))
     }
+}
+
+/// Saved text loads nothing and its links are text; an image shows its description.
+fn inert(view: TextView) -> TextView {
+    view.link(|_, _| None).image_source(|_| {
+        let nothing = || gpui_kit::ImageCacheError::Asset("not loaded".into());
+        gpui_kit::ImageSource::Custom(Arc::new(move |_, _| Some(Err(nothing()))))
+    })
+}
+
+/// The style sheet `DocumentPages` gives a saved HTML output.
+fn html_style(theme: &Theme) -> gpui_kit::base::TextViewStyle {
+    let cell = StyleRefinement::default()
+        .px(px(12.))
+        .py(px(6.))
+        .text_size(px(15.))
+        .border_color(theme.border);
+    gpui_kit::base::TextViewStyle::default()
+        .with_foreground(theme.foreground)
+        .with_muted_foreground(theme.muted_foreground)
+        .with_selection(crate::theme::selection())
+        .with_border(theme.border)
+        .with_paragraph_gap(gpui_kit::rems(15. / 16.))
+        .with_table(StyleRefinement::default().w_full().rounded(px(0.)))
+        .with_table_head(
+            StyleRefinement::default()
+                .bg(theme.background)
+                .font_weight(gpui_kit::FontWeight::BOLD),
+        )
+        .with_table_cell(cell)
+        .with_dark(theme.is_dark())
 }
 
 /// `notebookCellFileName`, which picks the highlighter.

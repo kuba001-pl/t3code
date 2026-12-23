@@ -8,6 +8,8 @@
 //! parent's outside-click handler asks [`Submenus::pointer_inside`] before closing, since the
 //! popup lies outside the parent's bounds.
 
+mod keys;
+
 use gpui_kit::prelude::FluentBuilder as _;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -16,10 +18,12 @@ use std::rc::Rc;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
-    Anchor, AnyElement, Bounds, Context, Div, ElementId, Entity, Hsla, InteractiveElement,
-    IntoElement, ParentElement, Pixels, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    Window, anchored, canvas, deferred, div, point, px,
+    Anchor, AnyElement, App, Bounds, Context, Div, ElementId, Entity, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Pixels, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, anchored, canvas, deferred, div, point, px,
 };
+
+pub use keys::{Name, Surface};
 
 use crate::theme::Theme;
 use crate::ui::{Tipped as _, icon, popup};
@@ -29,6 +33,8 @@ pub struct Submenus {
     /// The open submenu's key.
     pub open: Option<SharedString>,
     over_popup: bool,
+    /// Opened with a key, so the popup takes the focus.
+    by_key: bool,
     /// Each trigger's window bounds from its last paint, which its popup attaches to.
     triggers: Rc<RefCell<HashMap<SharedString, Bounds<Pixels>>>>,
 }
@@ -42,6 +48,7 @@ impl Submenus {
     pub fn close(&mut self) {
         self.open = None;
         self.over_popup = false;
+        self.by_key = false;
     }
 
     pub fn is_open(&self, key: &str) -> bool {
@@ -57,13 +64,24 @@ pub trait HasSubmenus: Sized + 'static {
 }
 
 /// The menu popup surface with its `p-1` inset.
-pub fn surface(theme: &Theme) -> Div {
-    popup(theme)
-        .p_1()
-        .min_w(px(160.))
-        .text_sm()
-        .line_height(px(20.))
-        .text_color(theme.foreground)
+pub fn surface(theme: &Theme) -> Surface {
+    Surface::new(
+        popup(theme)
+            .p_1()
+            .min_w(px(160.))
+            .text_sm()
+            .line_height(px(20.))
+            .text_color(theme.foreground),
+    )
+}
+
+/// A [`row`] with only a label.
+pub fn item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    row(id, theme).child(Name(label.into()))
 }
 
 /// `MenuItem`: `min-h-7 px-2 py-1 gap-2 rounded-sm text-sm`, accent on hover.
@@ -91,6 +109,8 @@ fn row_over(id: impl Into<ElementId>, hover: Hsla, text: Hsla) -> Stateful<Div> 
         .line_height(px(20.))
         .text_color(text)
         .hover(move |style| style.bg(hover))
+        .tab_index(0)
+        .focus(move |style| style.bg(hover))
 }
 
 /// A 14px row glyph (`size-3.5`), nudged out like the web's `[&_svg]:-mx-0.5`.
@@ -109,7 +129,7 @@ pub fn radio(
     row(id, theme)
         .when(checked, |row| row.bg(theme.foreground.opacity(0.08)))
         .children(lead)
-        .child(div().flex_1().min_w_0().truncate().child(label.into()))
+        .child(div().flex_1().min_w_0().child(Name(label.into())))
 }
 
 /// `MenuRadioItemIndicator`.
@@ -217,20 +237,45 @@ pub fn sub<T: HasSubmenus>(
             if *hovered && menus.open.as_deref() != Some(key) {
                 menus.open = Some(key.into());
                 menus.over_popup = false;
+                menus.by_key = false;
                 this.submenu_opened(key, window, cx);
                 cx.notify();
             }
         }))
         .on_click(cx.listener(move |this, _, window, cx| {
-            let menus = this.submenus();
-            if menus.open.as_deref() != Some(key) {
-                menus.open = Some(key.into());
-                this.submenu_opened(key, window, cx);
-                cx.notify();
+            open_sub(this, key, window, cx);
+        }))
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            match event.keystroke.key.as_str() {
+                "right" => {
+                    open_sub(this, key, window, cx);
+                    cx.stop_propagation();
+                }
+                // The parent moves on to another row.
+                "up" | "down" | "home" | "end" if this.submenus().is_open(key) => {
+                    this.submenus().close();
+                    cx.notify();
+                }
+                _ => {}
             }
         }));
+    let by_key = menus.by_key;
     let popup = anchor.filter(|_| open).map(|bounds| {
         let rows = body(cx);
+        let this = cx.weak_entity();
+        let close = move |(): &(), _: &mut Window, cx: &mut App| {
+            let _ = this.update(cx, |this, cx| {
+                this.submenus().close();
+                cx.notify();
+            });
+        };
+        let leave = cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            if event.keystroke.key == "left" {
+                this.submenus().close();
+                cx.stop_propagation();
+                cx.notify();
+            }
+        });
         deferred(
             anchored()
                 .attach(bounds, Anchor::TopRight)
@@ -238,7 +283,10 @@ pub fn sub<T: HasSubmenus>(
                 .offset(point(px(0.), px(-5.)))
                 .child(
                     surface(theme)
-                        .id(SharedString::from(format!("submenu-popup-{key}")))
+                        .id(SharedString::from(format!("submenu-popup-{key}-{by_key}")))
+                        .follows()
+                        .on_escape(close)
+                        .on_key_down(leave)
                         .on_hover(cx.listener(|this, hovered: &bool, _, _| {
                             this.submenus().over_popup = *hovered;
                         }))
@@ -263,6 +311,23 @@ pub fn sub<T: HasSubmenus>(
         .child(probe)
         .children(popup)
         .into_any_element()
+}
+
+fn open_sub<T: HasSubmenus>(
+    this: &mut T,
+    key: &'static str,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) {
+    let by_key = window.last_input_was_keyboard();
+    let menus = this.submenus();
+    if menus.is_open(key) && (menus.by_key || !by_key) {
+        return;
+    }
+    menus.open = Some(key.into());
+    menus.by_key = by_key;
+    this.submenu_opened(key, window, cx);
+    cx.notify();
 }
 
 /// A filter option: value, label and glyph.

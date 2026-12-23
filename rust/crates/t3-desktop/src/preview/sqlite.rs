@@ -257,9 +257,12 @@ impl SqliteView {
     ) -> AnyElement {
         let edge = border(theme);
         let cell = |index: usize, text: &str| {
-            div()
-                .flex_none()
-                .w(px(widths[index]))
+            let mut cell = div();
+            // A table spreads its spare room over the columns by their width.
+            cell.style().flex_grow = Some(widths[index]);
+            cell.flex_shrink_0()
+                .flex_basis(px(widths[index]))
+                .min_w_0()
                 .px_3()
                 .border_r_1()
                 .border_b_1()

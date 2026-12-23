@@ -21,7 +21,7 @@ use gpui_kit::{
     AnyElement, App, AppContext, Context, Div, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ListOffset, ListState, ParentElement, Render, RenderImage,
     ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task,
-    Window, div, point, px,
+    WeakEntity, Window, div, point, px,
 };
 use t3_client::Client;
 use t3_preview::protocol::{Failure, Kind, Reply, Request};
@@ -150,7 +150,11 @@ pub struct Source {
     /// Names the document among those whose place is remembered.
     pub key: String,
     pub read: Reader,
+    /// Saves the file, for the readers whose own toolbar has the button.
+    pub save: Option<Save>,
 }
+
+pub type Save = Rc<dyn Fn(&mut App)>;
 
 /// `readBoundedDocument` over a signed asset URL.
 pub async fn read_asset(
@@ -299,6 +303,7 @@ impl DocumentPreview {
         };
         let name = self.source.name.clone();
         let key = self.source.key.clone();
+        let save = self.source.save.clone();
         let size = self.size;
         let body = match answer {
             Ok((Reply::Password { incorrect }, _)) => {
@@ -334,7 +339,7 @@ impl DocumentPreview {
                 Body::Picture(cx.new(|cx| picture::PictureView::new(name, natural, picture, cx)))
             }
             Ok((Reply::Pdf { width, ratios }, _)) => {
-                let view = cx.new(|cx| pdf::PdfView::new(key, width, ratios, worker, cx));
+                let view = cx.new(|cx| pdf::PdfView::new(key, width, ratios, worker, save, cx));
                 cx.subscribe(&view, |this, _, pdf::Failed(message): &pdf::Failed, cx| {
                     this.failed(message.clone(), cx);
                 })
@@ -535,6 +540,15 @@ fn stopped_text(stopped: Stopped, kind: Kind) -> String {
         (Stopped::TooSlow, _) => "This file took too long to preview. Close it and try again.",
     }
     .into()
+}
+
+/// Draws `view` again. A `notify` sent while the window is being drawn is lost, so a view that
+/// measured itself waits for the frame to end.
+pub fn redraw<V: 'static>(view: &WeakEntity<V>, window: &Window, cx: &mut App) {
+    let view = view.clone();
+    window.defer(cx, move |_, cx| {
+        let _ = view.update(cx, |_, cx| cx.notify());
+    });
 }
 
 /// `FileSurfaceLoading`.

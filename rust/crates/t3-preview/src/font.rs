@@ -21,6 +21,8 @@ const SENTENCE: &str = "The quick brown fox jumps over the lazy dog.";
 
 struct Sample {
     bytes: Vec<u8>,
+    /// The system's fonts, for the size labels.
+    fonts: Option<std::sync::Arc<resvg::usvg::fontdb::Database>>,
 }
 
 pub fn open(bytes: &[u8]) -> Opened {
@@ -37,7 +39,11 @@ pub fn open(bytes: &[u8]) -> Opened {
     if font.outline_glyphs().get(GlyphId::new(0)).is_none() {
         return Err(Failure::FontDamaged);
     }
-    Ok((Box::new(Sample { bytes }), Reply::Ready, Vec::new()))
+    Ok((
+        Box::new(Sample { bytes, fonts: None }),
+        Reply::Ready,
+        Vec::new(),
+    ))
 }
 
 impl Document for Sample {
@@ -62,7 +68,8 @@ impl Document for Sample {
             page.paragraph(size, size, Some(&label), &[SENTENCE], Some(1.4));
         }
         let svg = page.finish(&color);
-        let tree = svg::parse(svg.as_bytes(), svg::fonts(&[], true))?;
+        let fonts = self.fonts.get_or_insert_with(|| svg::fonts(&[], true));
+        let tree = svg::parse(svg.as_bytes(), fonts.clone())?;
         svg::paint(&tree, (tree.size().width() * scale) as u32)
     }
 }

@@ -4231,7 +4231,7 @@ impl IssuesView {
             "projects",
             &self.submenus,
             menu::glyph("folder-git-2", theme.muted_foreground.opacity(0.8)),
-            "Projects",
+            menu::Name("Projects".into()),
             Some(menu::value(trailing, theme)),
             theme,
             cx,
@@ -4323,7 +4323,7 @@ impl IssuesView {
             "labels",
             &self.submenus,
             menu::glyph("tag", theme.muted_foreground.opacity(0.8)),
-            "Labels",
+            menu::Name("Labels".into()),
             Some(menu::value(trailing, theme)),
             theme,
             cx,
@@ -4386,7 +4386,7 @@ impl IssuesView {
             "assignee",
             &self.submenus,
             menu::glyph("user", theme.muted_foreground.opacity(0.8)),
-            "Assignee",
+            menu::Name("Assignee".into()),
             Some(menu::value(trailing, theme)),
             theme,
             cx,
@@ -4426,7 +4426,7 @@ impl IssuesView {
                             row.bg(theme.foreground.opacity(0.08))
                         })
                         .child(menu::glyph("layers", theme.foreground))
-                        .child("Anyone")
+                        .child(menu::Name("Anyone".into()))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if this.assignee.take().is_some() {
                                 this.load(cx);

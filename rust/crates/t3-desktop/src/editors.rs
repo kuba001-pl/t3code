@@ -350,7 +350,7 @@ pub fn rows<T: 'static>(
         let chord = chord.clone().filter(|_| preferred == Some(editor));
         menu::row(("editor", index), theme)
             .child(div().mx(px(-2.)).child(mark(Some(editor), px(16.), theme)))
-            .child(label(editor))
+            .child(menu::Name(label(editor).into()))
             .children(chord.map(|chord| {
                 div()
                     .ml_auto()

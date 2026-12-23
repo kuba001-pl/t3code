@@ -626,7 +626,7 @@ impl ThreadDetails {
             let repository = repository.clone();
             menu::row(("details-other-repository", index), theme)
                 .child(menu::glyph("folder-git", theme.muted_foreground))
-                .child(repository.name.clone())
+                .child(menu::Name(repository.name.clone().into()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.close_menu(cx);
                     this.pick_repository(repository.clone(), cx);

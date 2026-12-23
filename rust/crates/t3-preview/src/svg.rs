@@ -22,6 +22,22 @@ pub fn fonts(own: &[&[u8]], system: bool) -> Arc<fontdb::Database> {
     for face in own {
         database.load_font_data(face.to_vec());
     }
+    // `fontdb` starts with Windows' names for the generic families.
+    database.set_sans_serif_family("Inter");
+    let mono = [
+        "Liberation Mono",
+        "DejaVu Sans Mono",
+        "Noto Sans Mono",
+        "Menlo",
+        "Consolas",
+    ];
+    let has = |name: &str| {
+        let mut families = database.faces().flat_map(|face| &face.families);
+        families.any(|(family, _)| family == name)
+    };
+    if let Some(name) = mono.into_iter().find(|name| has(name)) {
+        database.set_monospace_family(name);
+    }
     Arc::new(database)
 }
 

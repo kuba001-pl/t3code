@@ -202,6 +202,17 @@ impl Workspace {
                 .update(cx, |float, cx| float.set_card(event.0, cx));
         })
         .detach();
+        let find = thread_view.read(cx).find.clone();
+        cx.subscribe(&find, |this, find, _: &crate::find::FindChanged, cx| {
+            let above = if find.read(cx).is_open() {
+                crate::find::RESERVED
+            } else {
+                0.
+            };
+            this.details
+                .update(cx, |details, cx| details.set_above(above, cx));
+        })
+        .detach();
         cx.observe(&details, |this, details, cx| {
             let open = details.update(cx, |details, cx| details.is_open(cx));
             this.thread_view_entity.update(cx, |view, cx| {
@@ -2086,6 +2097,28 @@ impl Render for Workspace {
                     cx.stop_propagation();
                 }
             }))
+            .on_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    let keys = &event.keystroke;
+                    if keys.key != "escape"
+                        || keys.modifiers.modified()
+                        || this.palette.is_some()
+                        || window
+                            .context_stack()
+                            .iter()
+                            .any(|context| context.contains("Terminal"))
+                    {
+                        return;
+                    }
+                    let find = this.thread_view_entity.read(cx).find.clone();
+                    find.update(cx, |find, cx| {
+                        if find.is_open() {
+                            find.close(cx);
+                            cx.stop_propagation();
+                        }
+                    });
+                }),
+            )
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
                 if crate::theme::is_mobile(window) {
                     if this.sidebar_sheet.is_some() {
@@ -2149,6 +2182,13 @@ impl Render for Workspace {
                     this.toggle_finder(true, window, cx);
                 }),
             )
+            .on_action(cx.listener(|this, _: &crate::FindInThread, window, cx| {
+                if this.palette.is_some() {
+                    this.close_palette(false, window, cx);
+                }
+                this.thread_view_entity
+                    .update(cx, |view, cx| view.open_find(window, cx));
+            }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings("/settings/general", window, cx);
             }))

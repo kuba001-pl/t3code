@@ -351,6 +351,9 @@ fn feature_flags(object: &mut Map<String, Value>) {
         "shellThreadFamilies",
         "threadLinkMetadata",
         "shellOlderSettled",
+        "threadFind",
+        "threadFindProgressive",
+        "threadFindServerSkills",
     ] {
         object.insert(name.into(), json!(true));
     }

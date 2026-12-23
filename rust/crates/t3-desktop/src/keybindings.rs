@@ -53,6 +53,7 @@ fn action_name(command: &str) -> Option<&'static str> {
         "projectSearch.toggle" => "t3::ToggleProjectSearch",
         "chat.new" => "t3::NewThread",
         "chat.newLocal" => "t3::NewLocalThread",
+        "chat.find" => "t3::FindInThread",
         "chat.newWithoutProject" => "t3::NewScratchThread",
         "appearance.cycle" => "t3::CycleAppearance",
         "usage.open" => "t3::OpenUsage",
@@ -91,6 +92,7 @@ fn action(command: &str) -> Option<Box<dyn Action>> {
         "projectSearch.toggle" => Box::new(crate::ToggleProjectSearch),
         "chat.new" => Box::new(crate::NewThread),
         "chat.newLocal" => Box::new(NewLocalThread),
+        "chat.find" => Box::new(crate::FindInThread),
         "chat.newWithoutProject" => Box::new(NewScratchThread),
         "appearance.cycle" => Box::new(CycleAppearance),
         "usage.open" => Box::new(crate::OpenUsage),
@@ -198,6 +200,8 @@ fn when(node: &Value) -> Result<When, ()> {
             Some("terminalFocus") => When::Context("Terminal".to_owned()),
             // Text fields (gpui-kit's inputs and the composer) carry the `Input` context.
             Some("editableFocus") => When::Context("Input".to_owned()),
+            // There is no browser panel to focus here.
+            Some("previewFocus") => When::Never,
             Some("isMac") if cfg!(target_os = "macos") => When::Always,
             Some("isMac") => When::Never,
             _ => return Err(()),

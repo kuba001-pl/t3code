@@ -97,6 +97,7 @@ impl Item {
             kind,
             local,
             unavailable: None,
+            save: None,
             key,
             read: std::rc::Rc::new(move |limit, cx| {
                 let size = item.size;

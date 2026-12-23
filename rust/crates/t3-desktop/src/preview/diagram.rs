@@ -285,11 +285,11 @@ impl Render for DiagramView {
         let cell = self.width.clone();
         let view = cx.entity().downgrade();
         let measure = canvas(
-            move |bounds, _, cx| {
+            move |bounds, window, cx| {
                 if cell.replace(Some(bounds.size.width)) != Some(bounds.size.width) {
                     cx.default_global::<Diagrams>().width = f32::from(bounds.size.width);
                     if f32::from(bounds.size.width) != width {
-                        let _ = view.update(cx, |_, cx| cx.notify());
+                        super::redraw(&view, window, cx);
                     }
                 }
             },

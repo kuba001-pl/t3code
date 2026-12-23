@@ -695,7 +695,7 @@ fn link_several(
             let node = &graph.nodes[*source];
             let id = node.id.clone();
             menu::row(SharedString::from(format!("from-{id}")), theme)
-                .child(format!("From {}", node.label))
+                .child(menu::Name(format!("From {}", node.label).into()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.open_menu = None;
                     open_several(this, &id, cx);
@@ -794,7 +794,7 @@ fn dropped_notice(
             let node = &graph.nodes[*machine];
             let (source, target) = (source.clone(), node.id.clone());
             menu::row(SharedString::from(format!("code-{target}")), theme)
-                .child(node.label.clone())
+                .child(menu::Name(node.label.clone().into()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.open_menu = None;
                     this.map.dropped = None;

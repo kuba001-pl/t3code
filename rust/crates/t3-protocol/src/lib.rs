@@ -10,6 +10,7 @@ mod error_text;
 pub mod errors;
 pub mod frame_parts;
 pub mod http;
+pub mod plan;
 pub mod rpc;
 pub mod serde_util;
 pub mod shell;

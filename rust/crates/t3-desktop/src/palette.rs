@@ -94,6 +94,7 @@ struct Found {
 
 #[derive(Clone)]
 enum Act {
+    Find,
     NewThread(ProjectId),
     Open(View),
     CopyReference,
@@ -1307,6 +1308,19 @@ impl Palette {
                 Act::CopyPromptLink(link.clone()),
             ));
         }
+        if matches!(session.selection, Selection::Thread(_)) && session.finds_in_threads() {
+            items.push(Item {
+                shortcut: crate::keybindings::shortcut("chat.find", "mod+f", cx),
+                ..plain_item(
+                    "find-current-thread",
+                    "text-search",
+                    "Find in current thread",
+                    &["find", "search", "messages", "plans"],
+                    None,
+                    Act::Find,
+                )
+            });
+        }
         items.extend(self.thread_action_items(session, cx));
         items.push(Item {
             shortcut: crate::keybindings::shortcut("filePicker.toggle", "mod+p", cx),
@@ -2138,6 +2152,16 @@ impl Palette {
                     session.open_page(page, cx);
                 });
                 false
+            }
+            Act::Find => {
+                cx.emit(PaletteEvent::Close {
+                    focus_composer: false,
+                });
+                // The palette gives the focus back first.
+                window.defer(cx, |window, cx| {
+                    window.dispatch_action(Box::new(crate::FindInThread), cx);
+                });
+                return;
             }
             Act::Usage => {
                 self.session.update(cx, |_, cx| cx.emit(OpenUsage));

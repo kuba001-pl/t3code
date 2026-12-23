@@ -5,7 +5,10 @@ use std::collections::HashSet;
 
 use markdown::{ParseOptions, mdast};
 
-use super::matches::is_space;
+/// JavaScript's `\s`.
+fn is_space(character: char) -> bool {
+    character == '\u{feff}' || (character.is_whitespace() && character != '\u{85}')
+}
 
 fn trim(text: &str) -> &str {
     text.trim_matches(is_space)
@@ -128,6 +131,11 @@ pub fn title(markdown: &str) -> Option<String> {
 
 /// `displayedPlanMarkdown`: the plan without its title and a "Summary" heading under it.
 pub fn displayed(markdown: &str) -> String {
+    displayed_parts(markdown).0
+}
+
+/// [`displayed`], and the line that only keeps two lists apart.
+fn displayed_parts(markdown: &str) -> (String, Option<usize>) {
     let source = normalized(markdown);
     let mut found = headings(&source).into_iter();
     let (title, next) = (found.next(), found.next());
@@ -160,7 +168,7 @@ pub fn displayed(markdown: &str) -> String {
     if title.is_none()
         && let Some(from) = first_block
     {
-        return lines[from..].join("\n");
+        return (lines[from..].join("\n"), None);
     }
     let content_start = start;
     if let Some(title) = &title {
@@ -189,7 +197,7 @@ pub fn displayed(markdown: &str) -> String {
         let before = lines[first_block.unwrap_or(content_start)..title.first].join("\n");
         let before = before.trim_end_matches(is_space);
         if body.is_empty() {
-            return before.to_owned();
+            return (before.to_owned(), None);
         }
         // An unused definition keeps lists on both sides separate.
         let used: HashSet<&str> = before
@@ -199,19 +207,89 @@ pub fn displayed(markdown: &str) -> String {
         let label = (0..)
             .find(|label: &usize| !used.contains(label.to_string().as_str()))
             .unwrap_or_default();
-        return format!("{before}\n\n[{label}]: <>\n\n{body}");
+        let separator = before.split('\n').count() + 1;
+        return (
+            format!("{before}\n\n[{label}]: <>\n\n{body}"),
+            Some(separator),
+        );
     }
     if preamble.is_empty() {
-        return body;
+        return (body, None);
     }
     let preamble = preamble
         .iter()
         .map(|(from, to)| lines[*from..*to].join("\n"))
         .collect::<Vec<_>>()
         .join("\n");
-    if body.is_empty() {
+    let markdown = if body.is_empty() {
         preamble
     } else {
         format!("{preamble}\n\n{body}")
+    };
+    (markdown, None)
+}
+
+/// `buildCollapsedProposedPlanPreviewMarkdown`: the first `most` lines with text, any open code
+/// fence closed, and "..." when more follows.
+pub fn preview(markdown: &str, most: usize) -> String {
+    let (shown, separator) = displayed_parts(markdown);
+    let mut lines: Vec<String> = Vec::new();
+    let (mut visible, mut more) = (0, false);
+    let mut fence: Option<(char, usize, &str)> = None;
+    for (index, line) in shown.split('\n').enumerate() {
+        let has_text = Some(index) != separator && !trim(line).is_empty();
+        if has_text && visible >= most {
+            more = true;
+            break;
+        }
+        lines.push(line.to_owned());
+        visible += usize::from(has_text);
+        let bare = line.trim_start_matches(' ');
+        let (indent, mark) = (line.len() - bare.len(), bare.chars().next());
+        let Some(mark @ ('`' | '~')) = mark.filter(|_| indent <= 3) else {
+            continue;
+        };
+        let length = bare.len() - bare.trim_start_matches(mark).len();
+        if length < 3 || (mark == '`' && bare[length..].contains('`')) {
+            continue;
+        }
+        match fence {
+            None => fence = Some((mark, length, &line[..indent])),
+            Some((open, least, _)) => {
+                if mark == open && length >= least && trim(line).len() == length {
+                    fence = None;
+                }
+            }
+        }
+    }
+    while lines.last().is_some_and(|line| trim(line).is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        let title = headings(&normalized(markdown)).into_iter().next();
+        return title.map_or_else(|| "Plan preview unavailable.".into(), |title| title.text);
+    }
+    if let Some((mark, length, indent)) = fence {
+        lines.push(format!("{indent}{}", mark.to_string().repeat(length)));
+    }
+    if more {
+        lines.extend([String::new(), "...".into()]);
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview;
+
+    #[test]
+    fn a_cut_preview_closes_its_code() {
+        let plan = "# Plan\n\n## Summary\n\nOne\n\n```ts\nlet a = 1;\nlet b = 2;\n```\n";
+        assert_eq!(preview(plan, 3), "One\n\n```ts\nlet a = 1;\n```\n\n...");
+        assert_eq!(
+            preview(plan, 9),
+            "One\n\n```ts\nlet a = 1;\nlet b = 2;\n```"
+        );
+        assert_eq!(preview("# Only a title", 9), "Only a title");
     }
 }

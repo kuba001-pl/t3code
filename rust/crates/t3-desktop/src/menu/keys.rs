@@ -1,0 +1,314 @@
+//! The keyboard in an open menu (`Menu.Popup` of Base UI). [`Surface`] takes the focus when it
+//! opens and gives it back when it closes: arrows, Home and End move over the rows and wrap,
+//! letters go to the row that starts with them, Enter and Space pick, Escape and Tab close.
+//!
+//! The rows are tab stops of the surface's group, so the surface finds them in the frame on
+//! screen and callers keep building them as plain elements.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::{
+    AnyElement, App, Bounds, Context, Div, ElementId, Entity, FocusHandle, InteractiveElement,
+    Interactivity, IntoElement, KeyDownEvent, MouseDownEvent, ParentElement, Pixels, RenderOnce,
+    SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Window, canvas, div,
+};
+
+/// How long typed letters count as one word (`TYPEAHEAD_RESET_MS`).
+const TYPING: Duration = Duration::from_millis(500);
+/// More rows than any menu has.
+const MOST: usize = 1000;
+
+type Close = Rc<dyn Fn(&mut Window, &mut App)>;
+type Names = Rc<RefCell<Vec<(Bounds<Pixels>, SharedString)>>>;
+
+thread_local! {
+    /// The names of the surface being laid out.
+    static NAMING: RefCell<Names> = RefCell::default();
+}
+
+struct Keyboard {
+    focus: FocusHandle,
+    names: Names,
+    typed: (String, Option<Instant>),
+}
+
+/// A menu's popup. Made by [`super::surface`].
+#[derive(IntoElement)]
+pub struct Surface {
+    div: Div,
+    names: Names,
+    id: ElementId,
+    close: Option<Close>,
+    /// A submenu leaves the focus alone unless it was opened with a key.
+    follows: bool,
+}
+
+impl Surface {
+    pub(super) fn new(div: Div) -> Self {
+        let names = Names::default();
+        let naming = names.clone();
+        // The first child, so it is laid out before the rows name themselves.
+        let begin = canvas(move |_, _, _| NAMING.set(naming), |_, (), _, _| {});
+        Self {
+            div: div.child(begin.absolute().size_0()),
+            names,
+            id: "menu".into(),
+            close: None,
+            follows: false,
+        }
+    }
+
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = id.into();
+        self
+    }
+
+    /// Closes the menu on a press outside, on Escape and on Tab.
+    pub fn on_mouse_down_out(
+        mut self,
+        close: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        let close = Rc::new(close);
+        let by_key = close.clone();
+        self.close.get_or_insert_with(|| {
+            Rc::new(move |window, cx| by_key(&MouseDownEvent::default(), window, cx))
+        });
+        InteractiveElement::on_mouse_down_out(self, move |event, window, cx| {
+            close(event, window, cx);
+        })
+    }
+
+    /// What Escape and Tab do, where a press outside asks more than they need to.
+    pub fn on_escape(mut self, close: impl Fn(&(), &mut Window, &mut App) + 'static) -> Self {
+        self.close = Some(Rc::new(move |window, cx| close(&(), window, cx)));
+        self
+    }
+
+    pub(super) fn follows(mut self) -> Self {
+        self.follows = true;
+        self
+    }
+}
+
+impl Styled for Surface {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.div.style()
+    }
+}
+
+impl InteractiveElement for Surface {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        self.div.interactivity()
+    }
+}
+
+impl StatefulInteractiveElement for Surface {}
+
+impl ParentElement for Surface {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.div.extend(elements);
+    }
+}
+
+impl RenderOnce for Surface {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let follows = self.follows;
+        let keyboard = window.use_keyed_state(self.id.clone(), cx, |window, cx| {
+            Keyboard::new(follows, window, cx)
+        });
+        let focus = keyboard.update(cx, |keyboard, _| {
+            keyboard.names = self.names;
+            keyboard.focus.clone()
+        });
+        let close = self.close;
+        self.div
+            .id(self.id)
+            .track_focus(&focus)
+            .tab_group()
+            .on_key_down(move |event, window, cx| {
+                if pressed(&keyboard, event, close.as_ref(), window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            })
+    }
+}
+
+impl Keyboard {
+    fn new(follows: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        let by_key = window.last_input_was_keyboard();
+        if !follows || by_key {
+            let back = window.focused(cx);
+            let handle = focus.clone();
+            window.defer(cx, move |window, cx| {
+                window.focus(&handle, cx);
+                if by_key {
+                    window.focus_next(cx);
+                }
+            });
+            let (window, own) = (window.window_handle(), focus.clone());
+            cx.on_release(move |_, cx| {
+                let Some(back) = back else { return };
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        // A pick may have moved the focus on, to a dialog for one.
+                        if window.focused(cx).is_none_or(|focused| focused == own) {
+                            window.focus(&back, cx);
+                        }
+                    });
+                });
+            })
+            .detach();
+        }
+        Self {
+            focus,
+            names: Names::default(),
+            typed: (String::new(), None),
+        }
+    }
+}
+
+/// The rows of the menu on screen, in order. The focus walks over them and comes back.
+fn rows(focus: &FocusHandle, window: &mut Window, cx: &mut App) -> Vec<FocusHandle> {
+    let before = window.focused(cx);
+    let mut rows: Vec<FocusHandle> = Vec::new();
+    window.focus(focus, cx);
+    while rows.len() < MOST {
+        window.focus_next(cx);
+        match window.focused(cx) {
+            Some(row) if focus.contains(&row, window) && !rows.contains(&row) => rows.push(row),
+            _ => break,
+        }
+    }
+    window.focus(before.as_ref().unwrap_or(focus), cx);
+    rows
+}
+
+fn pressed(
+    keyboard: &Entity<Keyboard>,
+    event: &KeyDownEvent,
+    close: Option<&Close>,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let key = event.keystroke.key.as_str();
+    let modifiers = event.keystroke.modifiers;
+    if modifiers.control || modifiers.alt || modifiers.platform {
+        return false;
+    }
+    if matches!(key, "escape" | "tab") {
+        if let Some(close) = close {
+            close(window, cx);
+        }
+        return close.is_some();
+    }
+    let letter = event.keystroke.key_char.as_deref();
+    let letter = letter.filter(|text| !text.trim().is_empty() && !matches!(key, "enter" | "space"));
+    let searching = window
+        .context_stack()
+        .iter()
+        .any(|part| part.contains("Input"));
+    let moves = matches!(key, "down" | "up") || (matches!(key, "home" | "end") && !searching);
+    if !moves && (letter.is_none() || searching) {
+        return false;
+    }
+    let (focus, names) = {
+        let keyboard = keyboard.read(cx);
+        (keyboard.focus.clone(), keyboard.names.clone())
+    };
+    let rows = rows(&focus, window, cx);
+    let names = names.borrow();
+    let focused = window.focused(cx);
+    let at = rows.iter().position(|row| Some(row) == focused.as_ref());
+    // The row under the pointer is the highlighted one until a key moves.
+    let at = at.or_else(|| {
+        let pointer = window.mouse_position();
+        let under = names.iter().position(|(row, _)| row.contains(&pointer));
+        under.filter(|_| names.len() == rows.len())
+    });
+    let count = rows.len();
+    if count == 0 {
+        return true;
+    }
+    let target = match (key, at) {
+        ("down", Some(at)) => Some((at + 1) % count),
+        ("up", Some(at)) => Some((at + count - 1) % count),
+        ("down", None) | ("home", _) => Some(0),
+        ("up", None) | ("end", _) => Some(count - 1),
+        _ => {
+            let typed = keyboard.update(cx, |keyboard, _| {
+                let now = Instant::now();
+                let (typed, last) = &mut keyboard.typed;
+                if last.is_none_or(|last| now - last > TYPING) {
+                    typed.clear();
+                }
+                typed.push_str(&letter.unwrap_or_default().to_lowercase());
+                *last = Some(now);
+                typed.clone()
+            });
+            let names: Vec<_> = names.iter().map(|(_, name)| name.to_lowercase()).collect();
+            (names.len() == count)
+                .then(|| typed_row(&names, &typed, at))
+                .flatten()
+        }
+    };
+    if let Some(row) = target.and_then(|target| rows.get(target)) {
+        window.focus(row, cx);
+    }
+    true
+}
+
+/// The row that starts with what was typed. One letter, also when repeated, goes on to the next.
+fn typed_row(names: &[String], typed: &str, at: Option<usize>) -> Option<usize> {
+    let mut letters = typed.chars();
+    let first = letters.next()?;
+    let repeated = letters.all(|letter| letter == first);
+    let query = if repeated {
+        first.to_string()
+    } else {
+        typed.to_owned()
+    };
+    let from = at.map_or(0, |at| at + usize::from(repeated));
+    let count = names.len();
+    (0..count)
+        .map(|step| (from + step) % count)
+        .find(|row| names[*row].starts_with(&query))
+}
+
+/// A row's words, which typing finds it by. Every row a key can reach has exactly one.
+#[derive(IntoElement)]
+pub struct Name(pub SharedString);
+
+impl RenderOnce for Name {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let name = self.0.clone();
+        div().relative().min_w_0().truncate().child(self.0).child(
+            canvas(
+                move |bounds, _, _| {
+                    NAMING.with_borrow(|names| names.borrow_mut().push((bounds, name)));
+                },
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::typed_row;
+
+    #[test]
+    fn letters_go_to_the_next_row_that_starts_with_them() {
+        let names = ["open", "copy path", "copy link", "close"].map(str::to_owned);
+        assert_eq!(typed_row(&names, "c", None), Some(1));
+        assert_eq!(typed_row(&names, "c", Some(1)), Some(2));
+        assert_eq!(typed_row(&names, "cc", Some(3)), Some(1));
+        assert_eq!(typed_row(&names, "copy l", Some(1)), Some(2));
+        assert_eq!(typed_row(&names, "x", Some(1)), None);
+    }
+}

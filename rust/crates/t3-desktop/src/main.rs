@@ -32,6 +32,7 @@ mod environments;
 mod file_icons;
 mod file_link;
 mod files;
+mod find;
 mod frames;
 mod guest_share;
 mod highlight;
@@ -119,6 +120,8 @@ actions!(
         /// `usage.open`.
         OpenUsage,
         SettleThread,
+        /// `chat.find`.
+        FindInThread,
         PinThread,
         CopyReference,
         UndoThreadAction,
@@ -205,6 +208,7 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
             "commandPalette.toggle",
             not_terminal,
         ),
+        (pick("cmd-f", "ctrl-f"), "chat.find", not_terminal),
         (pick("cmd-p", "ctrl-p"), "filePicker.toggle", not_terminal),
         (
             pick("cmd-shift-f", "ctrl-shift-f"),

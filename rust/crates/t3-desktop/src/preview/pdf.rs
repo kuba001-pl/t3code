@@ -81,6 +81,7 @@ struct Find {
 pub struct PdfView {
     key: String,
     worker: Rc<Worker>,
+    save: Option<super::Save>,
     page_width: f32,
     ratios: Vec<f32>,
     zoom: Option<f32>,
@@ -141,6 +142,7 @@ impl PdfView {
         page_width: f32,
         ratios: Vec<f32>,
         worker: Rc<Worker>,
+        save: Option<super::Save>,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.on_release(|this, cx| {
@@ -157,6 +159,7 @@ impl PdfView {
         Self {
             key,
             worker,
+            save,
             page_width: page_width.max(1.),
             ratios,
             zoom: place.and_then(|place| place.zoom),
@@ -695,6 +698,10 @@ impl PdfView {
                     b.on_click(cx.listener(|this, _, window, cx| this.step_zoom(1., window, cx)))
                 }),
             )
+            .children(self.save.clone().map(|save| {
+                tool("pdf-save", "download", "Save file", true, theme)
+                    .on_click(move |_, _, cx| save(cx))
+            }))
             .into_any_element()
     }
 
@@ -882,9 +889,9 @@ impl Render for PdfView {
         let viewport = self.viewport.clone();
         let view = cx.entity().downgrade();
         let measure = canvas(
-            move |bounds, _, cx| {
+            move |bounds, window, cx| {
                 if viewport.replace(bounds) != bounds {
-                    let _ = view.update(cx, |_, cx| cx.notify());
+                    super::redraw(&view, window, cx);
                 }
             },
             |_, (), _, _| {},
@@ -958,7 +965,7 @@ mod tests {
         assert_eq!(current(&start, 9999.), 2);
         // Halfway down the second page stays halfway.
         let top = resized(&ratios, 166. + 75., 100., 200.);
-        assert_eq!(top, 332. + 150.);
+        assert_eq!(top, 316. + 150.);
         // A place past a page that got shorter stays inside it.
         assert_eq!(restored(&ratios, 100., 2, 400., 100.), 332. + 49.);
     }

@@ -714,7 +714,9 @@ impl FilesPanel {
         let copyable = text
             .as_ref()
             .is_some_and(|text| !text.contents.is_empty() && !text.truncated);
-        let savable = previewing;
+        // A PDF's own toolbar has the button.
+        let savable = previewing
+            && crate::preview::kind_of(&path, None) != Some(t3_preview::protocol::Kind::Pdf);
         div()
             .flex()
             .flex_none()

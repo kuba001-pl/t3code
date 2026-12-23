@@ -24,6 +24,7 @@ use t3_client::t3_protocol::thread::{RuntimeRequestStatus, TurnItem, TurnItemBod
 use crate::assets::MONO_FONT;
 use crate::chat_header::ChatHeader;
 use crate::composer::Composer;
+use crate::find::{Painting, ThreadFind, Within};
 use crate::session::rewind::Target;
 use crate::session::{Selection, Session, ThreadModel};
 use crate::theme::{CONTENT_MAX_WIDTH, RADIUS, RADIUS_2XL, RADIUS_XL, TOPBAR_HEIGHT, Theme};
@@ -64,6 +65,7 @@ pub struct ThreadView {
     /// The triage command was just copied.
     triage_copied: Rc<Cell<bool>>,
     minimap: Entity<crate::minimap::Minimap>,
+    pub find: Entity<ThreadFind>,
     view: gpui_kit::WeakEntity<Self>,
 }
 
@@ -136,6 +138,8 @@ impl ThreadView {
         .detach();
         let seen = SessionView::of(session.read(cx));
         let minimap = cx.new(|cx| crate::minimap::Minimap::new(model.clone(), cx));
+        let find = cx.new(|cx| ThreadFind::new(session.clone(), model.clone(), cx));
+        cx.observe(&find, |_, _, cx| cx.notify()).detach();
         Self {
             session,
             model,
@@ -147,6 +151,7 @@ impl ThreadView {
             hero_width: Rc::default(),
             triage_copied: Rc::default(),
             minimap,
+            find,
             view: cx.entity().downgrade(),
             terminal_open: false,
             terminal_available: false,
@@ -155,6 +160,10 @@ impl ThreadView {
             over_details_toggle: Rc::default(),
             seen,
         }
+    }
+
+    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find.update(cx, |find, cx| find.open(window, cx));
     }
 
     fn guest_indicator(&self, cx: &App) -> Option<AnyElement> {
@@ -750,6 +759,7 @@ impl ThreadView {
         let model_entity = self.model.clone();
         let session = self.session.clone();
         let tail = (self.insets.bottom - self.composer_height.get()).max(0.);
+        let painting = self.find.read(cx).painting();
         div()
             .relative()
             .flex()
@@ -757,8 +767,16 @@ impl ThreadView {
             .min_h_0()
             .w_full()
             .child(
-                list(model.list.clone(), move |ix, _window, cx| {
-                    render_row(ix, &model_entity, &session, tail, cx)
+                list(model.list.clone(), move |ix, window, cx| {
+                    render_row(
+                        ix,
+                        &model_entity,
+                        &session,
+                        painting.as_ref(),
+                        tail,
+                        window,
+                        cx,
+                    )
                 })
                 .size_full(),
             )
@@ -879,7 +897,11 @@ impl Render for ThreadView {
             .flex_col()
             .size_full()
             .bg(theme.background)
-            .text_color(theme.foreground);
+            .text_color(theme.foreground)
+            // A chat beside the thread finds in itself while the keyboard is in it.
+            .on_action(cx.listener(|this, _: &crate::FindInThread, window, cx| {
+                this.open_find(window, cx);
+            }));
         let top_bar = (self.header.as_ref()).map(|crumbs| self.top_bar(crumbs, cx));
         match (&session.selection, &model.detail) {
             (Selection::None, _) if session.shell.projects.is_empty() && !session.is_loading() => {
@@ -912,7 +934,26 @@ impl Render for ThreadView {
                     self.timeline(model, cx)
                 };
                 root.children(top_bar)
-                    .child(self.drop_target(self.canvas(body, cx), &theme))
+                    .child(self.drop_target(self.canvas(body, cx), &theme).when(
+                        self.find.read(cx).is_open(),
+                        |canvas| {
+                            canvas.child(
+                                div()
+                                    .absolute()
+                                    .top_3()
+                                    .right_3()
+                                    .left_3()
+                                    .flex()
+                                    .justify_end()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .max_w(px(crate::thread_details::WIDTH))
+                                            .child(self.find.clone()),
+                                    ),
+                            )
+                        },
+                    ))
                     .child(self.minimap.clone())
             }
             (Selection::Thread(_), None) => root.children(top_bar).child(
@@ -956,12 +997,18 @@ fn render_row(
     ix: usize,
     model: &Entity<ThreadModel>,
     session: &Entity<Session>,
+    painting: Option<&Rc<Painting>>,
     // Room under the last row for a device floating over it.
     tail: f32,
+    window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let theme = theme(cx).clone();
     let model_entity = model.clone();
+    let text = message_text(ix, model.read(cx), session.read(cx)).map(|text| {
+        let id = text.id.clone();
+        text.view(id, painting, &theme, window, cx)
+    });
     let model = model.read(cx);
     let (Some(detail), Some(row)) = (&model.detail, model.rows().get(ix)) else {
         return div().into_any_element();
@@ -976,9 +1023,9 @@ fn render_row(
             let message = &detail.rows[*item].item;
             let content = user_message(
                 message,
+                text,
                 crate::session::rewind::turn_count(detail, *item),
                 &model_entity,
-                &model.expanded,
                 session,
                 &theme,
                 cx,
@@ -997,7 +1044,7 @@ fn render_row(
             let terminal = !is_live(item_ref, detail)
                 && matches!(model.rows().get(ix + 1), None | Some(Row::User(_)));
             (
-                assistant_message(item_ref, terminal, session, &theme, cx),
+                assistant_message(item_ref, text, terminal, session, &theme, cx),
                 px(if terminal { 16. } else { 8. }),
             )
         }
@@ -1583,12 +1630,88 @@ fn status_line(
     ))
 }
 
+/// What a message row draws as markdown.
+struct MessageText {
+    id: SharedString,
+    entry: String,
+    markdown: SharedString,
+    sent: bool,
+}
+
+/// The stored text names the guest for the agent; people see the guest's own words.
+fn sent_text<'a>(text: &'a str, extra: &'a t3_client::t3_protocol::serde_util::Extra) -> &'a str {
+    let guest = extra
+        .get("context")
+        .and_then(|context| context.get("guest"));
+    let text = guest
+        .and_then(|guest| guest["text"].as_str())
+        .unwrap_or(text);
+    if text == crate::attachments::BOOTSTRAP_PROMPT {
+        ""
+    } else {
+        text
+    }
+}
+
+fn message_text(ix: usize, model: &ThreadModel, session: &Session) -> Option<MessageText> {
+    let detail = model.detail.as_ref()?;
+    let (Row::User(item) | Row::Assistant(item)) = model.rows().get(ix)? else {
+        return None;
+    };
+    let item = &detail.rows[*item].item;
+    let entry = crate::find::entry_id(item).to_owned();
+    match &item.body {
+        TurnItemBody::UserMessage { text, extra, .. } => {
+            let text = sent_text(text, extra);
+            let reply = crate::reply::split(text, extra.get("context"));
+            let text = reply.as_ref().map_or(text, |(_, rest)| rest.as_str());
+            (!text.is_empty() && text != crate::attachments::BOOTSTRAP_PROMPT).then(|| {
+                MessageText {
+                    id: format!("user-{}", item.base.id).into(),
+                    entry,
+                    markdown: crate::chips::message_markdown(text, session).into(),
+                    sent: true,
+                }
+            })
+        }
+        TurnItemBody::AssistantMessage { text, .. } => Some(MessageText {
+            id: item.base.id.clone().into(),
+            entry,
+            markdown: text.clone().into(),
+            sent: false,
+        }),
+        _ => None,
+    }
+}
+
+impl MessageText {
+    fn view(
+        self,
+        id: SharedString,
+        painting: Option<&Rc<Painting>>,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Within {
+        let (state, message) =
+            crate::find::message_text(&id, &self.markdown, &self.entry, painting, window, cx);
+        let view = dress(gpui_kit::base::TextView::new(&state), &self.markdown, theme);
+        let view = if self.sent {
+            view.markdown_extensions(crate::code_block::message_extensions())
+        } else {
+            view.markdown_extensions(crate::code_block::extensions())
+                .table_actions(crate::table_copy::actions)
+        };
+        Within::new(message, view)
+    }
+}
+
 fn user_message(
     item: &TurnItem,
+    markdown: Option<Within>,
     // The turn "Edit from here" goes back to.
     rewind: Option<u64>,
     model: &Entity<ThreadModel>,
-    expanded: &HashSet<String>,
     session: &Entity<Session>,
     theme: &Theme,
     cx: &App,
@@ -1602,19 +1725,11 @@ fn user_message(
     else {
         return div().into_any_element();
     };
-    // The stored text names the guest for the agent; people see the guest's own words.
     let guest = extra
         .get("context")
         .and_then(|context| context.get("guest"))
         .filter(|guest| guest.is_object());
-    let text = guest
-        .and_then(|guest| guest["text"].as_str())
-        .unwrap_or(text);
-    let text = if text == crate::attachments::BOOTSTRAP_PROMPT {
-        ""
-    } else {
-        text
-    };
+    let text = sent_text(text, extra);
     let reply = crate::reply::split(text, extra.get("context"));
     let sent = text;
     let (record, text) = match &reply {
@@ -1631,7 +1746,8 @@ fn user_message(
     let inside = guest.is_some();
     let above = !inside && (attached.has_media() || attached.has_files());
     let bubble = !above || record.is_some() || !attached.stand_alone(text, extra.get("context"));
-    let files_open = expanded.contains(&crate::sent_attachments::fold_key(&item.base.id));
+    let fold = crate::sent_attachments::fold_key(&item.base.id);
+    let files_open = model.read(cx).expanded.contains(&fold);
     div()
         .group(crate::message_footer::GROUP)
         .flex()
@@ -1682,16 +1798,7 @@ fn user_message(
                             theme,
                         )
                     }))
-                    .when(!text.is_empty(), |bubble| {
-                        bubble.child(
-                            chat_markdown(
-                                ElementId::Name(format!("user-{}", item.base.id).into()),
-                                crate::chips::message_markdown(text, session.read(cx)),
-                                theme,
-                            )
-                            .markdown_extensions(crate::code_block::message_extensions()),
-                        )
-                    }),
+                    .children(markdown),
             )
         })
         .child(crate::message_footer::user(
@@ -1737,9 +1844,16 @@ pub fn chat_markdown(
     theme: &Theme,
 ) -> gpui_kit::base::TextView {
     let text = text.into();
-    let first_heading = starts_with_heading(&text);
-    gpui_kit::base::TextView::markdown(id, text)
-        .style(chat_markdown_style(theme))
+    dress(
+        gpui_kit::base::TextView::markdown(id, text.clone()),
+        &text,
+        theme,
+    )
+}
+
+fn dress(view: gpui_kit::base::TextView, text: &str, theme: &Theme) -> gpui_kit::base::TextView {
+    let first_heading = starts_with_heading(text);
+    view.style(chat_markdown_style(theme))
         .inline_code_style(inline_code_style(theme))
         .blockquote_style(blockquote_style(theme))
         .when(first_heading, |view| view.mt(px(-HEADING_TOP)))
@@ -1841,14 +1955,12 @@ pub fn inline_code_style(theme: &Theme) -> StyleRefinement {
 
 fn assistant_message(
     item: &TurnItem,
+    markdown: Option<Within>,
     terminal: bool,
     session: &Entity<Session>,
     theme: &Theme,
     cx: &App,
 ) -> AnyElement {
-    let TurnItemBody::AssistantMessage { text, .. } = &item.body else {
-        return div().into_any_element();
-    };
     div()
         .group(crate::message_footer::GROUP)
         .px_1()
@@ -1856,15 +1968,7 @@ fn assistant_message(
         .text_sm()
         .line_height(BODY_LINE)
         .text_color(theme.foreground.opacity(0.9))
-        .child(
-            chat_markdown(
-                ElementId::Name(item.base.id.clone().into()),
-                text.clone(),
-                theme,
-            )
-            .markdown_extensions(crate::code_block::extensions())
-            .table_actions(crate::table_copy::actions),
-        )
+        .children(markdown)
         .when(terminal, |message| {
             message.child(
                 crate::message_footer::assistant(item, session, theme, cx)

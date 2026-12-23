@@ -317,7 +317,7 @@ impl ThreadDetails {
                 .child(icon(kind, px(16.), ink))
                 .into_any_element()
         };
-        let label = |text: String| div().flex_1().min_w_0().truncate().child(text);
+        let label = |text: String| div().flex_1().min_w_0().child(menu::Name(text.into()));
         let mut body = div();
         for (index, script) in scripts.iter().enumerate() {
             let id = script["id"].as_str().unwrap_or_default();

@@ -1860,7 +1860,7 @@ impl PullRequestsView {
             "author",
             &self.submenus,
             menu::glyph("user-round", theme.muted_foreground.opacity(0.8)),
-            "Author",
+            menu::Name("Author".into()),
             Some(trailing),
             theme,
             cx,
@@ -1911,7 +1911,7 @@ impl PullRequestsView {
                             row.bg(theme.foreground.opacity(0.08))
                         })
                         .child(menu::glyph("layers", theme.foreground))
-                        .child("Anyone")
+                        .child(menu::Name("Anyone".into()))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if this.author.take().is_some() {
                                 this.load(cx);
@@ -1928,7 +1928,12 @@ impl PullRequestsView {
                         menu::row(SharedString::from(format!("pr-author-{login}")), theme)
                             .when(checked, |row| row.bg(theme.foreground.opacity(0.08)))
                             .child(avatar(&login, 16., theme))
-                            .child(div().flex_1().min_w_0().truncate().child(login.clone()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(menu::Name(login.clone().into())),
+                            )
                             .when(*merged > 0, |row| {
                                 row.child(
                                     div()
@@ -1980,7 +1985,7 @@ impl PullRequestsView {
             "labels",
             &self.submenus,
             menu::glyph("tag", theme.muted_foreground.opacity(0.8)),
-            "Labels",
+            menu::Name("Labels".into()),
             Some(menu::value(trailing, theme)),
             theme,
             cx,

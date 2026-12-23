@@ -14,7 +14,8 @@ use gpui_kit::component::text::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClipboardItem, ElementId, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Window, div, px, rgb,
+    ScrollHandle, SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Window, div,
+    px, rgb,
 };
 
 use crate::assets::MONO_FONT;
@@ -114,6 +115,8 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
     let id = move |part: &str| ElementId::Name(format!("code-{key:x}-{part}").into());
     let wrapped = window.use_keyed_state(id("wrap"), cx, |_, cx| crate::files::view::word_wrap(cx));
     let copied = window.use_keyed_state(id("copied"), cx, |_, _| false);
+    let sideways = window.use_keyed_state(id("sideways"), cx, |_, _| ScrollHandle::default());
+    let sideways = sideways.read(cx).clone();
     let is_wrapped = *wrapped.read(cx);
     let is_copied = *copied.read(cx);
 
@@ -202,6 +205,10 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
 
     let drawable = &*data.lang == "mermaid" && data.closed && !data.code.trim().is_empty();
     let source = window.use_keyed_state(id("source"), cx, |_, _| false);
+    // Find opens the code a match is in.
+    if drawable && !*source.read(cx) && crate::find::is_selected(node.source_range()) {
+        source.update(cx, |source, _| *source = true);
+    }
     let shows_source = *source.read(cx);
     let view_button = drawable.then(|| {
         let (glyph, label) = if shows_source {
@@ -264,7 +271,15 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
     code_style.border_widths.bottom = Some(px(0.).into());
     code_style.border_widths.left = Some(px(0.).into());
     code_style.border_widths.right = Some(px(0.).into());
-    let code = TextView::markdown(id("text"), source)
+    let text = crate::find::card_text(
+        &format!("code-{key:x}"),
+        &source,
+        node.source_range(),
+        &sideways,
+        window,
+        cx,
+    );
+    let code = TextView::new(&text)
         .style(TextViewStyle::default().code_block(code_style))
         // An (empty) action slot keeps the nested block from drawing its own language label.
         .code_block_actions(|_, _, _| div())
@@ -276,6 +291,7 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
         div()
             .id(id("scroll"))
             .overflow_x_scroll()
+            .track_scroll(&sideways)
             .child(code)
             .into_any_element()
     };

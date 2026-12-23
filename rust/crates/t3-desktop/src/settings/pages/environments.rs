@@ -561,7 +561,12 @@ fn menu_popup(
     };
     let item = |glyph: Option<&'static str>, label: &'static str, pick: Pick| {
         let glyph = glyph.map(|name| icon(name, px(16.), ink).mx(px(-2.)));
-        act(menu::row(label, theme).children(glyph).child(label), pick)
+        act(
+            menu::row(label, theme)
+                .children(glyph)
+                .child(menu::Name(label.into())),
+            pick,
+        )
     };
     let pinned = machine.saved.pinned;
     let routes_open = view.unfolded.contains(&format!("env-routes-{key}"));
@@ -592,7 +597,7 @@ fn menu_popup(
     });
     let remove = "Remove from this device…";
     let remove = act(
-        menu::danger_row(remove, theme).child(remove),
+        menu::danger_row(remove, theme).child(menu::Name(remove.into())),
         confirm_remove,
     );
     gpui_kit::deferred(
@@ -605,6 +610,10 @@ fn menu_popup(
                         this.open_menu = None;
                         cx.notify();
                     }
+                }))
+                .on_escape(cx.listener(|this, (), _, cx| {
+                    this.open_menu = None;
+                    cx.notify();
                 }))
                 .children(rows)
                 .when(full, |menu| {
@@ -654,7 +663,7 @@ fn icon_menu(
         icon(machine.icon(), px(16.), ink)
             .mx(px(-2.))
             .into_any_element(),
-        "Icon",
+        menu::Name("Icon".into()),
         None,
         theme,
         cx,

@@ -523,7 +523,7 @@ impl ThreadDetails {
             div().relative().child(button).when(open, |anchor| {
                 let detach = menu::row("lineage-detach", theme)
                     .child(icon("unplug", px(14.), theme.muted_foreground))
-                    .child("Disconnect agent session")
+                    .child(menu::Name("Disconnect agent session".into()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.close_menu(cx);
                         this.detach(cx);
@@ -539,6 +539,7 @@ impl ThreadDetails {
                                         this.close_menu(cx);
                                     }
                                 }))
+                                .on_escape(cx.listener(|this, (), _, cx| this.close_menu(cx)))
                                 .child(detach),
                         ),
                     )

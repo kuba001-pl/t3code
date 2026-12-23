@@ -9,7 +9,6 @@ mod insights;
 mod legacy;
 mod links;
 mod matches;
-mod plan;
 mod text;
 mod tree;
 
