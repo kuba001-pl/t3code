@@ -12,7 +12,7 @@ use super::status_flavors::{quote_shell_word, resolve_command, version_advisory}
 const MUSE_CHANNELS: &[&str] = &["muse-stable", "muse-canary"];
 
 async fn fetch_json(url: &str) -> Option<Value> {
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .timeout(Duration::from_secs(4))
         .build()
         .ok()?;

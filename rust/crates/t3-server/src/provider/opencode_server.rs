@@ -92,7 +92,7 @@ impl std::fmt::Display for HttpError {
 
 impl Conn {
     fn build(launch: &Launch, url: &str, password: Option<&str>) -> Result<Self, String> {
-        let http = reqwest::Client::builder()
+        let http = crate::http_client::builder()
             .build()
             .map_err(|error| error.to_string())?;
         Ok(Self {

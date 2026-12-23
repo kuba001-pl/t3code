@@ -256,7 +256,7 @@ pub(super) async fn claude_organization(
 fn client() -> Option<&'static reqwest::Client> {
     static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
     CLIENT
-        .get_or_init(|| reqwest::Client::builder().build().ok())
+        .get_or_init(|| crate::http_client::builder().build().ok())
         .as_ref()
 }
 

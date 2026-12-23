@@ -480,7 +480,8 @@ impl CodexInstallation {
             return Some(None);
         };
         let get = |url: String| async move {
-            let answer = reqwest::get(url).await.ok()?;
+            let client = crate::http_client::builder().build().ok()?;
+            let answer = client.get(url).send().await.ok()?;
             answer.error_for_status().ok()
         };
         let latest: Value = get(UPSTREAM_LATEST_URL.to_owned())
@@ -818,7 +819,9 @@ impl CodexInstallation {
     async fn download(&self, release: &Release, archive: &Path) -> Result<(), InstallError> {
         const INTERRUPTED: &str = "The Codex download was interrupted. Check your internet connection, then retry installation.";
         let interrupted = |_| failed("download", INTERRUPTED);
-        let mut response = reqwest::get(&release.url).await.map_err(interrupted)?;
+        let client = crate::http_client::builder().build().map_err(interrupted)?;
+        let request = client.get(&release.url);
+        let mut response = request.send().await.map_err(interrupted)?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             return Err(failed(

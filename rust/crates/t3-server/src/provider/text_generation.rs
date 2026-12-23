@@ -993,7 +993,7 @@ async fn api_text(config: &Value, request: &TextRequest, label: &str) -> Result<
         },
     )
     .ok_or_else(unreachable)?;
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| unreachable())?;

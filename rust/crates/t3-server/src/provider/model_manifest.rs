@@ -245,7 +245,7 @@ async fn fetch() -> Option<Value> {
     static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
     let client = CLIENT
         .get_or_init(|| {
-            reqwest::Client::builder()
+            crate::http_client::builder()
                 .timeout(FETCH_TIMEOUT)
                 .build()
                 .ok()

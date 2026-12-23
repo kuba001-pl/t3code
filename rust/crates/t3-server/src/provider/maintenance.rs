@@ -705,7 +705,7 @@ async fn vite_plus_latest(package: &str, env: &Env) -> Option<String> {
 }
 
 async fn http_text(url: &str) -> Option<String> {
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .timeout(LATEST_VERSION_TIMEOUT)
         .build()
         .ok()?;
@@ -722,7 +722,7 @@ async fn npm_registry_latest(package: &str) -> Option<String> {
         "https://registry.npmjs.org/{}/latest",
         urlencoding_component(package)
     );
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .timeout(LATEST_VERSION_TIMEOUT)
         .build()
         .ok()?;

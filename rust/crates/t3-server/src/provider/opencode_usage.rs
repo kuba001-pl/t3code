@@ -430,7 +430,7 @@ async fn go_limits(keys: &[String]) -> Option<Value> {
     if keys.is_empty() {
         return Some(unavailable("unsupported", None));
     }
-    let client = reqwest::Client::builder().build().ok()?;
+    let client = crate::http_client::builder().build().ok()?;
     let mut answer = None;
     for key in keys {
         let response = client

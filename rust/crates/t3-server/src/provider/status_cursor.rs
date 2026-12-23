@@ -43,7 +43,7 @@ impl CatalogError {
 }
 
 fn client() -> Option<reqwest::Client> {
-    reqwest::Client::builder().build().ok()
+    crate::http_client::builder().build().ok()
 }
 
 fn backend_url() -> String {

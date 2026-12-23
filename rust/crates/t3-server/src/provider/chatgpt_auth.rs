@@ -380,7 +380,7 @@ fn binding_key(driver: &str, instance_id: &str) -> String {
 
 pub(super) fn http() -> &'static reqwest::Client {
     static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-        let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        let builder = crate::http_client::builder().redirect(reqwest::redirect::Policy::none());
         builder.build().unwrap_or_default()
     });
     &CLIENT

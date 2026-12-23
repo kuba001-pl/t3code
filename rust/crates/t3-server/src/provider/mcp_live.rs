@@ -562,7 +562,7 @@ impl Live {
 
 /// Opens Codex's callback page the way the browser would have; any answer counts.
 async fn open_page(url: Url) -> bool {
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build();
