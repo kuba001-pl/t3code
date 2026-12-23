@@ -243,6 +243,15 @@ fn shared_session_id(instance_id: &str) -> String {
     format!("provider-session:provider-instance:{instance_id}:shared")
 }
 
+/// What the providers hold while a command is decided.
+#[derive(Default)]
+pub struct LiveSessions {
+    /// The sessions `providerSessions.get` finds.
+    pub ids: Vec<String>,
+    /// Those whose background work a release would end.
+    pub busy: Vec<String>,
+}
+
 /// The provider session id a thread binds to: one shared session per instance for providers that
 /// serve many threads from one process (`IdAllocator.derive.providerSession`), else one per thread.
 pub fn session_id_for(driver: &str, instance_id: &str, thread_id: &str) -> String {
@@ -3050,25 +3059,39 @@ impl Providers {
         ids
     }
 
-    /// ACP sessions whose `hasPendingBackgroundWork` probe holds: a prompt still on the wire.
-    pub async fn busy_session_ids(&self) -> Vec<String> {
-        self.sessions
+    /// The sessions a command on this thread is decided against.
+    pub async fn live_sessions(&self, thread_id: &str) -> LiveSessions {
+        LiveSessions {
+            ids: self.live_session_ids().await,
+            busy: self.busy_session_ids(thread_id).await,
+        }
+    }
+
+    /// Sessions that run background work for this thread, which a release would end
+    /// (`sessionHasBackgroundWork`). An ACP session has some while its prompt is on the wire.
+    pub async fn busy_session_ids(&self, thread_id: &str) -> Vec<String> {
+        let mut busy: Vec<String> = self
+            .sessions
             .lock()
             .await
             .iter()
             .filter(|(_, session)| lock(&session.active).is_some())
             .map(|(id, _)| id.clone())
-            .collect()
+            .collect();
+        busy.extend(self.claude.busy_ids(thread_id).await);
+        busy.extend(self.codex.busy_ids(&self.engine, thread_id).await);
+        busy
     }
 
     /// `hasPendingBackgroundWork` of a session that serves one thread.
     pub async fn runs_background_work(&self, provider_session_id: &str) -> bool {
         self.claude.has_background_work(provider_session_id).await
             || self
-                .busy_session_ids()
+                .sessions
+                .lock()
                 .await
-                .iter()
-                .any(|id| id == provider_session_id)
+                .get(provider_session_id)
+                .is_some_and(|session| lock(&session.active).is_some())
     }
 
     /// `providerTurnControl.interruptAndAwaitTerminal`: cancels the turn and returns once its
@@ -3517,6 +3540,24 @@ impl Providers {
         if revoke_mcp {
             self.mcp.clear(thread_id, None);
         }
+    }
+
+    /// Codex must close a thread before another account's app-server resumes it; other providers
+    /// let go when their process ends.
+    pub async fn release_for_handoff(
+        &self,
+        provider_session_id: &str,
+        provider_thread: &Value,
+        thread_id: &str,
+    ) -> Result<(), String> {
+        self.codex
+            .release_for_handoff(
+                &self.engine,
+                provider_session_id,
+                provider_thread,
+                thread_id,
+            )
+            .await
     }
 
     /// A person stops the command an agent runs under this name (`watchAgentCommandStops`).

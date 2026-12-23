@@ -1184,16 +1184,24 @@ pub fn decide_thread_mutation_with(
         let current = str_field(&thread["modelSelection"], "instanceId").unwrap_or_default();
         let instance_changed = instance != current;
         selection_sessions = if instance_changed {
-            // `ProviderSwitchService.plan`: another instance never continues this one's native
-            // thread (its continuation key names the instance), so the next turn starts a session
-            // of its own with a handoff and every other instance's session is released.
             let target_meta = super::provider_gate::adapter(settings, instance)?;
             if target_meta["enabled"] != json!(true) {
                 return refuse("The target provider instance is unavailable.");
             }
-            live_sessions(connection, tid)?
+            let sessions = super::queued_start::thread_sessions(connection, tid)?;
+            let plan = super::queued_start::plan_switch(
+                settings,
+                &thread,
+                &thread["modelSelection"],
+                &target,
+                &sessions,
+                &super::switch::provider_threads(connection, tid)?,
+            )?;
+            sessions
                 .into_iter()
-                .filter(|session| str_field(session, "providerInstanceId") != Some(instance))
+                .filter(|session| {
+                    str_field(session, "id").is_some_and(|id| plan.release.iter().any(|r| r == id))
+                })
                 .collect()
         } else {
             super::provider_gate::adapter(settings, instance)?;

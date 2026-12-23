@@ -41,7 +41,7 @@ pub fn decide_record(
     connection: &Connection,
     command: &Value,
     now: &str,
-    live: &[String],
+    live: &crate::provider::LiveSessions,
     settings: &Map<String, Value>,
 ) -> Result<Plan, Refusal> {
     let field = |key: &str| str_field(command, key).unwrap_or_default();

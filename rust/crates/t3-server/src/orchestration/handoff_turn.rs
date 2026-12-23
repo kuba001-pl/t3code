@@ -403,13 +403,21 @@ pub fn history(
     }
 }
 
-/// `getProviderSwitchHistory`: every row of the runs, in timeline order. Rows a handoff cannot
+/// `getProviderSwitchHistory`: every row of the runs (or of the thread), in timeline order. Rows a handoff cannot
 /// carry still bound its coverage range; they carry no message.
 pub fn switch_history(
     connection: &Connection,
     thread_id: &str,
-    run_ids: &[String],
+    run_ids: Option<&[String]>,
 ) -> rusqlite::Result<Vec<Value>> {
+    let Some(run_ids) = run_ids else {
+        return payloads(
+            connection,
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 ORDER BY +ordinal ASC, turn_item_id ASC",
+            [thread_id],
+        );
+    };
     if run_ids.is_empty() {
         return Ok(Vec::new());
     }

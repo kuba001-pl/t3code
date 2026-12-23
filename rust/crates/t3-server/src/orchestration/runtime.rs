@@ -18,6 +18,7 @@ use super::thread::read_thread_snapshot;
 use super::{ids, mutations, parse_payload, recovery, str_field, worker};
 use crate::config::ServerConfig;
 use crate::persistence::Db;
+use crate::provider::LiveSessions;
 use crate::provider::Providers;
 use crate::provider::continuations::{Announced, Offer};
 use crate::schema::under;
@@ -568,12 +569,12 @@ impl Orchestrator {
         ) || continuation.is_some()
             || wakes
         {
-            self.providers.live_session_ids().await
+            self.providers.live_sessions(&thread_id).await
         } else {
-            Vec::new()
+            LiveSessions::default()
         };
         let busy = if MUTATIONS.contains(&kind.as_str()) {
-            self.providers.busy_session_ids().await
+            self.providers.busy_session_ids(&thread_id).await
         } else {
             Vec::new()
         };
@@ -626,7 +627,7 @@ impl Orchestrator {
                         cmd.thread_id,
                         cmd.str("reason"),
                         cmd.bool("stopDelegatedTasks"),
-                        &live.iter().cloned().collect(),
+                        &live.ids.iter().cloned().collect(),
                     ),
                     "queued-message.promote-to-steer" => super::steer::decide_promote(
                         connection,
@@ -1366,6 +1367,7 @@ impl Orchestrator {
                 return false;
             }
         }
+        let live = self.providers.live_sessions(thread_id).await;
         let decided = self
             .engine
             .read(move |connection| {
@@ -1375,6 +1377,7 @@ impl Orchestrator {
                     selected.as_deref(),
                     trigger,
                     &settings,
+                    &live,
                 ))
             })
             .await;
@@ -1468,7 +1471,7 @@ impl Orchestrator {
         };
         match command {
             Command::MessageDispatch(c) => {
-                let live = self.providers.live_session_ids().await;
+                let live = self.providers.live_sessions(&owned.thread_id).await;
                 let settings = self.settings();
                 let reserved = Arc::new(AtomicBool::new(false));
                 let (reserves, parent) = (reserved.clone(), owned.thread_id.clone());

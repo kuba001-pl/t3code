@@ -19,6 +19,7 @@ use super::switch::{
     handoff_source_point, is_handoff_source, last_delivered_run, provider_threads, same_selection,
 };
 use super::{ids, str_field};
+use crate::provider::LiveSessions;
 
 fn sql(error: rusqlite::Error) -> Refusal {
     Refusal(error.to_string())
@@ -139,7 +140,10 @@ fn dispatch_thread<'a>(
 }
 
 /// The live sessions bound to the thread (`projection.providerSessions`).
-fn thread_sessions(connection: &Connection, thread_id: &str) -> Result<Vec<Value>, Refusal> {
+pub(super) fn thread_sessions(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<Vec<Value>, Refusal> {
     let mut statement = connection
         .prepare(
             "SELECT s.payload_json FROM orchestration_v2_projection_provider_sessions s
@@ -161,27 +165,27 @@ fn thread_sessions(connection: &Connection, thread_id: &str) -> Result<Vec<Value
     Ok(out)
 }
 
-fn is_live(session: &Value) -> bool {
+pub(super) fn is_live(session: &Value) -> bool {
     !matches!(str_field(session, "status"), Some("stopped" | "error"))
 }
 
 /// `ProviderSessionTransition` as `ProviderSwitchService.plan` decides it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Transition {
+pub(super) enum Transition {
     Reuse,
     SwitchModelInSession,
     RestartAndResume,
     CreateWithHandoff,
 }
 
-struct SwitchPlan {
+pub(super) struct SwitchPlan {
     instance_changed: bool,
-    release: Vec<String>,
-    transition: Transition,
+    pub release: Vec<String>,
+    pub transition: Transition,
 }
 
 /// `ProviderSwitchService.plan` for a thread on `current` moving to `target`.
-fn plan_switch(
+pub(super) fn plan_switch(
     settings: &Map<String, Value>,
     thread: &Value,
     current: &Value,
@@ -344,6 +348,7 @@ pub fn decide_start_next_queued(
     selected: Option<&str>,
     trigger: Trigger,
     settings: &Map<String, Value>,
+    live: &LiveSessions,
 ) -> Result<Option<QueueStep>, Refusal> {
     let Ok(thread) = super::mutations::load_thread(connection, thread_id) else {
         return Ok(None);
@@ -569,7 +574,6 @@ pub fn decide_start_next_queued(
             }
         }
     }
-    // `sessionHasBackgroundWork`, as the projection records it.
     let ends_busy = fresh && message.get("scheduledTaskId").is_none_or(Value::is_null);
     let busy: Vec<String> = if ends_busy {
         Vec::new()
@@ -577,12 +581,9 @@ pub fn decide_start_next_queued(
         releasable
             .iter()
             .filter(|session| {
-                candidates.iter().any(|candidate| {
-                    candidate["providerSessionId"] == session["id"]
-                        && candidate["pendingBackgroundTasks"]
-                            .as_array()
-                            .is_some_and(|tasks| !tasks.is_empty())
-                })
+                session["id"]
+                    .as_str()
+                    .is_some_and(|id| live.busy.iter().any(|busy| busy == id))
             })
             .filter_map(|session| str_field(session, "id").map(str::to_owned))
             .collect()
@@ -665,8 +666,14 @@ pub fn decide_start_next_queued(
                 .iter()
                 .filter_map(|run| str_field(run, "id").map(str::to_owned))
                 .collect();
-            let items =
-                handoff_turn::switch_history(connection, thread_id, &run_ids).map_err(sql)?;
+            let mut items = if needs_full && boundary == 0 {
+                super::fork_dispatch::inherited_history_items(connection, &thread)?
+            } else {
+                Vec::new()
+            };
+            items.extend(
+                handoff_turn::switch_history(connection, thread_id, Some(&run_ids)).map_err(sql)?,
+            );
             let mut from_threads: Vec<String> = Vec::new();
             for run in &covered {
                 if let Some(id) = str_field(run, "providerThreadId")
@@ -1073,4 +1080,43 @@ pub fn decide_start_next_queued(
         effects,
         wakes_go: false,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_accounts_on_one_home_resume_the_native_thread() {
+        let instance =
+            |home: &str| json!({"driver": "codex", "enabled": true, "config": {"homePath": home}});
+        let settings = json!({"providerInstances": {
+            "one": instance("/home/a"), "two": instance("/home/a"), "other": instance("/home/b")}});
+        let thread = json!({"id": "t", "activeProviderThreadId": "pt"});
+        let session = |id: &str, instance: &str| json!({"id": id, "providerInstanceId": instance, "status": "ready"});
+        let sessions = [session("s1", "one"), session("s3", "third")];
+        let threads = [json!({"id": "pt", "providerInstanceId": "one", "nativeThreadRef": {}})];
+        let plan = |target: &str| {
+            let plan = plan_switch(
+                settings.as_object().unwrap(),
+                &thread,
+                &json!({"instanceId": "one", "model": "m"}),
+                &json!({"instanceId": target, "model": "m"}),
+                &sessions,
+                &threads,
+            );
+            plan.ok().map(|plan| (plan.transition, plan.release))
+        };
+        assert_eq!(
+            plan("two"),
+            Some((Transition::RestartAndResume, vec!["s1".into()]))
+        );
+        assert_eq!(
+            plan("other"),
+            Some((
+                Transition::CreateWithHandoff,
+                vec!["s1".into(), "s3".into()]
+            ))
+        );
+    }
 }

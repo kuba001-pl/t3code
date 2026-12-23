@@ -100,6 +100,19 @@ impl CodexSession {
         Ok(())
     }
 
+    /// `unsubscribe`, then Codex's own word that it closed the thread.
+    pub(super) async fn unsubscribe_and_await_closed(&self, native: &str) -> Result<(), AcpError> {
+        self.unsubscribe(native).await?;
+        let closed = lock(&self.closing)
+            .get(native)
+            .map(watch::Sender::subscribe);
+        if let Some(mut closed) = closed {
+            // Closing the thread drops its sender.
+            let _ = closed.changed().await;
+        }
+        Ok(())
+    }
+
     /// `resumeNativeThread`: an archived thread is unarchived, and one Codex still closes is
     /// waited for.
     pub(super) async fn resume_thread(

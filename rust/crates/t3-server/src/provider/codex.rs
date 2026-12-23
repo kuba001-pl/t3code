@@ -787,6 +787,39 @@ impl Sessions {
             .cloned()
     }
 
+    /// The shared sessions that still run background work of this thread
+    /// (`hasPendingBackgroundWorkForThread`).
+    pub(super) async fn busy_ids(&self, engine: &Engine, thread_id: &str) -> Vec<String> {
+        let sessions: Vec<Arc<CodexSession>> = self
+            .by_instance
+            .lock()
+            .await
+            .values()
+            .filter(|session| session.has_pending_work(None))
+            .cloned()
+            .collect();
+        if sessions.is_empty() {
+            return Vec::new();
+        }
+        let id = thread_id.to_owned();
+        let threads = engine
+            .read(move |connection| crate::orchestration::thread::provider_threads(connection, &id))
+            .await
+            .unwrap_or_default();
+        sessions
+            .iter()
+            .filter(|session| {
+                threads.iter().any(|thread| {
+                    thread["providerSessionId"] == session.provider_session_id.as_str()
+                        && thread["nativeThreadRef"]["nativeId"]
+                            .as_str()
+                            .is_some_and(|native| session.has_pending_work(Some(native)))
+                })
+            })
+            .map(|session| session.provider_session_id.clone())
+            .collect()
+    }
+
     pub async fn is_live(&self, provider_session_id: &str) -> bool {
         self.find(provider_session_id).await.is_some()
     }
@@ -1061,11 +1094,41 @@ impl Sessions {
             return true;
         };
         lock(&session.bound).retain(|bound| bound != thread_id);
-        session.unload_unattached(engine, thread_id, false).await;
+        session
+            .unload_unattached(engine, thread_id, false, None)
+            .await;
         if lock(&session.phase).app_by_native.contains_key(&native) {
             session.unload(&native, thread_id, false).await;
         }
         true
+    }
+
+    /// `unloadThread` with `awaitClosed`: another account resumes this thread from the same home,
+    /// which Codex refuses until this app-server has closed it.
+    pub async fn release_for_handoff(
+        &self,
+        engine: &Engine,
+        provider_session_id: &str,
+        provider_thread: &Value,
+        thread_id: &str,
+    ) -> Result<(), String> {
+        let (Some(session), Some(native)) = (
+            self.find(provider_session_id).await,
+            provider_thread["nativeThreadRef"]["nativeId"].as_str(),
+        ) else {
+            return Ok(());
+        };
+        lock(&session.approvals).remove(native);
+        session.goals.drop_load(native);
+        tokio::time::timeout(UNLOAD_TIMEOUT, session.unsubscribe_and_await_closed(native))
+            .await
+            .map_err(|_| "Codex did not close the thread in time.".to_owned())?
+            .map_err(|error| error.to_string())?;
+        session.forget(native, thread_id);
+        session
+            .unload_unattached(engine, thread_id, false, Some(native))
+            .await;
+        Ok(())
     }
 }
 
@@ -2519,7 +2582,7 @@ async fn detach_idle(
         eprintln!("codex: failed to record the idle detach: {error}");
     }
     session
-        .unload_unattached(providers.engine(), thread_id, true)
+        .unload_unattached(providers.engine(), thread_id, true, None)
         .await;
 }
 
@@ -2535,7 +2598,14 @@ impl CodexSession {
     /// `unloadUnattachedProviderThreads`: a thread that is let go takes the native subagents it
     /// started with it, which hold their own MCP servers until unloaded. A child someone opened
     /// is attached and stays loaded, and `keep_busy` keeps one that still works.
-    async fn unload_unattached(&self, engine: &Engine, thread_id: &str, keep_busy: bool) {
+    /// `closed` already left the app-server.
+    async fn unload_unattached(
+        &self,
+        engine: &Engine,
+        thread_id: &str,
+        keep_busy: bool,
+        closed: Option<&str>,
+    ) {
         let id = thread_id.to_owned();
         let threads = engine
             .read(move |connection| crate::orchestration::thread::provider_threads(connection, &id))
@@ -2547,6 +2617,7 @@ impl CodexSession {
             };
             let owner = thread["appThreadId"].as_str().unwrap_or(thread_id);
             if thread["providerSessionId"] != self.provider_session_id.as_str()
+                || closed == Some(native)
                 || lock(&self.bound).iter().any(|bound| bound == owner)
                 || (keep_busy && (owner == thread_id || self.has_pending_work(Some(native))))
             {
@@ -2587,6 +2658,12 @@ impl CodexSession {
             eprintln!("codex: failed to unload an idle thread: {error}");
             return false;
         }
+        self.forget(native_thread_id, thread_id);
+        true
+    }
+
+    /// Codex no longer has the thread loaded.
+    fn forget(&self, native_thread_id: &str, thread_id: &str) {
         self.goals.end_orphan(native_thread_id, None);
         lock(&self.loaded).remove(native_thread_id);
         lock(&self.routes).remove(native_thread_id);
@@ -2597,7 +2674,6 @@ impl CodexSession {
             phase.forget_starting(native_thread_id);
         }
         lock(&self.thread_turns).remove(thread_id);
-        true
     }
 
     /// Republishes the session to every attached thread when its startup phase changed

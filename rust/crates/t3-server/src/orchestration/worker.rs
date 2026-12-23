@@ -653,6 +653,56 @@ fn start_untouched(connection: &Connection, run_id: &str) -> rusqlite::Result<bo
         .map(|found| found.unwrap_or(false))
 }
 
+/// Releases the native thread a starting run resumes with another account
+/// (`handoffProviderThread`). False when there is nothing left to detach: the run already ended,
+/// or it fails here because the old account did not let go.
+async fn hand_over(
+    orchestrator: &Orchestrator,
+    thread_id: &str,
+    run_id: &str,
+    payload: &Value,
+) -> bool {
+    let run = run_id.to_owned();
+    let starting = orchestrator
+        .engine
+        .read(move |connection| {
+            super::sink::read_payload(
+                connection,
+                "orchestration_v2_projection_runs",
+                "run_id",
+                &run,
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|run| str_field(&run, "status") == Some("starting"));
+    if !starting {
+        return false;
+    }
+    let released = orchestrator
+        .providers
+        .release_for_handoff(
+            str_field(payload, "providerSessionId").unwrap_or_default(),
+            &payload["handoffProviderThread"],
+            thread_id,
+        )
+        .await;
+    if let Err(error) = released {
+        eprintln!("provider account handoff could not release thread {thread_id}: {error}");
+        fail_run(
+            orchestrator,
+            thread_id,
+            run_id,
+            "The previous provider did not release this conversation. Wait a moment and try again.",
+            StartFailure::GaveUp,
+        )
+        .await;
+        return false;
+    }
+    true
+}
+
 /// `ThreadResourceCleanup`: closes what an archived or deleted thread leaves open.
 async fn clean_up_thread(
     orchestrator: &Orchestrator,
@@ -779,6 +829,16 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
                 .await;
             match ended {
                 Ok(()) => {
+                    if !payload["sessionTransition"].is_null() {
+                        orchestrator
+                            .providers
+                            .detach(
+                                &effect.thread_id,
+                                str_field(payload, "providerSessionId").unwrap_or_default(),
+                                false,
+                            )
+                            .await;
+                    }
                     let run_id = str_field(payload, "runId").unwrap_or_default();
                     start_run(&orchestrator, &effect.thread_id, run_id, will_retry).await
                 }
@@ -921,14 +981,20 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
             .and_then(|purged| purged.map(|_| ()).map_err(|error| error.to_string()))
         }
         "provider-session.detach" => {
-            orchestrator
-                .providers
-                .detach(
-                    &effect.thread_id,
-                    str_field(payload, "providerSessionId").unwrap_or_default(),
-                    payload["revokeMcpCredential"] == true,
-                )
-                .await;
+            let detaches = match str_field(payload, "handoffRunId") {
+                Some(run_id) => hand_over(&orchestrator, &effect.thread_id, run_id, payload).await,
+                None => true,
+            };
+            if detaches {
+                orchestrator
+                    .providers
+                    .detach(
+                        &effect.thread_id,
+                        str_field(payload, "providerSessionId").unwrap_or_default(),
+                        payload["revokeMcpCredential"] == true,
+                    )
+                    .await;
+            }
             Ok(())
         }
         "provider-session.apply-model-selection" => {
@@ -1476,6 +1542,8 @@ enum StartFailure {
     WorkspaceMissing,
     /// "Couldn't set up restored workspace".
     Setup,
+    /// `failStartingRun`: "Turn failed to start".
+    GaveUp,
     Other,
 }
 
@@ -1552,6 +1620,7 @@ async fn fail_run(
                 "worktree-setup-failure",
                 "Couldn't set up restored workspace",
             ),
+            StartFailure::GaveUp => ("provider-turn-start-failure", "Turn failed to start"),
             StartFailure::TurnRecovery => (
                 "provider-turn-recovery-failure",
                 "Provider turn recovery failed",
@@ -1587,7 +1656,7 @@ async fn fail_run(
                 "type": "error",
                 "title": title,
                 "failure": crate::provider::failure::Failure {
-                    class: Some("provider_error"),
+                    class: (failure != StartFailure::GaveUp).then_some("provider_error"),
                     code,
                     message: Some(reason),
                     ..Default::default()

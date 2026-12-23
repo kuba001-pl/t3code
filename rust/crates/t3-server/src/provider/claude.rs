@@ -1293,6 +1293,19 @@ impl Sessions {
         session.is_some_and(|session| session.has_pending_background_work())
     }
 
+    /// The thread's sessions `has_background_work` holds for.
+    pub(super) async fn busy_ids(&self, thread_id: &str) -> Vec<String> {
+        self.by_session
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, session)| {
+                session.thread_id == thread_id && session.has_pending_background_work()
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// `applyModelSelection`: effort and the other flags change at once; a changed model waits for
     /// the next turn, so the running one keeps its model.
     pub(super) async fn apply_live_selection(&self, provider_session_id: &str, selection: &Value) {
