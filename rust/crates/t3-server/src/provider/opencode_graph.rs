@@ -3,20 +3,22 @@
 //! OpenCode starts on its own. One lock guards it, as Node's `lock` does: the event router and
 //! every control operation take it in turn.
 
+mod jobs;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
+use self::jobs::{ImageJob, NO_ROOT};
 use super::notification::{Report, background_work_notification};
 use super::opencode::{self, OcSession, ThreadState};
 use super::opencode_adapter::{self as adapter, Ctx, DRIVER, OcTurn, Pending, ShellTool};
+use super::opencode_runs::RunOutput;
 use super::opencode_server::location;
-use super::{
-    Providers, Started, Writer, checkpoint_effects, finalize, lock, run_settled, superseded,
-};
+use super::{Providers, Started, lock, superseded};
 use crate::orchestration::commands::canonical_provider_thread;
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
@@ -163,6 +165,34 @@ struct Node {
     stopped_children: HashSet<String>,
     /// Prompts other clients queued while no T3 turn ran: text, and whether it leads the next wake.
     external: Vec<(String, String, bool)>,
+    /// Its background work was found again with no run to show it (`sessionScopedBackground`).
+    session_scoped: bool,
+}
+
+impl Node {
+    fn idle(
+        session_id: String,
+        state: Arc<Mutex<ThreadState>>,
+        app_thread_id: String,
+        thread: Value,
+    ) -> Self {
+        Self {
+            session_id,
+            state,
+            app_thread_id,
+            thread,
+            published_background: None,
+            active: None,
+            root: None,
+            calls: Vec::new(),
+            subagent: None,
+            wakes: Vec::new(),
+            reports: Vec::new(),
+            stopped_children: HashSet::new(),
+            external: Vec::new(),
+            session_scoped: false,
+        }
+    }
 }
 
 struct Turn {
@@ -179,44 +209,31 @@ struct Turn {
     before: Option<Option<String>>,
 }
 
-/// A root turn's run and where its events go.
-struct Root {
-    started: Started,
-    provider_turn_id: String,
-    /// The run's commit queue until it settles.
-    writer: Option<Writer>,
-    /// Takes what background work reports once the run settled; it is written after the run's end.
-    late: Option<mpsc::UnboundedSender<Late>>,
-    settled: bool,
-    stop_seen: bool,
-}
-
-enum Late {
-    Events(Vec<Event>),
-    Flush(oneshot::Sender<()>),
-}
-
 struct Shell {
     owner: String,
-    turn: u64,
+    /// The turn that launched it, unless it was found again after a restart.
+    turn: Option<u64>,
     tool_id: String,
     tool: ShellTool,
     running: bool,
     awaited: bool,
     needs_user_action: bool,
     stopping: bool,
+    published: bool,
     output: String,
     cursor: i64,
 }
 
 #[derive(Default)]
 pub(super) struct Graph {
+    instance_id: String,
     nodes: Vec<Node>,
     turns: HashMap<u64, Turn>,
     calls: HashMap<u64, Call>,
-    roots: HashMap<u64, Root>,
+    roots: HashMap<u64, RunOutput>,
     pub(super) pending: Vec<Pending>,
     shells: Vec<(String, Shell)>,
+    images: Vec<(String, ImageJob)>,
     /// What OpenCode said of each shell: its status and exit code.
     known_shells: Vec<(String, String, Option<i64>)>,
     /// Child sessions to the T3 thread's session above them.
@@ -252,6 +269,13 @@ pub(super) struct Begin {
 type End = (String, Option<Value>);
 
 impl Graph {
+    pub(super) fn new(instance_id: &str) -> Self {
+        Self {
+            instance_id: instance_id.to_owned(),
+            ..Self::default()
+        }
+    }
+
     fn at(&self, session_id: &str) -> Option<usize> {
         self.nodes
             .iter()
@@ -375,6 +399,10 @@ impl Graph {
         self.shells
             .iter()
             .any(|(_, shell)| shell.running && shell.owner == node.session_id)
+            || self
+                .images
+                .iter()
+                .any(|(_, job)| job.is_running() && job.owner == node.session_id)
             || !node.wakes.is_empty()
             || !node.reports.is_empty()
             || (node.subagent.is_some() && self.busy.contains(&node.session_id))
@@ -417,10 +445,23 @@ impl Graph {
             return;
         };
         node.published_background = Some(background);
+        let (app_thread_id, thread) = (node.app_thread_id.clone(), node.thread.clone());
+        if node.session_scoped {
+            let thread = canonical_provider_thread(thread);
+            let event = Event::new(
+                &app_thread_id,
+                "provider-thread.updated",
+                &now_iso(),
+                thread,
+            )
+            .driver(Some(DRIVER))
+            .instance(Some(&self.instance_id));
+            self.push(NO_ROOT, vec![event]);
+            return;
+        }
         let Some(root) = node.root else {
             return;
         };
-        let (app_thread_id, thread) = (node.app_thread_id.clone(), node.thread.clone());
         let Some(owner) = self.roots.get(&root) else {
             return;
         };
@@ -442,6 +483,10 @@ impl Graph {
             node.thread["updatedAt"] = json!(now_iso());
         }
         self.emit_thread(session_id);
+    }
+
+    pub(super) fn show_goal(&mut self, session_id: &str, goal: Value) {
+        self.touch_thread(session_id, |thread| thread["goal"] = goal);
     }
 
     /// `emitSubagent`.
@@ -594,6 +639,17 @@ impl Graph {
                 task["parentTaskId"] = json!(call.native_id);
             }
             tasks.push(task);
+        }
+        for session in &sessions {
+            for (id, job) in &self.images {
+                if job.is_running() && job.owner == *session {
+                    tasks.push(json!({
+                        "taskId": id,
+                        "kind": "background_task",
+                        "description": job.description(),
+                    }));
+                }
+            }
         }
         let background = self.has_background(session_id);
         let Some(node) = self.node(session_id) else {
@@ -817,6 +873,7 @@ impl Graph {
                 published_background: None,
                 active: None,
                 root: Some(root),
+                session_scoped: false,
                 calls: Vec::new(),
                 subagent: Some(subagent),
                 wakes: Vec::new(),
@@ -1230,25 +1287,7 @@ impl Graph {
         let Some(root) = self.roots.get_mut(&turn_id) else {
             return;
         };
-        root.settled = true;
-        let Some(writer) = root.writer.take() else {
-            return;
-        };
-        let mut started = root.started.clone();
-        if let Some(thread) = thread
-            && thread["id"] == started.provider_thread["id"]
-        {
-            started.provider_thread = thread;
-        }
-        let (late, events) = mpsc::unbounded_channel();
-        root.late = Some(late);
-        let ending = Ending {
-            started,
-            status: status.to_owned(),
-            stop_seen: root.stop_seen,
-            writer,
-        };
-        tokio::spawn(settle_run(providers.engine().clone(), ending, events));
+        root.settle(providers.engine(), status, thread);
         opencode::schedule_idle_release(&providers, session, &app_thread_id, session_id, turn_id);
         self.collect();
     }
@@ -1271,7 +1310,13 @@ impl Graph {
             .iter()
             .filter_map(|node| node.active)
             .chain(self.calls.values().map(|call| call.turn))
-            .chain(self.shells.iter().map(|(_, shell)| shell.turn))
+            .chain(self.shells.iter().filter_map(|(_, shell)| shell.turn))
+            .chain(
+                self.images
+                    .iter()
+                    .filter(|(_, job)| job.is_open())
+                    .map(|(_, job)| job.turn),
+            )
             .chain(self.pending.iter().map(|entry| entry.turn))
             .collect();
         self.turns.retain(|id, _| turns.contains(id));
@@ -1312,41 +1357,35 @@ impl Graph {
         let mut current = None;
         for (root, event) in events {
             if current != Some(root) {
-                self.emit_batch(providers, current, std::mem::take(&mut batch));
+                self.emit_batch(providers, current, std::mem::take(&mut batch))
+                    .await;
                 current = Some(root);
             }
             batch.push(event);
         }
-        self.emit_batch(providers, current, batch);
+        self.emit_batch(providers, current, batch).await;
         for (root, command) in std::mem::take(&mut self.offers) {
             if let Some(root) = self.roots.get(&root) {
-                if let Some(late) = &root.late {
-                    let (done, flushed) = oneshot::channel();
-                    let _ = late.send(Late::Flush(done));
-                    let _ = flushed.await;
-                } else if let Some(writer) = &root.writer {
-                    writer.flush().await;
-                }
+                root.flush().await;
             }
             providers.continuations.offer(command);
         }
     }
 
-    fn emit_batch(&mut self, providers: &Arc<Providers>, root: Option<u64>, batch: Vec<Event>) {
-        if batch.is_empty() {
-            return;
+    async fn emit_batch(
+        &mut self,
+        providers: &Arc<Providers>,
+        root: Option<u64>,
+        batch: Vec<Event>,
+    ) {
+        if let Some(root) = root.and_then(|root| self.roots.get_mut(&root)) {
+            root.emit(providers.engine(), batch);
+        } else if root == Some(NO_ROOT)
+            && !batch.is_empty()
+            && let Err(error) = providers.engine().write(batch, Vec::new()).await
+        {
+            eprintln!("opencode: could not record recovered work: {error}");
         }
-        let Some(root) = root.and_then(|root| self.roots.get_mut(&root)) else {
-            return;
-        };
-        if let Some(late) = &root.late {
-            let _ = late.send(Late::Events(batch));
-            return;
-        }
-        let streaming = root.started.streaming;
-        root.writer
-            .get_or_insert_with(|| Writer::new(providers.engine().clone(), streaming))
-            .emit(batch);
     }
 
     /// `beginTurn`.
@@ -1362,17 +1401,8 @@ impl Graph {
         let opening = begin.turn.running_event();
         let provider_turn_id = begin.turn.provider_turn_id();
         lock(state).active = Some(provider_turn_id.clone());
-        self.roots.insert(
-            id,
-            Root {
-                started: begin.started.clone(),
-                provider_turn_id,
-                writer: None,
-                late: None,
-                settled: false,
-                stop_seen: false,
-            },
-        );
+        self.roots
+            .insert(id, RunOutput::new(begin.started.clone(), provider_turn_id));
         self.turns.insert(
             id,
             Turn {
@@ -1394,6 +1424,9 @@ impl Graph {
             thread["pendingBackgroundTasks"] = json!([]);
             thread["goal"] = Value::Null;
         }
+        if let Some(goal) = lock(state).goal.shown.clone() {
+            thread["goal"] = goal;
+        }
         match self.node_mut(&session_id) {
             Some(node) => {
                 // What still runs in the background was published with the last snapshot.
@@ -1405,21 +1438,12 @@ impl Graph {
                 node.app_thread_id.clone_from(&thread_id);
                 node.active = Some(id);
                 node.root = Some(id);
+                node.session_scoped = false;
             }
             None => self.nodes.push(Node {
-                session_id: session_id.clone(),
-                state: state.clone(),
-                app_thread_id: thread_id.clone(),
-                thread,
-                published_background: None,
                 active: Some(id),
                 root: Some(id),
-                calls: Vec::new(),
-                subagent: None,
-                wakes: Vec::new(),
-                reports: Vec::new(),
-                stopped_children: HashSet::new(),
-                external: Vec::new(),
+                ..Node::idle(session_id.clone(), state.clone(), thread_id.clone(), thread)
             }),
         }
         let status = session.set_status(&thread_id, "running");
@@ -1775,23 +1799,31 @@ impl Graph {
 
     /// `emitShell`.
     fn emit_shell(&mut self, id: &str, status: &str, exit: Option<i64>) {
-        let Some(shell) = self.shell(id) else {
+        let Some(shell) = self.shell_mut(id) else {
             return;
         };
+        shell.published = true;
         let (turn_id, tool_id, tool, output) = (
             shell.turn,
             shell.tool_id.clone(),
             shell.tool.clone(),
             shell.output.clone(),
         );
-        let Some(turn) = self.turns.get_mut(&turn_id) else {
+        let Some(turn_id) = turn_id else {
+            self.emit_loose_shell(id, status, exit);
             return;
         };
-        let events = turn
-            .oc
-            .emit_shell(&tool_id, &tool, id, status, &output, exit);
-        let root = turn.root;
-        self.push(root, events);
+        self.emit_detached(turn_id, |turn| {
+            turn.emit_shell(&tool_id, &tool, id, status, &output, exit)
+        });
+    }
+
+    fn emit_detached(&mut self, turn_id: u64, emit: impl FnOnce(&mut OcTurn) -> Vec<Event>) {
+        if let Some(turn) = self.turns.get_mut(&turn_id) {
+            let events = emit(&mut turn.oc);
+            let root = turn.root;
+            self.push(root, events);
+        }
     }
 
     /// `stopShell`.
@@ -2055,7 +2087,12 @@ impl Graph {
                 return;
             }
             Some("subagent") => {}
-            _ => return,
+            _ => {
+                if jobs::is_image_report(metadata) {
+                    self.image_report(session, session_id, text, metadata).await;
+                }
+                return;
+            }
         }
         let Some(child_id) = text_field(metadata, "childID") else {
             return;
@@ -2248,7 +2285,9 @@ impl Graph {
         else {
             return;
         };
-        if end.0 == "completed" && !turn.steers.is_empty() {
+        if end.0 == "completed"
+            && (!turn.steers.is_empty() || Self::waits_for_goal(session, session_id))
+        {
             turn.held_end = Some(end);
             return;
         }
@@ -2257,7 +2296,10 @@ impl Graph {
     }
 
     /// `endIfSettled`.
-    async fn end_if_settled(&mut self, session: &OcSession, session_id: &str) {
+    pub(super) async fn end_if_settled(&mut self, session: &OcSession, session_id: &str) {
+        if session.goal_holds_turn(session_id) {
+            return;
+        }
         let end = self
             .active_turn(session_id)
             .and_then(|turn| self.turns.get(&turn))
@@ -2479,6 +2521,10 @@ impl Graph {
         let Some(id) = session_id.filter(|id| self.node(id).is_some()) else {
             return;
         };
+        if kind == "rpc.opencode.goal.changed" {
+            self.on_goal(session, id, data).await;
+            return;
+        }
         if kind == "session.model.selected" || kind == "session.step.started" {
             self.on_model(
                 session,
@@ -2703,6 +2749,7 @@ impl Graph {
             _ => {}
         }
         self.map_turn_event(turn_id, event);
+        self.launch_images(id, turn_id);
         let has_usage = self
             .node(id)
             .is_some_and(|node| !node.thread["contextUsage"].is_null());
@@ -2851,13 +2898,14 @@ impl Graph {
             shell_id.to_owned(),
             Shell {
                 owner: id.to_owned(),
-                turn: turn_id,
+                turn: Some(turn_id),
                 tool_id: tool_id.to_owned(),
                 tool,
                 running,
                 awaited: marks.awaited.contains(shell_id),
                 needs_user_action: marks.needs_user_action.contains(shell_id),
                 stopping: false,
+                published: false,
                 output: String::new(),
                 cursor: 0,
             },
@@ -3227,6 +3275,8 @@ impl Graph {
         self.owners.retain(|_, owner| owner != session_id);
         self.nodes
             .retain(|node| node.session_id != session_id && !children.contains(&node.session_id));
+        self.images
+            .retain(|(_, job)| job.owner != session_id && !children.contains(&job.owner));
         self.collect();
         Some(children)
     }
@@ -3251,6 +3301,9 @@ impl Graph {
                 node.wakes.clear();
                 node.reports.clear();
             }
+        }
+        self.fail_images(session, message).await;
+        for id in &sessions {
             self.sync_ancestors(id);
         }
     }
@@ -3331,6 +3384,7 @@ impl Graph {
             return;
         };
         let outcome = self.backfill(recover, &history);
+        self.launch_images(id, recover.turn_id);
         if self.active_turn(id) != Some(recover.turn_id) {
             return;
         }
@@ -3596,53 +3650,6 @@ pub(super) struct Steer {
     pub(super) directory: String,
     /// `false` once OpenCode took this steer.
     pub(super) fresh: bool,
-}
-
-struct Ending {
-    started: Started,
-    status: String,
-    stop_seen: bool,
-    writer: Writer,
-}
-
-/// Settles a finished turn's run, then writes what its background work still reports.
-async fn settle_run(
-    engine: Arc<super::Engine>,
-    ending: Ending,
-    mut late: mpsc::UnboundedReceiver<Late>,
-) {
-    let Ending {
-        started,
-        status,
-        stop_seen,
-        writer,
-    } = ending;
-    if stop_seen
-        || superseded(&engine, &started).await
-        || run_settled(&engine, &started.run_id).await
-    {
-        writer.finish(Vec::new(), Vec::new()).await;
-    } else {
-        let terminal = finalize(&engine, &started, &status, Vec::new()).await;
-        writer.finish(terminal, checkpoint_effects(&started)).await;
-    }
-    let mut writer: Option<Writer> = None;
-    while let Some(message) = late.recv().await {
-        match message {
-            Late::Events(events) => writer
-                .get_or_insert_with(|| Writer::new(engine.clone(), started.streaming))
-                .emit(events),
-            Late::Flush(done) => {
-                if let Some(writer) = &writer {
-                    writer.flush().await;
-                }
-                let _ = done.send(());
-            }
-        }
-    }
-    if let Some(writer) = writer {
-        writer.finish(Vec::new(), Vec::new()).await;
-    }
 }
 
 fn terminal(status: &str) -> &'static str {

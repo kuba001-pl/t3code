@@ -286,6 +286,20 @@ fn thread_event(thread_id: &str, kind: &'static str, now: &str, thread: Value) -
     Event::new(thread_id, kind, now, canonical_thread(thread)).instance(instance.as_deref())
 }
 
+fn is_subagent(thread: &Value) -> bool {
+    str_field(&thread["lineage"], "relationshipToParent") == Some("subagent")
+}
+
+pub const SUBAGENT_READ_ONLY: &str = "This subagent is run by its provider and cannot take messages. Message the parent thread instead.";
+
+/// `refuseNativeSubagentMessage`: a provider owns its subagents' conversations.
+pub fn refuse_native_subagent(thread: &Value) -> Result<(), Refusal> {
+    if is_subagent(thread) && str_field(thread, "creationSource") == Some("provider") {
+        return refuse(SUBAGENT_READ_ONLY);
+    }
+    Ok(())
+}
+
 /// The refusals T3 makes before folding a watch start.
 fn refuse_watch_start(
     connection: &Connection,
@@ -293,12 +307,7 @@ fn refuse_watch_start(
     thread: &Value,
 ) -> Result<(), Refusal> {
     let tid = cmd.thread_id;
-    let subagent = str_field(&thread["lineage"], "relationshipToParent") == Some("subagent");
-    if subagent && str_field(thread, "creationSource") == Some("provider") {
-        return refuse(
-            "This subagent is run by its provider and cannot take messages. Message the parent thread instead.",
-        );
-    }
+    refuse_native_subagent(thread)?;
     if str_field(thread, "settledOverride") == Some("settled")
         || !is_null(thread, "settledAt")
         || !is_null(thread, "archivedAt")
@@ -307,7 +316,7 @@ fn refuse_watch_start(
             "Thread {tid} is settled or archived and cannot watch pull requests."
         ));
     }
-    if subagent {
+    if is_subagent(thread) {
         return refuse(format!(
             "Thread {tid} is a subagent; its parent thread watches pull requests."
         ));

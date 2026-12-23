@@ -4,6 +4,7 @@
 //! the session's graph (`opencode_graph.rs`), which takes the server's events in order.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -14,6 +15,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::mcp::McpLease;
 use super::opencode_adapter::{self as adapter, Ctx, DRIVER, OcTurn};
+use super::opencode_goals::Goal;
 use super::opencode_graph::{self as graph, Begin, Graph, Interrupted, Quiet};
 use super::opencode_server::{self as server, Conn, HttpError, location, with_nulls};
 use super::{
@@ -21,6 +23,7 @@ use super::{
     lock, read_payload, run_settled, session_events,
 };
 use crate::host::local_servers::has_agent_server_for_threads;
+use crate::orchestration::goal_command::{self, GoalCommand};
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
 use crate::time::now_iso;
@@ -89,10 +92,11 @@ pub(super) struct ThreadState {
     /// A forked session's own provider thread id, which its items and snapshots carry until the
     /// thread is loaded again; the run keeps the id it was created with.
     own_thread_id: Option<String>,
+    pub(super) goal: Goal,
 }
 
 pub struct OcSession {
-    me: Weak<OcSession>,
+    pub(super) me: Weak<OcSession>,
     pub(super) providers: Weak<Providers>,
     pub(super) instance_id: String,
     pub(super) provider_session_id: String,
@@ -120,6 +124,8 @@ pub struct OcSession {
 #[derive(Default)]
 pub struct Sessions {
     by_id: tokio::sync::Mutex<HashMap<String, Arc<OcSession>>>,
+    /// Sessions of the instances that run OpenCode 1.x.
+    pub(super) v1: super::opencode1::Sessions,
 }
 
 fn rule(action: &str, effect: &str) -> Value {
@@ -312,19 +318,17 @@ pub(super) fn with_reported_model(
     Some(thread)
 }
 
-/// `trimMessageText`.
 /// `promptFiles`: native images as `file://` URLs, only for a server sharing T3's attachments
 /// folder and only for files that still exist (OpenCode rejects the whole prompt otherwise).
-fn prompt_files(conn: &Conn, attachments: &[Value], providers: &Providers) -> Vec<Value> {
+pub(super) fn prompt_files(conn: &Conn, attachments: &[Value], dir: &Path) -> Vec<Value> {
     if conn.external {
         return Vec::new();
     }
-    let dir = providers.engine().config.attachments_dir();
     attachments
         .iter()
         .filter(|attachment| super::attachments::is_native_image(attachment))
         .filter_map(|attachment| {
-            let path = super::attachments::resolve_path(&dir, attachment)?;
+            let path = super::attachments::resolve_path(dir, attachment)?;
             if !path.exists() {
                 return None;
             }
@@ -334,12 +338,18 @@ fn prompt_files(conn: &Conn, attachments: &[Value], providers: &Providers) -> Ve
         .collect()
 }
 
-fn trim_message_text(text: &str) -> String {
+/// `SLASH_COMMAND_PATTERN`.
+pub(super) fn starts_with_command(text: &str) -> bool {
+    let slash = regex::Regex::new(r"^/[^\s/]+(?:\s|$)").expect("slash command");
+    slash.is_match(text)
+}
+
+/// `trimMessageText`.
+pub(super) fn trim_message_text(text: &str) -> String {
     let leading = regex::Regex::new(r"^\s*\n").expect("leading blank lines");
     let trimmed = leading.replace(text, "").trim_end().to_owned();
     let body = trimmed.trim_start().to_owned();
-    let slash = regex::Regex::new(r"^/[^\s/]+(?:\s|$)").expect("slash command");
-    if trimmed.contains('\n') && !slash.is_match(&body) {
+    if trimmed.contains('\n') && !starts_with_command(&body) {
         trimmed
     } else {
         body
@@ -387,7 +397,7 @@ pub(super) fn child_thread_id(session_id: &str, instance_id: &str) -> String {
     format!("thread:subagent:{}", &digest(&scope)[..16])
 }
 
-fn agent_feedback(providers: &Providers) -> String {
+pub(super) fn agent_feedback(providers: &Providers) -> String {
     crate::server_config::read_settings(&providers.engine().config.settings_path())
         .get("agentFeedback")
         .and_then(|feedback| feedback.get("mode"))
@@ -396,28 +406,15 @@ fn agent_feedback(providers: &Providers) -> String {
         .to_owned()
 }
 
-fn instance(providers: &Providers, instance_id: &str) -> Value {
+pub(super) fn instance(providers: &Providers, instance_id: &str) -> Value {
     super::instance_entry(&providers.engine().config, instance_id)
 }
 
-fn host_cwd() -> std::path::PathBuf {
+pub(super) fn host_cwd() -> std::path::PathBuf {
     std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
 }
 
-fn semver_at_least(version: &str, minimum: (u64, u64, u64)) -> bool {
-    let mut parts = version
-        .trim_start_matches('v')
-        .split(['.', '-', '+'])
-        .map(|part| part.parse::<u64>().unwrap_or(0));
-    let found = (
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-    );
-    found >= minimum
-}
-
-fn session_path(session_id: &str, rest: &str) -> String {
+pub(super) fn session_path(session_id: &str, rest: &str) -> String {
     format!(
         "/api/session/{}{rest}",
         url::form_urlencoded::byte_serialize(session_id.as_bytes()).collect::<String>()
@@ -434,7 +431,11 @@ impl OcSession {
         lock(&self.payload)["status"] == "waiting"
     }
 
-    fn thread(&self, session_id: &str) -> Option<Arc<Mutex<ThreadState>>> {
+    pub(super) fn thread_ids(&self) -> Vec<String> {
+        lock(&self.threads).keys().cloned().collect()
+    }
+
+    pub(super) fn thread(&self, session_id: &str) -> Option<Arc<Mutex<ThreadState>>> {
         lock(&self.threads).get(session_id).cloned()
     }
 
@@ -758,6 +759,7 @@ impl OcSession {
             unsettled_started: false,
             loaded_key: None,
             own_thread_id: None,
+            goal: Goal::default(),
         }));
         lock(&self.threads).insert(session_id, state.clone());
         state
@@ -959,7 +961,7 @@ async fn while_alive<T, Fut: Future<Output = Result<T, HttpError>>>(
     };
     tokio::select! {
         answer = answered => answer,
-        _ = exited.wait_for(|exited| *exited) => Err(true),
+        _ = exited.wait_for(Option::is_some) => Err(true),
     }
 }
 
@@ -996,9 +998,22 @@ async fn reconnect(
         server::release(instance_id, &previous).await;
         // A restarted server forgot T3's MCP servers; the next turn adds them again.
         for state in lock(&session.threads).values() {
-            lock(state).mcp = None;
+            let mut state = lock(state);
+            state.mcp = None;
+            state.goal.forget();
         }
         session.graph.lock().await.forget_leads();
+        let native_goals = session.supports_goals();
+        lock(&session.payload)["capabilities"]["turns"]["supportsNativeGoals"] =
+            json!(native_goals);
+        if native_goals {
+            session.read_goals().await;
+        }
+        for session_id in session.thread_ids() {
+            let mut graph = session.graph.lock().await;
+            Box::pin(graph.recover_shells(session, &session_id)).await;
+            graph.flush(providers).await;
+        }
         let recovered = if next.external {
             tokio::time::timeout(RECONCILE_TIMEOUT, reconcile(session, providers))
                 .await
@@ -1041,6 +1056,11 @@ async fn reconcile(session: &Arc<OcSession>, providers: &Arc<Providers>) -> Resu
         }
         let mut graph = session.graph.lock().await;
         Box::pin(graph.recover(session, turn, history, &active)).await;
+        graph.flush(providers).await;
+    }
+    {
+        let mut graph = session.graph.lock().await;
+        Box::pin(graph.recover_images(session)).await;
         graph.flush(providers).await;
     }
     let owned: Vec<String> = {
@@ -1206,7 +1226,9 @@ impl Sessions {
     }
 
     pub async fn live_ids(&self) -> Vec<String> {
-        self.by_id.lock().await.keys().cloned().collect()
+        let mut ids: Vec<String> = self.by_id.lock().await.keys().cloned().collect();
+        ids.extend(self.v1.live_ids().await);
+        ids
     }
 
     /// `openSession`: borrows the server, subscribes before any call, and reads the cwd's models.
@@ -1237,14 +1259,6 @@ impl Sessions {
         let conn = server::borrow(&instance_id, &launch)
             .await
             .map_err(open_error)?;
-        // Node routes 1.x to its v1 adapter, which this server does not have.
-        if !super::status_opencode::is_v2(&conn.version) {
-            server::release(&instance_id, &conn).await;
-            return Err(open_error(format!(
-                "OpenCode {} is not supported; this server runs OpenCode 2.x sessions only.",
-                conn.version
-            )));
-        }
         let events = match conn.subscribe().await {
             Ok(events) => events,
             Err(error) => {
@@ -1253,14 +1267,14 @@ impl Sessions {
             }
         };
         let now = now_iso();
-        let native_goals = semver_at_least(&conn.version, (2, 2, 5));
+        let native_goals = adapter::has_native_goals(&conn.version);
         let session = Arc::new_cyclic(|me| OcSession {
             me: me.clone(),
             providers: Arc::downgrade(providers),
             instance_id: instance_id.clone(),
             provider_session_id: provider_session_id.to_owned(),
             conn: Mutex::new(conn),
-            graph: tokio::sync::Mutex::new(Graph::default()),
+            graph: tokio::sync::Mutex::new(Graph::new(&instance_id)),
             payload: Mutex::new(canonical_session(json!({
                 "id": provider_session_id,
                 "driver": DRIVER,
@@ -1297,7 +1311,14 @@ impl Sessions {
         &self,
         provider_session_id: &str,
         provider_turn_id: &str,
-    ) -> Option<Result<(), String>> {
+    ) -> Option<Result<(), ProviderError>> {
+        if let Some(result) = self
+            .v1
+            .interrupt(provider_session_id, provider_turn_id)
+            .await
+        {
+            return Some(result);
+        }
         let session = self.get(provider_session_id).await?;
         Some(Box::pin(session.interrupt_turn(provider_turn_id)).await)
     }
@@ -1309,6 +1330,13 @@ impl Sessions {
         provider_turn_id: &str,
         message: &super::SteerMessage,
     ) -> Option<Result<(), String>> {
+        if let Some(result) = self
+            .v1
+            .steer(provider_session_id, provider_turn_id, message)
+            .await
+        {
+            return Some(result);
+        }
         let session = self.get(provider_session_id).await?;
         Some(Box::pin(session.steer_turn(provider_turn_id, message)).await)
     }
@@ -1321,6 +1349,13 @@ impl Sessions {
         decision: Option<&str>,
         answers: Option<&Map<String, Value>>,
     ) -> Result<bool, ProviderError> {
+        if let Some(result) = self
+            .v1
+            .respond(provider_session_id, request_id, decision, answers)
+            .await
+        {
+            return result.map(|()| true).map_err(failed);
+        }
         let Some(session) = self.get(provider_session_id).await else {
             return Ok(false);
         };
@@ -1354,6 +1389,9 @@ impl Sessions {
     /// `unloadThread`: a thread with no running turn or background work is forgotten and its MCP
     /// server removed.
     pub async fn detach(&self, provider_session_id: &str, thread_id: &str) -> bool {
+        if self.v1.detach(provider_session_id).await {
+            return true;
+        }
         let Some(session) = self.get(provider_session_id).await else {
             return false;
         };
@@ -1404,7 +1442,9 @@ impl Sessions {
                 .collect()
         };
         futures_util::future::join_all(taken.iter().map(|(_, session)| session.close())).await;
-        taken.into_iter().map(|(id, _)| id).collect()
+        let mut released = self.v1.release_instance(instance_id).await;
+        released.extend(taken.into_iter().map(|(id, _)| id));
+        released
     }
 
     pub async fn shutdown(&self) {
@@ -1416,12 +1456,13 @@ impl Sessions {
             .map(|(_, session)| session)
             .collect();
         futures_util::future::join_all(sessions.iter().map(|session| session.close())).await;
+        self.v1.shutdown().await;
         server::shutdown().await;
     }
 }
 
 /// `providerThreadLoadKey`.
-fn load_key(start: &RunStartContext, session_id: &str) -> String {
+pub(super) fn load_key(start: &RunStartContext, session_id: &str) -> String {
     json!({
         "providerThread": session_id,
         "modelSelection": start.run["modelSelection"],
@@ -1510,10 +1551,7 @@ pub(super) async fn rollback_thread(
     let instance_id = provider_thread["providerInstanceId"]
         .as_str()
         .unwrap_or_default();
-    let provider_session_id = provider_thread["providerSessionId"].as_str().map_or_else(
-        || super::session_id_for(DRIVER, instance_id, target.thread_id),
-        str::to_owned,
-    );
+    let provider_session_id = super::shared_session_id(instance_id);
     let session = providers
         .opencode
         .open(
@@ -1600,6 +1638,31 @@ pub(super) async fn rollback_thread(
     Ok(snapshot)
 }
 
+impl OcSession {
+    /// What a session had going before this server loaded it: its goal and its shells.
+    async fn load_background(&self, start: &RunStartContext, state: &Arc<Mutex<ThreadState>>) {
+        let session_id = lock(state).session_id.clone();
+        if self.supports_goals() {
+            let read = tokio::time::timeout(INVENTORY_TIMEOUT, self.read_goal(&session_id));
+            if !matches!(read.await, Ok(Ok(_))) {
+                eprintln!("opencode: could not read a thread's goal");
+            }
+        }
+        let mut thread = start.provider_thread.clone();
+        thread["providerSessionId"] = json!(self.provider_session_id);
+        thread["status"] = json!("idle");
+        if let Some(goal) = &lock(state).goal.shown {
+            thread["goal"] = goal.clone();
+        }
+        let mut graph = self.graph.lock().await;
+        graph.adopt(state, thread);
+        Box::pin(graph.recover_shells(self, &session_id)).await;
+        if let Some(providers) = self.providers.upgrade() {
+            graph.flush(&providers).await;
+        }
+    }
+}
+
 /// `ensureThread` / `resumeThread`: the thread's OpenCode session, created or reloaded.
 async fn load_thread(
     session: &Arc<OcSession>,
@@ -1628,6 +1691,7 @@ async fn load_thread(
         let state = session.register(&native, &start.thread_id, &directory);
         if !loaded {
             session.stop_leftover_requests(&state).await;
+            session.load_background(start, &state).await;
         }
         session
             .write_rules(&state, &start.runtime_mode, &start.interaction_mode)
@@ -1767,7 +1831,7 @@ async fn prepare_user_mcp(
             );
         }
     }
-    if fresh && !semver_at_least(&session.conn().version, (2, 2, 6)) {
+    if fresh && !adapter::semver_at_least(&session.conn().version, (2, 2, 6)) {
         tokio::time::sleep(MCP_TOOL_RELOAD_SETTLE).await;
     }
 }
@@ -1825,7 +1889,7 @@ async fn prepare_turn(
         } else {
             eprintln!("opencode: could not add T3 Code's MCP server to OpenCode");
         }
-        if mcp_available && fresh && !semver_at_least(&session.conn().version, (2, 2, 6)) {
+        if mcp_available && fresh && !adapter::semver_at_least(&session.conn().version, (2, 2, 6)) {
             tokio::time::sleep(MCP_TOOL_RELOAD_SETTLE).await;
         }
     }
@@ -1924,7 +1988,11 @@ pub(crate) async fn start_turn(
     run_id: &str,
 ) -> Result<(), ProviderError> {
     let instance_id = start.instance_id().to_owned();
-    let provider_session_id = super::session_id_for(DRIVER, &instance_id, &start.thread_id);
+    let (launch, v2) = super::opencode1::resolve(providers, &instance_id).await;
+    if !v2 {
+        return super::opencode1::start_turn(providers, &launch, start, run_id).await;
+    }
+    let provider_session_id = super::shared_session_id(&instance_id);
     let engine = providers.engine().clone();
     let session = providers
         .opencode
@@ -1986,6 +2054,9 @@ pub(crate) async fn start_turn(
             .await
             .map_err(|error| start.load_failure(error))?,
     };
+    if let Some(goal) = lock(&state).goal.shown.clone() {
+        start.provider_thread["goal"] = goal;
+    }
     let session_id = lock(&state).session_id.clone();
     let own_thread_id = lock(&state).own_thread_id.clone();
     if let Some(active) = &lock(&state).active {
@@ -2172,9 +2243,11 @@ pub(crate) async fn start_turn(
     // The adapter's own record carries no context usage; only the run start's write does.
     started.provider_thread["contextUsage"] = Value::Null;
     if !malformed && !still_stopping && !start.provider_continuation {
-        Box::pin(setup)
-            .await
-            .map_err(|error| failed(error.message()))?;
+        if let Err(error) = Box::pin(setup).await {
+            // `forgetProviderThreadLoaded`: the next run loads the thread again.
+            lock(&state).loaded_key = None;
+            return Err(failed(error.message()));
+        }
     } else {
         drop(setup);
     }
@@ -2282,7 +2355,7 @@ struct Submission {
 }
 
 /// `commandOf`.
-fn command_of(text: &str) -> Option<(&str, &str)> {
+pub(super) fn command_of(text: &str) -> Option<(&str, &str)> {
     let rest = text.trim().strip_prefix('/')?;
     let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
     (end > 0).then(|| (&rest[..end], rest[end..].trim_start()))
@@ -2715,7 +2788,7 @@ impl OcSession {
     }
 
     /// `interruptTurn`. A user's Stop also ends the thread's background work.
-    async fn interrupt_turn(&self, provider_turn_id: &str) -> Result<(), String> {
+    async fn interrupt_turn(&self, provider_turn_id: &str) -> Result<(), ProviderError> {
         let Some(providers) = self.providers.upgrade() else {
             return Ok(());
         };
@@ -2740,16 +2813,16 @@ impl OcSession {
                 if self.graph.lock().await.active_turn(&session_id) != Some(turn_id) {
                     return Ok(());
                 }
-                return Err(format!(
+                return Err(ProviderError::Unresponsive(format!(
                     "OpenCode did not confirm the interrupt of turn {provider_turn_id} in time."
-                ));
+                )));
             }
             Some(Err(error)) => {
                 self.graph
                     .lock()
                     .await
                     .set_interrupted(&session_id, turn_id, false);
-                return Err(error.message());
+                return Err(failed(error.message()));
             }
             Some(Ok(reply)) => reply,
         };
@@ -2778,9 +2851,9 @@ impl OcSession {
                 }
                 Ok(())
             }
-            Interrupted::Idle => Err(format!(
+            Interrupted::Idle => Err(failed(format!(
                 "OpenCode session {session_id} had nothing running to stop"
-            )),
+            ))),
         }
     }
 
@@ -2838,7 +2911,8 @@ impl OcSession {
             attachments,
             &providers.engine().config.attachments_dir(),
         )));
-        let files = prompt_files(&self.conn(), attachments, providers);
+        let dir = providers.engine().config.attachments_dir();
+        let files = prompt_files(&self.conn(), attachments, &dir);
         if !files.is_empty() {
             body["files"] = json!(files);
         }
@@ -2856,6 +2930,18 @@ impl OcSession {
         let (session_id, turn_id) = (submission.session_id.as_str(), submission.turn_id);
         let text = submission.text.trim();
         let bare = submission.attachments.is_empty();
+        let goal = goal_command::parse(&submission.text, submission.attachments.len())
+            .filter(|_| self.supports_goals());
+        if goal == Some(GoalCommand::Show) {
+            if self.graph.lock().await.sending(session_id, turn_id) {
+                self.read_goal(session_id).await.map_err(|_| HttpError {
+                    status: 0,
+                    body: Value::Null,
+                })?;
+                self.finish_control(&providers, submission).await;
+            }
+            return Ok(());
+        }
         if bare && text == "/compact" {
             if !self.graph.lock().await.sending(session_id, turn_id) {
                 return Ok(());
@@ -2871,8 +2957,9 @@ impl OcSession {
                 .list_ids("/api/command", &submission.directory, "name")
                 .await;
             if commands.contains(name) {
+                let ends = matches!(goal, Some(GoalCommand::Pause | GoalCommand::Clear));
                 return self
-                    .submit_command(&providers, submission, name, arguments)
+                    .submit_command(&providers, submission, name, arguments, ends)
                     .await;
             }
         }
@@ -2897,6 +2984,16 @@ impl OcSession {
         Ok(())
     }
 
+    /// `finishControl`: a goal command that starts no execution ends its own turn.
+    async fn finish_control(&self, providers: &Arc<Providers>, submission: &Submission) {
+        let session_id = submission.session_id.as_str();
+        let mut graph = self.graph.lock().await;
+        if graph.active_turn(session_id) == Some(submission.turn_id) {
+            Box::pin(graph.finish(self, session_id, "completed", None, "reusable")).await;
+            graph.flush(providers).await;
+        }
+    }
+
     /// A `/command`: its request takes no prompt id, so the history before it marks its place, and
     /// it answers only once the whole execution ended.
     async fn submit_command(
@@ -2905,6 +3002,7 @@ impl OcSession {
         submission: &Submission,
         name: &str,
         arguments: &str,
+        ends_goal: bool,
     ) -> Result<(), HttpError> {
         let (session_id, turn_id) = (submission.session_id.as_str(), submission.turn_id);
         let messages = session_path(session_id, "/message");
@@ -2929,6 +3027,20 @@ impl OcSession {
         let conn = self.conn();
         let path = session_path(session_id, "/command");
         let body = with_nulls(json!({"name": name, "text": arguments}), &["delivery"]);
+        if ends_goal {
+            match conn.post(&path, &body).await {
+                // Codex takes pausing or clearing a missing goal as done, so this does too.
+                Err(error)
+                    if error.tag() != Some("CommandExecutionError")
+                        || error.body["message"] != "No goal is set." =>
+                {
+                    return Err(error);
+                }
+                _ => {}
+            }
+            self.finish_control(providers, submission).await;
+            return Ok(());
+        }
         let mut reply = tokio::spawn(async move { conn.post(&path, &body).await });
         tokio::select! {
             answer = &mut reply => {

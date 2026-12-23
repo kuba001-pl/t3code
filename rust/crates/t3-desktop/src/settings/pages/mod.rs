@@ -12,22 +12,27 @@ mod devices;
 pub mod diagnostics;
 mod dialogs;
 mod diffs;
+mod environments;
+mod environments_details;
+pub mod environments_map;
+pub mod fleet;
 mod font_previews;
 mod general;
 mod issue_trackers;
 mod keybinding_when;
 pub mod keybindings;
+pub mod links;
 mod maintenance;
 mod more;
 pub mod pairing_link;
 mod scheduled_deliveries;
 mod scheduled_editor;
-mod scheduled_tasks;
+pub mod scheduled_tasks;
 pub use more::LICENSES_SEARCH_OPEN;
 mod provider_models;
 mod provider_sections;
 mod provider_setup;
-mod providers;
+pub mod providers;
 pub mod source_control;
 mod source_control_hosts;
 mod theme_collection;
@@ -47,6 +52,7 @@ use serde_json::Value;
 use super::widgets::{self, Row};
 use super::{Page, SettingsView, store};
 use crate::theme::Theme;
+use crate::ui::Tipped as _;
 
 /// `SettingsUnavailableGroup`: an info line, then the rows dimmed.
 pub fn unavailable(message: &str, rows: Vec<AnyElement>, theme: &Theme) -> AnyElement {
@@ -105,7 +111,15 @@ pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
                 serde_json::json!({}),
                 cx,
             );
-            load_auth_session(view, cx);
+            let key = view.session.read(cx).key;
+            connections::load_session(view, key, cx);
+        }
+        Page::Connections => {
+            let machines = &view.host.read(cx).machines;
+            let keys: Vec<_> = machines.iter().map(|machine| machine.key).collect();
+            for key in keys {
+                connections::load_session(view, key, cx);
+            }
         }
         Page::ScheduledTasks => view.load_stream(
             "scheduled-tasks",
@@ -145,30 +159,22 @@ pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
     }
 }
 
-/// `GET /api/auth/session`: which permissions this client's credential holds.
-fn load_auth_session(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
-    if view.data.contains_key("auth-session") {
+/// `useNowSecond`: repaints with the clock's next second, while the caller keeps asking.
+fn tick(view: &mut SettingsView, id: &str, cx: &mut Context<SettingsView>) {
+    if view
+        .scratch
+        .insert(id.to_owned(), Value::Bool(true))
+        .is_some()
+    {
         return;
     }
-    let Some((base, token)) = view.session.read(cx).media().cloned() else {
-        return;
-    };
-    view.data
-        .insert("auth-session".into(), super::Load::Loading);
-    let request =
-        crate::bridge::spawn(
-            async move { t3_client::http::auth_session(&base, &token).await.ok() },
-        );
+    let id = id.to_owned();
     cx.spawn(async move |this, cx| {
-        let state = request.await.flatten();
+        cx.background_executor()
+            .timer(crate::time::until_next(1000))
+            .await;
         let _ = this.update(cx, |this, cx| {
-            this.data.insert(
-                "auth-session".into(),
-                match state.and_then(|state| serde_json::to_value(state).ok()) {
-                    Some(value) => super::Load::Ready(value),
-                    None => super::Load::Failed("unavailable".into()),
-                },
-            );
+            this.scratch.remove(&id);
             cx.notify();
         });
     })
@@ -181,7 +187,7 @@ fn load_licenses(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
         return;
     }
     view.data.insert("licenses".into(), super::Load::Loading);
-    let Some(base) = view.session.read(cx).server_url.clone() else {
+    let Some(base) = view.session.read(cx).server_url() else {
         view.data.insert(
             "licenses".into(),
             super::Load::Failed("The license manifest could not load.".into()),
@@ -237,7 +243,7 @@ pub fn render(
         Page::Projects => agents::projects(view, theme, window, cx),
         Page::ScheduledTasks => scheduled_tasks::page(view, theme, window, cx),
         Page::Tools => agents::tools(view, theme, window, cx),
-        Page::Connections => connections::environments(view, theme, window, cx),
+        Page::Connections => environments::render(view, theme, window, cx),
         Page::Access => connections::access(view, theme, window, cx),
         Page::Diagnostics => diagnostics::render(view, theme, window, cx),
         Page::Voice => voice::render(view, theme, window, cx),
@@ -394,6 +400,24 @@ pub fn apply_restore_defaults(cx: &mut App) {
     crate::set_appearance_mode(crate::theme::AppearanceMode::System, cx);
 }
 
+/// The settings whose rows have no `resetAction`.
+const WITHOUT_RESET: [&str; 14] = [
+    "enableDeviceSupport",
+    "enableAgentDeviceAccess",
+    "threadGroupsEnabled",
+    "guestSharingEnabled",
+    "workflowsEnabled",
+    "backgroundCompactionEnabled",
+    "mcpGatewayEnabled",
+    "simlockDeviceHostsEnabled",
+    "autoResumeLimitedThreads",
+    "snoozeLimitedThreads",
+    "sidebarAutoSettleKeepPullRequests",
+    "reviewGuidesEnabled",
+    "reviewGuideModelSelection",
+    "sourceControlWriterModelSelection",
+];
+
 impl SettingsView {
     /// `serverConfig.environment.capabilities[name] === true`.
     pub fn capability(&self, name: &str, cx: &App) -> bool {
@@ -546,7 +570,8 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// The reset button a row shows while its value differs from the default.
+    /// What a setting's row shows after its title: the reset button while its value differs from
+    /// the default, and where a machine's value comes from.
     pub fn reset_for(
         &self,
         id: &str,
@@ -555,14 +580,20 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let default = store::default_of(key);
-        (self.value(key, cx) != default).then(|| {
+        let resets = !WITHOUT_RESET.contains(&key)
+            && (self.mixed(key, cx) || self.value(key, cx) != default);
+        let reset = resets.then(|| {
             widgets::reset_button(SharedString::from(format!("{id}-reset")), theme)
-                .tooltip(crate::ui::tip("Reset to default"))
+                .tip("Reset to default")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.update(vec![(key, default.clone())], cx);
                 }))
-                .into_any_element()
+        });
+        let source = self.value_source(id, key, theme, cx);
+        (reset.is_some() || source.is_some()).then(|| {
+            let marks = div().flex().gap(px(6.));
+            marks.children(reset).children(source).into_any_element()
         })
     }
 
@@ -570,24 +601,28 @@ impl SettingsView {
     pub fn switch_row(
         &self,
         id: &str,
-        description: &str,
+        description: impl IntoElement,
         key: &'static str,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let checked = self.bool(key, cx);
+        // Off for all, when the machines in scope disagree: the next press turns it on for all.
+        let mixed = self.mixed(key, cx);
+        let checked = !mixed && self.bool(key, cx);
+        let toggle = move |this: &mut Self, cx: &mut Context<Self>| {
+            this.update(vec![(key, Value::Bool(!checked))], cx);
+        };
+        let control = if mixed {
+            widgets::mixed_switch(SharedString::from(format!("{id}-switch")), theme)
+                .on_click(cx.listener(move |this, _, _, cx| toggle(this, cx)))
+                .into_any_element()
+        } else {
+            self.switch(id, checked, toggle, theme, cx)
+        };
         Row::new(super::title(id))
-            .description(description.to_owned())
+            .description_element(description)
             .reset(self.reset_for(id, key, theme, cx))
-            .control(self.switch(
-                id,
-                checked,
-                move |this, cx| {
-                    this.update(vec![(key, Value::Bool(!checked))], cx);
-                },
-                theme,
-                cx,
-            ))
+            .control(control)
             .render(theme)
     }
 
@@ -621,7 +656,11 @@ impl SettingsView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let current = self.value(key, cx);
+        let current = if self.mixed(key, cx) {
+            Value::from("Mixed")
+        } else {
+            self.value(key, cx)
+        };
         let control = self.select(
             id,
             &current,
@@ -653,6 +692,22 @@ impl SettingsView {
         cx: &mut Context<Self>,
         on_pick: impl Fn(&mut Self, Value, &mut Context<Self>) + Clone + 'static,
     ) -> AnyElement {
+        self.select_as(id, current, options, width, false, theme, cx, on_pick)
+    }
+
+    /// `Select`, in the 32 px default size with `tall`, else in the 28 px `sm` size.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_as(
+        &self,
+        id: &str,
+        current: &Value,
+        options: Vec<Choice>,
+        width: f32,
+        tall: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+        on_pick: impl Fn(&mut Self, Value, &mut Context<Self>) + Clone + 'static,
+    ) -> AnyElement {
         let menu_id = SharedString::from(format!("{id}-select"));
         let open = self.open_menu.as_ref() == Some(&menu_id);
         let picked = options.iter().find(|choice| &choice.value == current);
@@ -676,16 +731,37 @@ impl SettingsView {
                 crate::ui::icon(name, px(14.), theme.muted_foreground).into_any_element()
             })
         };
-        let trigger = widgets::select_trigger(menu_id.clone(), lead, label, width, theme).on_click(
-            cx.listener({
+        let placeholder = picked.is_some_and(|choice| choice.disabled);
+        let trigger = widgets::select_trigger(menu_id.clone(), lead, label, width, theme)
+            .when(tall, |trigger| trigger.h(px(32.)).pl(px(11.)).pr(px(7.)))
+            .when(placeholder, |trigger| {
+                trigger.text_color(theme.muted_foreground)
+            })
+            .on_click(cx.listener({
                 let menu_id = menu_id.clone();
                 move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
-            }),
-        );
+            }));
         let popup = open.then(|| {
+            let highlighted = self
+                .menu_at
+                .get()
+                .or_else(|| options.iter().position(|choice| &choice.value == current));
+            self.menu_at.set(highlighted);
+            *self.menu_rows.borrow_mut() = options
+                .iter()
+                .enumerate()
+                .filter(|(_, choice)| !choice.disabled)
+                .map(|(index, choice)| {
+                    let (on_pick, value) = (on_pick.clone(), choice.value.clone());
+                    let pick: super::Action =
+                        std::rc::Rc::new(move |this, cx| on_pick(this, value.clone(), cx));
+                    (index, pick)
+                })
+                .collect();
             let rows: Vec<AnyElement> = options
                 .into_iter()
                 .enumerate()
+                .filter(|(_, choice)| !choice.disabled)
                 .map(|(index, choice)| {
                     let selected = &choice.value == current;
                     let on_pick = on_pick.clone();
@@ -741,30 +817,49 @@ impl SettingsView {
                             theme,
                         )
                     }
-                    .when(selected, |row| row.bg(theme.accent));
-                    if choice.disabled {
-                        row.opacity(0.64).into_any_element()
-                    } else {
-                        row.on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_menu = None;
-                            on_pick(this, value.clone(), cx);
+                    .map(|row| {
+                        let highlighted = highlighted == Some(index);
+                        widgets::select_row_fill(row, highlighted, selected, theme)
+                    });
+                    row.on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                        if *over && this.menu_at.replace(Some(index)) != Some(index) {
                             cx.notify();
-                        }))
-                        .into_any_element()
-                    }
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_menu = None;
+                        on_pick(this, value.clone(), cx);
+                        cx.notify();
+                    }))
+                    .into_any_element()
                 })
                 .collect();
+            let list = crate::ui::popup(theme)
+                .id(SharedString::from(format!("{id}-popup")))
+                .min_w(px(width))
+                .p_1()
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.open_menu = None;
+                    cx.notify();
+                }))
+                .children(rows);
+            // Above the trigger where there is no room below it.
+            let trigger = gpui_kit::size(px(width), px(if tall { 32. } else { 28. }));
+            let trigger = gpui_kit::Bounds::new(gpui_kit::Point::default(), trigger);
+            // `align="end"` in a settings row, else `align="start"`.
+            let (anchor, corner) = match tall {
+                true => (gpui_kit::Anchor::TopLeft, gpui_kit::Anchor::BottomLeft),
+                false => (gpui_kit::Anchor::TopRight, gpui_kit::Anchor::BottomRight),
+            };
             deferred(
-                div().absolute().top(px(32.)).right_0().child(
-                    crate::ui::popup(theme)
-                        .id(SharedString::from(format!("{id}-popup")))
-                        .min_w(px(width))
-                        .p_1()
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.open_menu = None;
-                            cx.notify();
-                        }))
-                        .children(rows),
+                div().absolute().inset_0().child(
+                    gpui_kit::anchored()
+                        .position_mode(gpui_kit::AnchoredPositionMode::Local)
+                        .anchor(anchor)
+                        .attach(trigger, corner)
+                        .offset(gpui_kit::point(px(0.), px(4.)))
+                        .snap_to_window_with_margin(px(4.))
+                        .child(list),
                 ),
             )
             .with_priority(1)
@@ -885,17 +980,6 @@ impl SettingsView {
             .child(plus)
             .into_any_element()
     }
-}
-
-/// `formatEnvironmentQueryError`: a typed failure's message, else the generic line.
-pub fn request_error(error: &str) -> String {
-    error
-        .strip_prefix("RPC failed: ")
-        .filter(|message| *message != "typed error")
-        .map_or_else(
-            || "The environment request failed.".to_owned(),
-            str::to_owned,
-        )
 }
 
 /// The debug driver's `sched-*` verbs: open the task editor (new, from a template by index or

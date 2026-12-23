@@ -12,7 +12,7 @@ use crate::context_menu::{Item, MenuState};
 use crate::project_icon::project_icon;
 use crate::session::{OpenProjectSettings, Page, Session};
 use crate::theme::Theme;
-use crate::ui::{icon, tip};
+use crate::ui::{Tipped, icon};
 
 impl Sidebar {
     /// The rows and the line under them, or nothing without drafts.
@@ -58,6 +58,7 @@ impl Sidebar {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let project = (session.shell.projects.iter()).find(|p| p.id == row.home.project)?;
+        let name = self.project_name(project);
         let group = SharedString::from(format!("draft-row-{}", row.id));
         let ink = theme.foreground;
         let discard = {
@@ -74,7 +75,7 @@ impl Sidebar {
                 .group_hover(group.clone(), |style| style.opacity(1.))
                 .text_color(theme.muted_foreground)
                 .hover(move |style| style.text_color(ink))
-                .tooltip(tip("Discard draft"))
+                .tip("Discard draft")
                 .child(icon("x", px(12.), theme.muted_foreground))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -96,12 +97,7 @@ impl Sidebar {
                     .gap(px(6.))
                     .h(px(20.))
                     .child(draft_mark(theme))
-                    .child(project_icon(
-                        Some(project),
-                        &project.title,
-                        ICON_SIZE,
-                        theme,
-                    ))
+                    .child(project_icon(Some(project), name, ICON_SIZE, theme))
                     .child(
                         div()
                             .flex_1()
@@ -110,7 +106,7 @@ impl Sidebar {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.secondary_label)
-                            .child(project.title.clone()),
+                            .child(name.to_owned()),
                     )
                     .child(discard),
             )

@@ -11,7 +11,7 @@ use gpui_kit::{
 use serde_json::Value;
 
 use crate::theme::Theme;
-use crate::ui::{icon, popup, tip};
+use crate::ui::{Tipped, icon, popup};
 
 /// `PULL_REQUEST_REACTION_ORDER`.
 pub const ORDER: [&str; 8] = [
@@ -109,7 +109,7 @@ pub fn bar<T: 'static>(
                             toggle(this, content, !reacted, cx);
                         }))
                 })
-                .tooltip(tip(name(content)))
+                .tip(name(content))
                 .child(crate::issues::reaction_emoji(content))
                 .child(reaction["count"].as_u64().unwrap_or(0).to_string()),
         );
@@ -137,7 +137,7 @@ pub fn bar<T: 'static>(
                     .cursor_pointer()
                     .when(reacted, |b| b.bg(theme.primary.opacity(0.1)))
                     .hover(move |style| style.bg(hover))
-                    .tooltip(tip(name(content)))
+                    .tip(name(content))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         set_open(this, None, cx);
                         toggle(this, content, !reacted, cx);
@@ -170,7 +170,7 @@ pub fn bar<T: 'static>(
                         .text_color(muted)
                         .cursor_pointer()
                         .hover(move |style| style.border_color(hover_border))
-                        .tooltip(tip("Add a reaction"))
+                        .tip("Add a reaction")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             set_open(this, (!open).then(|| key.clone()), cx);
                         }))

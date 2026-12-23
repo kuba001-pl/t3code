@@ -32,7 +32,7 @@ use crate::side_chat::{SideChatEvent, SideChatPane};
 use crate::subagents::{OpenSubagent, Subagents, logic, opens_in_panel};
 use crate::terminal::drawer::{PanelChange, TerminalDrawer};
 use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
-use crate::ui::{icon, popup, theme, tip};
+use crate::ui::{Tipped, icon, popup, theme};
 
 /// `PREVIEW_PANEL_DEFAULT_WIDTH` / `_MIN_WIDTH` / `_MAX_WIDTH_FRACTION` / `SIBLING_COLUMN_MIN_WIDTH`.
 pub const DEFAULT_WIDTH: f32 = 540.;
@@ -384,7 +384,7 @@ pub struct RightPanel {
 }
 
 /// `encodeURIComponent`.
-fn encode_component(text: &str) -> String {
+pub(crate) fn encode_component(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
@@ -1396,7 +1396,7 @@ impl RightPanel {
     }
 
     /// `openSideThread`: a tab beside its parent, or the main view.
-    fn open_subagent(&mut self, event: &OpenSubagent, cx: &mut Context<Self>) {
+    pub fn open_subagent(&mut self, event: &OpenSubagent, cx: &mut Context<Self>) {
         if opens_in_panel(event.intent, cx) {
             self.focus_side_chat = true;
             self.open(Surface::thread(&event.thread), cx);
@@ -1474,11 +1474,7 @@ impl RightPanel {
                     .threads
                     .get(&id)
                     .map_or("", |thread| &thread.title);
-                return Some(CopyTarget::thread(
-                    session.environment_id.as_deref(),
-                    &id,
-                    title,
-                ));
+                return Some(CopyTarget::thread(session.environment_id(), &id, title));
             }
             _ => {}
         }
@@ -1518,7 +1514,7 @@ impl RightPanel {
                             }))
                     })
                     .when(!available, |row| {
-                        row.tooltip(tip(self.reason(action, action.reason, cx)))
+                        row.tip(self.reason(action, action.reason, cx))
                     })
                     .child(icon(
                         action.icon,
@@ -1594,8 +1590,7 @@ impl RightPanel {
                     .text_sm()
                     .text_color(theme.foreground)
                     .when(!available, |row| {
-                        row.opacity(0.5)
-                            .tooltip(tip(self.reason(action, action.hint, cx)))
+                        row.opacity(0.5).tip(self.reason(action, action.hint, cx))
                     })
                     .when(available, |row| {
                         row.cursor_pointer()
@@ -1708,7 +1703,7 @@ impl RightPanel {
                 )
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
-                .tooltip(tip(maximize_tip))
+                .tip(maximize_tip)
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_maximized(cx))),
             )
             .child(
@@ -1722,7 +1717,7 @@ impl RightPanel {
                         theme.muted_foreground
                     },
                 )
-                .tooltip(tip(terminal_tip))
+                .tip(terminal_tip)
                 .when(available, |button| {
                     button
                         .cursor_pointer()
@@ -1739,7 +1734,7 @@ impl RightPanel {
                 toggle("toggle-right-panel", "panel-right", true, glyph)
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .tooltip(tip(panel_tip))
+                    .tip(panel_tip)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle(cx))),
             )
             .into_any_element()
@@ -1797,7 +1792,7 @@ impl Render for RightPanel {
                     .hover(|style| style.bg(theme.accent))
                     .child(icon("plus", px(14.), theme.muted_foreground))
                     .when(!self.add_menu_open, |button| {
-                        button.tooltip(tip(
+                        button.tip(
                             match crate::keybindings::shortcut("rightPanel.new", "mod+t", cx) {
                                 Some(spec) => format!(
                                     "Add panel surface ({})",
@@ -1805,7 +1800,7 @@ impl Render for RightPanel {
                                 ),
                                 None => "Add panel surface".to_owned(),
                             },
-                        ))
+                        )
                     })
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                         this.over_add_trigger = *hovered;

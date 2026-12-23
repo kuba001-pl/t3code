@@ -732,7 +732,9 @@ impl DiffPanel {
         reference: Value,
         cx: &mut Context<Self>,
     ) {
-        let Some((base, token)) = self.session.read(cx).media().cloned() else {
+        let session = self.session.read(cx);
+        let project = reference["projectId"].as_str().unwrap_or_default();
+        let Some((base, token)) = session.machine_of_project(project).media().cloned() else {
             self.fail(generation, "Not connected.".into(), cx);
             return;
         };

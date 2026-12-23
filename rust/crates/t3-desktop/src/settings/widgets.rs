@@ -225,6 +225,7 @@ impl Row {
         let stacked = self.stacked;
         let muted = theme.muted_foreground;
         div()
+            .group(super::value_source::ROW_GROUP)
             .flex()
             .flex_col()
             .px_4()
@@ -269,7 +270,8 @@ impl Row {
                                         div()
                                             .flex()
                                             .flex_none()
-                                            .size(px(20.))
+                                            .h(px(20.))
+                                            .min_w(px(20.))
                                             .items_center()
                                             .justify_center()
                                             .child(reset)
@@ -308,6 +310,21 @@ impl Row {
     }
 }
 
+/// A sentence with a link in it. Words are laid out one by one, so the link wraps with them.
+pub fn with_link(before: &str, link: impl IntoElement, after: &str) -> Div {
+    let words = |text: &str| -> Vec<_> {
+        text.split_inclusive(' ')
+            .map(|word| SharedString::from(word.replace(' ', "\u{a0}")))
+            .collect()
+    };
+    div()
+        .flex()
+        .flex_wrap()
+        .children(words(before))
+        .child(link)
+        .children(words(after))
+}
+
 /// `Switch`: a 30x18 pill, 2px inset, 14px thumb; `bg-input` off, `bg-primary` on.
 pub fn switch(
     id: impl Into<ElementId>,
@@ -340,6 +357,27 @@ pub fn switch(
                 .bg(thumb)
                 .shadow(shadow_xs(theme)),
         )
+}
+
+/// `Switch mixed`: the thumb rests halfway on the off track.
+pub fn mixed_switch(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
+    let thumb = if theme.is_dark() {
+        theme.muted_foreground
+    } else {
+        theme.background
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(px(30.))
+        .h(px(18.))
+        .rounded_full()
+        .bg(theme.input)
+        .cursor_pointer()
+        .child(div().size(px(14.)).rounded_full().bg(fade(thumb, 0.7)))
 }
 
 /// The bordered field look shared by select triggers, inputs and outline buttons.
@@ -480,7 +518,29 @@ pub fn ghost_button(
     height: f32,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let hover = theme.accent;
+    ghost_colored(id, icon_name, label, height, theme.foreground, theme)
+}
+
+/// `variant="ghost-muted"`: its text is muted until hovered.
+pub fn ghost_muted_button(
+    id: impl Into<ElementId>,
+    icon_name: Option<&'static str>,
+    label: Option<SharedString>,
+    height: f32,
+    theme: &Theme,
+) -> Stateful<Div> {
+    ghost_colored(id, icon_name, label, height, theme.muted_foreground, theme)
+}
+
+fn ghost_colored(
+    id: impl Into<ElementId>,
+    icon_name: Option<&'static str>,
+    label: Option<SharedString>,
+    height: f32,
+    text: Hsla,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let (hover, ink) = (theme.accent, theme.foreground);
     let square = label.is_none();
     div()
         .id(id)
@@ -496,9 +556,9 @@ pub fn ghost_button(
         .text_xs()
         .line_height(px(16.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(theme.foreground)
+        .text_color(text)
         .cursor_pointer()
-        .hover(move |style| style.bg(hover))
+        .hover(move |style| style.bg(hover).text_color(ink))
         .children(icon_name.map(|name| {
             icon(
                 name,
@@ -630,14 +690,17 @@ pub fn menu_item(
         .flex()
         .items_center()
         .gap_2()
-        .h(px(32.))
+        .h(px(28.))
         .px_2()
         .rounded(px(6.))
         .text_sm()
         .line_height(px(20.))
         .text_color(theme.foreground)
         .cursor_pointer()
-        .hover(move |style| style.bg(hover))
+        // A picked select row keeps its fill under the pointer.
+        .when(check || !selected, |row| {
+            row.hover(move |style| style.bg(hover))
+        })
         .when(check, |row| {
             row.child(
                 div()
@@ -656,6 +719,30 @@ pub fn menu_item(
                 .whitespace_nowrap()
                 .child(label.into()),
         )
+}
+
+/// Where an arrow key moves the highlight of an open select list, which doesn't wrap.
+pub fn select_step(enabled: &[usize], at: Option<usize>, key: &str) -> Option<usize> {
+    let position = at.and_then(|at| enabled.iter().position(|index| *index == at));
+    let next = match (key, position) {
+        ("down", Some(position)) => (position + 1).min(enabled.len() - 1),
+        ("up", Some(position)) => position.saturating_sub(1),
+        ("down", None) | ("home", _) => 0,
+        ("up", None) | ("end", _) => enabled.len().checked_sub(1)?,
+        _ => return None,
+    };
+    enabled.get(next).copied()
+}
+
+/// The fill of a select row; the picked one keeps its own under the highlight.
+pub fn select_row_fill<E: Styled>(row: E, highlighted: bool, picked: bool, theme: &Theme) -> E {
+    if picked {
+        row.bg(fade(theme.foreground, 0.08))
+    } else if highlighted {
+        row.bg(theme.accent)
+    } else {
+        row
+    }
 }
 
 /// The bordered box of `Input size="sm"`: 28px, `px-2.5`, text-sm.

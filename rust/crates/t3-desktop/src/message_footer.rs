@@ -16,7 +16,7 @@ use crate::session::Session;
 use crate::session::rewind::Target;
 use crate::theme::{RADIUS, Theme};
 use crate::time;
-use crate::ui::{icon, theme, tip};
+use crate::ui::{Tipped, icon, theme};
 
 /// The group a message row and its footer share.
 pub const GROUP: &str = "message";
@@ -62,7 +62,7 @@ impl RenderOnce for CopyAction {
         let done = *copied.read(cx);
         let glyph = if done { "check" } else { self.glyph };
         action(self.id, glyph, theme(cx))
-            .tooltip(tip(self.label))
+            .tip(self.label)
             .when(!done, |button| {
                 button.on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(self.text.clone()));
@@ -94,14 +94,16 @@ fn sent_at(iso: &str, theme: &Theme) -> gpui_kit::Div {
 }
 
 /// `promptLinkFor`: a link that opens a new thread with this prompt.
-fn prompt_link(prompt: &str) -> Option<String> {
+pub fn prompt_link(prompt: &str, context: &[(&str, String)]) -> Option<String> {
     let prompt = prompt.trim();
     if prompt.is_empty() || prompt.encode_utf16().count() > LINK_MAX_CHARS {
         return None;
     }
-    url::Url::parse_with_params("https://app.t3.codes/new", [("prompt", prompt)])
-        .ok()
-        .map(String::from)
+    let mut link = url::Url::parse("https://app.t3.codes/new").ok()?;
+    link.query_pairs_mut()
+        .append_pair("prompt", prompt)
+        .extend_pairs(context);
+    Some(link.into())
 }
 
 /// `rewind` goes back to before the message, where the thread can.
@@ -115,7 +117,7 @@ pub fn user(
 ) -> gpui_kit::Div {
     let id = |name: &str| ElementId::Name(format!("{name}:{}", item.base.id).into());
     let text = crate::chips::with_labels(text);
-    let link = prompt_link(&text);
+    let link = prompt_link(&text, &[]);
     div()
         .flex()
         .h(px(24.))
@@ -134,7 +136,7 @@ pub fn user(
                         || (state.thread.read(cx).detail.as_ref())
                             .is_some_and(|detail| detail.activity_run().is_some());
                     let session = session.clone();
-                    let edit = action(id("edit"), "pencil", theme).tooltip(tip("Edit from here"));
+                    let edit = action(id("edit"), "pencil", theme).tip("Edit from here");
                     if busy {
                         edit.opacity(0.64).cursor_default()
                     } else {
@@ -197,7 +199,7 @@ pub fn assistant(
             let session = session.clone();
             let thread = item.base.thread_id.clone();
             action(id("fork"), "git-fork", theme)
-                .tooltip(tip("Fork from this response"))
+                .tip("Fork from this response")
                 .on_click(move |_, _, cx| {
                     session.update(cx, |session, cx| {
                         session.fork_from_run(thread.clone(), run.clone(), cx);
@@ -210,7 +212,7 @@ pub fn assistant(
                 let (session, item) = (session.clone(), item.clone());
                 row.child(
                     action(id("reply"), "reply", theme)
-                        .tooltip(tip("Reply to this response"))
+                        .tip("Reply to this response")
                         .on_click(move |_, _, cx| {
                             let record = crate::reply::record(&item, session.read(cx), cx);
                             if let Some(record) = record {

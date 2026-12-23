@@ -22,7 +22,7 @@ use gpui_kit::{
 };
 
 use crate::theme::Theme;
-use crate::ui::{icon, popup};
+use crate::ui::{Tipped as _, icon, popup};
 
 #[derive(Default)]
 pub struct Submenus {
@@ -68,7 +68,15 @@ pub fn surface(theme: &Theme) -> Div {
 
 /// `MenuItem`: `min-h-7 px-2 py-1 gap-2 rounded-sm text-sm`, accent on hover.
 pub fn row(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
-    let hover = theme.accent;
+    row_over(id, theme.accent, theme.foreground)
+}
+
+/// `MenuItem variant="destructive"`.
+pub fn danger_row(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
+    row_over(id, theme.destructive.opacity(0.1), theme.error_foreground)
+}
+
+fn row_over(id: impl Into<ElementId>, hover: Hsla, text: Hsla) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -81,7 +89,7 @@ pub fn row(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
         .cursor_pointer()
         .text_sm()
         .line_height(px(20.))
-        .text_color(theme.foreground)
+        .text_color(text)
         .hover(move |style| style.bg(hover))
 }
 
@@ -90,8 +98,7 @@ pub fn glyph(name: &'static str, color: Hsla) -> AnyElement {
     icon(name, px(14.), color).mx(px(-2.)).into_any_element()
 }
 
-/// `MenuRadioItem` with its trailing `MenuRadioItemIndicator`: the checked row is tinted
-/// (`bg-foreground/8`).
+/// `MenuRadioItem`: the checked row is tinted (`bg-foreground/8`). Some menus add a [`tick`].
 pub fn radio(
     id: impl Into<ElementId>,
     lead: Option<AnyElement>,
@@ -103,9 +110,11 @@ pub fn radio(
         .when(checked, |row| row.bg(theme.foreground.opacity(0.08)))
         .children(lead)
         .child(div().flex_1().min_w_0().truncate().child(label.into()))
-        .when(checked, |row| {
-            row.child(icon("check", px(14.), theme.foreground))
-        })
+}
+
+/// `MenuRadioItemIndicator`.
+pub fn tick(checked: bool, theme: &Theme) -> Option<AnyElement> {
+    checked.then(|| icon("check", px(14.), theme.foreground).into_any_element())
 }
 
 /// `MenuRadioItem` around richer content than a glyph and a label.
@@ -126,9 +135,6 @@ pub fn radio_row(
                 .gap_2()
                 .child(content),
         )
-        .when(checked, |row| {
-            row.child(icon("check", px(14.), theme.foreground))
-        })
 }
 
 /// `MenuCheckboxItem` with the indicator leading (`grid-cols-[1rem_1fr] pe-4`).
@@ -182,8 +188,8 @@ pub fn value(text: impl Into<SharedString>, theme: &Theme) -> AnyElement {
 pub fn sub<T: HasSubmenus>(
     key: &'static str,
     menus: &Submenus,
-    lead: AnyElement,
-    label: impl Into<SharedString>,
+    lead: impl Into<Option<AnyElement>>,
+    label: impl IntoElement,
     trailing: Option<AnyElement>,
     theme: &Theme,
     cx: &mut Context<T>,
@@ -194,8 +200,8 @@ pub fn sub<T: HasSubmenus>(
     let anchor = triggers.borrow().get(key).copied();
     let trigger = row(SharedString::from(format!("submenu-{key}")), theme)
         .when(open, |row| row.bg(theme.accent))
-        .child(lead)
-        .child(div().flex_1().whitespace_nowrap().child(label.into()))
+        .children(lead.into())
+        .child(div().flex_1().whitespace_nowrap().child(label))
         .children(trailing)
         .child(
             icon(
@@ -275,44 +281,107 @@ pub fn radio_sub<T: HasSubmenus>(
     cx: &mut Context<T>,
     pick: impl Fn(&mut T, &'static str, &mut Context<T>) + Clone + 'static,
 ) -> AnyElement {
-    let current = options
-        .iter()
-        .find(|option| option.0 == value)
+    let rows = options.iter().map(PickRow::choice).collect();
+    let value = options.iter().find(|option| option.0 == value);
+    let value = value.unwrap_or(&options[0]).0;
+    let pick = move |this: &mut T, picked: Option<String>, cx: &mut Context<T>| {
+        let picked = options
+            .iter()
+            .find(|option| Some(option.0) == picked.as_deref());
+        if let Some(option) = picked {
+            pick(this, option.0, cx);
+        }
+    };
+    pick_sub(key, menus, label, rows, Some(value), theme, cx, pick)
+}
+
+/// One choice of [`pick_sub`]; the one without a value is "All".
+pub struct PickRow {
+    pub value: Option<String>,
+    pub label: SharedString,
+    pub mark: Box<dyn Fn(Hsla) -> AnyElement>,
+    /// Why it cannot be picked.
+    pub unavailable: Option<SharedString>,
+}
+
+impl PickRow {
+    pub fn choice(&(value, label, icon_name): &Choice) -> Self {
+        Self {
+            value: Some(value.to_owned()),
+            ..Self::all(label, icon_name)
+        }
+    }
+
+    pub fn all(label: &'static str, icon_name: &'static str) -> Self {
+        Self {
+            value: None,
+            label: label.into(),
+            mark: Box::new(move |ink| glyph(icon_name, ink)),
+            unavailable: None,
+        }
+    }
+}
+
+/// The rows of a menu of [`PickRow`]s; `ticks` marks the current one like the Filters submenus.
+pub fn pick_rows<T: 'static>(
+    key: &'static str,
+    options: Vec<PickRow>,
+    value: Option<&str>,
+    ticks: bool,
+    theme: &Theme,
+    cx: &mut Context<T>,
+    pick: impl Fn(&mut T, Option<String>, &mut Context<T>) + Clone + 'static,
+) -> Vec<AnyElement> {
+    let rows = options.into_iter().enumerate().map(|(index, option)| {
+        let checked = option.value.as_deref() == value;
+        let id = SharedString::from(format!("filter-{key}-{index}"));
+        let mark = Some((option.mark)(theme.foreground));
+        if let Some(reason) = option.unavailable {
+            return row_over(id, gpui_kit::transparent_black(), theme.foreground)
+                .children(mark)
+                .child(div().min_w_0().truncate().child(option.label))
+                .child(div().flex_none().child("· Unavailable"))
+                .opacity(0.64)
+                .cursor_default()
+                .tip(reason)
+                .into_any_element();
+        }
+        let pick = pick.clone();
+        radio(id, mark, option.label, checked, theme)
+            .children(tick(checked && ticks, theme))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !checked {
+                    pick(this, option.value.clone(), cx);
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    });
+    rows.collect()
+}
+
+/// [`radio_sub`] over choices that are only known while running.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_sub<T: HasSubmenus>(
+    key: &'static str,
+    menus: &Submenus,
+    label: &'static str,
+    options: Vec<PickRow>,
+    value: Option<&str>,
+    theme: &Theme,
+    cx: &mut Context<T>,
+    pick: impl Fn(&mut T, Option<String>, &mut Context<T>) + Clone + 'static,
+) -> AnyElement {
+    let current = (options.iter())
+        .find(|option| option.value.as_deref() == value)
         .unwrap_or(&options[0]);
-    let lead = glyph(current.2, theme.muted_foreground.opacity(0.8));
-    let value = current.0;
-    sub(
-        key,
-        menus,
-        lead,
-        label,
-        Some(self::value(current.1, theme)),
-        theme,
-        cx,
-        |cx| {
-            let mut rows = vec![group_label(label, theme).into_any_element()];
-            for &(option, text, name) in options {
-                let pick = pick.clone();
-                rows.push(
-                    radio(
-                        SharedString::from(format!("filter-{key}-{option}")),
-                        Some(glyph(name, theme.foreground)),
-                        text,
-                        option == value,
-                        theme,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if option != value {
-                            pick(this, option, cx);
-                        }
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-                );
-            }
-            rows
-        },
-    )
+    let lead = (current.mark)(theme.muted_foreground.opacity(0.8));
+    let trailing = self::value(current.label.clone(), theme);
+    sub(key, menus, lead, label, Some(trailing), theme, cx, |cx| {
+        let mut rows = vec![group_label(label, theme).into_any_element()];
+        rows.extend(pick_rows(key, options, value, true, theme, cx, pick));
+        rows
+    })
 }
 
 /// `MenuSearchInput`: the field atop a searchable submenu; its rule takes the ring color while

@@ -19,6 +19,9 @@ pub struct Wake {
     pub backgrounded: HashSet<String>,
     /// `requestedContinuations`: a wake was offered and no run has drained it yet.
     pub offered: bool,
+    /// The held wake's turn start is a Monitor's event: Claude reports none, so a turn that starts
+    /// while a Monitor runs, which no wakeup explains, is the only sign.
+    pub monitor_event: bool,
     /// The last held task notification's summary, the wake message's text.
     pub detail: Option<String>,
     /// A user turn's result also ended the held wake, so no result of its own is coming
@@ -67,6 +70,16 @@ impl Wake {
             .drain(..)
             .map(|(_, report, _)| report)
             .collect();
+        // A recorded report names finished work, which outranks Monitor progress.
+        let monitor = std::mem::take(&mut self.monitor_event) && reports.is_empty();
+        let monitor = monitor.then_some(Report {
+            kind: "monitor",
+            label: None,
+            outcome: "updated",
+            child_thread_id: None,
+            exit_code: None,
+        });
+        let reports: Vec<Report> = reports.into_iter().chain(monitor).collect();
         let notification = background_work_notification(&reports).unwrap_or_else(|| {
             json!({"source": {"kind": "background_task"}, "outcome": "updated",
                 "summary": "Background activity updated"})

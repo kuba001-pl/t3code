@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::settings::SettingsView;
 use crate::settings::widgets::{self, Row};
 use crate::theme::Theme;
+use crate::ui::Tipped as _;
 use crate::ui::icon;
 
 const CLI_PROXY_NAME: &str = "CLIProxyAPI";
@@ -337,9 +338,8 @@ fn text_generators(
             let environment = view
                 .session
                 .read(cx)
-                .environment_label
-                .clone()
-                .unwrap_or_default();
+                .environment_label()
+                .to_owned();
             let edit_id = id.clone();
             let models_id = id.clone();
             let content = div()
@@ -483,7 +483,7 @@ fn advanced(
     let reset = (seconds != default).then(|| {
         let activity = activity.clone();
         widgets::reset_button("provider-health-reset", theme)
-            .tooltip(crate::ui::tip("Reset to default"))
+            .tip("Reset to default")
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.update_server(
                     override_patch(&activity, "providerHealthRefreshInterval", None),
@@ -512,9 +512,9 @@ fn advanced(
         .justify_center()
         .size(px(16.))
         .child(icon("info", px(14.), theme.muted_foreground))
-        .tooltip(crate::ui::tip(
+        .tip(
             "This interval is configured here, then the shared Background activity policy decides whether provider probes may run when the timer fires. Custom intervals appear as Advanced in Maintenance settings.",
-        ));
+        );
     let health = Row::new(crate::settings::title("provider-health-check-interval"))
         .title_element(
             div()
@@ -550,7 +550,7 @@ fn advanced(
         });
     let compact_reset = (mode != "onReturn").then(|| {
         widgets::reset_button("compact-idle-reset", theme)
-            .tooltip(crate::ui::tip("Reset to default"))
+            .tip("Reset to default")
             .on_click(cx.listener(|this, _, _, cx| {
                 this.update_server(json!({ "idleCompaction": "onReturn" }), cx);
             }))

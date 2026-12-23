@@ -18,7 +18,7 @@ use crate::context_menu::{self, Item, KeyOutcome, MenuState};
 use crate::settings::widgets::ghost_button;
 use crate::subagents::logic;
 use crate::theme::{INFO, Theme};
-use crate::ui::{icon, tip};
+use crate::ui::{Tipped, icon};
 
 /// `TAB_SCROLL_EDGE_TOLERANCE`.
 const EDGE: f32 = 1.;
@@ -334,7 +334,7 @@ impl RightPanel {
         .size_0();
         let arrow = |id: &'static str, glyph, label: &'static str, enabled: bool, way: f32| {
             ghost_button(id, Some(glyph), None, 24., theme)
-                .tooltip(tip(label))
+                .tip(label)
                 .when(!enabled, |button| button.opacity(0.64))
                 .when(enabled, |button| {
                     button.on_click(cx.listener(move |this, _, _, cx| {
@@ -653,7 +653,7 @@ impl RightPanel {
                     )
                     // GPUI keeps a tooltip up while the pointer is inside its trigger, even
                     // under a dialog opened from the keyboard; the web's closes with the dialog.
-                    .when(!self.modal_open, |close| close.tooltip(tip(close_label)))
+                    .when(!self.modal_open, |close| close.tip(close_label))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.close_surface(surface.clone(), cx);

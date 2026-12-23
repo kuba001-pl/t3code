@@ -4,36 +4,52 @@
 //!
 //! A picked row opens the detail panel (`crate::pr_detail`) beside the list.
 //!
-//! Not ported: the stack menu, row actions, the Server and Host filters (one environment), the
-//! seven-way sort, and the stats batch (`pullRequests.listStats`).
+//! Not ported: the stack menu, row actions and the stats batch (`pullRequests.listStats`).
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext, Context, ElementId, Entity, FocusHandle, FontWeight,
+    AnyElement, App, AppContext, Context, Div, ElementId, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, deferred, div,
-    px,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task, Window,
+    deferred, div, px,
 };
 use serde_json::{Value, json};
+use t3_client::t3_protocol::common::ProjectId;
+use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
 
 use gpui_kit::Focusable as _;
 
 use crate::assets::MONO_FONT;
-use crate::bridge;
 use crate::diff::view::{addition_foreground, compact_count};
 use crate::issues::{avatar, label_chip, page_button};
+use crate::list_states;
 use crate::menu;
 use crate::pr_detail::render::{amber, emerald};
+use crate::project_groups;
 use crate::saved_views::SavedViewsHost as _;
-use crate::session::Session;
-use crate::settings::widgets::field_bg;
+use crate::session::{CallFailure, Machine, OpenAddProject, Page, Session};
+use crate::settings::widgets::{field_bg, outline_button};
 use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
-use crate::ui::{icon, popup, theme, tip};
+use crate::ui::{ButtonKind, Tipped, icon, icon_button, popup, theme};
 
 const PAGE_SIZE: u64 = 99;
+/// `PULL_REQUEST_LIST_PROJECT_LIMIT`: more projects than this take another request.
+const PROJECT_LIMIT: usize = 100;
+
+/// What one request reads: a machine, by its environment id, and which part of its projects.
+type SourceKey = (String, usize);
+
+#[derive(Clone, PartialEq)]
+struct Source {
+    key: SourceKey,
+    server: ServerKey,
+    /// Only these projects; `None` reads all of the machine's.
+    projects: Option<Vec<ProjectId>>,
+}
 
 /// `PullRequestGroupKey`, in the inbox's order.
 const GROUPS: [(&str, &str, &str); 3] = [
@@ -65,6 +81,9 @@ pub struct PullRequestsView {
     author: Option<String>,
     labels: Vec<String>,
     project: Option<String>,
+    host: Option<String>,
+    /// The environment id of the only machine to read.
+    server: Option<String>,
     submenus: menu::Submenus,
     saved: crate::saved_views::SavedViews,
     /// The Author and Labels pickers' search, and the host's answer for it.
@@ -75,8 +94,13 @@ pub struct PullRequestsView {
     facet_debounce: Option<Task<()>>,
     order: &'static str,
     /// One listing per inbox group (`involvement`), as the web reads them.
-    answers: [Option<Value>; 3],
-    loading: bool,
+    answers: [BTreeMap<SourceKey, Value>; 3],
+    /// What the last listing asked.
+    asked: Vec<Source>,
+    /// Projects whose host the machine could not read, so another with the repository reads it.
+    unreadable: HashSet<ProjectId>,
+    pending: usize,
+    /// "<machine>: <why>" of a request that failed.
     error: Option<String>,
     tasks: Vec<Task<()>>,
     menu: Option<Menu>,
@@ -92,7 +116,7 @@ pub struct PullRequestsView {
 
 impl PullRequestsView {
     /// The page focuses its search field when it opens (`PullRequestsPage`).
-    pub fn focus_search(&self, window: &mut Window, cx: &mut gpui_kit::App) {
+    pub fn focus_search(&self, window: &mut Window, cx: &mut App) {
         let handle = self.search.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
     }
@@ -131,6 +155,11 @@ impl PullRequestsView {
                 }
             }),
         );
+        subscriptions.push(cx.observe(&session, |this, session, cx| {
+            if session.read(cx).page == Page::PullRequests {
+                this.follow_machines(cx);
+            }
+        }));
         let mut this = Self {
             session,
             search,
@@ -144,6 +173,8 @@ impl PullRequestsView {
             author: None,
             labels: Vec::new(),
             project: None,
+            host: None,
+            server: None,
             submenus: menu::Submenus::default(),
             saved: crate::saved_views::SavedViews::new(
                 &crate::saved_views::PULL_REQUESTS,
@@ -156,8 +187,10 @@ impl PullRequestsView {
             hosted_task: None,
             facet_debounce: None,
             order: "ready",
-            answers: [None, None, None],
-            loading: false,
+            answers: Default::default(),
+            asked: Vec::new(),
+            unreadable: HashSet::new(),
+            pending: 0,
             error: None,
             tasks: Vec::new(),
             menu: None,
@@ -176,7 +209,7 @@ impl PullRequestsView {
         this
     }
 
-    fn input(&self, involvement: &str) -> Value {
+    fn input(&self, involvement: &str, source: &Source) -> Value {
         let mut input =
             json!({ "state": self.state, "involvement": involvement, "limit": PAGE_SIZE });
         if !self.query.is_empty() {
@@ -185,53 +218,175 @@ impl PullRequestsView {
         if let Some(filters) = self.list_filters() {
             input["filters"] = filters;
         }
-        if let Some(project) = &self.project {
-            input["projectId"] = json!(project);
-        }
+        self.narrow(&mut input, source);
         input
     }
 
-    /// The listings to read: the inbox partitions, or only the picked involvement.
-    fn wanted(&self, involvement: &str) -> bool {
-        self.involvement == "all" || self.involvement == involvement
+    /// Which projects and host a request covers.
+    fn narrow(&self, input: &mut Value, source: &Source) {
+        if let Some(project) = &self.project {
+            input["projectId"] = json!(project);
+        }
+        if let Some(projects) = &source.projects {
+            input["projectIds"] = json!(projects);
+        }
+        if let Some(host) = &self.host {
+            input["host"] = json!(host);
+        }
     }
 
-    /// `pullRequests.list` once per group.
-    pub fn load(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.session.read(cx).client().cloned() else {
-            return;
+    fn machines<'a>(&self, session: &'a Session) -> Vec<&'a Machine> {
+        let mut machines = session.connected_machines();
+        machines.retain(|machine| {
+            let id = machine.environment_id();
+            id.is_some() && (self.server.is_none() || id == self.server.as_deref())
+        });
+        machines.sort_by_key(|machine| machine.environment_id());
+        machines
+    }
+
+    /// `pullRequestProjectQueries`: every machine reads its own projects, and a repository that
+    /// several have is read by one that can reach its host.
+    fn sources(&self, cx: &App) -> Vec<Source> {
+        let session = self.session.read(cx);
+        let machines = self.machines(session);
+        let whole = |machine: &Machine| Source {
+            key: (machine.environment_id().unwrap_or_default().to_owned(), 0),
+            server: machine.key,
+            projects: None,
         };
-        self.loading = true;
-        self.tasks.clear();
-        for (index, (involvement, _, _)) in GROUPS.iter().enumerate() {
-            if !self.wanted(involvement) {
-                self.answers[index] = None;
+        if let Some(project) = &self.project {
+            let server = session.machine_of_project(project).key;
+            let machine = machines.iter().find(|machine| machine.key == server);
+            return machine.map(|machine| whole(machine)).into_iter().collect();
+        }
+        let projects_of = |machine: &Machine| -> Vec<&ProjectShell> {
+            let projects = session.shell.projects.iter();
+            projects
+                .filter(|project| project.server == machine.key && !session.is_scratch(project))
+                .collect()
+        };
+        let mut owners: HashMap<String, &ProjectShell> = HashMap::new();
+        for project in machines.iter().flat_map(|machine| projects_of(machine)) {
+            let Some(repository) = project_groups::canonical_key(project) else {
+                continue;
+            };
+            let owner = owners.entry(repository).or_insert(project);
+            if self.unreadable.contains(&owner.id) && !self.unreadable.contains(&project.id) {
+                *owner = project;
+            }
+        }
+        let mut sources = Vec::new();
+        for machine in machines {
+            let all = projects_of(machine);
+            let count = all.len();
+            let own: Vec<ProjectId> = (all.into_iter())
+                .filter(|project| {
+                    let repository = project_groups::canonical_key(project);
+                    repository.is_none_or(|key| owners[&key].server == machine.key)
+                })
+                .map(|project| project.id.clone())
+                .collect();
+            if own.len() == count && count > 0 {
+                sources.push(whole(machine));
                 continue;
             }
-            let input = self.input(involvement);
-            let client = client.clone();
-            let request =
-                bridge::spawn(
-                    async move { client.call::<Value>("pullRequests.list", input).await },
-                );
-            self.tasks.push(cx.spawn(async move |this, cx| {
-                let result = request.await;
-                let _ = this.update(cx, |this, cx| {
-                    this.loading = false;
-                    match result {
-                        Some(Ok(answer)) => {
-                            this.observe(&answer, cx);
-                            this.answers[index] = Some(answer);
-                            this.error = None;
-                        }
-                        Some(Err(error)) => this.error = Some(error.to_string()),
-                        None => this.error = Some("The server did not answer.".into()),
-                    }
-                    cx.notify();
-                });
-            }));
+            for (part, projects) in own.chunks(PROJECT_LIMIT).enumerate() {
+                let mut source = whole(machine);
+                source.key.1 = part;
+                source.projects = Some(projects.to_vec());
+                sources.push(source);
+            }
         }
+        sources
+    }
+
+    /// Reads again when a machine came or went, or another one now reads a repository.
+    fn follow_machines(&mut self, cx: &mut Context<Self>) {
+        if self.sources(cx) != self.asked {
+            self.load(cx);
+        }
+    }
+
+    fn request(
+        &self,
+        source: &Source,
+        input: Value,
+        cx: &App,
+    ) -> impl Future<Output = Result<Value, CallFailure>> + use<> {
+        let session = self.session.read(cx);
+        session.call_on(source.server, "pullRequests.list", input)
+    }
+
+    /// The listings to read: the inbox partitions, or only the picked involvement. A search reads
+    /// one listing, sorted into the groups here.
+    fn wanted(&self, involvement: &str) -> bool {
+        self.involvement == involvement || (self.involvement == "all" && self.query.is_empty())
+    }
+
+    /// Reads the hosts again, those a machine could not reach before too.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.unreadable.clear();
+        self.load(cx);
+    }
+
+    /// `pullRequests.list` once per group and machine.
+    pub fn load(&mut self, cx: &mut Context<Self>) {
+        let sources = self.sources(cx);
+        self.tasks.clear();
+        self.error = None;
+        for (index, (involvement, _, _)) in GROUPS.iter().enumerate() {
+            if !self.wanted(involvement) {
+                self.answers[index].clear();
+                continue;
+            }
+            self.answers[index].retain(|key, _| sources.iter().any(|source| source.key == *key));
+            for source in &sources {
+                let request = self.request(source, self.input(involvement, source), cx);
+                let source = source.clone();
+                self.tasks.push(cx.spawn(async move |this, cx| {
+                    let result = request.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.pending -= 1;
+                        match result {
+                            Ok(answer) => {
+                                this.observe(&answer, cx);
+                                this.note_hosts(&answer);
+                                this.answers[index].insert(source.key, answer);
+                            }
+                            Err(error) => {
+                                let session = this.session.read(cx);
+                                let label = &session.machine(source.server).saved.label;
+                                this.error = Some(format!("{label}: {}", error.message));
+                            }
+                        }
+                        if this.pending == 0 {
+                            this.follow_machines(cx);
+                        }
+                        cx.notify();
+                    });
+                }));
+            }
+        }
+        self.pending = self.tasks.len();
+        self.asked = sources;
         cx.notify();
+    }
+
+    /// `rememberPullRequestHosts`: which projects this machine can read.
+    fn note_hosts(&mut self, answer: &Value) {
+        for provider in answer["providers"].as_array().into_iter().flatten() {
+            for project in provider["projectIds"].as_array().into_iter().flatten() {
+                let Some(project) = project.as_str() else {
+                    continue;
+                };
+                if provider["configured"] == false {
+                    self.unreadable.insert(project.to_owned());
+                } else {
+                    self.unreadable.remove(project);
+                }
+            }
+        }
     }
 
     fn observe(&self, answer: &Value, cx: &mut Context<Self>) {
@@ -245,74 +400,73 @@ impl PullRequestsView {
 
     /// "Load more pull requests": every group carries on from its hosts' cursors.
     fn load_more(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.session.read(cx).client().cloned() else {
-            return;
-        };
         for (index, (involvement, _, _)) in GROUPS.iter().enumerate() {
-            if !self.wanted(involvement) {
-                continue;
+            for source in self.asked.clone() {
+                let answer = self.answers[index].get(&source.key);
+                let Some(cursors) = answer
+                    .map(|answer| answer["nextCursors"].clone())
+                    .filter(|cursors| cursors.as_object().is_some_and(|c| !c.is_empty()))
+                else {
+                    continue;
+                };
+                let mut input = self.input(involvement, &source);
+                input["cursors"] = cursors;
+                let request = self.request(&source, input, cx);
+                self.tasks.push(cx.spawn(async move |this, cx| {
+                    let result = request.await;
+                    let _ = this.update(cx, |this, cx| {
+                        let answer = this.answers[index].get_mut(&source.key);
+                        if let (Ok(page), Some(answer)) = (result, answer) {
+                            append_page(answer, &page);
+                        }
+                        cx.notify();
+                    });
+                }));
             }
-            let Some(cursors) = self.answers[index]
-                .as_ref()
-                .map(|answer| answer["nextCursors"].clone())
-                .filter(|cursors| cursors.as_object().is_some_and(|c| !c.is_empty()))
-            else {
-                continue;
-            };
-            let mut input = self.input(involvement);
-            input["cursors"] = cursors;
-            let client = client.clone();
-            let request =
-                bridge::spawn(
-                    async move { client.call::<Value>("pullRequests.list", input).await },
-                );
-            self.tasks.push(cx.spawn(async move |this, cx| {
-                let result = request.await;
-                let _ = this.update(cx, |this, cx| {
-                    if let (Some(Ok(page)), Some(answer)) = (result, this.answers[index].as_mut()) {
-                        let mut entries = answer["entries"].as_array().cloned().unwrap_or_default();
-                        let known: std::collections::HashSet<String> =
-                            entries.iter().map(entry_key).collect();
-                        entries.extend(
-                            page["entries"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter(|entry| !known.contains(&entry_key(entry)))
-                                .cloned(),
-                        );
-                        answer["entries"] = json!(entries);
-                        answer["nextCursors"] = page["nextCursors"].clone();
-                        answer["truncated"] = page["truncated"].clone();
-                    }
-                    cx.notify();
-                });
-            }));
         }
     }
 
     /// `groupPullRequestsByInvolvement` over the partitions: each entry in its first group.
     fn groups(&self) -> Vec<(usize, Vec<Value>)> {
-        let mut seen = std::collections::HashSet::new();
-        let mut groups = Vec::new();
-        for (index, answer) in self.answers.iter().enumerate() {
-            let rows: Vec<Value> = answer
-                .as_ref()
-                .and_then(|answer| answer["entries"].as_array())
-                .into_iter()
-                .flatten()
-                .filter(|entry| self.state == "all" || entry["state"].as_str() == Some(self.state))
-                .filter(|entry| seen.insert(entry_key(entry)))
-                .cloned()
-                .collect();
-            if !rows.is_empty() {
-                groups.push((index, self.rank(index, rows)));
+        let mut seen = HashSet::new();
+        let mut groups = [const { Vec::new() }; 3];
+        for (index, answers) in self.answers.iter().enumerate() {
+            for answer in answers.values() {
+                for entry in answer["entries"].as_array().into_iter().flatten() {
+                    let shown = self.state == "all" || entry["state"].as_str() == Some(self.state);
+                    if !shown || !seen.insert(entry_key(entry)) {
+                        continue;
+                    }
+                    let mut index = index;
+                    if index == 2 && !self.query.is_empty() {
+                        let host = entry["host"].as_str().unwrap_or_default();
+                        let viewer = answer["viewers"][host].as_str().unwrap_or_default();
+                        let author = entry["author"]["login"].as_str().unwrap_or_default();
+                        if !viewer.is_empty() && viewer.eq_ignore_ascii_case(author) {
+                            index = 0;
+                        } else if entry["viewerReviewRequested"] == true {
+                            index = 1;
+                        }
+                    }
+                    groups[index].push(entry.clone());
+                }
             }
         }
+        let groups = groups.into_iter().enumerate();
         groups
+            .filter(|(_, rows)| !rows.is_empty())
+            .map(|(index, rows)| (index, self.rank(index, rows)))
+            .collect()
     }
 
-    /// `sortPullRequestGroups`: merge readiness (the default), blocked on me, or recency.
+    /// The search's words, without its `label:bug` filters.
+    fn needle(&self) -> String {
+        let words = self.query.split_whitespace();
+        let words: Vec<&str> = words.filter(|word| !word.contains(':')).collect();
+        words.join(" ").to_lowercase()
+    }
+
+    /// `sortPullRequestGroups`.
     fn rank(&self, group: usize, mut rows: Vec<Value>) -> Vec<Value> {
         let recency = |a: &Value, b: &Value| {
             b["updatedAt"]
@@ -378,19 +532,43 @@ impl PullRequestsView {
                 };
                 rows.sort_by(|a, b| tier(a).cmp(&tier(b)).then_with(|| recency(a, b)));
             }
-            "updated" => rows.sort_by(recency),
-            _ => {}
+            "newest" | "oldest" => {
+                let created = |e: &Value| field(e, "createdAt").to_owned();
+                rows.sort_by(|a, b| {
+                    let dated = created(a).cmp(&created(b));
+                    let newest = self.order == "newest";
+                    (if newest { dated.reverse() } else { dated }).then_with(|| recency(a, b))
+                });
+            }
+            "largest" | "smallest" => rows.sort_by(|a, b| {
+                let sized = size(a).cmp(&size(b));
+                let largest = self.order == "largest";
+                ((size(b) > 0).cmp(&(size(a) > 0)))
+                    .then(if largest { sized.reverse() } else { sized })
+                    .then_with(|| recency(a, b))
+            }),
+            _ if self.query.is_empty() || self.order == "updated" => rows.sort_by(recency),
+            _ => {
+                let needle = self.needle();
+                rows.sort_by(|a, b| {
+                    let scores = match_score(b, &needle).cmp(&match_score(a, &needle));
+                    scores.then_with(|| recency(a, b))
+                });
+            }
         }
         rows
     }
 
     fn more(&self) -> bool {
-        self.answers.iter().flatten().any(|answer| {
-            answer["truncated"].as_bool() == Some(true)
-                && answer["nextCursors"]
-                    .as_object()
-                    .is_some_and(|cursors| !cursors.is_empty())
-        })
+        self.answers
+            .iter()
+            .flat_map(BTreeMap::values)
+            .any(|answer| {
+                answer["truncated"].as_bool() == Some(true)
+                    && answer["nextCursors"]
+                        .as_object()
+                        .is_some_and(|cursors| !cursors.is_empty())
+            })
     }
 
     #[cfg_attr(not(automation), allow(dead_code))]
@@ -507,6 +685,102 @@ impl PullRequestsView {
         cx.notify();
     }
 
+    /// The groups, or why there are none.
+    fn list_body(
+        &self,
+        sections: Vec<AnyElement>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let busy = self.pending > 0;
+        let refresh = |button: Stateful<Div>, cx: &mut Context<Self>| {
+            if busy {
+                return button;
+            }
+            button.on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
+        };
+        let more = self.more().then(|| {
+            outline_button("pr-more", None, "Load more pull requests", false, theme)
+                .on_click(cx.listener(|this, _, _, cx| this.load_more(cx)))
+        });
+        if !sections.is_empty() {
+            let notice = self.error.as_ref().map(|error| {
+                let text = format!("{error} Showing the last pull requests loaded.");
+                list_states::notice(text, |button| refresh(button, cx), theme)
+            });
+            let more = more.map(|more| div().py_3().flex().justify_center().child(more));
+            let groups = div().flex().flex_col().gap_3().children(sections);
+            let body = div().flex().flex_col().gap_4().child(groups);
+            return body.children(notice).children(more).into_any_element();
+        }
+        let answered = self.answers.iter().any(|answers| !answers.is_empty());
+        let session = self.session.read(cx);
+        let reads_nothing = self.asked.is_empty();
+        let connected = !self.machines(session).is_empty();
+        if (busy && !answered) || (reads_nothing && !connected) {
+            return list_states::ghost(7, Some("Loading pull requests…".into()), theme);
+        }
+        if let Some(error) = &self.error {
+            let retry = list_states::action("pr-retry", "refresh-cw", "Retry", busy, theme);
+            let retry = Some(refresh(retry, cx));
+            let title = "Could not load pull requests";
+            return list_states::unavailable(title, error.clone(), retry, theme);
+        }
+        let mark = list_states::branch_mark(theme);
+        if reads_nothing {
+            let add = icon_button(
+                "pr-add-project",
+                Some("plus"),
+                "Add project",
+                ButtonKind::Primary,
+                theme,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.session.update(cx, |_, cx| cx.emit(OpenAddProject));
+            }));
+            let text = "Add a project, and the pull requests from its repository appear here.";
+            let title = "No projects in this workspace";
+            return list_states::empty(mark, title, Some(text.into()), vec![add], theme);
+        }
+        let label = if busy { "Checking..." } else { "Check again" };
+        let again = list_states::action("pr-again", "refresh-cw", label, busy, theme);
+        let again = refresh(again, cx);
+        if !self.query.is_empty() {
+            let mut query: String = self.query.chars().take(48).collect();
+            if query.len() < self.query.len() {
+                query = format!("{}…", query.trim_end());
+            }
+            if busy {
+                let caption = format!("Searching every host for “{query}”");
+                return list_states::ghost(5, Some(caption.into()), theme);
+            }
+            let clear = list_states::action("pr-clear", "search", "Clear search", false, theme)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let search = this.search.clone();
+                    search.update(cx, |search, cx| search.set_value("", window, cx));
+                    this.query.clear();
+                    this.load(cx);
+                }));
+            let text = "The hosts were searched for it. Try fewer words, or search by number, \
+                        author or branch.";
+            let title = format!("Nothing matches “{query}”");
+            return list_states::empty(mark, title, Some(text.into()), vec![clear, again], theme);
+        }
+        let (title, text) = if self.filter_count() > 0 {
+            (
+                "Nothing under these filters",
+                "Widen the state, involvement or project filter to see more.",
+            )
+        } else {
+            (
+                "No pull requests",
+                "Pull requests from every project in this workspace appear here.",
+            )
+        };
+        let actions = more.into_iter().chain([again]).collect();
+        list_states::empty(mark, title, Some(text.into()), actions, theme)
+    }
+
     fn panel_width(&self, window: &Window) -> gpui_kit::Pixels {
         let total = window.viewport_size().width;
         let available = total - crate::theme::sidebar_width(window);
@@ -529,73 +803,28 @@ impl PullRequestsView {
         facet_focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let item = |id: &'static str,
-                    icon_name: &'static str,
-                    label: &'static str,
-                    checked: bool,
-                    cx: &mut Context<Self>,
-                    pick: fn(&mut Self)| {
-            let hover = theme.accent;
-            div()
-                .id(id)
-                .relative()
-                .flex()
-                .items_center()
-                .gap_2()
-                .h(px(32.))
-                .pl_2()
-                .pr(px(32.))
-                .rounded(px(4.))
-                .cursor_pointer()
-                .text_sm()
-                .text_color(theme.foreground)
-                .hover(move |style| style.bg(hover))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.menu = None;
-                    pick(this);
-                    this.load(cx);
-                }))
-                .child(icon(icon_name, px(16.), theme.muted_foreground))
-                .child(div().whitespace_nowrap().child(label))
-                .when(checked, |row| {
-                    row.child(div().absolute().right(px(8.)).child(icon(
-                        "check",
-                        px(16.),
-                        theme.foreground,
-                    )))
-                })
-                .into_any_element()
-        };
         let rows = match menu {
-            Menu::Sort => vec![
-                item(
-                    "pr-sort-ready",
-                    "list-checks",
-                    "Merge readiness",
-                    self.order == "ready",
-                    cx,
-                    |this| this.order = "ready",
-                ),
-                item(
-                    "pr-sort-blocked",
-                    "lock",
-                    "Blocked on me",
-                    self.order == "blocked",
-                    cx,
-                    |this| this.order = "blocked",
-                ),
-                item(
-                    "pr-sort-updated",
-                    "clock",
-                    "Recently updated",
-                    self.order == "updated",
-                    cx,
-                    |this| this.order = "updated",
-                ),
-            ],
+            Menu::Sort => {
+                let options = SORT_OPTIONS.iter().map(menu::PickRow::choice).collect();
+                let pick = |this: &mut Self, order: Option<String>, cx: &mut Context<Self>| {
+                    let order = SORT_OPTIONS
+                        .iter()
+                        .find(|held| Some(held.0) == order.as_deref());
+                    this.order = order.unwrap_or(&SORT_OPTIONS[0]).0;
+                    this.load(cx);
+                };
+                menu::pick_rows("sort", options, Some(self.order), false, theme, cx, pick)
+            }
             Menu::Filters => self.filters_menu(theme, facet_focused, cx),
             Menu::Views => crate::saved_views::menu_rows(self, theme, cx),
-            Menu::Host => vec![item("pr-host-all", "plug-2", "All", true, cx, |_| {})],
+            Menu::Host => {
+                let (options, host) = (self.host_choices(), self.host.as_deref());
+                let pick = |this: &mut Self, host, cx: &mut Context<Self>| {
+                    this.host = host;
+                    this.load(cx);
+                };
+                menu::pick_rows("hosts", options, host, false, theme, cx, pick)
+            }
         };
         popup(theme)
             .id("pr-menu")
@@ -677,9 +906,15 @@ impl PullRequestsView {
                         div()
                             .absolute()
                             .top(px(36.))
-                            // `align="end"` for Filters.
-                            .when(menu == Menu::Filters, Styled::right_0)
-                            .when(menu != Menu::Filters, Styled::left_0)
+                            // `align="end"` for Filters; Host turns over at the window's edge.
+                            .map(|popup| {
+                                let last = menu == Menu::Host && !narrow;
+                                if menu == Menu::Filters || last {
+                                    popup.right_0()
+                                } else {
+                                    popup.left_0()
+                                }
+                            })
                             .child(self.menu_popup(menu, theme, facet_focused, cx)),
                     )
                     .with_priority(1)
@@ -749,14 +984,14 @@ impl PullRequestsView {
                 Menu::Host,
                 "pr-host",
                 "plug-2",
-                "All".into(),
+                self.host_label(),
                 false,
                 cx,
             ))
             .child(
                 page_button("pr-refresh", "refresh-cw", None, theme)
-                    .tooltip(tip("Refresh pull requests"))
-                    .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
+                    .tip("Refresh pull requests")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
     }
 
@@ -792,7 +1027,28 @@ impl PullRequestsView {
             .as_u64()
             .zip(entry["deletions"].as_u64())
             .and_then(|(additions, deletions)| diff_stat(additions, deletions, theme));
-        let mut meta = vec![
+        let elsewhere = match_score(entry, &self.needle()) == 10;
+        let mut meta = Vec::new();
+        if elsewhere {
+            let mark = div()
+                .id(("pr-elsewhere", index))
+                .flex()
+                .min_w(px(24.))
+                .items_center()
+                .gap_1()
+                .overflow_hidden()
+                .rounded_full()
+                .border_1()
+                .border_color(theme.border.opacity(0.6))
+                .px_1()
+                .text_size(px(10.))
+                .line_height(px(14.))
+                .tip("Matched in the description")
+                .child(icon("search", px(12.), theme.muted_foreground))
+                .child(div().truncate().child("matched in the description"));
+            meta.push(mark.into_any_element());
+        }
+        meta.extend([
             div()
                 .flex()
                 .flex_none()
@@ -805,7 +1061,8 @@ impl PullRequestsView {
                 .truncate()
                 .child(entry["repository"].as_str().unwrap_or_default().to_owned())
                 .into_any_element(),
-        ];
+        ]);
+        meta.extend(machine_name(entry, self.session.read(cx)));
         meta.extend(
             labels
                 .iter()
@@ -864,7 +1121,7 @@ pub struct RowLines {
     pub updated: String,
 }
 
-pub fn row_lines(lines: RowLines, theme: &Theme) -> gpui_kit::Div {
+pub fn row_lines(lines: RowLines, theme: &Theme) -> Div {
     div()
         .flex()
         .flex_col()
@@ -985,7 +1242,7 @@ fn signal(
         .id(id)
         .flex_none()
         .child(icon(glyph, px(14.), tone))
-        .tooltip(tip(label))
+        .tip(label)
         .into_any_element()
 }
 
@@ -1010,6 +1267,64 @@ pub fn diff_stat(additions: u64, deletions: u64, theme: &Theme) -> Option<AnyEle
             )
             .into_any_element()
     })
+}
+
+/// `scorePullRequestMatch`: 10 when only what the row does not show matched.
+fn match_score(entry: &Value, needle: &str) -> u8 {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_lowercase();
+    let title = text(&entry["title"]);
+    let mut words = needle.split_whitespace();
+    let number = needle.strip_prefix('#').unwrap_or(needle);
+    if needle.is_empty() {
+        0
+    } else if number
+        .parse()
+        .is_ok_and(|number: u64| entry["number"] == number)
+    {
+        100
+    } else if title == needle {
+        90
+    } else if title.contains(needle) {
+        80
+    } else if words.clone().count() > 1 && words.clone().all(|word| title.contains(word)) {
+        70
+    } else if text(&entry["headBranch"]).contains(needle) {
+        60
+    } else if text(&entry["author"]["login"]).contains(needle) {
+        50
+    } else if text(&entry["repository"]).contains(needle) {
+        40
+    } else if words.any(|word| title.contains(word)) {
+        30
+    } else {
+        10
+    }
+}
+
+/// The machine a row was read from, while there are several.
+pub fn machine_name(entry: &Value, session: &Session) -> Option<AnyElement> {
+    if !session.has_several_machines() {
+        return None;
+    }
+    let machine = session.machine_of_project(entry["projectId"].as_str()?);
+    let name = machine.saved.label.clone();
+    let name = div().min_w_0().max_w(px(128.)).truncate().child(name);
+    Some(name.into_any_element())
+}
+
+/// Adds the next page's rows and takes over its cursors.
+fn append_page(answer: &mut Value, page: &Value) {
+    let mut entries = answer["entries"].as_array().cloned().unwrap_or_default();
+    let known: HashSet<String> = entries.iter().map(entry_key).collect();
+    let added = page["entries"].as_array().into_iter().flatten();
+    entries.extend(
+        added
+            .filter(|entry| !known.contains(&entry_key(entry)))
+            .cloned(),
+    );
+    answer["entries"] = json!(entries);
+    answer["nextCursors"] = page["nextCursors"].clone();
+    answer["truncated"] = page["truncated"].clone();
 }
 
 fn entry_key(entry: &Value) -> String {
@@ -1045,7 +1360,6 @@ impl Render for PullRequestsView {
             .is_focused(window);
         let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
         let groups = self.groups();
-        let loaded = self.answers.iter().any(Option::is_some);
         let sections: Vec<AnyElement> = groups
             .iter()
             .map(|(index, rows)| {
@@ -1084,8 +1398,6 @@ impl Render for PullRequestsView {
                     .into_any_element()
             })
             .collect();
-        let empty = loaded && sections.is_empty();
-        let more = self.more();
         let list = div()
             .flex()
             .flex_col()
@@ -1129,11 +1441,11 @@ impl Render for PullRequestsView {
                                             cx.notify();
                                         }))
                                 })
-                                .tooltip(tip(if available {
+                                .tip(if available {
                                     "Toggle right panel"
                                 } else {
                                     "Select a pull request first"
-                                }))
+                                })
                                 .child(icon(
                                     "panel-right",
                                     px(16.),
@@ -1162,43 +1474,7 @@ impl Render for PullRequestsView {
                             .pt(px(24.))
                             .pb_8()
                             .child(self.toolbar(&theme, narrow, facet_focused, search_focused, cx))
-                            .child(div().flex().flex_col().gap_3().children(sections))
-                            .when(!loaded, |list| {
-                                list.child(
-                                    div()
-                                        .px_3()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child(if self.error.is_some() {
-                                            "Pull requests unavailable"
-                                        } else {
-                                            "Loading…"
-                                        }),
-                                )
-                            })
-                            .when(empty, |list| {
-                                list.child(
-                                    div()
-                                        .px_3()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child("No pull requests under these filters."),
-                                )
-                            })
-                            .when(more, |list| {
-                                list.child(
-                                    div().mt_3().flex().justify_center().child(
-                                        crate::settings::widgets::outline_button(
-                                            "pr-more",
-                                            None,
-                                            SharedString::from("Load more pull requests"),
-                                            false,
-                                            &theme,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| this.load_more(cx))),
-                                    ),
-                                )
-                            }),
+                            .child(self.list_body(sections, &theme, cx)),
                     ),
             );
         div()
@@ -1238,6 +1514,15 @@ const INVOLVEMENT_OPTIONS: [FilterOption; 3] = [
     ("all", "All", "layers"),
     ("reviewing", "Reviewing", "eye"),
     ("authored", "Authored", "pen-line"),
+];
+const SORT_OPTIONS: [FilterOption; 7] = [
+    ("ready", "Merge readiness", "list-checks"),
+    ("blocked", "Blocked on me", "user-lock"),
+    ("updated", "Recently updated", "clock"),
+    ("newest", "Newest shown", "calendar-arrow-down"),
+    ("oldest", "Oldest shown", "calendar-arrow-up"),
+    ("largest", "Largest shown", "maximize-2"),
+    ("smallest", "Smallest shown", "minimize-2"),
 ];
 const DRAFT_OPTIONS: [FilterOption; 3] = [
     ("all", "All", "layers"),
@@ -1282,6 +1567,8 @@ impl crate::saved_views::SavedViewsHost for PullRequestsView {
             "author": self.author,
             "labels": self.labels,
             "projectId": self.project,
+            "host": self.host,
+            "environmentId": self.server,
         })
     }
 
@@ -1294,10 +1581,7 @@ impl crate::saved_views::SavedViewsHost for PullRequestsView {
         };
         self.state = pick(&STATE_OPTIONS, "state").unwrap_or("open");
         self.involvement = pick(&INVOLVEMENT_OPTIONS, "involvement").unwrap_or("all");
-        self.order = ["ready", "blocked", "updated"]
-            .into_iter()
-            .find(|value| preferences["sort"].as_str() == Some(*value))
-            .unwrap_or("ready");
+        self.order = pick(&SORT_OPTIONS, "sort").unwrap_or("ready");
         self.draft = pick(&DRAFT_OPTIONS, "draft");
         self.review = pick(&REVIEW_OPTIONS, "review");
         self.checks = pick(&CHECKS_OPTIONS, "checks");
@@ -1308,7 +1592,10 @@ impl crate::saved_views::SavedViewsHost for PullRequestsView {
             .flatten()
             .filter_map(|label| label.as_str().map(str::to_owned))
             .collect();
-        self.project = preferences["projectId"].as_str().map(str::to_owned);
+        let text = |key: &str| preferences[key].as_str().map(str::to_owned);
+        self.project = text("projectId");
+        self.host = text("host");
+        self.server = text("environmentId");
         let query = preferences["query"].as_str().unwrap_or_default().to_owned();
         self.query = query.clone();
         self.search
@@ -1376,6 +1663,8 @@ impl PullRequestsView {
             self.state != "open",
             self.involvement != "all",
             self.project.is_some(),
+            self.host.is_some(),
+            self.server.is_some(),
             self.draft.is_some(),
             self.review.is_some(),
             self.checks.is_some(),
@@ -1392,11 +1681,9 @@ impl PullRequestsView {
     fn facets(&self) -> (Vec<AuthorFacet>, Vec<(Value, usize)>) {
         let mut authors: Vec<(Value, usize, usize)> = Vec::new();
         let mut labels: Vec<(Value, usize)> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        let entries = self
-            .answers
-            .iter()
-            .flatten()
+        let mut seen = HashSet::new();
+        let entries = (self.answers.iter())
+            .flat_map(BTreeMap::values)
             .filter_map(|answer| answer["entries"].as_array())
             .flatten()
             .filter(|entry| seen.insert(entry_key(entry)));
@@ -1449,9 +1736,6 @@ impl PullRequestsView {
 
     /// `pullRequests.filterOptions` for the open picker and its typed text.
     fn search_hosted(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.session.read(cx).client().cloned() else {
-            return;
-        };
         let kind = match self.submenus.open.as_deref() {
             Some("author") => "authors",
             Some("labels") => "labels",
@@ -1469,24 +1753,31 @@ impl PullRequestsView {
         if !query.is_empty() {
             input["query"] = json!(query);
         }
-        if let Some(project) = &self.project {
-            input["projectId"] = json!(project);
-        }
         self.hosted = None;
         self.hosted_pending = true;
-        let request = bridge::spawn(async move {
-            client
-                .call::<Value>("pullRequests.filterOptions", input)
-                .await
-        });
+        let session = self.session.read(cx);
+        let requests: Vec<_> = (self.asked.iter())
+            .map(|source| {
+                let mut input = input.clone();
+                self.narrow(&mut input, source);
+                session.call_on(source.server, "pullRequests.filterOptions", input)
+            })
+            .collect();
         self.hosted_task = Some(cx.spawn(async move |this, cx| {
-            let result = request.await;
+            let mut found: Option<Vec<Value>> = None;
+            for request in requests {
+                let Ok(answer) = request.await else { continue };
+                let found = found.get_or_insert_default();
+                let name = if kind == "authors" { "login" } else { "name" };
+                for option in answer[kind].as_array().into_iter().flatten() {
+                    if !found.iter().any(|held| held[name] == option[name]) {
+                        found.push(option.clone());
+                    }
+                }
+            }
             let _ = this.update(cx, |this, cx| {
                 this.hosted_pending = false;
-                this.hosted = Some(match result {
-                    Some(Ok(answer)) => Ok(answer),
-                    _ => Err(()),
-                });
+                this.hosted = Some(found.map(|found| json!({ kind: found })).ok_or(()));
                 cx.notify();
             });
         }));
@@ -1570,7 +1861,7 @@ impl PullRequestsView {
                     .collect();
                 let key =
                     |actor: &Value| actor["login"].as_str().unwrap_or_default().to_lowercase();
-                let mut seen: std::collections::HashSet<String> =
+                let mut seen: HashSet<String> =
                     loaded.iter().map(|(actor, _)| key(actor)).collect();
                 let added: Vec<(Value, usize)> = self
                     .hosted_list("authors")
@@ -1682,7 +1973,7 @@ impl PullRequestsView {
                     .into_iter()
                     .filter(|(label, _)| name(label).to_lowercase().contains(&query))
                     .collect();
-                let mut seen: std::collections::HashSet<String> = loaded
+                let mut seen: HashSet<String> = loaded
                     .iter()
                     .map(|(label, _)| name(label).to_lowercase())
                     .collect();
@@ -1763,85 +2054,141 @@ impl PullRequestsView {
         )
     }
 
-    /// The Project submenu: every project of this environment, then "All projects".
+    /// The Project submenu, those that could not be read last.
     fn project_submenu(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let projects: Vec<(String, String)> = self
-            .session
-            .read(cx)
-            .shell
-            .projects
-            .iter()
-            .map(|project| (project.id.clone(), project.title.clone()))
+        let session = self.session.read(cx);
+        let machines: Vec<ServerKey> = (self.machines(session).iter())
+            .map(|machine| machine.key)
             .collect();
-        let current = self
-            .project
-            .as_ref()
-            .and_then(|id| projects.iter().find(|(pid, _)| pid == id));
-        let lead = match current {
-            Some((id, title)) => {
-                let session = self.session.read(cx);
-                let shell = session.shell.projects.iter().find(|p| p.id.clone() == *id);
-                crate::project_icon::project_icon(shell, title, px(14.), theme)
+        let projects = (session.shell.projects.iter())
+            .filter(|project| machines.contains(&project.server) && !session.is_scratch(project));
+        let choices =
+            project_groups::filter_choices(session, projects, true, self.project.as_deref());
+        let errors: HashMap<&str, &str> = (self.answers.iter())
+            .flat_map(BTreeMap::values)
+            .filter_map(|answer| answer["errors"].as_array())
+            .flatten()
+            .filter_map(|error| Some((error["projectId"].as_str()?, error["message"].as_str()?)))
+            .collect();
+        let mut rows = vec![menu::PickRow::all("All projects", "layers")];
+        rows.extend(choices.into_iter().map(|(project, title)| {
+            let unavailable = errors.get(project.id.as_str());
+            let unavailable = unavailable.map(|reason| SharedString::from((*reason).to_owned()));
+            let id = project.id.clone();
+            let theme = theme.clone();
+            let project = project.clone();
+            menu::PickRow {
+                value: Some(id),
+                label: title.clone().into(),
+                mark: Box::new(move |_| {
+                    crate::project_icon::project_icon(Some(&project), &title, px(14.), &theme)
+                }),
+                unavailable,
             }
-            None => menu::glyph("layers", theme.muted_foreground.opacity(0.8)),
+        }));
+        rows.sort_by_key(|row| row.unavailable.is_some());
+        let picked = self.project.as_deref();
+        let pick = |this: &mut Self, project, cx: &mut Context<Self>| {
+            this.project = project;
+            this.load(cx);
         };
-        let trailing = current
-            .map(|(_, title)| title.clone())
-            .unwrap_or_else(|| "All projects".into());
-        menu::sub(
+        menu::pick_sub(
             "project",
             &self.submenus,
-            lead,
             "Project",
-            Some(menu::value(trailing, theme)),
+            rows,
+            picked,
             theme,
             cx,
-            |cx| {
-                let mut rows = vec![
-                    menu::group_label("Project", theme).into_any_element(),
-                    menu::radio(
-                        "pr-project-all",
-                        Some(menu::glyph("layers", theme.foreground)),
-                        "All projects",
-                        self.project.is_none(),
-                        theme,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.project.take().is_some() {
-                            this.load(cx);
-                        }
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-                ];
-                for (id, title) in projects {
-                    let checked = self.project.as_deref() == Some(id.as_str());
-                    let glyph = {
-                        let session = self.session.read(cx);
-                        let shell = session.shell.projects.iter().find(|p| p.id.clone() == id);
-                        crate::project_icon::project_icon(shell, &title, px(14.), theme)
-                    };
-                    rows.push(
-                        menu::radio(
-                            SharedString::from(format!("pr-project-{id}")),
-                            Some(glyph),
-                            title,
-                            checked,
-                            theme,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.project.as_deref() != Some(id.as_str()) {
-                                this.project = Some(id.clone());
-                                this.load(cx);
-                            }
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                    );
-                }
-                rows
-            },
+            pick,
         )
+    }
+
+    /// Every host the listings name, "All" first.
+    fn host_choices(&self) -> Vec<menu::PickRow> {
+        let mut hosts: Vec<(String, String, Option<SharedString>)> = Vec::new();
+        let providers = (self.answers.iter())
+            .flat_map(BTreeMap::values)
+            .filter_map(|answer| answer["providers"].as_array())
+            .flatten();
+        for provider in providers {
+            let text = |key: &str| provider[key].as_str().unwrap_or_default().to_owned();
+            let unavailable = (provider["configured"] == false).then(|| {
+                let detail = provider["detail"].as_str();
+                let detail = detail.unwrap_or("This host could not be read.");
+                SharedString::from(detail.to_owned())
+            });
+            match hosts.iter_mut().find(|(host, ..)| *host == text("host")) {
+                Some(held) if unavailable.is_none() => held.2 = None,
+                Some(_) => {}
+                None => hosts.push((text("host"), text("kind"), unavailable)),
+            }
+        }
+        let shared = |kind: &str| hosts.iter().filter(|(_, other, _)| other == kind).count() > 1;
+        let choices = hosts.iter().map(|(host, kind, unavailable)| {
+            let label = if shared(kind) {
+                host.clone()
+            } else {
+                crate::issues::tracker_name(kind)
+            };
+            let kind = kind.clone();
+            menu::PickRow {
+                value: Some(host.clone()),
+                label: label.into(),
+                mark: Box::new(move |ink| crate::ui::host_mark(&kind, px(14.), ink)),
+                unavailable: unavailable.clone(),
+            }
+        });
+        std::iter::once(menu::PickRow::all("All", "plug-2"))
+            .chain(choices)
+            .collect()
+    }
+
+    fn host_label(&self) -> SharedString {
+        let choices = self.host_choices().into_iter();
+        let picked = choices.into_iter().find(|choice| choice.value == self.host);
+        match (picked, &self.host) {
+            (Some(choice), _) => choice.label,
+            (None, Some(host)) => host.clone().into(),
+            (None, None) => "All".into(),
+        }
+    }
+
+    fn server_submenu(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let session = self.session.read(cx);
+        let mut machines = session.connected_machines();
+        machines.retain(|machine| machine.environment_id().is_some());
+        if machines.len() < 2 && self.server.is_none() {
+            return None;
+        }
+        machines.sort_by_key(|machine| machine.environment_id());
+        let mut rows = vec![menu::PickRow::all("All servers", "layers")];
+        rows.extend(machines.into_iter().map(|machine| {
+            let glyph = machine.icon();
+            menu::PickRow {
+                value: machine.environment_id().map(str::to_owned),
+                label: machine.saved.label.clone().into(),
+                mark: Box::new(move |ink| menu::glyph(glyph, ink)),
+                unavailable: None,
+            }
+        }));
+        let picked = self.server.as_deref();
+        let pick = |this: &mut Self, server, cx: &mut Context<Self>| {
+            this.server = server;
+            this.project = None;
+            this.load(cx);
+        };
+        let server = menu::pick_sub(
+            "server",
+            &self.submenus,
+            "Server",
+            rows,
+            picked,
+            theme,
+            cx,
+            pick,
+        );
+        Some(server)
     }
 
     /// `PullRequestFiltersMenu`.
@@ -1853,7 +2200,8 @@ impl PullRequestsView {
     ) -> Vec<AnyElement> {
         let state = self.state;
         let involvement = self.involvement;
-        vec![
+        let separator = || menu::separator(theme).into_any_element();
+        let mut rows = vec![
             self.radio_submenu(
                 "state",
                 "State",
@@ -1874,7 +2222,7 @@ impl PullRequestsView {
                 cx,
                 |this, v| this.involvement = v,
             ),
-            menu::separator(theme).into_any_element(),
+            separator(),
             self.author_submenu(theme, focused, cx),
             self.labels_submenu(theme, focused, cx),
             self.radio_submenu(
@@ -1904,8 +2252,30 @@ impl PullRequestsView {
                 cx,
                 |this, v| this.checks = (v != "all").then_some(v),
             ),
-            menu::separator(theme).into_any_element(),
-            self.project_submenu(theme, cx),
-        ]
+        ];
+        let hosts = self.host_choices();
+        if hosts.len() > 2 {
+            rows.push(separator());
+            let picked = self.host.as_deref();
+            let pick = |this: &mut Self, host, cx: &mut Context<Self>| {
+                this.host = host;
+                this.load(cx);
+            };
+            rows.push(menu::pick_sub(
+                "host",
+                &self.submenus,
+                "Host",
+                hosts,
+                picked,
+                theme,
+                cx,
+                pick,
+            ));
+        }
+        if let Some(server) = self.server_submenu(theme, cx) {
+            rows.extend([separator(), server]);
+        }
+        rows.extend([separator(), self.project_submenu(theme, cx)]);
+        rows
     }
 }

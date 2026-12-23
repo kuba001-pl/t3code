@@ -71,6 +71,31 @@ impl RpcError {
                 .and_then(Value::as_str),
         }
     }
+
+    /// What to tell the user: the error's own sentence where its class builds one.
+    pub fn text(&self) -> String {
+        if let Self::Other(value) = self {
+            let field = |name: &str| value[name].as_str().unwrap_or_default();
+            let (operation, detail) = (field("operation"), field("detail"));
+            let about = match field("_tag") {
+                "PullRequestOperationError" => {
+                    format!("Pull request operation {operation} failed")
+                }
+                "IssueOperationError" => format!("Issue operation {operation} failed"),
+                "GitManagerError" => format!("Git manager failed in {operation}"),
+                "TextGenerationError" => format!("Text generation failed in {operation}"),
+                "GitCommandError" => {
+                    format!("Git command failed in {operation} ({})", field("cwd"))
+                }
+                _ => String::new(),
+            };
+            if !about.is_empty() {
+                return format!("{about}: {detail}");
+            }
+        }
+        let generic = "The environment request failed.";
+        self.message().unwrap_or(generic).to_owned()
+    }
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ use gpui_kit::{
 
 use crate::assets::MONO_FONT;
 use crate::theme::{RADIUS, Theme};
+use crate::ui::Tipped as _;
 use crate::ui::{icon, theme};
 
 const NODE: &str = "t3-code-block";
@@ -153,11 +154,11 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
             ))
     };
     let wrap_button = button("wrap-button", "wrap-text", is_wrapped, &theme)
-        .tooltip(crate::ui::tip(if is_wrapped {
+        .tip(if is_wrapped {
             "Disable line wrap"
         } else {
             "Wrap lines"
-        }))
+        })
         .on_click({
             let wrapped = wrapped.clone();
             move |_, _, cx| {
@@ -173,11 +174,7 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
         false,
         &theme,
     )
-    .tooltip(crate::ui::tip(if is_copied {
-        "Copied"
-    } else {
-        "Copy code"
-    }))
+    .tip(if is_copied { "Copied" } else { "Copy code" })
     .on_click({
         let code = data.code.to_string();
         move |_, _, cx| {

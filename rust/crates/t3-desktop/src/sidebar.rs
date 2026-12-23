@@ -22,17 +22,19 @@ use gpui_kit::{
 };
 use serde_json::Value;
 use t3_client::store::ThreadIndicator;
-use t3_client::t3_protocol::common::ThreadId;
-use t3_client::t3_protocol::shell::ThreadShell;
+use t3_client::t3_protocol::common::{ProjectId, ThreadId};
+use t3_client::t3_protocol::shell::{ProjectShell, ThreadShell};
 
 use crate::composer::SavedDrafts;
 use crate::context_menu::{KeyOutcome, MenuState};
+use crate::project_groups::Grouping;
 use crate::project_icon::{ICON_SIZE, project_icon, project_icon_with};
 use crate::session::{Selection, Session};
 use crate::theme::{TOPBAR_HEIGHT, Theme};
 use crate::thread_list::Shelves;
 use crate::thread_menu::Entry;
-use crate::ui::{icon, indicator_style, popup, provider_icon, theme, tip};
+use crate::thread_rename::Rename;
+use crate::ui::{Tipped, icon, indicator_style, popup, provider_icon, theme};
 use crate::{ToggleSidebar, snooze, time};
 
 /// `rounded-md`.
@@ -47,7 +49,9 @@ pub struct Sidebar {
     /// The listed threads by shelf, sorted; rebuilt when the shell, the settings or the search
     /// change, or a snooze wakes.
     shelves: Shelves,
-    shelves_for: Option<(u64, u64, String)>,
+    shelves_for: Option<(u64, u64, String, Grouping)>,
+    /// `project_groups::shared_names`, rebuilt with the shelves.
+    project_names: HashMap<ProjectId, String>,
     /// Rebuilds the shelves at the next snooze wake.
     wake_timer: Option<(i64, Task<()>)>,
     /// The thread whose snooze menu is open.
@@ -82,13 +86,6 @@ struct RowMenu {
     entries: Vec<(SharedString, Pick)>,
     /// What had the focus before the menu.
     restore: Option<gpui_kit::FocusHandle>,
-}
-
-struct Rename {
-    thread_id: ThreadId,
-    original: String,
-    input: Entity<InputState>,
-    _events: Subscription,
 }
 
 fn session_key(session: &Session) -> (u64, u64, Selection, crate::session::Page) {
@@ -129,6 +126,7 @@ impl Sidebar {
             snoozed_open: false,
             shelves: Shelves::default(),
             shelves_for: None,
+            project_names: HashMap::new(),
             wake_timer: None,
             snooze_menu: None,
             row_menu: None,
@@ -412,70 +410,15 @@ impl Sidebar {
         }
     }
 
-    /// `startThreadRename`: the title becomes a field; Enter or leaving it saves, Escape doesn't.
     fn start_rename(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(original) = self
-            .session
-            .read(cx)
-            .shell
-            .threads
-            .get(&thread_id)
-            .map(|thread| thread.title.clone())
-        else {
-            return;
-        };
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(original.clone()));
-        input.update(cx, |input, cx| {
-            input.focus(window, cx);
-            input.select_all(window, cx);
-        });
-        let events = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                this.commit_rename(cx);
+        let save = |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+            if let Some(rename) = this.renaming.take() {
+                rename.save(&this.session, cx);
+                cx.notify();
             }
-        });
-        self.renaming = Some(Rename {
-            thread_id,
-            original,
-            input,
-            _events: events,
-        });
-        cx.notify();
-    }
-
-    fn commit_rename(&mut self, cx: &mut Context<Self>) {
-        use crate::toast::{Kind, Toast, show};
-        let Some(rename) = self.renaming.take() else {
-            return;
         };
+        self.renaming = Rename::start(&self.session, thread_id, save, window, cx);
         cx.notify();
-        let title = rename.input.read(cx).value().trim().to_owned();
-        if title.is_empty() {
-            show(
-                Toast::new(Kind::Warning, "Thread title cannot be empty"),
-                cx,
-            );
-            return;
-        }
-        if title == rename.original {
-            return;
-        }
-        self.session.update(cx, |session, cx| {
-            session.thread_command(
-                "thread.metadata.update",
-                &rename.thread_id,
-                serde_json::json!({ "title": title }),
-                cx,
-                |_, error, cx| {
-                    if let Some(error) = error {
-                        show(
-                            Toast::new(Kind::Error, "Failed to rename thread").description(error),
-                            cx,
-                        );
-                    }
-                },
-            );
-        });
     }
 
     /// `ThreadRenameInput`: `rounded-sm bg-card px-1 text-sm font-medium ring-1 ring-inset`.
@@ -595,7 +538,7 @@ impl Sidebar {
                             .children(look.draft.then(|| draft_mark(theme)))
                             .child(project_icon(
                                 look.project,
-                                look.project_title,
+                                look.project.map_or("", |project| &project.title),
                                 ICON_SIZE,
                                 theme,
                             ))
@@ -737,8 +680,13 @@ impl Sidebar {
         )
     }
 
+    fn project_name<'a>(&'a self, project: &'a ProjectShell) -> &'a str {
+        let shared = self.project_names.get(&project.id);
+        shared.unwrap_or(&project.title)
+    }
+
     fn look<'a>(
-        &self,
+        &'a self,
         session: &'a Session,
         thread: &ThreadShell,
         theme: &Theme,
@@ -783,7 +731,7 @@ impl Sidebar {
                 theme.sidebar_foreground
             },
             project,
-            project_title: project.map_or("", |project| project.title.as_str()),
+            project_title: project.map_or("", |project| self.project_name(project)),
         }
     }
 
@@ -796,14 +744,14 @@ impl Sidebar {
         theme: &Theme,
     ) -> gpui_kit::Div {
         // Answers are keyed by the project's repository; "No project" has none to match.
+        let machine = session.machine(thread.server);
         let scratch = session
             .project_root(&thread.project_id)
-            .zip(session.scratch_root())
+            .zip(machine.scratch_root())
             .is_some_and(|(root, scratch)| {
                 root.trim_end_matches('/') == scratch.trim_end_matches('/')
             });
-        let observed_prs = (!scratch).then_some(&session.observed_prs);
-        let mut badges = self.link_badges(session, thread, observed_prs, theme);
+        let mut badges = self.link_badges(session, thread, !scratch, theme);
         // An outline row ends with the pull request, a card with the issue.
         if outline {
             badges.reverse();
@@ -816,18 +764,18 @@ impl Sidebar {
             .h(px(16.))
             .text_xs()
             .text_color(theme.secondary_label)
-            .child(icon("monitor", px(14.), theme.icon_muted))
+            .child(icon(machine.icon(), px(14.), theme.icon_muted))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .child(session.environment_label.clone().unwrap_or_default()),
+                    .child(machine.environment_label().to_owned()),
             )
             .children(badges)
             .child(div().opacity(0.6).child(provider_icon(
                 &thread.provider_instance_id,
-                session,
+                machine,
                 px(14.),
                 theme,
             )))
@@ -852,7 +800,6 @@ impl Sidebar {
             .projects
             .iter()
             .find(|project| project.id == thread.project_id);
-        let project_title = project.map_or("", |project| project.title.as_str());
         let title = if thread.title.trim().is_empty() {
             "New thread".to_owned()
         } else {
@@ -893,7 +840,7 @@ impl Sidebar {
                     .px(px(10.))
                     .child(project_icon_with(
                         project,
-                        project_title,
+                        project.map_or("", |project| &project.title),
                         ICON_SIZE,
                         theme,
                         !hovered && (section == Section::Settled || !active),
@@ -960,7 +907,7 @@ impl Sidebar {
         let buttons: Vec<AnyElement> = match section {
             Section::Snoozed => vec![
                 control("wake", "alarm-clock-off", 12.)
-                    .tooltip(tip("Wake thread now"))
+                    .tip("Wake thread now")
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         session.update(cx, |session, cx| session.unsnooze(thread_id.clone(), cx));
@@ -969,7 +916,7 @@ impl Sidebar {
             ],
             Section::Settled => vec![
                 control("unsettle", "undo-2", 14.)
-                    .tooltip(tip("Un-settle thread"))
+                    .tip("Un-settle thread")
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         session.update(cx, |session, cx| session.unsettle(thread_id.clone(), cx));
@@ -986,7 +933,7 @@ impl Sidebar {
                             .flex()
                             .child(
                                 control("snooze", "clock", 12.)
-                                    .when(!menu_open, |button| button.tooltip(tip("Snooze thread")))
+                                    .when(!menu_open, |button| button.tip("Snooze thread"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.snooze_menu =
@@ -1009,7 +956,7 @@ impl Sidebar {
                             |button| button.px_2().mr(px(-8.)),
                             |button| button.mr(px(-4.)).child("Settle"),
                         )
-                        .tooltip(tip("Settle thread"))
+                        .tip("Settle thread")
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             session.update(cx, |session, cx| session.settle(thread_id.clone(), cx));
@@ -1023,7 +970,7 @@ impl Sidebar {
         let discard = (card && SavedDrafts::has(&thread.id, cx)).then(|| {
             let (session, thread_id) = (self.session.clone(), thread.id.clone());
             control("discard-draft", "x", 14.)
-                .tooltip(tip("Discard draft"))
+                .tip("Discard draft")
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     session.update(cx, |session, cx| {
@@ -1183,12 +1130,9 @@ impl Sidebar {
         &self,
         session: &Session,
         thread: &ThreadShell,
-        observed_prs: Option<&HashMap<String, crate::session::PrObservation>>,
+        live_prs: bool,
         theme: &Theme,
     ) -> Vec<AnyElement> {
-        let observed_for = |link: &Value| {
-            observed_prs.and_then(|seen| link["url"].as_str().and_then(|url| seen.get(url)))
-        };
         let badge = |glyph: &'static str, tone: gpui_kit::Hsla, text: String| {
             div()
                 .flex()
@@ -1202,52 +1146,17 @@ impl Sidebar {
                 .into_any_element()
         };
         let mut badges = Vec::new();
-        let mut prs: Vec<&Value> = thread
-            .extra
-            .get("pullRequests")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|link| link["source"].as_str() != Some("stack-dismissed"))
-            .collect();
-        // Without links the branch's pull request shows, once an answer for it has been seen.
-        if prs.is_empty() {
-            prs.extend(
-                thread
-                    .extra
-                    .get("branchPullRequest")
-                    .filter(|pr| observed_for(pr).is_some()),
-            );
-        }
-        if let Some(first) = prs.first() {
-            // `summary ?? link.snapshot`: an answer seen this session wins over the snapshot.
-            let snapshot = &first["snapshot"];
-            let observed = observed_for(first);
-            let state = observed
-                .map(|seen| seen.state.as_str())
-                .or_else(|| snapshot["state"].as_str());
-            let is_draft = observed
-                .and_then(|seen| seen.is_draft)
-                .or_else(|| snapshot["isDraft"].as_bool())
-                == Some(true);
-            let (glyph, tone) = match state {
-                Some("open") if is_draft => crate::branch_toolbar::pr_state_glyph("draft", theme),
-                Some(state) => crate::branch_toolbar::pr_state_glyph(state, theme),
-                None => (
-                    crate::branch_toolbar::pr_state_glyph("open", theme).0,
-                    theme.muted_foreground,
-                ),
-            };
-            let text = if prs.len() == 1 {
-                first["number"].as_u64().unwrap_or(0).to_string()
-            } else {
-                format!("+{}", prs.len())
-            };
+        if let Some(pr) = session.pr_badge(thread, live_prs, theme) {
+            let crate::session::PrBadge {
+                glyph,
+                tone,
+                text,
+                url,
+            } = pr;
             // One pull request opens it (`handlePrClick`): in the row's right panel while a
             // thread is shown, else on the git host. Several open the Linked items list.
-            match first["url"].as_str().filter(|_| prs.len() == 1) {
+            match url {
                 Some(url) => {
-                    let url = url.to_owned();
                     let thread_id = thread.id.clone();
                     let session = self.session.clone();
                     badges.push(
@@ -1333,7 +1242,7 @@ impl Sidebar {
                 .rounded(ROW_RADIUS)
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
-                .tooltip(tip(label))
+                .tip(label)
                 .child(icon(name, px(16.), theme.sidebar_icon))
         };
         let session = self.session.read(cx);
@@ -1446,12 +1355,18 @@ impl Sidebar {
     /// The shelves for this frame, rebuilt when the shell, the search or a snooze wake changes.
     fn refresh_shelves(&mut self, query: String, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
-        let key = (session.shell_version, session.config_version, query);
+        let key = (
+            session.shell_version,
+            session.config_version,
+            query,
+            Grouping::current(cx),
+        );
         if self.shelves_for.as_ref() == Some(&key) {
             return;
         }
-        let grouped = session.thread_groups();
+        let grouped = session.lists_groups();
         self.shelves = Shelves::of(&session.shell, &key.2, time::now_ms(), grouped);
+        self.project_names = crate::project_groups::shared_names(session, cx);
         self.shelves_for = Some(key);
         let Some(wake) = self.shelves.next_wake_ms else {
             self.wake_timer = None;
@@ -1482,20 +1397,20 @@ struct Look<'a> {
     title: String,
     weight: FontWeight,
     color: gpui_kit::Hsla,
-    project: Option<&'a t3_client::t3_protocol::shell::ProjectShell>,
+    project: Option<&'a ProjectShell>,
     project_title: &'a str,
 }
 
-/// When a snoozed thread wakes.
 /// `draftIndicator`: the thread has text its composer has not sent.
 fn draft_mark(theme: &Theme) -> impl IntoElement {
     div()
         .id("draft-mark")
         .flex_none()
-        .tooltip(tip("Unsent draft"))
+        .tip("Unsent draft")
         .child(icon("square-pen", px(12.), theme.warning_foreground))
 }
 
+/// When a snoozed thread wakes.
 fn snooze_label(until: &str, theme: &Theme) -> AnyElement {
     div()
         .flex()
@@ -1531,7 +1446,7 @@ impl Render for Sidebar {
         self.refresh_shelves(query.clone(), cx);
         let toggled = crate::thread_groups::toggled(cx);
         let session = self.session.read(cx);
-        let issues = session.supports("issues");
+        let issues = (session.machines.iter()).any(|machine| machine.supports("issues"));
         let now = time::now();
         let searching = !query.is_empty();
         let threads = |ids: &[ThreadId]| -> Vec<&ThreadShell> {

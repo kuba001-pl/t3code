@@ -3,26 +3,36 @@
 //! this client can run, recent threads, and with a query also threads, projects and submenu
 //! options.
 
+mod finder;
+mod search;
+
+use std::collections::HashMap;
+
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, BoxShadow, Context, Entity,
-    EventEmitter, FontWeight, HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    StyledText, Subscription, Task, Window, div, point, px, relative,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, BoxShadow, ClipboardItem,
+    Context, Entity, EventEmitter, FontWeight, HighlightStyle, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, StyledText, Subscription, Task, Window, div, point, px,
+    relative,
 };
 use serde_json::Value;
+use t3_client::ConnectionStatus;
 use t3_client::t3_protocol::common::{ProjectId, ThreadId};
-use t3_client::t3_protocol::shell::{ThreadShell, ThreadStatus};
+use t3_client::t3_protocol::shell::{ServerKey, ThreadShell, ThreadStatus};
 
 use crate::add_project::{self, Entry};
 use crate::copy_reference::CopyTarget;
 use crate::project_icon::project_icon;
 use crate::right_panel::Surface;
+use crate::session::machine::Machine;
 use crate::session::{OpenProjectSettings, OpenUsage, Page, Selection, Session};
-use crate::theme::{AppearanceMode, RADIUS, RADIUS_2XL, Theme};
-use crate::thread_menu::ThreadAct;
-use crate::ui::{icon, provider_icon, theme};
+use crate::settings::ThemeCard;
+use crate::theme::{Appearance, AppearanceMode, RADIUS, RADIUS_2XL, Theme};
+use crate::thread_menu::{self, ThreadAct};
+use crate::ui::{Tipped as _, icon, provider_icon, theme};
+use search::Query;
 
 /// `RECENT_THREAD_LIMIT`.
 const RECENT_THREAD_LIMIT: usize = 12;
@@ -32,24 +42,54 @@ const THREAD_LIMIT: usize = 20;
 const SECONDARY_LIMIT: usize = 3;
 /// `max-h-105`.
 const DIALOG_MAX_HEIGHT: f32 = 420.;
-/// The environment's `projectEnvironmentLocationById` label: this client's one connection is
-/// its primary environment.
-const LOCATION: &str = "Local";
+/// Where a machine is, as the palette says it (`projectEnvironmentLocationById`): this computer
+/// has no icon.
+fn location(session: &Session, server: ServerKey) -> (Option<&'static str>, String) {
+    if server == session.primary().key {
+        return (None, "Local".into());
+    }
+    let machine = session.machine(server);
+    (Some(machine.icon()), machine.saved.label.clone())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Root,
     NewThreadIn,
+    Theme,
     Appearance,
     /// The open thread's Snooze, Auto-settle behavior, Copy and group submenus.
     Snooze,
     AutoSettle,
     Copy,
     Group,
+    /// Which machine a project is added on, asked when there are several.
+    AddMachine,
     /// Add project: its sources, the new-project name, and folder browsing.
     AddProject,
     NewProject,
+    /// The repository to clone, then where to (`AddProjectCloneFlow`), as a `Browse` view.
+    Repository,
     Browse,
+    /// The open project's files, and what they contain (`finder.rs`).
+    Files,
+    Contents,
+}
+
+/// Where a cloned project comes from.
+struct Source {
+    /// A host's kind, or "url".
+    kind: String,
+    label: String,
+}
+
+/// `AddProjectCloneFlow`'s confirm step: the repository found.
+struct Found {
+    title: String,
+    address: String,
+    remote: String,
+    /// The clone's own folder, kept at the end of the destination while folders are browsed.
+    folder: String,
 }
 
 #[derive(Clone)]
@@ -60,6 +100,10 @@ enum Act {
     Thread(ThreadId),
     Project(ProjectId),
     Appearance(AppearanceMode),
+    /// A theme, by its place in `Palette::themes`.
+    Theme(usize),
+    ToggleThemeEditor,
+    CopyPromptLink(String),
     /// Opens settings on a page path.
     Settings(&'static str),
     Page(Page),
@@ -67,10 +111,16 @@ enum Act {
     ProjectSettings(ProjectId),
     /// An action on the open thread (`useCommandPaletteThreadActions`).
     OnThread(ThreadId, ThreadAct),
+    /// Adds a project, once its machine is known.
+    AddProject,
+    /// The machine a project is added on.
+    On(ServerKey),
     /// Local folder: browse from `addProjectBaseDirectory`.
     BrowseLocal,
     BrowseUp,
     BrowseInto(String),
+    /// Clones from a source of `Palette::sources`.
+    CloneFrom(usize),
     /// "Add existing project" from the new-project view.
     ExistingProject,
     /// `startScratchThread`: a new thread in "No project".
@@ -79,11 +129,16 @@ enum Act {
     LinkPullRequest(ThreadId),
     /// Opens a tab of the right panel.
     Panel(Surface),
+    /// Opens a file of the project in the right panel.
+    OpenFile(String),
 }
 
 #[derive(Clone)]
 enum ItemIcon {
     Lucide(&'static str),
+    /// A source control host's mark.
+    Host(String),
+    File(String),
     Project(ProjectId),
     /// Submenu options draw no icon.
     None,
@@ -96,23 +151,61 @@ enum Detail {
     Thread {
         project: Option<ProjectId>,
         project_title: Option<String>,
+        server: ServerKey,
         branch: Option<String>,
         worktree: bool,
         provider: String,
         current: bool,
+        /// The search names one of its pull requests, so its number shows.
+        names_pr: bool,
+        /// Why a search lists it when its title does not show it.
+        hint: Option<search::Hint>,
     },
     /// `ProjectLocationDescription`, below the title.
     Location {
         current: bool,
+        server: ServerKey,
         root: String,
     },
+    /// The machines of a project on several, below the title.
+    Machines(String),
     /// `Current` at the row's end (the appearance in use).
     Current,
+    /// A theme and whether it is in use: `Current` and its colours at the row's end.
+    Theme {
+        at: usize,
+        current: bool,
+    },
     /// A muted description after the title (`item.description` shown inline), or below it
     /// on a disabled row.
     Inline(String),
+    /// A host that is not set up: what it would do, and what is missing.
+    Setup {
+        about: String,
+        hint: String,
+    },
     /// A checked option (`titleTrailingContent`: a check at the row's end).
     Checked,
+    /// A file's path after its name, with the letters `searched` for in each.
+    File {
+        name: Vec<std::ops::Range<usize>>,
+        path: String,
+        marks: Vec<std::ops::Range<usize>>,
+        searched: bool,
+    },
+}
+
+/// A row that can be pinned: a machine, or a project on each of its machines.
+#[derive(Clone)]
+struct Pin {
+    pinned: bool,
+    target: Pinned,
+}
+
+#[derive(Clone)]
+enum Pinned {
+    Machine(ServerKey),
+    Project(Vec<(ServerKey, ProjectId)>),
 }
 
 #[derive(Clone)]
@@ -132,6 +225,7 @@ struct Item {
     secondary: bool,
     /// Shown at 64% and skipped by the highlight (`DisabledCommandPaletteResultRow`).
     disabled: bool,
+    pin: Option<Pin>,
     act: Act,
 }
 
@@ -149,6 +243,12 @@ pub enum PaletteEvent {
     OpenSettings(&'static str),
     /// Close, then open this tab of the right panel.
     OpenPanel(Surface),
+    /// Close, then open a file in the right panel, at a line when one was picked.
+    OpenFile {
+        path: String,
+        line: Option<usize>,
+    },
+    ToggleThemeEditor,
     LinkPullRequest(ThreadId),
 }
 
@@ -169,10 +269,23 @@ pub struct Palette {
     /// The views under this one and their queries, given back on Back.
     stack: Vec<(View, String)>,
     browse: BrowseState,
+    finder: finder::Finder,
+    /// The machine picked for a project to add.
+    on: Option<ServerKey>,
     /// What Copy thread copies, as the workspace was when the palette opened.
     copy: Option<CopyTarget>,
-    /// A new project is being created; Enter waits for it.
+    /// The composer's text as a link, when the palette opened.
+    /// The composer's prompt as a link: alone, and with its repository and model.
+    prompt_links: (Option<String>, Option<String>),
+    themes: Vec<ThemeCard>,
+    /// The theme of the appearance shown.
+    theme_in_use: Option<String>,
+    /// A new project is being created, or a repository looked up or cloned; Enter waits for it.
     creating: bool,
+    /// The source control hosts of the machine a project is added on, once it answered.
+    hosts: Option<(ServerKey, Value)>,
+    source: Option<Source>,
+    found: Option<Found>,
     highlight: Option<String>,
     /// Typing or opening a submenu drops the row highlight until an arrow key brings it back
     /// (`clearTypedHighlight`); Enter still runs the first row.
@@ -180,6 +293,9 @@ pub struct Palette {
     scroll: ScrollHandle,
     /// Set while the close transition plays; the workspace drops the palette after `MOTION`.
     leaving: bool,
+    /// What was pinned when the palette opened: pinning keeps the rows in place until it closes.
+    pinned_machines: Vec<ServerKey>,
+    pinned_projects: Vec<ProjectId>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -193,6 +309,7 @@ impl Palette {
     pub fn new(
         session: Entity<Session>,
         copy: Option<CopyTarget>,
+        prompt_links: (Option<String>, Option<String>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -212,22 +329,44 @@ impl Palette {
                             this.back(window, cx);
                         }
                         this.ensure_listing(cx);
+                        if this.finding() {
+                            this.finder_typed(cx);
+                        }
                         cx.notify();
                     }
                 }),
             ];
+        let shown = theme(cx).appearance;
+        let shell = session.read(cx);
+        let machines = shell.machines.iter().filter(|machine| machine.saved.pinned);
+        let pinned_machines = machines.map(|machine| machine.key).collect();
+        let projects = shell.shell.projects.iter();
+        let pinned_projects = projects
+            .filter(|project| crate::project_groups::is_pinned(project))
+            .map(|project| project.id.clone())
+            .collect();
         Self {
             copy,
+            prompt_links,
+            themes: crate::settings::theme_cards(cx),
+            theme_in_use: crate::theme_half(shown, cx),
             session,
             input,
             view: View::Root,
             stack: Vec::new(),
             browse: BrowseState::default(),
+            finder: finder::Finder::default(),
+            on: None,
             creating: false,
+            hosts: None,
+            source: None,
+            found: None,
             highlight: None,
             highlight_cleared: false,
             scroll: ScrollHandle::new(),
             leaving: false,
+            pinned_machines,
+            pinned_projects,
             _subscriptions: subscriptions,
         }
     }
@@ -271,18 +410,42 @@ impl Palette {
 
     fn show(&mut self, view: View, query: String, window: &mut Window, cx: &mut Context<Self>) {
         self.view = view;
+        self.creating = false;
+        if view != View::Browse {
+            self.found = None;
+        }
+        if view == View::AddProject {
+            self.load_hosts(cx);
+        }
         self.highlight = None;
         self.highlight_cleared = view != View::Root;
         self.scroll.set_offset(point(px(0.), px(0.)));
+        // The field holds the new query from here on.
+        self.input
+            .update(cx, |input, cx| input.set_value(query, window, cx));
+        self.open_finder(cx);
+        let repository = self
+            .source
+            .as_ref()
+            .map(|source| match source.kind.as_str() {
+                "url" => "Enter Git clone URL".to_owned(),
+                kind => format!(
+                    "Enter {} repository ({})",
+                    source.label,
+                    repository_hint(kind)
+                ),
+            });
+        let finder = self.finder_placeholder();
         let placeholder = match view {
+            View::Files | View::Contents => &finder,
+            View::Repository => repository.as_deref().unwrap_or_default(),
             View::Root => "Search commands, projects, and threads...",
             View::NewProject => "Project name",
             View::Browse => "Enter path (e.g. ~/projects/my-app)",
             _ => "Search...",
         };
         self.input.update(cx, |input, cx| {
-            input.set_value(query, window, cx);
-            input.set_placeholder(placeholder, window, cx);
+            input.set_placeholder(placeholder.to_owned(), window, cx);
         });
         self.ensure_listing(cx);
         cx.notify();
@@ -312,7 +475,9 @@ impl Palette {
         {
             return;
         }
-        let Some(client) = self.session.read(cx).client().cloned() else {
+        let session = self.session.read(cx);
+        let machine = session.machine(self.adding_on(session));
+        let Some(client) = machine.client().cloned() else {
             return;
         };
         self.browse.pending = Some(directory.clone());
@@ -371,12 +536,15 @@ impl Palette {
         else {
             return (Vec::new(), false, false);
         };
-        let (visible, exact) = add_project::filter(entries, add_project::leaf(&query));
-        (
-            visible.into_iter().cloned().collect(),
-            exact.is_some(),
-            true,
-        )
+        let leaf = add_project::leaf(&query);
+        // The clone's own folder names where it goes, not what to look for.
+        let own = self
+            .found
+            .as_ref()
+            .is_some_and(|found| found.folder == leaf);
+        let (visible, exact) = add_project::filter(entries, if own { "" } else { leaf });
+        let exact = exact.is_some() || (own && entries.iter().any(|entry| entry.name == leaf));
+        (visible.into_iter().cloned().collect(), exact, true)
     }
 
     /// `willCreateProjectPath`: Enter would make the folder before adding it.
@@ -410,10 +578,221 @@ impl Palette {
             .as_ref()
             .map(|(directory, absolute, _)| (directory.as_str(), absolute.as_str()));
         let path = add_project::resolve(&query, listed);
+        let server = self.adding_on(self.session.read(cx));
+        if let Some(found) = &self.found {
+            let remote = found.remote.clone();
+            self.start_clone(server, remote, path, cx);
+            return;
+        }
         self.session
-            .update(cx, |session, cx| session.add_project(path, cx));
+            .update(cx, |session, cx| session.add_project(server, path, cx));
         cx.emit(PaletteEvent::Close {
             focus_composer: true,
+        });
+    }
+
+    /// Reads which source control hosts the machine can clone from.
+    fn load_hosts(&mut self, cx: &mut Context<Self>) {
+        let server = self.adding_on(self.session.read(cx));
+        if self.hosts.as_ref().is_some_and(|(of, _)| *of == server) {
+            return;
+        }
+        let palette = cx.weak_entity();
+        self.session.update(cx, |session, cx| {
+            let method = "server.discoverSourceControl";
+            session.rpc_on(
+                server,
+                method,
+                serde_json::json!({}),
+                cx,
+                move |_, result, cx| {
+                    let _ = palette.update(cx, |palette, cx| {
+                        palette.hosts = result.ok().map(|found| (server, found));
+                        cx.notify();
+                    });
+                },
+            );
+        });
+    }
+
+    /// The hosts offered for a clone, the ones that work first (`sortAddProjectProviderSources`):
+    /// kind, label, and what is missing.
+    fn clone_hosts(&self, machine: &Machine) -> Vec<(String, String, Option<String>)> {
+        let offered = &machine.server_settings["offeredSourceControlProviders"];
+        let found = (self.hosts.as_ref())
+            .filter(|(server, _)| *server == machine.key)
+            .and_then(|(_, found)| found["sourceControlProviders"].as_array());
+        let mut hosts: Vec<_> = CLONE_HOSTS
+            .iter()
+            .filter(|(kind, ..)| offered[*kind].as_bool().unwrap_or(*kind == "github"))
+            .map(|(kind, label, _)| {
+                let host = found.and_then(|found| found.iter().find(|host| host["kind"] == *kind));
+                let missing = match host {
+                    None => Some(
+                        "Provider status unavailable. Open Source Control settings and rescan."
+                            .to_owned(),
+                    ),
+                    Some(host) if host["status"] != "available" => {
+                        Some(host["installHint"].as_str().unwrap_or_default().to_owned())
+                    }
+                    Some(host) if host["auth"]["status"] == "unauthenticated" => {
+                        let detail = crate::settings::pages::source_control::option(&host["auth"]["detail"]);
+                        Some(detail.map_or_else(
+                            || format!("{label} is not authenticated. Open Source Control settings for setup guidance."),
+                            str::to_owned,
+                        ))
+                    }
+                    Some(_) => None,
+                };
+                ((*kind).to_owned(), (*label).to_owned(), missing)
+            })
+            .collect();
+        hosts.sort_by_key(|(_, label, missing)| (missing.is_some(), label.clone()));
+        hosts
+    }
+
+    /// `submitAddProjectCloneFlow`'s repository step.
+    fn submit_repository(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.query(cx).trim().to_owned();
+        let Some(source) = self.source.as_ref().filter(|_| !typed.is_empty()) else {
+            return;
+        };
+        if self.creating {
+            return;
+        }
+        if source.kind == "url" {
+            let remote = crate::clone_url::normalize(&typed);
+            let found = Found {
+                title: typed,
+                address: remote.clone(),
+                folder: String::new(),
+                remote,
+            };
+            let named = found.remote.clone();
+            self.pick_destination(found, &named, window, cx);
+            return;
+        }
+        if source.kind == "github"
+            && typed.trim_end_matches('/').find('/').is_none()
+            && typed.ends_with('/')
+        {
+            let toast =
+                crate::toast::Toast::new(crate::toast::Kind::Error, "Repository name incomplete");
+            let toast = toast.description("Enter the full owner/repository name.");
+            crate::toast::show(toast, cx);
+            return;
+        }
+        self.creating = true;
+        cx.notify();
+        let input = serde_json::json!({ "provider": source.kind, "repository": typed });
+        let server = self.adding_on(self.session.read(cx));
+        let answer = self.session.update(cx, |session, _| {
+            session.send_request(server, "sourceControl.lookupRepository", input)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = answer.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                // Another view, or another repository typed since.
+                if this.view != View::Repository || this.query(cx).trim() != typed {
+                    this.creating = false;
+                    return;
+                }
+                this.creating = false;
+                cx.notify();
+                let repository = match result {
+                    Ok(repository) => repository,
+                    Err(error) => {
+                        let toast = crate::toast::Toast::new(
+                            crate::toast::Kind::Error,
+                            "Repository lookup failed",
+                        );
+                        crate::toast::show(toast.description(error), cx);
+                        return;
+                    }
+                };
+                let field = |name: &str| repository[name].as_str().unwrap_or_default().to_owned();
+                let https = matches!(
+                    repository["provider"].as_str(),
+                    Some("github" | "cursor-origin" | "forgejo" | "tanstack-source")
+                );
+                let name = field("nameWithOwner");
+                let found = Found {
+                    title: name.clone(),
+                    address: field("url"),
+                    remote: field(if https { "url" } else { "sshUrl" }),
+                    folder: String::new(),
+                };
+                this.pick_destination(found, &name, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Asks where the clone goes, from the machine's base folder for projects.
+    fn pick_destination(
+        &mut self,
+        mut found: Found,
+        repository: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = self.session.read(cx);
+        let machine = session.machine(self.adding_on(session));
+        let base = add_project::initial_query(machine.add_project_base_directory.as_deref());
+        let ghq = machine.server_settings["ghqCloneLayout"] == true;
+        let directory = crate::clone_url::directory(&found.remote, ghq, repository);
+        found.folder = add_project::leaf(&format!("/{directory}")).to_owned();
+        self.found = Some(found);
+        self.show(View::Browse, format!("{base}{directory}"), window, cx);
+    }
+
+    fn start_clone(
+        &mut self,
+        server: ServerKey,
+        remote: String,
+        destination: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.creating {
+            return;
+        }
+        self.creating = true;
+        cx.notify();
+        let palette = cx.weak_entity();
+        self.session.update(cx, |session, cx| {
+            session.start_clone(
+                server,
+                &remote,
+                &destination,
+                cx,
+                move |session, result, cx| {
+                    let open = palette.update(cx, |palette, cx| {
+                        let open = palette.creating && !palette.leaving;
+                        palette.creating = false;
+                        if result.is_ok() && open {
+                            cx.emit(PaletteEvent::Close {
+                                focus_composer: true,
+                            });
+                        }
+                        cx.notify();
+                        open
+                    });
+                    match result {
+                        Ok(started) => {
+                            if let Some(project) = started["projectId"].as_str()
+                                && matches!(open, Ok(true))
+                            {
+                                session.start_draft_on(server, project.to_owned(), cx);
+                            }
+                        }
+                        Err(error) => {
+                            let toast =
+                                crate::toast::Toast::new(crate::toast::Kind::Error, "Clone failed");
+                            crate::toast::show(toast.description(error), cx);
+                        }
+                    }
+                },
+            );
         });
     }
 
@@ -426,8 +805,9 @@ impl Palette {
         self.creating = true;
         cx.notify();
         let palette = cx.entity().downgrade();
+        let server = self.adding_on(self.session.read(cx));
         self.session.update(cx, |session, cx| {
-            session.create_new_project(name, cx, move |_, created, cx| {
+            session.create_new_project(server, name, cx, move |_, created, cx| {
                 let _ = palette.update(cx, |palette, cx| {
                     palette.creating = false;
                     if created {
@@ -453,11 +833,97 @@ impl Palette {
 
     /// Opens on the Add project sources (the empty states' Add project buttons).
     pub fn open_add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view != View::AddProject {
+        if !matches!(self.view, View::AddProject | View::AddMachine) {
             self.stack.clear();
             self.show(View::Root, String::new(), window, cx);
-            self.set_view(View::AddProject, window, cx);
+            self.add_project(window, cx);
         }
+    }
+
+    /// `resolveAddProjectEntry`: asks for the machine when there are several.
+    fn add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on = None;
+        match self.session.read(cx).connected_machines().len() {
+            0 => cx.emit(PaletteEvent::OpenSettings("/settings/connections")),
+            1 => self.set_view(View::AddProject, window, cx),
+            _ => self.set_view(View::AddMachine, window, cx),
+        }
+    }
+
+    /// The machine a project is added on: the one picked, else this computer.
+    fn adding_on(&self, session: &Session) -> ServerKey {
+        let machines = session.connected_machines();
+        let primary = session.primary().key;
+        self.on
+            .or_else(|| (machines.iter()).find_map(|m| (m.key == primary).then_some(primary)))
+            .or_else(|| machines.first().map(|machine| machine.key))
+            .unwrap_or(session.key)
+    }
+
+    fn was_pinned(&self, group: &crate::project_groups::Group) -> bool {
+        (group.members.iter()).any(|member| self.pinned_projects.contains(&member.id))
+    }
+
+    fn toggle_pin(&mut self, pin: &Pin, cx: &mut Context<Self>) {
+        let pinned = !pin.pinned;
+        match &pin.target {
+            Pinned::Machine(key) => self.session.update(cx, |session, cx| {
+                session.edit_machine(*key, cx, |saved| saved.pinned = pinned);
+            }),
+            Pinned::Project(members) => {
+                crate::project_groups::set_pinned(&self.session, members.clone(), pinned, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Pins the highlighted row; false when it has no pin.
+    pub fn pin_highlighted(&mut self, cx: &mut Context<Self>) -> bool {
+        let items = self.items(cx);
+        let at = (self.highlighted_index(&items))
+            .or_else(|| items.iter().position(|item| !item.disabled));
+        let pin = at.and_then(|at| items[at].pin.clone());
+        if let Some(pin) = &pin {
+            self.toggle_pin(pin, cx);
+        }
+        pin.is_some()
+    }
+
+    fn machine_items(&self, session: &Session, prefix: &str) -> Vec<Item> {
+        let primary = session.primary().key;
+        let mut machines = session.connected_machines();
+        machines.retain(|machine| prefix != "new-project" || machine.new_projects_root.is_some());
+        machines.sort_by_cached_key(|machine| {
+            let label = machine.saved.label.to_lowercase();
+            let pinned = self.pinned_machines.contains(&machine.key);
+            (!pinned, machine.key != primary, label)
+        });
+        (machines.into_iter())
+            .map(|machine| {
+                let label = machine.saved.label.as_str();
+                let about = if machine.key == primary {
+                    "This device"
+                } else {
+                    machine.environment_id().unwrap_or_default()
+                };
+                let mut item = plain_item(
+                    &format!("{prefix}:environment:{}", machine.key),
+                    machine.icon(),
+                    label,
+                    &[label, about],
+                    Some(about),
+                    Act::On(machine.key),
+                );
+                if prefix == "new-project" && machine.key == self.adding_on(session) {
+                    item.detail = Detail::Checked;
+                }
+                item.pin = Some(Pin {
+                    pinned: machine.saved.pinned,
+                    target: Pinned::Machine(machine.key),
+                });
+                item
+            })
+            .collect()
     }
 
     /// Automation: types into the search field.
@@ -471,11 +937,11 @@ impl Palette {
         cx.notify();
     }
 
-    /// The Add project sources (`buildAddProjectSourceGroups`). Git URL and the source-control
-    /// hosts need `sourceControl.cloneRepository`, which the Rust server doesn't have.
-    fn source_items(session: &Session) -> Vec<Item> {
+    /// The Add project sources (`buildAddProjectSourceGroups`).
+    fn source_items(&self, session: &Session) -> Vec<Item> {
         let mut items = Vec::new();
-        if session.new_projects_root.is_some() {
+        let machine = session.machine(self.adding_on(session));
+        if machine.new_projects_root.is_some() {
             items.push(plain_item(
                 "add-project:new",
                 "folder-git-2",
@@ -493,6 +959,32 @@ impl Palette {
             Some("Browse a folder on disk"),
             Act::BrowseLocal,
         ));
+        let terms = ["clone", "remote", "repository", "repo", "git"];
+        items.push(plain_item(
+            "add-project:url",
+            "link",
+            "Git URL",
+            &[&terms[..], &["Git URL"]].concat(),
+            Some("Clone from a remote URL"),
+            Act::CloneFrom(0),
+        ));
+        for (at, (kind, label, missing)) in self.clone_hosts(machine).into_iter().enumerate() {
+            let about = format!("Clone {label} {}", repository_hint(&kind));
+            let mut item = plain_item(
+                &format!("add-project:{kind}"),
+                "link",
+                &format!("{label} repository"),
+                &[&terms[..], &[label.as_str()]].concat(),
+                Some(&about),
+                Act::CloneFrom(at + 1),
+            );
+            item.icon = ItemIcon::Host(kind);
+            if let Some(hint) = missing {
+                item.disabled = true;
+                item.detail = Detail::Setup { about, hint };
+            }
+            items.push(item);
+        }
         items
     }
 
@@ -532,35 +1024,69 @@ impl Palette {
         session: &Session,
         prefix: &str,
         current: Option<&ProjectId>,
+        cx: &App,
     ) -> Vec<Item> {
-        session
-            .shell
-            .projects
-            .iter()
-            .map(|project| Item {
-                key: format!("{prefix}:{}", project.id),
-                icon: ItemIcon::Project(project.id.clone()),
-                title: project.title.clone().into(),
-                bold: None,
-                terms: vec![
-                    project.title.clone(),
-                    project.workspace_root.clone(),
-                    LOCATION.to_owned(),
-                ],
-                detail: Detail::Location {
-                    current: current == Some(&project.id),
-                    root: project.workspace_root.clone(),
-                },
-                timestamp: None,
-                shortcut: None,
-                submenu: false,
-                secondary: false,
-                disabled: false,
-                act: if prefix == "project" {
-                    Act::Project(project.id.clone())
+        let open = current.and_then(|id| session.shell.projects.iter().find(|p| p.id == *id));
+        let mut groups = crate::project_groups::groups(session, cx);
+        groups.retain(|group| !group.is_archived());
+        // The current project leads, even ahead of pinned projects.
+        crate::project_groups::sort(&mut groups, session, cx);
+        groups.sort_by_key(|group| {
+            let leads = current.is_some_and(|id| group.contains(id));
+            (!leads, !self.was_pinned(group))
+        });
+        (groups.iter())
+            .map(|group| {
+                let project = group.target(open);
+                let label = |server| location(session, server).1;
+                let mut places: Vec<String> = Vec::new();
+                for member in &group.members {
+                    let place = label(member.server);
+                    if !places.contains(&place) {
+                        places.push(place);
+                    }
+                }
+                let paths = group.members.iter().flat_map(|member| {
+                    let place = label(member.server);
+                    [member.title.clone(), member.workspace_root.clone(), place]
+                });
+                let detail = if prefix == "project" && group.members.len() > 1 {
+                    Detail::Machines(places.join(" · "))
                 } else {
-                    Act::NewThread(project.id.clone())
-                },
+                    Detail::Location {
+                        current: current.is_some_and(|id| group.contains(id)),
+                        server: project.server,
+                        root: project.workspace_root.clone(),
+                    }
+                };
+                let members = group.members.iter();
+                let pin = group.can_pin(session).then(|| Pin {
+                    pinned: group.is_pinned(),
+                    target: Pinned::Project(
+                        members
+                            .map(|member| (member.server, member.id.clone()))
+                            .collect(),
+                    ),
+                });
+                Item {
+                    key: format!("{prefix}:{}", project.id),
+                    icon: ItemIcon::Project(project.id.clone()),
+                    title: group.label.clone().into(),
+                    bold: None,
+                    terms: paths.collect(),
+                    detail,
+                    timestamp: None,
+                    shortcut: None,
+                    submenu: false,
+                    secondary: false,
+                    disabled: false,
+                    pin,
+                    act: if prefix == "project" {
+                        Act::Project(project.id.clone())
+                    } else {
+                        Act::NewThread(project.id.clone())
+                    },
+                }
             })
             .collect()
     }
@@ -574,14 +1100,14 @@ impl Palette {
         cx: &App,
     ) -> Vec<Item> {
         let mut items: Vec<Item> = self
-            .project_items(session, "new-thread-in", current)
+            .project_items(session, "new-thread-in", current, cx)
             .into_iter()
             .filter(|item| match &item.act {
                 Act::NewThread(id) => !session
                     .shell
                     .projects
                     .iter()
-                    .any(|project| &project.id == id && session.is_scratch_project(project)),
+                    .any(|project| &project.id == id && session.is_scratch(project)),
                 _ => true,
             })
             .collect();
@@ -591,12 +1117,16 @@ impl Palette {
                     .shell
                     .projects
                     .iter()
-                    .any(|project| &project.id == id && session.is_scratch_project(project))
+                    .any(|project| &project.id == id && session.is_scratch(project))
             });
             let at = if scratch_current {
                 0
             } else {
-                items.len().min(1)
+                let pinned = (crate::project_groups::groups(session, cx).iter())
+                    .filter(|group| !group.is_archived() && self.was_pinned(group))
+                    .filter(|group| !session.is_scratch(group.representative))
+                    .count();
+                items.len().min(pinned + 1)
             };
             let mut scratch = plain_item(
                 "new-thread-in:no-project",
@@ -611,6 +1141,29 @@ impl Palette {
             items.insert(at, scratch);
         }
         items
+    }
+
+    fn theme_items(&self) -> Vec<Item> {
+        let items = self.themes.iter().enumerate().map(|(at, card)| {
+            let key = card
+                .id
+                .as_deref()
+                .map_or("theme:standard".into(), |id| format!("theme:palette:{id}"));
+            let mut item = plain_item(
+                &key,
+                "palette",
+                &card.label,
+                &["theme", "appearance"],
+                None,
+                Act::Theme(at),
+            );
+            item.detail = Detail::Theme {
+                at,
+                current: card.id == self.theme_in_use,
+            };
+            item
+        });
+        items.collect()
     }
 
     fn appearance_items(cx: &App) -> Vec<Item> {
@@ -633,6 +1186,7 @@ impl Palette {
                 submenu: false,
                 secondary: false,
                 disabled: false,
+                pin: None,
                 act: Act::Appearance(mode),
             })
             .collect()
@@ -673,6 +1227,7 @@ impl Palette {
                     submenu: false,
                     secondary: false,
                     disabled: false,
+                    pin: None,
                     act: Act::NewThread(project.id.clone()),
                 });
             }
@@ -697,6 +1252,7 @@ impl Palette {
                 submenu: true,
                 secondary: false,
                 disabled: false,
+                pin: None,
                 act: Act::Open(View::NewThreadIn),
             });
         }
@@ -731,8 +1287,63 @@ impl Palette {
                 Act::Triage,
             ));
         }
+        if let Some(link) = &self.prompt_links.0 {
+            items.push(plain_item(
+                "action:copy-prompt-link",
+                "link",
+                "Copy prompt link",
+                &["copy", "share", "prompt", "link"],
+                None,
+                Act::CopyPromptLink(link.clone()),
+            ));
+        }
+        if let Some(link) = &self.prompt_links.1 {
+            items.push(plain_item(
+                "action:copy-prompt-link-with-context",
+                "link",
+                "Copy prompt link with repo and model",
+                &["copy", "share", "prompt", "link", "repository", "model"],
+                None,
+                Act::CopyPromptLink(link.clone()),
+            ));
+        }
         items.extend(self.thread_action_items(session, cx));
-        if session.new_projects_root.is_some() {
+        items.push(Item {
+            shortcut: crate::keybindings::shortcut("filePicker.toggle", "mod+p", cx),
+            ..plain_item(
+                "action:open-file-picker",
+                "file-search",
+                "Go to file",
+                &[
+                    "go to file",
+                    "open file",
+                    "file picker",
+                    "find file",
+                    "quick open",
+                ],
+                None,
+                Act::Open(View::Files),
+            )
+        });
+        items.push(Item {
+            shortcut: crate::keybindings::shortcut("projectSearch.toggle", "mod+shift+f", cx),
+            ..plain_item(
+                "action:search-project-contents",
+                "text-search",
+                "Search project contents",
+                &[
+                    "search project",
+                    "find in files",
+                    "grep",
+                    "content search",
+                    "text search",
+                ],
+                None,
+                Act::Open(View::Contents),
+            )
+        });
+        let makes_projects = |machine: &&Machine| machine.new_projects_root.is_some();
+        if session.connected_machines().iter().any(makes_projects) {
             items.push(plain_item(
                 "action:new-project",
                 "folder-git-2",
@@ -767,8 +1378,19 @@ impl Palette {
                 "environment",
             ],
             None,
-            Act::Open(View::AddProject),
+            Act::AddProject,
         ));
+        items.push(Item {
+            submenu: true,
+            ..plain_item(
+                "action:change-theme",
+                "palette",
+                "Change theme",
+                &["change theme", "appearance", "colors", "palette"],
+                None,
+                Act::Open(View::Theme),
+            )
+        });
         items.push(Item {
             key: "action:change-appearance".into(),
             icon: ItemIcon::Lucide("monitor"),
@@ -791,8 +1413,17 @@ impl Palette {
             submenu: true,
             secondary: false,
             disabled: false,
+            pin: None,
             act: Act::Open(View::Appearance),
         });
+        items.push(plain_item(
+            "action:theme-editor",
+            "palette",
+            "Toggle theme editor",
+            &["theme", "appearance", "colors", "palette", "customize"],
+            None,
+            Act::ToggleThemeEditor,
+        ));
         items.push(plain_item(
             "action:pull-requests",
             "git-pull-request-arrow",
@@ -817,7 +1448,7 @@ impl Palette {
             None,
             Act::Page(Page::PullRequests),
         ));
-        if session.supports("issues") {
+        if (session.machines.iter()).any(|machine| machine.supports("issues")) {
             items.push(plain_item(
                 "action:issues",
                 "circle-dot",
@@ -827,7 +1458,7 @@ impl Palette {
                 Act::Page(Page::Issues),
             ));
         }
-        if crate::workflows::is_enabled(session) {
+        if session.workflow_machines().next().is_some() {
             items.push(plain_item(
                 "action:workflows",
                 "workflow",
@@ -923,12 +1554,12 @@ impl Palette {
             submenu: false,
             secondary: false,
             disabled: false,
+            pin: None,
             act: Act::OnThread(id.clone(), act),
         };
         let shortcut = |command: &str, default: &'static str| {
             crate::keybindings::shortcut(command, default, cx)
         };
-        let busy = crate::thread_menu::busy(thread);
         let mut items = Vec::new();
         if let Some(target) = &self.copy {
             items.push(Item {
@@ -1012,180 +1643,7 @@ impl Palette {
                 ThreadAct::RestartSession,
             )
         });
-        if let Some(branch) = thread.branch.clone() {
-            items.push(item(
-                "new-thread-on-branch",
-                "message-square-plus",
-                format!("New thread on {branch}"),
-                ThreadAct::NewOnBranch,
-            ));
-        }
-        let pinned = crate::thread_list::is_pinned(thread);
-        items.push(Item {
-            shortcut: shortcut("thread.pin", "mod+shift+p"),
-            ..if pinned {
-                item(
-                    "unpin",
-                    "pin-off",
-                    "Unpin thread".into(),
-                    ThreadAct::Pin(false),
-                )
-            } else {
-                item("pin", "pin", "Pin thread".into(), ThreadAct::Pin(true))
-            }
-        });
-        items.push(Item {
-            shortcut: shortcut("thread.settle", "mod+shift+s"),
-            ..if crate::thread_list::is_settled(thread) {
-                item(
-                    "unsettle",
-                    "circle-check",
-                    "Un-settle thread".into(),
-                    ThreadAct::Unsettle,
-                )
-            } else {
-                item(
-                    "settle",
-                    "circle-check",
-                    "Settle thread".into(),
-                    ThreadAct::Settle,
-                )
-            }
-        });
-        if crate::snooze::effective(thread, crate::time::now_ms()) {
-            items.push(item(
-                "unsnooze",
-                "clock",
-                "Wake thread".into(),
-                ThreadAct::Wake,
-            ));
-        } else {
-            items.push(Item {
-                key: "thread-action:snooze".into(),
-                submenu: true,
-                disabled: !crate::snooze::can_snooze(thread),
-                act: Act::Open(View::Snooze),
-                ..item("snooze", "clock", "Snooze".into(), ThreadAct::Wake)
-            });
-        }
-        if session.thread_groups() {
-            items.push(if joinable_groups(session, thread).is_empty() {
-                Item {
-                    title: format!("{}…", group_label(thread)).into(),
-                    ..item(
-                        "group",
-                        "list-tree",
-                        group_label(thread).into(),
-                        ThreadAct::Group,
-                    )
-                }
-            } else {
-                Item {
-                    submenu: true,
-                    act: Act::Open(View::Group),
-                    ..item(
-                        "groups",
-                        "list-tree",
-                        group_label(thread).into(),
-                        ThreadAct::Group,
-                    )
-                }
-            });
-            if crate::thread_list::group(thread).is_some() {
-                items.push(item(
-                    "ungroup",
-                    "ungroup",
-                    "Remove from group".into(),
-                    ThreadAct::Ungroup,
-                ));
-            }
-        }
-        let regenerating = thread
-            .extra
-            .get("titleRegeneration")
-            .is_some_and(|state| !state.is_null());
-        items.push(Item {
-            shortcut: shortcut("thread.regenerateTitle", ""),
-            disabled: regenerating,
-            ..item(
-                "regenerate-title",
-                "refresh-cw",
-                if regenerating {
-                    "Regenerating…".into()
-                } else {
-                    "Regenerate title".into()
-                },
-                ThreadAct::RegenerateTitle,
-            )
-        });
-        if thread.status == ThreadStatus::Completed {
-            items.push(item(
-                "mark-unread",
-                "mail-open",
-                "Mark unread".into(),
-                ThreadAct::MarkUnread,
-            ));
-        }
-        for (offered, key, icon_name, title, act) in [
-            (
-                crate::thread_move::can_move(session, thread),
-                "move-workspace",
-                "folder",
-                "Move to project…",
-                ThreadAct::MoveToProject,
-            ),
-            (
-                crate::thread_move::can_continue_elsewhere(session, thread),
-                "continue-elsewhere",
-                "monitor-up",
-                "Continue on another machine…",
-                ThreadAct::ContinueElsewhere,
-            ),
-            (
-                crate::thread_move::can_become_project(session, thread),
-                "turn-into-project",
-                "folder-plus",
-                "Turn into project",
-                ThreadAct::TurnIntoProject,
-            ),
-        ] {
-            if offered {
-                items.push(Item {
-                    disabled: busy,
-                    ..item(key, icon_name, title.into(), act)
-                });
-            }
-        }
-        items.push(Item {
-            submenu: true,
-            act: Act::Open(View::AutoSettle),
-            ..item(
-                "auto-settle",
-                "timer",
-                "Auto-settle behavior".into(),
-                ThreadAct::AutoSettle(true),
-            )
-        });
-        items.push(Item {
-            submenu: true,
-            act: Act::Open(View::Copy),
-            ..item("copy", "copy", "Copy".into(), ThreadAct::CopyReference)
-        });
-        items.push(Item {
-            disabled: busy,
-            ..item(
-                "archive",
-                "archive",
-                "Archive thread".into(),
-                ThreadAct::Archive,
-            )
-        });
-        items.push(item(
-            "delete",
-            "trash-2",
-            "Delete".into(),
-            ThreadAct::Delete,
-        ));
+        items.extend(menu_rows(session, thread, None, cx));
         items
             .iter_mut()
             .filter(|item| item.shortcut.as_deref() == Some(""))
@@ -1193,7 +1651,7 @@ impl Palette {
         items
     }
 
-    /// A thread submenu's rows (`snoozeChildren`, auto-settle options, `copyChildren`).
+    /// The rows of one of the open thread's submenus.
     fn thread_submenu_items(&self, view: View, session: &Session, cx: &App) -> Vec<Item> {
         let Selection::Thread(id) = &session.selection else {
             return Vec::new();
@@ -1201,147 +1659,7 @@ impl Palette {
         let Some(thread) = session.shell.threads.get(id) else {
             return Vec::new();
         };
-        let _ = cx;
-        let option = |key: String, icon_name: &'static str, title: String, act: ThreadAct| Item {
-            key,
-            icon: ItemIcon::Lucide(icon_name),
-            terms: vec![title.clone()],
-            title: title.into(),
-            bold: None,
-            detail: Detail::None,
-            timestamp: None,
-            shortcut: None,
-            submenu: false,
-            secondary: false,
-            disabled: false,
-            act: Act::OnThread(id.clone(), act),
-        };
-        match view {
-            View::Snooze => {
-                crate::snooze::presets(session.snooze_presets.as_ref(), crate::time::now_ms())
-                    .into_iter()
-                    .map(|preset| Item {
-                        detail: if preset.when.is_empty() {
-                            Detail::None
-                        } else {
-                            Detail::Inline(preset.when.clone())
-                        },
-                        icon: ItemIcon::None,
-                        ..option(
-                            format!("snooze:{}", preset.id),
-                            "clock",
-                            preset.label,
-                            ThreadAct::Snooze(preset.until),
-                        )
-                    })
-                    .chain(std::iter::once(Item {
-                        icon: ItemIcon::None,
-                        ..option(
-                            "snooze:custom".into(),
-                            "clock",
-                            "Custom…".into(),
-                            ThreadAct::CustomSnooze,
-                        )
-                    }))
-                    .collect()
-            }
-            View::AutoSettle => {
-                let enabled = thread
-                    .extra
-                    .get("autoSettleDisabledAt")
-                    .is_none_or(Value::is_null);
-                vec![
-                    Item {
-                        detail: if enabled {
-                            Detail::Checked
-                        } else {
-                            Detail::None
-                        },
-                        icon: ItemIcon::None,
-                        ..option(
-                            "auto-settle:enabled".into(),
-                            "timer",
-                            "Follow settings".into(),
-                            ThreadAct::AutoSettle(true),
-                        )
-                    },
-                    Item {
-                        detail: if enabled {
-                            Detail::None
-                        } else {
-                            Detail::Checked
-                        },
-                        icon: ItemIcon::None,
-                        ..option(
-                            "auto-settle:disabled".into(),
-                            "timer",
-                            "Never".into(),
-                            ThreadAct::AutoSettle(false),
-                        )
-                    },
-                ]
-            }
-            View::Copy => {
-                let root = thread
-                    .worktree_path
-                    .clone()
-                    .filter(|path| !path.trim().is_empty())
-                    .or_else(|| session.project_root(&thread.project_id));
-                let mut items = vec![
-                    option(
-                        "copy-thread-id".into(),
-                        "hash",
-                        "Thread ID".into(),
-                        ThreadAct::Copy(thread.id.clone()),
-                    ),
-                    option(
-                        "copy-thread".into(),
-                        "message-square",
-                        "Thread link".into(),
-                        ThreadAct::CopyReference,
-                    ),
-                ];
-                if let Some(branch) = thread.branch.clone() {
-                    items.push(option(
-                        "copy-branch".into(),
-                        "git-branch",
-                        "Branch".into(),
-                        ThreadAct::Copy(branch),
-                    ));
-                }
-                if let Some(root) = root {
-                    items.push(option(
-                        "copy-path".into(),
-                        "folder",
-                        "Path".into(),
-                        ThreadAct::Copy(root),
-                    ));
-                }
-                items
-            }
-            View::Group => joinable_groups(session, thread)
-                .into_iter()
-                .map(|group| Item {
-                    icon: ItemIcon::None,
-                    ..option(
-                        format!("group:{}", group.id),
-                        "list-tree",
-                        group.name.clone(),
-                        ThreadAct::JoinGroup(group),
-                    )
-                })
-                .chain(std::iter::once(Item {
-                    icon: ItemIcon::None,
-                    ..option(
-                        "group".into(),
-                        "list-tree",
-                        "New group…".into(),
-                        ThreadAct::Group,
-                    )
-                }))
-                .collect(),
-            _ => Vec::new(),
-        }
+        menu_rows(session, thread, Some(view), cx)
     }
 
     /// `buildThreadActionItems` over the searchable threads, most recently used first.
@@ -1373,17 +1691,11 @@ impl Palette {
                     icon: ItemIcon::Lucide("message-square"),
                     title: thread.title.clone().into(),
                     bold: None,
-                    terms: [
-                        Some(thread.title.clone()),
-                        project.map(|project| project.title.clone()),
-                        thread.branch.clone(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .collect(),
+                    terms: Vec::new(),
                     detail: Detail::Thread {
                         project: project.map(|project| project.id.clone()),
                         project_title: project.map(|project| project.title.clone()),
+                        server: thread.server,
                         branch: thread.branch.clone(),
                         worktree: thread
                             .worktree_path
@@ -1391,12 +1703,15 @@ impl Palette {
                             .is_some_and(|path| !path.trim().is_empty()),
                         provider: thread.provider_instance_id.clone(),
                         current: is_current,
+                        names_pr: false,
+                        hint: None,
                     },
                     timestamp: Some(crate::time::relative_ago(stamp, now)),
                     shortcut: None,
                     submenu: false,
                     secondary: is_current,
                     disabled: false,
+                    pin: None,
                     act: Act::Thread(thread.id.clone()),
                 }
             })
@@ -1409,48 +1724,59 @@ impl Palette {
         let session = self.session.read(cx);
         let query = self.query(cx);
         let actions_only = query.starts_with('>');
-        let query = query
-            .strip_prefix('>')
-            .unwrap_or(&query)
-            .trim()
-            .to_lowercase();
+        let query = Query::new(query.strip_prefix('>').unwrap_or(&query));
         if self.browsing(cx) {
             let items = self.browse_items(cx);
             let groups = if items.is_empty() {
                 Vec::new()
             } else {
                 vec![Group {
-                    label: "Directories",
+                    label: if self.found.is_some() {
+                        "Select where to clone"
+                    } else {
+                        "Directories"
+                    },
                     items,
                 }]
             };
             return (groups, false);
         }
         match self.view {
+            View::Files => return (self.file_group().into_iter().collect(), false),
+            View::Contents => return (Vec::new(), false),
             View::NewProject => {
+                let machines = self.machine_items(session, "new-project");
+                let several = (machines.len() > 1).then_some(Group {
+                    label: "Environments",
+                    items: machines,
+                });
                 return (
-                    vec![Group {
-                        label: "",
-                        items: vec![Item {
-                            submenu: true,
-                            ..plain_item(
-                                "new-project:existing",
-                                "folder-plus",
-                                "Add existing project",
-                                &[],
-                                Some("Open a folder or clone a repository"),
-                                Act::ExistingProject,
-                            )
-                        }],
-                    }],
+                    several
+                        .into_iter()
+                        .chain([Group {
+                            label: "",
+                            items: vec![Item {
+                                submenu: true,
+                                ..plain_item(
+                                    "new-project:existing",
+                                    "folder-plus",
+                                    "Add existing project",
+                                    &[],
+                                    Some("Open a folder or clone a repository"),
+                                    Act::ExistingProject,
+                                )
+                            }],
+                        }])
+                        .collect(),
                     false,
                 );
             }
-            View::AddProject if query.is_empty() => {
+            View::Repository => return (Vec::new(), false),
+            View::AddProject if query.is_none() => {
                 return (
                     vec![Group {
                         label: "Sources",
-                        items: Self::source_items(session),
+                        items: self.source_items(session),
                     }],
                     false,
                 );
@@ -1492,6 +1818,10 @@ impl Palette {
                 label: "Projects",
                 items: self.new_thread_in_items(session, current_project.as_ref(), cx),
             }],
+            View::Theme => vec![Group {
+                label: "Change theme",
+                items: self.theme_items(),
+            }],
             View::Appearance => vec![Group {
                 label: "Change appearance",
                 items: Self::appearance_items(cx),
@@ -1512,17 +1842,23 @@ impl Palette {
                 label: group_title,
                 items: self.thread_submenu_items(View::Group, session, cx),
             }],
+            View::AddMachine => vec![Group {
+                label: "Environments",
+                items: self.machine_items(session, "add-project"),
+            }],
             View::AddProject => vec![Group {
                 label: "Sources",
-                items: Self::source_items(session),
+                items: self.source_items(session),
             }],
-            View::NewProject | View::Browse => Vec::new(),
+            View::NewProject | View::Browse | View::Repository | View::Files | View::Contents => {
+                Vec::new()
+            }
         };
-        if query.is_empty() {
+        let Some(query) = query else {
             return (view_groups, actions_only);
-        }
+        };
         if self.view != View::Root {
-            let scoped = rank(view_groups, &query, |_| usize::MAX);
+            let scoped = rank(session, view_groups, &query, |_, _| usize::MAX);
             if !scoped.is_empty() {
                 return (scoped, actions_only);
             }
@@ -1537,8 +1873,9 @@ impl Palette {
             for (parent, children) in [
                 (
                     "New thread in...",
-                    self.project_items(session, "new-thread-in", None),
+                    self.project_items(session, "new-thread-in", None, cx),
                 ),
+                ("Change theme", self.theme_items()),
                 ("Change appearance", Self::appearance_items(cx)),
                 (
                     "Snooze",
@@ -1558,7 +1895,7 @@ impl Palette {
                     continue;
                 }
                 let stem = parent.trim_end_matches("...");
-                if stem.to_lowercase().starts_with(&query) {
+                if query.starts(stem) {
                     continue;
                 }
                 let prefix = if stem == parent {
@@ -1588,7 +1925,7 @@ impl Palette {
             });
             searchable.push(Group {
                 label: "Projects",
-                items: self.project_items(session, "project", None),
+                items: self.project_items(session, "project", None, cx),
             });
             // `useCommandPaletteSettingsItems`: every setting, under "Settings".
             searchable.push(Group {
@@ -1612,20 +1949,17 @@ impl Palette {
                             submenu: false,
                             secondary: setting.secondary,
                             disabled: false,
+                            pin: None,
                             act: Act::Settings(page.path()),
                         }
                     })
                     .collect(),
             });
         }
-        let threads_match = searchable
-            .iter()
-            .find(|group| group.label == "Threads")
-            .is_some_and(|group| group.items.iter().any(|item| score(item, &query).is_some()));
-        let groups = rank(searchable, &query, |label| match label {
+        let groups = rank(session, searchable, &query, |label, threads| match label {
             "Threads" => THREAD_LIMIT,
             "Suggestions" => SECONDARY_LIMIT,
-            _ if threads_match => SECONDARY_LIMIT,
+            _ if threads && !actions_only => SECONDARY_LIMIT,
             _ => usize::MAX,
         });
         (groups, actions_only)
@@ -1656,7 +1990,7 @@ impl Palette {
         }
         let focus_composer = match item.act {
             Act::OnThread(thread_id, act) => {
-                let Some(focus) = crate::thread_menu::run(&self.session, thread_id, act, cx) else {
+                let Some(focus) = thread_menu::run(&self.session, thread_id, act, cx) else {
                     return;
                 };
                 focus
@@ -1671,8 +2005,22 @@ impl Palette {
                 self.set_view(view, window, cx);
                 return;
             }
+            Act::AddProject => {
+                self.add_project(window, cx);
+                return;
+            }
+            Act::On(server) => {
+                self.on = Some(server);
+                if self.view == View::AddMachine {
+                    self.set_view(View::AddProject, window, cx);
+                }
+                cx.notify();
+                return;
+            }
             Act::BrowseLocal => {
-                let base = self.session.read(cx).add_project_base_directory.clone();
+                let session = self.session.read(cx);
+                let machine = session.machine(self.adding_on(session));
+                let base = machine.add_project_base_directory.clone();
                 self.push_view(
                     View::Browse,
                     add_project::initial_query(base.as_deref()),
@@ -1685,20 +2033,38 @@ impl Palette {
                 let query = self.query(cx);
                 if let Some(parent) = add_project::parent_path(add_project::directory_path(&query))
                 {
-                    self.browse_to(parent, window, cx);
+                    let own = self.found.as_ref().map_or("", |found| &found.folder);
+                    self.browse_to(format!("{parent}{own}"), window, cx);
                 }
                 return;
             }
             Act::BrowseInto(name) => {
                 let query = self.query(cx);
                 let directory = add_project::directory_path(&query).to_owned();
-                self.browse_to(format!("{directory}{name}/"), window, cx);
+                let to = match &self.found {
+                    Some(found) if found.folder == name => format!("{directory}{name}"),
+                    Some(found) => format!("{directory}{name}/{}", found.folder),
+                    None => format!("{directory}{name}/"),
+                };
+                self.browse_to(to, window, cx);
+                return;
+            }
+            Act::CloneFrom(at) => {
+                let session = self.session.read(cx);
+                let hosts = self.clone_hosts(session.machine(self.adding_on(session)));
+                let (kind, label) = match at.checked_sub(1).and_then(|at| hosts.into_iter().nth(at))
+                {
+                    Some((kind, label, _)) => (kind, label),
+                    None => ("url".to_owned(), String::new()),
+                };
+                self.source = Some(Source { kind, label });
+                self.set_view(View::Repository, window, cx);
                 return;
             }
             Act::ExistingProject => {
                 self.back(window, cx);
                 if self.view != View::AddProject {
-                    self.set_view(View::AddProject, window, cx);
+                    self.add_project(window, cx);
                 }
                 return;
             }
@@ -1719,19 +2085,42 @@ impl Palette {
                 cx.emit(PaletteEvent::LinkPullRequest(thread));
                 return;
             }
+            Act::OpenFile(path) => {
+                cx.emit(PaletteEvent::OpenFile { path, line: None });
+                return;
+            }
             Act::Panel(surface) => {
                 cx.emit(PaletteEvent::OpenPanel(surface));
                 return;
             }
             Act::Thread(thread) => {
-                self.session
-                    .update(cx, |session, cx| session.select_thread(thread, cx));
+                let typed = self.query(cx);
+                let searched = Query::new(&typed).filter(|_| !typed.starts_with('>'));
+                self.session.update(cx, |session, cx| {
+                    session.picked_for = searched.map(|query| query.picked());
+                    session.select_thread(thread, cx);
+                    session.picked_for = None;
+                });
                 true
             }
             Act::Project(project) => {
                 self.session
                     .update(cx, |session, cx| session.open_project(project, cx));
                 true
+            }
+            Act::Theme(at) => {
+                if let Some(card) = self.themes.get(at) {
+                    crate::settings::use_theme(card, cx);
+                }
+                false
+            }
+            Act::ToggleThemeEditor => {
+                cx.emit(PaletteEvent::ToggleThemeEditor);
+                return;
+            }
+            Act::CopyPromptLink(link) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(link));
+                false
             }
             Act::Appearance(mode) => {
                 crate::set_appearance_mode(mode, cx);
@@ -1742,8 +2131,12 @@ impl Palette {
                 return;
             }
             Act::Page(page) => {
-                self.session
-                    .update(cx, |session, cx| session.open_page(page, cx));
+                self.session.update(cx, |session, cx| {
+                    if page == Page::Workflows {
+                        cx.emit(crate::session::OpenWorkflowRuns);
+                    }
+                    session.open_page(page, cx);
+                });
                 false
             }
             Act::Usage => {
@@ -1761,6 +2154,18 @@ impl Palette {
 
     /// Runs a key on the palette; false when the search field keeps it.
     pub fn key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.finding() {
+            match key {
+                "escape" => {
+                    self.back(window, cx);
+                    return true;
+                }
+                "enter" if self.view == View::Files && self.finder_waits() => return true,
+                "backspace" => return false,
+                _ if self.view == View::Contents => return self.contents_key(key, cx),
+                _ => {}
+            }
+        }
         let items = self.items(cx);
         match key {
             "up" | "down" => {
@@ -1796,6 +2201,7 @@ impl Palette {
             {
                 self.submit_new_project(cx);
             }
+            "enter" if self.view == View::Repository => self.submit_repository(window, cx),
             "enter" if self.browsing(cx) && !self.browse_item_highlighted(&items) => {
                 self.submit_browse(cx);
             }
@@ -1811,6 +2217,7 @@ impl Palette {
                             items[self.highlighted_index(&items).unwrap_or_default()].clone();
                         self.run(item, window, cx);
                     }
+                    _ if self.found.is_some() => {}
                     _ => {
                         let (visible, _, _) = self.browse_entries(cx);
                         let visible: Vec<&Entry> = visible.iter().collect();
@@ -1847,6 +2254,10 @@ impl Palette {
 
     /// `scrollCommandPaletteRowIntoView`: the first item scrolls to the top.
     fn scroll_to(&self, item_index: usize, cx: &App) {
+        if self.view == View::Files {
+            self.reveal_file(item_index);
+            return;
+        }
         if item_index == 0 {
             self.scroll.set_offset(point(px(0.), px(0.)));
             return;
@@ -1875,6 +2286,9 @@ impl Palette {
             if self.view == View::NewProject {
                 self.submit_new_project(cx);
                 cx.stop_propagation();
+            } else if self.view == View::Repository {
+                self.submit_repository(window, cx);
+                cx.stop_propagation();
             } else if self.browsing(cx) {
                 self.submit_browse(cx);
                 cx.stop_propagation();
@@ -1884,19 +2298,94 @@ impl Palette {
         if modifiers.control || modifiers.alt || modifiers.platform || modifiers.shift {
             return;
         }
-        if self.key(&event.keystroke.key, window, cx) {
+        // Held Escape repeats; only a fresh press steps back.
+        let repeated = event.is_held && event.keystroke.key == "escape" && self.finding();
+        if repeated || self.key(&event.keystroke.key, window, cx) {
             cx.stop_propagation();
         }
     }
 }
 
-/// A row with an icon, title, search terms and an optional inline description.
+/// The hosts a repository can be cloned from: kind, label, and how a repository is written.
+const CLONE_HOSTS: [(&str, &str, &str); 8] = [
+    ("github", "GitHub", "owner/repo"),
+    ("gitlab", "GitLab", "group/project"),
+    ("bitbucket", "Bitbucket", "workspace/repository"),
+    ("azure-devops", "Azure DevOps", "project/repository"),
+    ("forgejo", "Forgejo / Gitea", "owner/repo"),
+    ("gitcafe", "GitCafe", "owner/repo"),
+    ("cursor-origin", "Cursor Origin", "owner/repo"),
+    ("tanstack-source", "TanStack Source", "owner/repo"),
+];
+
+fn repository_hint(kind: &str) -> &'static str {
+    let host = CLONE_HOSTS.iter().find(|(host, ..)| *host == kind);
+    host.map_or("URL", |(_, _, hint)| hint)
+}
+
 /// The other groups the thread can join (`joinableGroups`).
-fn joinable_groups(session: &Session, thread: &ThreadShell) -> Vec<crate::thread_list::Group> {
-    let own = crate::thread_list::group(thread);
-    crate::thread_list::groups(&session.shell)
-        .into_iter()
-        .filter(|group| own.as_ref().is_none_or(|own| own.id != group.id))
+/// The open thread's menu as rows (`useCommandPaletteThreadActions`), or one of its submenus.
+/// Rename and the project's settings have no row; sharing has its own.
+fn menu_rows(session: &Session, thread: &ThreadShell, of: Option<View>, cx: &App) -> Vec<Item> {
+    let (items, entries) = thread_menu::header_items(session, thread, cx);
+    let view = |id: &str| match id {
+        "snooze" => Some(View::Snooze),
+        "groups" => Some(View::Group),
+        "auto-settle" => Some(View::AutoSettle),
+        "copy" => Some(View::Copy),
+        _ => None,
+    };
+    let shown = match of {
+        None => items,
+        Some(of) => {
+            let parent = items.into_iter().find(|item| view(&item.id) == Some(of));
+            let Some(parent) = parent else {
+                return Vec::new();
+            };
+            let lock = |child: crate::context_menu::Item| {
+                let disabled = child.disabled || parent.disabled;
+                child.disabled(disabled)
+            };
+            parent.children.into_iter().map(lock).collect()
+        }
+    };
+    let mut entries: HashMap<SharedString, thread_menu::Entry> = entries.into_iter().collect();
+    (shown.into_iter())
+        .filter(|item| {
+            !matches!(
+                item.id.as_ref(),
+                "rename" | "project-settings" | "share-guest"
+            )
+        })
+        .filter_map(|item| {
+            let act = match (view(&item.id), entries.remove(&item.id)) {
+                (Some(view), _) => Act::Open(view),
+                (None, Some(thread_menu::Entry::Act(act))) => Act::OnThread(thread.id.clone(), act),
+                (None, _) => return None,
+            };
+            let shortcut = thread_menu::action_shortcut(&item.id);
+            Some(Item {
+                key: format!("thread-action:{}", item.id),
+                icon: item.icon.map_or(ItemIcon::None, ItemIcon::Lucide),
+                terms: vec![item.label.to_string()],
+                title: item.label,
+                bold: None,
+                detail: match (item.checked, item.detail) {
+                    (Some(true), _) => Detail::Checked,
+                    (_, Some(detail)) if shortcut.is_none() => Detail::Inline(detail.to_string()),
+                    _ => Detail::None,
+                },
+                timestamp: None,
+                shortcut: shortcut.and_then(|(command, default)| {
+                    crate::keybindings::shortcut(command, default, cx)
+                }),
+                submenu: matches!(act, Act::Open(_)),
+                secondary: false,
+                disabled: item.disabled,
+                pin: None,
+                act,
+            })
+        })
         .collect()
 }
 
@@ -1906,6 +2395,68 @@ fn group_label(thread: &ThreadShell) -> &'static str {
     } else {
         "Add to group"
     }
+}
+
+/// A row with an icon, title, search terms and an optional inline description.
+/// `resolveThreadStatusPill`: a thread's status, its colour and its dot's.
+fn status_pill(
+    session: &Session,
+    thread: &ThreadShell,
+    theme: &Theme,
+) -> Option<(&'static str, Hsla, Hsla)> {
+    use t3_client::store::ThreadIndicator;
+    let tone = |light: u32, dot: u32, dark: u32, alpha: f32| {
+        let hex = |hex: u32| Hsla::from(gpui_kit::rgb(hex));
+        if theme.is_dark() {
+            (hex(dark).opacity(alpha), hex(dark).opacity(alpha))
+        } else {
+            (hex(light), hex(dot))
+        }
+    };
+    let muted = theme.sidebar_muted_foreground;
+    let working = || tone(0x00_84_d1, 0x00_a6_f4, 0x74_d4_ff, 0.8);
+    let flag = |name: &str| thread.extra.get(name) == Some(&Value::Bool(true));
+    let indicator = ThreadIndicator::of(thread);
+    let active = matches!(
+        indicator,
+        ThreadIndicator::Working | ThreadIndicator::Preparing
+    );
+    let away = match session.machine(thread.server).status {
+        _ if !active => None,
+        ConnectionStatus::Connected { .. } => None,
+        ConnectionStatus::Connecting => Some("Connecting"),
+        ConnectionStatus::Reconnecting { .. } => Some("Reconnecting"),
+        _ => Some("Offline"),
+    };
+    let plan_ready = flag("hasActionableProposedPlan")
+        && thread.extra.get("interactionMode").and_then(Value::as_str) == Some("plan");
+    let (label, (ink, dot)) = match indicator {
+        ThreadIndicator::Approval => (
+            "Pending Approval",
+            tone(0xe1_71_00, 0xfe_9a_00, 0xff_d2_30, 0.9),
+        ),
+        ThreadIndicator::Input => (
+            "Awaiting Input",
+            tone(0x4f_39_f6, 0x61_5f_ff, 0xa3_b3_ff, 0.9),
+        ),
+        ThreadIndicator::Request => {
+            let ink = crate::guest_share::ink(theme);
+            ("Guest Request", (ink, ink))
+        }
+        _ if away.is_some() => (away.unwrap_or_default(), (muted, muted)),
+        ThreadIndicator::Working if flag("blockedOnThreadWait") => ("Waiting", (muted, muted)),
+        ThreadIndicator::Working
+            if !matches!(thread.status, ThreadStatus::Queued | ThreadStatus::Starting) =>
+        {
+            ("Working", working())
+        }
+        ThreadIndicator::Working | ThreadIndicator::Preparing => ("Connecting", working()),
+        ThreadIndicator::Failed => ("Failed", tone(0xe7_00_0b, 0xfb_2c_36, 0xff_a2_a2, 0.9)),
+        _ if plan_ready => ("Plan Ready", tone(0x7f_22_fe, 0x8e_51_ff, 0xc4_b4_ff, 0.9)),
+        ThreadIndicator::Done => ("Completed", tone(0x00_99_66, 0x00_bc_7d, 0x5e_e9_b5, 0.9)),
+        ThreadIndicator::Idle => return None,
+    };
+    Some((label, ink, dot))
 }
 
 fn plain_item(
@@ -1930,6 +2481,7 @@ fn plain_item(
         submenu: false,
         secondary: false,
         disabled: false,
+        pin: None,
         act,
     }
 }
@@ -1963,122 +2515,61 @@ pub(crate) fn recent_use(thread: &ThreadShell) -> i64 {
     activity.max(opened)
 }
 
-/// `FILLER_WORDS`: a query may hold them without the item doing so.
-const FILLER: [&str; 10] = [
-    "a", "an", "and", "for", "in", "of", "on", "the", "to", "with",
-];
-
-/// How well an item matches, and how much that counts for its group.
-#[derive(Clone, Copy)]
-struct Match {
-    quality: f32,
-    group: f32,
-}
-
-/// `matchToken` without typos: 1 for a whole word, less for a word's start, and for a thread's
-/// title 0.3 inside one.
-fn token_quality(term: &str, token: &str, inside: bool) -> Option<f32> {
-    term.split(|c: char| !c.is_alphanumeric())
-        .filter(|word| word.starts_with(token))
-        .map(|word| {
-            if word == token {
-                1.
-            } else {
-                0.7 + 0.2 * token.chars().count() as f32 / word.chars().count() as f32
-            }
-        })
-        .reduce(f32::max)
-        .or_else(|| (inside && token.len() >= 4 && term.contains(token)).then_some(0.3))
-}
-
-/// `scoreSearchTerms`: every query word has to match the name or a keyword. Keywords count less,
-/// and only as whole words for a short query, so hidden terms never outrank a name.
-fn score(item: &Item, query: &str) -> Option<Match> {
-    let terms: Vec<String> = item.terms.iter().map(|term| term.to_lowercase()).collect();
-    let name = terms.first()?;
-    let tokens: Vec<&str> = query.split_whitespace().collect();
-    let filler = |token: &str| FILLER.contains(&token);
-    let all_filler = tokens.iter().all(|token| filler(token));
-    let meaningful: usize = tokens
-        .iter()
-        .filter(|token| all_filler || !filler(token))
-        .map(|token| token.chars().count() + 1)
-        .sum();
-    let short = meaningful < 5;
-    let inside = matches!(item.act, Act::Thread(_));
-    let (mut total, mut counted, mut named) = (0., 0, false);
-    for token in &tokens {
-        let in_name = token_quality(name, token, inside);
-        named |= in_name.is_some();
-        let keyword = terms[1..]
-            .iter()
-            .filter_map(|term| token_quality(term, token, false))
-            .filter(|quality| !short || *quality == 1.)
-            .map(|quality| quality * if short { 0.8 } else { 0.6 })
-            .reduce(f32::max);
-        match in_name.into_iter().chain(keyword).reduce(f32::max) {
-            Some(best) => {
-                total += best;
-                counted += 1;
-            }
-            None if filler(token) && !all_filler => {}
-            None => return None,
-        }
-    }
-    let mut quality = total / counted.max(1) as f32;
-    if name == query {
-        quality += 0.5;
-    } else if tokens.len() > 1 && name.contains(query) {
-        quality += 0.25;
-    }
-    Some(Match {
-        quality,
-        group: if named { quality } else { quality.min(0.65) },
-    })
-}
-
-/// `rankSearchGroups` (simplified): matching items by score, groups by their best match, and
-/// on equal matches the given group order.
-fn rank(groups: Vec<Group>, query: &str, limit: impl Fn(&str) -> usize) -> Vec<Group> {
-    let mut ranked: Vec<(f32, Group)> = groups
+/// The groups that match, best first, each cut to its limit (`filterCommandPaletteGroups`).
+fn rank(
+    session: &Session,
+    groups: Vec<Group>,
+    query: &Query,
+    limit: impl Fn(&str, bool) -> usize,
+) -> Vec<Group> {
+    let now = crate::time::now_ms();
+    let several = session.has_several_machines();
+    let (labels, items): (Vec<&'static str>, Vec<Vec<Item>>) = groups
         .into_iter()
-        .filter_map(|group| {
-            let mut items: Vec<(Match, Item)> = group
-                .items
-                .into_iter()
-                .filter_map(|item| score(&item, query).map(|score| (score, item)))
-                .collect();
-            items.sort_by(|a, b| {
-                (a.1.secondary.cmp(&b.1.secondary)).then(b.0.quality.total_cmp(&a.0.quality))
-            });
-            let best = items
-                .iter()
-                .filter(|(_, item)| !item.secondary)
-                .map(|(score, _)| score.group)
-                .fold(0., f32::max);
-            let items: Vec<Item> = items
-                .into_iter()
-                .take(limit(group.label))
-                .map(|(_, item)| item)
-                .collect();
-            (!items.is_empty()).then_some((
-                best,
-                Group {
-                    label: group.label,
-                    items,
-                },
-            ))
+        .map(|group| (group.label, group.items))
+        .unzip();
+    let ranked = search::rank(&items, |item, typos| {
+        let found = match &item.detail {
+            Detail::Thread { project, .. } => {
+                let Act::Thread(id) = &item.act else {
+                    return None;
+                };
+                let thread = session.shell.threads.get(id)?;
+                let machine = session.machine(thread.server);
+                let project = (session.shell.projects.iter())
+                    .find(|shell| Some(&shell.id) == project.as_ref())
+                    .filter(|project| !machine.is_scratch_project(project))
+                    .map(|project| project.title.as_str());
+                let place = several.then(|| location(session, thread.server).1);
+                search::score_thread(query, thread, project, place.as_deref(), now, typos)
+            }
+            _ => search::score_terms(query, &item.terms, typos),
+        };
+        found.map(|found| (found, item.secondary))
+    });
+    let threads_match = ranked.iter().any(|group| labels[group.group] == "Threads");
+    ranked
+        .into_iter()
+        .map(|group| {
+            let label = labels[group.group];
+            let items = group.items.into_iter().take(limit(label, threads_match));
+            Group {
+                label,
+                items: items
+                    .map(|(mut item, found)| {
+                        if let Detail::Thread { hint, names_pr, .. } = &mut item.detail
+                            && let Act::Thread(id) = &item.act
+                        {
+                            *hint = found.hint;
+                            *names_pr = (session.shell.threads.get(id))
+                                .is_some_and(|thread| search::names_pull_request(query, thread));
+                        }
+                        item
+                    })
+                    .collect(),
+            }
         })
-        .collect();
-    // `matchClass`: whole words and prefixes share a class, so such groups keep their order.
-    let class = |score: f32| match score {
-        s if s >= 1.5 => 3,
-        s if s >= 0.7 => 2,
-        s if s >= 0.4 => 1,
-        _ => 0,
-    };
-    ranked.sort_by_key(|(best, _)| std::cmp::Reverse(class(*best)));
-    ranked.into_iter().map(|(_, group)| group).collect()
+        .collect()
 }
 
 /// A shortcut's keys as the web labels them (`shortcutLabelForCommand`, split per key).
@@ -2101,11 +2592,7 @@ fn shortcut_keys(spec: &str) -> Vec<String> {
 }
 
 /// `Kbd`: a 20px key cap.
-fn kbd(
-    content: impl IntoElement,
-    background: gpui_kit::Hsla,
-    color: gpui_kit::Hsla,
-) -> gpui_kit::Div {
+fn kbd(content: impl IntoElement, background: Hsla, color: Hsla) -> gpui_kit::Div {
     div()
         .flex()
         .flex_none()
@@ -2137,12 +2624,35 @@ impl Palette {
             Detail::Thread {
                 project,
                 project_title,
+                server,
                 branch,
                 worktree,
                 provider,
                 current,
+                hint,
+                ..
             } => {
                 let session = self.session.read(cx);
+                if let Some(hint) = hint {
+                    // `ThreadRowContext`: where it is, unless the line below says so.
+                    let place =
+                        (session.has_several_machines()).then(|| location(session, *server).1);
+                    let context: Vec<String> = [project_title.clone(), place]
+                        .into_iter()
+                        .flatten()
+                        .filter(|part| *part != hint.text)
+                        .collect();
+                    return (!context.is_empty()).then(|| {
+                        div()
+                            .flex_none()
+                            .max_w(relative(0.45))
+                            .truncate()
+                            .text_xs()
+                            .text_color(meta)
+                            .child(context.join(" · "))
+                            .into_any_element()
+                    });
+                }
                 let project_shell = project.as_ref().and_then(|id| {
                     session
                         .shell
@@ -2162,7 +2672,7 @@ impl Palette {
                                 .child(div().min_w_0().truncate().child(title))
                                 .child(meta_dot(theme))
                         })
-                        .child(div().flex_none().child(LOCATION))
+                        .child(div().flex_none().child(location(session, *server).1))
                         .into_any_element(),
                 );
                 if let Some(branch) = branch.clone() {
@@ -2178,7 +2688,7 @@ impl Palette {
                                 px(12.),
                                 meta,
                             ))
-                            .child(div().min_w_0().truncate().child(branch))
+                            .child(crate::ui::middle_truncate(branch))
                             .into_any_element(),
                     );
                 }
@@ -2187,7 +2697,12 @@ impl Palette {
                     div()
                         .flex_none()
                         .opacity(0.7)
-                        .child(provider_icon(provider, session, px(12.), theme))
+                        .child(provider_icon(
+                            provider,
+                            session.machine(*server),
+                            px(12.),
+                            theme,
+                        ))
                         .into_any_element(),
                 );
                 if *current {
@@ -2213,6 +2728,76 @@ impl Palette {
         }
     }
 
+    /// `ThreadRowLeadingStatus` before a thread's title and `ThreadRowTrailingStatus` after it.
+    fn thread_marks(
+        &self,
+        id: &ThreadId,
+        detail: &Detail,
+        theme: &Theme,
+        cx: &App,
+    ) -> (Option<AnyElement>, Option<AnyElement>) {
+        let session = self.session.read(cx);
+        let Some(thread) = session.shell.threads.get(id) else {
+            return (None, None);
+        };
+        let marks = || div().flex().flex_none().items_center().gap(px(6.));
+        let pr = session.current_pr_mark(thread, theme);
+        let status = status_pill(session, thread, theme);
+        let leading = (pr.is_some() || status.is_some()).then(|| {
+            marks()
+                .children(pr.map(|(glyph, tone)| icon(glyph, px(12.), tone)))
+                .children(status.map(|(label, ink, dot)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(10.))
+                        .text_color(ink)
+                        .child(div().size(px(6.)).rounded_full().bg(dot))
+                        .child(label)
+                }))
+                .into_any_element()
+        });
+        let names_pr = matches!(detail, Detail::Thread { names_pr: true, .. });
+        let number = (names_pr
+            .then(|| session.pr_badge(thread, true, theme))
+            .flatten())
+        .map(|pr| {
+            let settled = thread.settled_override.as_deref() == Some("settled");
+            let tone = if settled {
+                theme.secondary_label
+            } else {
+                pr.tone
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .text_xs()
+                .text_color(tone)
+                .child(icon(pr.glyph, px(12.), tone))
+                .child(pr.text)
+        });
+        let machine = (thread.server != session.primary().key).then(|| {
+            let machine = session.machine(thread.server);
+            div()
+                .id(SharedString::from(format!("palette-machine-{id}")))
+                .child(icon(
+                    machine.icon(),
+                    px(12.),
+                    theme.muted_foreground.opacity(0.6),
+                ))
+                .tip(machine.saved.label.clone())
+        });
+        let trailing = (number.is_some() || machine.is_some()).then(|| {
+            marks()
+                .children(number)
+                .children(machine)
+                .into_any_element()
+        });
+        (leading, trailing)
+    }
+
     fn row(
         &self,
         item: &Item,
@@ -2235,25 +2820,54 @@ impl Palette {
                     .find(|project| &project.id == id);
                 project_icon(project, &item.title, px(16.), theme)
             }
+            ItemIcon::File(path) => crate::file_icons::entry_icon(path, px(16.), theme),
+            ItemIcon::Host(kind) => crate::ui::host_mark(kind, px(16.), theme.muted_foreground),
             ItemIcon::None => div().into_any_element(),
         };
         let has_icon = !matches!(item.icon, ItemIcon::None);
         let inline = match &item.detail {
-            Detail::Inline(text) if !item.disabled => Some(
-                div()
-                    .flex_none()
-                    .max_w(relative(0.45))
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(meta)
-                    .child(text.clone())
-                    .into_any_element(),
-            ),
+            Detail::Theme { at, .. } => match self.themes[*at].modes()[..] {
+                [Appearance::Light] => Some("For light mode".to_owned()),
+                [Appearance::Dark] => Some("For dark mode".to_owned()),
+                _ => None,
+            },
+            Detail::Inline(text) if !item.disabled => Some(text.clone()),
             _ => None,
         };
-        let title: AnyElement = match &item.bold {
-            Some(range) => StyledText::new(item.title.clone())
+        // `HighlightedFuzzyText`.
+        let marked = |text: SharedString, marks: &[std::ops::Range<usize>]| {
+            let mark = HighlightStyle {
+                color: Some(theme.foreground),
+                font_weight: Some(FontWeight::SEMIBOLD),
+                ..Default::default()
+            };
+            StyledText::new(text)
+                .with_highlights(marks.iter().map(|range| (range.clone(), mark)))
+                .into_any_element()
+        };
+        let inline = inline.map(IntoElement::into_any_element);
+        let inline = match &item.detail {
+            Detail::File { path, marks, .. } => Some(marked(path.clone().into(), marks)),
+            _ => inline,
+        };
+        let searched = matches!(item.detail, Detail::File { searched: true, .. });
+        let inline = inline.map(|text| {
+            div()
+                .flex_none()
+                .max_w(relative(0.45))
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(if searched {
+                    theme.muted_foreground
+                } else {
+                    meta
+                })
+                .child(text)
+        });
+        let title: AnyElement = match (&item.detail, &item.bold) {
+            (Detail::File { name, .. }, _) => marked(item.title.clone(), name),
+            (_, Some(range)) => StyledText::new(item.title.clone())
                 .with_highlights(vec![(
                     range.clone(),
                     HighlightStyle {
@@ -2262,10 +2876,52 @@ impl Palette {
                     },
                 )])
                 .into_any_element(),
-            None => item.title.clone().into_any_element(),
+            (_, None) => item.title.clone().into_any_element(),
+        };
+        let place = match &item.detail {
+            Detail::Location { server, .. } => location(self.session.read(cx), *server),
+            _ => Default::default(),
         };
         let below = match &item.detail {
-            Detail::Location { current, root } => Some(
+            Detail::Thread {
+                hint: Some(hint), ..
+            } => {
+                let start = hint.label.len() + 2;
+                let marked = hint.ranges.iter().map(|range| {
+                    let mark = HighlightStyle {
+                        color: Some(theme.foreground),
+                        font_weight: Some(FontWeight::SEMIBOLD),
+                        ..Default::default()
+                    };
+                    (start + range.start..start + range.end, mark)
+                });
+                let label = HighlightStyle {
+                    color: Some(meta),
+                    ..Default::default()
+                };
+                Some(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .line_height(px(16.))
+                        .text_color(theme.muted_foreground.opacity(0.85))
+                        .child(
+                            StyledText::new(format!("{}: {}", hint.label, hint.text))
+                                .with_highlights(
+                                    std::iter::once((0..start - 1, label)).chain(marked),
+                                ),
+                        ),
+                )
+            }
+            Detail::Machines(places) => Some(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .line_height(px(16.))
+                    .text_color(meta)
+                    .child(places.clone()),
+            ),
+            Detail::Location { current, root, .. } => Some(
                 div()
                     .flex()
                     .min_w_0()
@@ -2278,9 +2934,17 @@ impl Palette {
                         row.child(div().flex_none().child("Current"))
                             .child(meta_dot(theme))
                     })
-                    .child(div().flex_none().child(LOCATION))
+                    .children(place.0.map(|name| icon(name, px(12.), meta)))
+                    .child(div().flex_none().child(place.1))
                     .child(meta_dot(theme))
                     .child(div().flex_1().min_w_0().truncate().child(root.clone())),
+            ),
+            Detail::Setup { about, .. } => Some(
+                div()
+                    .text_xs()
+                    .line_height(px(16.))
+                    .text_color(meta)
+                    .child(about.clone()),
             ),
             // A disabled row's description says why; keep all of it.
             Detail::Inline(text) if item.disabled => Some(
@@ -2292,10 +2956,15 @@ impl Palette {
             ),
             _ => None,
         };
+        let (leading, trailing) = match &item.act {
+            Act::Thread(id) => self.thread_marks(id, &item.detail, theme, cx),
+            _ => (None, None),
+        };
         let key = item.key.clone();
         let run = item.clone();
         div()
             .id(("palette-item", index))
+            .group("palette-item")
             .flex()
             .flex_none()
             .items_center()
@@ -2351,13 +3020,53 @@ impl Palette {
                                     .gap(px(6.))
                                     .h(px(20.))
                                     .text_sm()
-                                    .text_color(theme.foreground)
+                                    .text_color(if searched {
+                                        theme.muted_foreground
+                                    } else {
+                                        theme.foreground
+                                    })
+                                    .children(leading)
                                     .child(div().min_w_0().truncate().child(title))
                                     .children(inline)
                                     .children(self.detail(item, theme, cx)),
                             )
                             .children(below),
                     ),
+            )
+            .when_some(
+                match &item.detail {
+                    Detail::Setup { hint, .. } => Some(hint.clone()),
+                    _ => None,
+                },
+                |row, hint| {
+                    let hover = theme
+                        .warning
+                        .opacity(if theme.is_dark() { 0.24 } else { 0.16 });
+                    row.child(
+                        div()
+                            .id(("palette-setup", index))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .ml_auto()
+                            .h(px(20.))
+                            .px(px(5.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(theme.warning.opacity(0.32))
+                            .bg(theme.warning.opacity(0.08))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.warning_foreground)
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .child("Setup Required")
+                            .tip(hint)
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(PaletteEvent::OpenSettings("/settings/source-control"));
+                            })),
+                    )
+                },
             )
             .when(matches!(item.detail, Detail::Checked), |row| {
                 row.child(div().flex_none().ml_auto().child(icon(
@@ -2366,6 +3075,29 @@ impl Palette {
                     theme.muted_foreground.opacity(0.7),
                 )))
             })
+            .when_some(
+                match &item.detail {
+                    Detail::Theme { at, current } => Some((&self.themes[*at], *current)),
+                    _ => None,
+                },
+                |row, (card, current)| {
+                    row.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(meta)
+                            .when(current, |end| end.child("Current"))
+                            .child(div().flex().items_center().gap_1().children(
+                                card.modes().into_iter().map(|mode| {
+                                    card.drawing(mode).size(px(12.)).flex_none().rounded_full()
+                                }),
+                            )),
+                    )
+                },
+            )
             .when(matches!(item.detail, Detail::Current), |row| {
                 row.child(
                     div()
@@ -2375,6 +3107,23 @@ impl Palette {
                         .child("Current"),
                 )
             })
+            .children(trailing)
+            .children(item.pin.clone().map(|pin| {
+                let id = ("palette-pin", index);
+                crate::ui::pin_button(
+                    id,
+                    "palette-item",
+                    &item.title,
+                    pin.pinned,
+                    active,
+                    theme,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_pin(&pin, cx);
+                }))
+            }))
             .when_some(item.timestamp.clone(), |row, stamp| {
                 row.child(
                     div()
@@ -2452,10 +3201,13 @@ impl Palette {
                     .when_some(action, |row, action| {
                         row.child(hint(vec![text_key("Enter")], action))
                     })
-                    .when(self.view != View::Root, |row| {
+                    .when(self.view != View::Root && !self.finding(), |row| {
                         row.child(hint(vec![text_key("Backspace")], "Back"))
                     })
-                    .child(hint(vec![text_key("Esc")], "Close")),
+                    .child(hint(
+                        vec![text_key("Esc")],
+                        if self.finding() { "Back" } else { "Close" },
+                    )),
             )
     }
 }
@@ -2525,19 +3277,44 @@ impl Render for Palette {
                             .line_height(px(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child(group.label),
+                            .child(self.group_name(group)),
                     )
                     .into_any_element(),
             );
-            for item in &group.items {
-                rows.push(self.row(item, index, active == Some(index), &theme, cx));
+            let count = group.items.len();
+            let shown = if self.view == View::Files {
+                self.files_on_screen(count)
+            } else {
+                0..count
+            };
+            if shown.start > 0 {
+                rows.push(Self::file_spacer(shown.start));
+            }
+            for item in &group.items[shown.clone()] {
+                let at = index + shown.start;
+                rows.push(self.row(item, at, active == Some(at), &theme, cx));
                 index += 1;
+            }
+            if shown.end < count {
+                rows.push(Self::file_spacer(count - shown.end));
             }
         }
         let browsing = self.browsing(cx);
         let will_create = browsing && self.will_create(&items, cx);
         let browse_highlighted = browsing && self.browse_item_highlighted(&items);
-        let empty = if will_create {
+        let files_message = self.files_message(cx);
+        let empty: &str = if self.view == View::Files {
+            &files_message
+        } else if self.found.is_some() {
+            "Choose a destination path and press Enter to clone."
+        } else if self.view == View::Repository {
+            match &self.source {
+                Some(source) if source.kind != "url" => {
+                    "Enter a repository path and press Enter to look it up."
+                }
+                _ => "Enter a Git clone URL and press Enter to continue.",
+            }
+        } else if will_create {
             "Press Enter to create this folder and add it as a project."
         } else if actions_only {
             "No matching actions."
@@ -2547,7 +3324,10 @@ impl Render for Palette {
         // Above the list: why a folder can't be listed, or that it is loading.
         let browse_status = if !browsing {
             None
-        } else if let Some(error) = self.browse.error.clone() {
+        } else if let Some(error) = (self.browse.error.clone())
+            // Cloning makes the folders that are missing.
+            .filter(|_| self.found.is_none())
+        {
             Some(error)
         } else if self.browse.pending.is_some() && self.browse.listing.is_none() {
             Some("Loading folders...".to_owned())
@@ -2555,7 +3335,7 @@ impl Render for Palette {
             None
         };
         let show_empty = rows.is_empty() && !(browsing && browse_status.is_some());
-        let search_icon = if self.view != View::Root {
+        let search_icon = if self.view != View::Root && !self.finding() {
             div()
                 .id("palette-back")
                 .cursor_pointer()
@@ -2579,8 +3359,17 @@ impl Render for Palette {
             let enabled = !self.creating && !self.query(cx).trim().is_empty();
             Some((label, highlighted, enabled))
         } else if browsing {
-            let label = if will_create { "Create & Add" } else { "Add" };
-            Some((label, browse_highlighted, true))
+            let label = match (self.found.is_some(), will_create) {
+                (true, true) => "Create & Clone",
+                (true, false) => "Clone",
+                (false, true) => "Create & Add",
+                (false, false) => "Add",
+            };
+            Some((label, browse_highlighted, !self.creating))
+        } else if self.view == View::Repository {
+            let url = (self.source.as_ref()).is_some_and(|source| source.kind == "url");
+            let enabled = !self.creating && !self.query(cx).trim().is_empty();
+            Some((if url { "Continue" } else { "Lookup" }, false, enabled))
         } else {
             None
         };
@@ -2624,9 +3413,11 @@ impl Render for Palette {
                         .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| {
                             window.prevent_default();
                         })
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             if this.view == View::NewProject {
                                 this.submit_new_project(cx);
+                            } else if this.view == View::Repository {
+                                this.submit_repository(window, cx);
                             } else {
                                 this.submit_browse(cx);
                             }
@@ -2650,45 +3441,81 @@ impl Render for Palette {
         // `NewProjectSummary`.
         let summary = (self.view == View::NewProject).then(|| {
             let session = self.session.read(cx);
-            let root = session.new_projects_root.clone().unwrap_or_default();
+            let machine = session.machine(self.adding_on(session));
+            let root = machine.new_projects_root.clone().unwrap_or_default();
+            let several = self.machine_items(session, "new-project").len() > 1;
+            let on = if several {
+                format!(" on {}", machine.saved.label)
+            } else {
+                String::new()
+            };
             let name = self.query(cx).trim().to_owned();
             let (title, description) = if name.is_empty() {
-                ("New project".to_owned(), format!("Goes in {root}"))
+                ("New project".to_owned(), format!("Goes in {root}{on}"))
             } else {
                 let path = format!(
                     "{}/{}",
                     root.trim_end_matches('/'),
                     add_project::folder_name(&name)
                 );
-                (name, format!("Creates {path}"))
+                (name, format!("Creates {path}{on}"))
             };
-            div().flex_none().p_2().pb_0().child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .min_h(px(32.))
-                    .px_2()
-                    .py(px(6.))
-                    .child(icon("folder-git-2", px(16.), theme.muted_foreground))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(div().truncate().text_sm().line_height(px(20.)).child(title))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .line_height(px(16.))
-                                    .text_color(theme.muted_foreground.opacity(0.85))
-                                    .child(description),
-                            ),
-                    ),
-            )
+            (title, description)
         });
-        let footer_action = if self.view == View::NewProject {
+        let row = |glyph: AnyElement, title: String, about: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_h(px(32.))
+                .px_2()
+                .py(px(6.))
+                .child(glyph)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .child(div().truncate().text_sm().line_height(px(20.)).child(title))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .line_height(px(16.))
+                                .text_color(theme.muted_foreground.opacity(0.85))
+                                .child(about),
+                        ),
+                )
+        };
+        let summary = summary.map(|(title, about)| {
+            let glyph = icon("folder-git-2", px(16.), theme.muted_foreground);
+            let row = row(glyph.into_any_element(), title, about);
+            div().flex_none().p_2().pb_0().child(row)
+        });
+        // `RemoteRepositorySummary`.
+        let summary = summary.or_else(|| {
+            let found = self.found.as_ref()?;
+            let kind = self.source.as_ref().map_or("url", |source| &source.kind);
+            let glyph = match kind {
+                "url" => icon("link", px(16.), theme.muted_foreground).into_any_element(),
+                kind => crate::ui::host_mark(kind, px(16.), theme.muted_foreground),
+            };
+            let heading = div()
+                .px_2()
+                .py(px(6.))
+                .text_xs()
+                .line_height(px(16.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .child("Repository");
+            let row = row(glyph, found.title.clone(), found.address.clone());
+            Some(div().flex_none().p_2().pb_0().child(heading).child(row))
+        });
+        let options = (self.view == View::Contents).then(|| self.search_options(&theme, cx));
+        let contents = (self.view == View::Contents).then(|| self.contents(&theme, cx));
+        let footer_action = if self.finding() {
+            Some("Open file")
+        } else if self.view == View::NewProject {
             Some(if active.is_none() { "Create" } else { "Select" })
         } else if browsing && !browse_highlighted {
             None
@@ -2725,6 +3552,7 @@ impl Render for Palette {
                     .w_full()
                     .max_w(px(576.))
                     .max_h(px(DIALOG_MAX_HEIGHT))
+                    .when(contents.is_some(), |popup| popup.h(px(DIALOG_MAX_HEIGHT)))
                     .rounded(RADIUS_2XL)
                     .border_1()
                     .border_color(border)
@@ -2755,6 +3583,7 @@ impl Render for Palette {
                                         128.
                                     }))
                                 })
+                                .when(options.is_some(), |row| row.pr(px(120.)))
                                 .child(
                                     div()
                                         .absolute()
@@ -2765,11 +3594,13 @@ impl Render for Palette {
                                 .child(
                                     Input::new(&self.input)
                                         .appearance(false)
+                                        .disabled(self.finding() && !self.has_target())
                                         .px_0()
                                         .h(px(36.))
                                         .text_sm(),
                                 )
-                                .children(accessory),
+                                .children(accessory)
+                                .children(options),
                         ),
                     )
                     .children(summary)
@@ -2783,7 +3614,9 @@ impl Render for Palette {
                             .text_color(theme.muted_foreground)
                             .child(status)
                     }))
-                    .child(if rows.is_empty() && !show_empty {
+                    .child(if let Some(contents) = contents {
+                        contents
+                    } else if rows.is_empty() && !show_empty {
                         div().into_any_element()
                     } else if rows.is_empty() {
                         div()
@@ -2793,7 +3626,7 @@ impl Render for Palette {
                             .text_sm()
                             .line_height(px(20.))
                             .text_color(theme.muted_foreground)
-                            .child(empty)
+                            .child(empty.to_owned())
                             .into_any_element()
                     } else {
                         // `CommandPanel`'s scroll area: the bar starts 8px down (`mt-2`).
@@ -2811,7 +3644,11 @@ impl Render for Palette {
                                     .flex_col()
                                     .flex_initial()
                                     .min_h_0()
-                                    .max_h(px(448.).min(viewport * 0.7))
+                                    .max_h(if self.view == View::Files {
+                                        px(544.).min(viewport * 0.76)
+                                    } else {
+                                        px(448.).min(viewport * 0.7)
+                                    })
                                     .overflow_y_scroll()
                                     .track_scroll(&self.scroll)
                                     .px_2()
@@ -2850,34 +3687,6 @@ impl Render for Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn item(title: &str, terms: &[&str]) -> Item {
-        Item {
-            key: title.into(),
-            icon: ItemIcon::Lucide("x"),
-            title: title.to_owned().into(),
-            bold: None,
-            terms: terms.iter().map(|term| (*term).to_owned()).collect(),
-            detail: Detail::None,
-            timestamp: None,
-            shortcut: None,
-            submenu: false,
-            secondary: false,
-            disabled: false,
-            act: Act::Open(View::Root),
-        }
-    }
-
-    #[test]
-    fn scores_word_starts_above_inner_matches() {
-        let new_thread = item("New thread in demo", &["New thread in demo", "new thread"]);
-        assert!(score(&new_thread, "new th").is_some());
-        assert!(score(&new_thread, "zzz").is_none());
-        let start = score(&item("Change appearance", &["Change appearance"]), "app").unwrap();
-        assert!(score(&item("Unwrapped", &["Unwrapped"]), "wrap").is_none());
-        let keyword = score(&item("Settings", &["Settings", "appearance"]), "appe").unwrap();
-        assert!(start.quality > keyword.quality && keyword.group < 0.7);
-    }
 
     #[test]
     fn labels_shortcuts_per_key() {

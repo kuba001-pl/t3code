@@ -1596,6 +1596,11 @@ pub(crate) fn invalidate(capabilities: &Capabilities) {
     }
 }
 
+/// `ProviderLatestVersions.invalidateAll`.
+pub(crate) fn invalidate_all() {
+    lock(latest_versions()).entries.clear();
+}
+
 /// `resolveLatestProviderVersion`.
 pub(crate) async fn latest_version(
     capabilities: &Capabilities,
@@ -1940,7 +1945,11 @@ pub(crate) async fn resolve_instance(
             .as_str()
             .map(str::trim)
             .filter(|path| !path.is_empty())
-            .map(super::codex::expand_home)
+            // Pi's driver starts its binary path as it is written.
+            .map(|path| match driver {
+                "pi" => path.to_owned(),
+                _ => super::codex::expand_home(path),
+            })
             .unwrap_or_else(|| default.to_owned())
     };
     let env = super::acp_flavor::instance_env(instance);

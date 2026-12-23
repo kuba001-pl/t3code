@@ -2,10 +2,13 @@
 //! (`packages/provider-cursor/src/server/skills.ts`, `workspaceMcpServers.ts`).
 
 use std::collections::{BTreeMap, HashSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use serde_json::{Map, Value, json};
+
+use super::claude_skills::{FRONTMATTER, yaml_boolean};
 
 const MAX_SKILL_DEPTH: usize = 10;
 const MAX_SKILL_BYTES: u64 = 1_000_000;
@@ -21,32 +24,17 @@ pub struct Skill {
     pub path: PathBuf,
     pub user_invocation_only: bool,
     pub user_invocable: bool,
+    scope: &'static str,
+    display_name: Option<String>,
+    description: Option<String>,
 }
 
 struct Frontmatter {
     cli_visible: bool,
+    display_name: Option<String>,
+    description: Option<String>,
     user_invocation_only: bool,
     user_invocable: bool,
-}
-
-fn yaml_scalar(text: &str) -> String {
-    let text = text.trim();
-    let unquoted = text
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-        .or_else(|| {
-            text.strip_prefix('\'')
-                .and_then(|rest| rest.strip_suffix('\''))
-        });
-    unquoted.unwrap_or(text).to_owned()
-}
-
-fn frontmatter_bool(value: Option<&str>) -> Option<bool> {
-    match value?.trim().to_lowercase().as_str() {
-        "true" | "yes" | "on" | "1" => Some(true),
-        "false" | "no" | "off" | "0" => Some(false),
-        _ => None,
-    }
 }
 
 /// The frontmatter block of a SKILL.md, if it has one.
@@ -67,65 +55,32 @@ fn frontmatter_block(contents: &str) -> Option<(&str, usize)> {
     None
 }
 
-/// `parseSkillFrontmatter` over the YAML subset skills use.
+/// `parseSkillFrontmatter`; `None` when it is malformed.
 fn parse_frontmatter(contents: &str) -> Option<Frontmatter> {
-    let Some((block, _)) = frontmatter_block(contents) else {
-        return Some(Frontmatter {
-            cli_visible: true,
-            user_invocation_only: false,
-            user_invocable: true,
-        });
+    let parsed = match FRONTMATTER.captures(contents) {
+        None => json!({}),
+        Some(block) => serde_saphyr::from_str::<Value>(&block[1])
+            .ok()
+            .filter(|parsed| parsed.is_object() || parsed.is_array())?,
     };
-    let mut top: BTreeMap<String, String> = BTreeMap::new();
-    let mut surfaces: Vec<String> = Vec::new();
-    let mut in_metadata = false;
-    let mut in_surfaces = false;
-    for line in block.lines() {
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
-            continue;
-        }
-        let indented = line.starts_with(' ') || line.starts_with('\t');
-        if !indented {
-            in_metadata = false;
-            in_surfaces = false;
-            let (key, value) = line.split_once(':')?;
-            if key.trim() == "metadata" {
-                in_metadata = true;
-            } else {
-                top.insert(key.trim().to_owned(), yaml_scalar(value));
-            }
-            continue;
-        }
-        let trimmed = line.trim();
-        if in_surfaces && let Some(item) = trimmed.strip_prefix("- ") {
-            surfaces.push(yaml_scalar(item));
-            continue;
-        }
-        if in_metadata && let Some((key, value)) = trimmed.split_once(':') {
-            in_surfaces = false;
-            if key.trim() == "surfaces" {
-                let value = value.trim();
-                if value.is_empty() {
-                    in_surfaces = true;
-                } else if let Some(list) = value.strip_prefix('[').and_then(|v| v.strip_suffix(']'))
-                {
-                    surfaces.extend(list.split(',').map(yaml_scalar));
-                } else {
-                    surfaces.extend(yaml_scalar(value).split(',').map(str::to_owned));
-                }
-            }
-        }
-    }
+    let text = |key: &str| {
+        let text = parsed[key].as_str()?.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    };
+    let surfaces: Vec<&str> = match &parsed["metadata"]["surfaces"] {
+        Value::Array(surfaces) => surfaces.iter().filter_map(Value::as_str).collect(),
+        Value::String(surfaces) => surfaces.split(',').collect(),
+        _ => Vec::new(),
+    };
     Some(Frontmatter {
         cli_visible: surfaces.is_empty()
             || surfaces
                 .iter()
                 .any(|surface| surface.trim().eq_ignore_ascii_case("cli")),
-        user_invocation_only: frontmatter_bool(
-            top.get("disable-model-invocation").map(String::as_str),
-        ) == Some(true),
-        user_invocable: frontmatter_bool(top.get("user-invocable").map(String::as_str))
-            != Some(false),
+        display_name: text("name"),
+        description: text("description"),
+        user_invocation_only: yaml_boolean(&parsed["disable-model-invocation"]) == Some(true),
+        user_invocable: yaml_boolean(&parsed["user-invocable"]) != Some(false),
     })
 }
 
@@ -134,12 +89,25 @@ struct Budget {
     stats: usize,
     bytes: u64,
     exhausted: bool,
+    /// A folder or file could not be read for another reason than being gone.
+    incomplete: bool,
+}
+
+impl Budget {
+    fn known<T>(&mut self, read: std::io::Result<T>) -> Option<T> {
+        let gone = |error: &std::io::Error| {
+            let is_loop = Some(rustix::io::Errno::LOOP.raw_os_error()) == error.raw_os_error();
+            error.kind() == ErrorKind::NotFound || is_loop
+        };
+        self.incomplete |= read.as_ref().is_err_and(|error| !gone(error));
+        read.ok()
+    }
 }
 
 fn visit(
     directory: &Path,
     depth: usize,
-    root: &Path,
+    (root, scope): (&Path, &'static str),
     budget: &mut Budget,
     visited: &mut HashSet<PathBuf>,
     skills: &mut Vec<Skill>,
@@ -147,7 +115,7 @@ fn visit(
     if budget.exhausted {
         return;
     }
-    let Ok(resolved) = std::fs::canonicalize(directory) else {
+    let Some(resolved) = budget.known(std::fs::canonicalize(directory)) else {
         return;
     };
     if !visited.insert(resolved.clone()) {
@@ -160,7 +128,7 @@ fn visit(
     }
     budget.stats -= 1;
     let skill_path = directory.join("SKILL.md");
-    if let Ok(info) = std::fs::metadata(&skill_path)
+    if let Some(info) = budget.known(std::fs::metadata(&skill_path))
         && info.is_file()
     {
         let mut frontmatter = parse_frontmatter("");
@@ -180,17 +148,20 @@ fn visit(
             && !name.is_empty()
         {
             skills.push(Skill {
-                name,
                 path: skill_path,
                 user_invocation_only: frontmatter.user_invocation_only,
                 user_invocable: frontmatter.user_invocable,
+                scope,
+                display_name: frontmatter.display_name.filter(|shown| *shown != name),
+                description: frontmatter.description,
+                name,
             });
         }
     }
     if !inside_root {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(directory) else {
+    let Some(entries) = budget.known(std::fs::read_dir(directory)) else {
         return;
     };
     let mut names: Vec<String> = entries
@@ -208,7 +179,8 @@ fn visit(
         }
         budget.stats -= 1;
         let child = directory.join(&entry);
-        if !std::fs::metadata(&child).is_ok_and(|info| info.is_dir()) || depth >= MAX_SKILL_DEPTH {
+        let info = budget.known(std::fs::metadata(&child));
+        if !info.is_some_and(|info| info.is_dir()) || depth >= MAX_SKILL_DEPTH {
             continue;
         }
         if budget.entries == 0 {
@@ -216,12 +188,40 @@ fn visit(
             return;
         }
         budget.entries -= 1;
-        visit(&child, depth + 1, root, budget, visited, skills);
+        visit(&child, depth + 1, (root, scope), budget, visited, skills);
     }
 }
 
 /// `discoverCursorSkills`: project skills under `cwd`, then the user's, then Cursor's own.
-pub fn discover(cwd: Option<&str>) -> Vec<Skill> {
+fn discover(cwd: &str) -> Vec<Skill> {
+    inspect(cwd).0
+}
+
+/// `probeCursorSkills`; `None` when not everything could be read.
+pub(super) fn probe(cwd: &str) -> Option<Vec<Value>> {
+    let (skills, complete) = inspect(cwd);
+    let entry = |skill: Skill| {
+        let mut entry = json!({"name": skill.name, "path": skill.path, "scope": skill.scope,
+            "enabled": true});
+        if let Some(name) = skill.display_name {
+            entry["displayName"] = json!(name);
+        }
+        if let Some(description) = skill.description {
+            entry["description"] = json!(description);
+        }
+        if skill.user_invocation_only {
+            entry["userInvocationOnly"] = json!(true);
+        }
+        if !skill.user_invocable {
+            entry["userInvocable"] = json!(false);
+        }
+        entry
+    };
+    complete.then(|| skills.into_iter().map(entry).collect())
+}
+
+/// The skills by name, and whether everything was read.
+fn inspect(cwd: &str) -> (Vec<Skill>, bool) {
     let home = std::env::var("HOME")
         .ok()
         .filter(|home| !home.trim().is_empty())
@@ -231,32 +231,31 @@ pub fn discover(cwd: Option<&str>) -> Vec<Skill> {
                 .filter(|home| !home.trim().is_empty())
         })
         .unwrap_or_default();
-    let below = |base: &str| {
+    let below = |base: &str, scope: &'static str| {
         [".cursor", ".agents", ".codex", ".claude"]
-            .into_iter()
-            .map(move |dir| Path::new(base).join(dir).join("skills"))
-            .collect::<Vec<_>>()
+            .map(|dir| (Path::new(base).join(dir).join("skills"), scope))
     };
     // Project skills first, then the user's, then Cursor's built-in ones: the first name wins.
-    let mut roots = Vec::new();
-    if let Some(cwd) = cwd {
-        roots.extend(below(cwd));
-    }
-    roots.extend(below(&home));
-    roots.push(Path::new(&home).join(".cursor").join("skills-cursor"));
+    let mut roots = Vec::from(below(cwd, "project"));
+    roots.extend(below(&home, "user"));
+    roots.push((
+        Path::new(&home).join(".cursor").join("skills-cursor"),
+        "system",
+    ));
     let mut budget = Budget {
         entries: MAX_SCAN_ENTRIES,
         stats: MAX_SCAN_STATS,
         bytes: MAX_SCAN_BYTES,
         exhausted: false,
+        incomplete: false,
     };
     let mut scanned = HashSet::new();
     let mut by_name: BTreeMap<String, Skill> = BTreeMap::new();
-    for directory in roots {
+    for (directory, scope) in roots {
         if budget.exhausted {
             break;
         }
-        let Ok(root) = std::fs::canonicalize(&directory) else {
+        let Some(root) = budget.known(std::fs::canonicalize(&directory)) else {
             continue;
         };
         if !scanned.insert(root.clone()) {
@@ -266,7 +265,7 @@ pub fn discover(cwd: Option<&str>) -> Vec<Skill> {
         visit(
             &root,
             0,
-            &root,
+            (&root, scope),
             &mut budget,
             &mut HashSet::new(),
             &mut skills,
@@ -275,7 +274,9 @@ pub fn discover(cwd: Option<&str>) -> Vec<Skill> {
             by_name.entry(skill.name.clone()).or_insert(skill);
         }
     }
-    by_name.into_values().collect()
+    let mut skills: Vec<Skill> = by_name.into_values().collect();
+    skills.sort_by(|left, right| crate::orchestration::locale_compare(&left.name, &right.name));
+    (skills, !budget.exhausted && !budget.incomplete)
 }
 
 fn script_punctuation(c: char) -> bool {
@@ -442,6 +443,22 @@ pub(super) fn codex_skill_mention_text(text: &str) -> String {
     out
 }
 
+/// `$name` mentions of the skills an agent has, as the `/name` it runs them by.
+pub(super) fn slash_mentions(raw: &str, has: impl Fn(&str) -> bool) -> String {
+    let mut text = String::with_capacity(raw.len());
+    let mut last = 0;
+    for (start, end, name) in mentions(raw) {
+        if has(&name) {
+            text.push_str(&raw[last..start]);
+            text.push('/');
+            text.push_str(&name);
+            last = end;
+        }
+    }
+    text.push_str(&raw[last..]);
+    text
+}
+
 fn is_currency(c: char) -> bool {
     static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
     PATTERN
@@ -455,21 +472,11 @@ pub fn resolve_skill_text(raw: &str, cwd: &str) -> String {
     if mentions(raw).is_empty() && slash_skill_names(raw).is_empty() {
         return raw.to_owned();
     }
-    let skills: Vec<Skill> = discover(Some(cwd))
+    let skills: Vec<Skill> = discover(cwd)
         .into_iter()
         .filter(|skill| skill.user_invocable)
         .collect();
-    let mut text = String::new();
-    let mut last = 0;
-    for (start, end, name) in mentions(raw) {
-        if skills.iter().any(|skill| skill.name == name) {
-            text.push_str(&raw[last..start]);
-            text.push('/');
-            text.push_str(&name);
-            last = end;
-        }
-    }
-    text.push_str(&raw[last..]);
+    let text = slash_mentions(raw, |name| skills.iter().any(|skill| skill.name == name));
     let invoked: Vec<(String, String)> = slash_skill_names(&text)
         .into_iter()
         .filter_map(|name| {

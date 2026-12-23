@@ -23,7 +23,7 @@ use crate::settings::widgets::{fade, field, focus_ring, ghost_button, shadow_xs,
 use crate::settings::{hex_to_hsv, hsv_to_hex};
 use crate::theme::{Appearance, RADIUS, RADIUS_XL, Theme};
 use crate::theme_palette::{self as palette, Colors};
-use crate::ui::{ButtonKind, icon_button, popup, theme, tip};
+use crate::ui::{ButtonKind, Tipped, icon_button, popup, theme};
 
 const MARGIN: f32 = 8.;
 const MIN_WIDTH: f32 = 280.;
@@ -878,7 +878,7 @@ impl ThemeEditor {
                             .border_color(theme.foreground.opacity(0.3))
                             .bg(paint(&value))
                             .cursor_pointer()
-                            .tooltip(tip(format!("Choose {label} color")))
+                            .tip(format!("Choose {label} color"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_picker(role, window, cx);
                             })),
@@ -1072,7 +1072,6 @@ impl ThemeEditor {
         };
         let panel = popup(theme)
             .w(px(288.))
-            .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 // A drag that began inside may end outside.
@@ -1360,7 +1359,7 @@ impl ThemeEditor {
                 )
                 .opacity(0.64)
                 .cursor_default()
-                .tooltip(tip("Inspect is not available in the native app")),
+                .tip("Inspect is not available in the native app"),
             )
             .child(
                 ghost_button(
@@ -1439,7 +1438,7 @@ impl ThemeEditor {
                 })
                 .when(locked, |toggle| toggle.opacity(0.64))
                 .child(label)
-                .when_some(lock, |toggle, reason| toggle.tooltip(tip(reason)))
+                .when_some(lock, Tipped::tip)
                 .when(!locked, |toggle| {
                     toggle
                         .cursor_pointer()

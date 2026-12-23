@@ -88,7 +88,7 @@ pub(crate) fn remember_sdk_models(instance_id: &str, models: Vec<Value>) {
     lock(sdk_models()).insert(instance_id.to_owned(), models);
 }
 
-fn instance_sdk_models(instance_id: &str) -> Vec<Value> {
+pub(super) fn instance_sdk_models(instance_id: &str) -> Vec<Value> {
     lock(sdk_models())
         .get(instance_id)
         .cloned()
@@ -179,7 +179,7 @@ pub struct CursorSession {
 
 #[derive(Default)]
 pub struct Sessions {
-    pool: WorkerPool,
+    pub(super) pool: Arc<WorkerPool>,
     by_session: tokio::sync::Mutex<HashMap<String, Arc<CursorSession>>>,
 }
 
@@ -1072,7 +1072,7 @@ pub(crate) async fn start_turn(
         .clone()
         .filter(|told| told.agent == agent.agent_id)
         .unwrap_or_else(|| Told {
-            orchestration: start.provider_turn_ordinal > 1,
+            orchestration: start.provider_turn_ordinal > 1 && !start.recover,
             ..Told::forgotten(&agent.agent_id)
         });
     let interrupted = lock(&session.interrupted)

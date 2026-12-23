@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use super::auth_flow::{AuthFlow, FlowCtx, SetupError, StopSessions};
 use super::{Providers, lock};
+use crate::orchestration::str_field;
 
 /// A driver's sign-in.
 pub(crate) enum Backend {
@@ -186,11 +187,11 @@ fn lookup(providers: &Providers, instance_id: &str) -> Lookup {
                 Backend::CodexCli(auth),
             ))
         }
-        "acpRegistry" if config["source"] == "local" => {
+        "acpRegistry" => {
             let auth = super::registry_auth::RegistryAuth::new(
                 instance_id,
                 &entry,
-                providers.engine().config.cwd.clone(),
+                providers.engine().config.clone(),
                 status,
             );
             let key = auth.credential_key();
@@ -200,7 +201,7 @@ fn lookup(providers: &Providers, instance_id: &str) -> Lookup {
                 Backend::Registry(auth),
             ))
         }
-        "codex" | "antigravity" | "acpRegistry" => return Lookup::NotPorted,
+        "codex" | "antigravity" => return Lookup::NotPorted,
         _ => return Lookup::Unsupported,
     };
     let previous =
@@ -223,10 +224,7 @@ pub(crate) fn rebuild(providers: &Arc<Providers>, instance_id: &str) {
 
 /// Builds every instance's sign-in controller, as Node's registry does at startup: an ACP agent's
 /// methods are discovered right away.
-pub(crate) fn warm(providers: &Arc<Providers>) {
-    if tokio::runtime::Handle::try_current().is_err() {
-        return;
-    }
+pub(super) fn warm(providers: &Arc<Providers>) {
     let settings = crate::server_config::read_settings(&providers.engine().config.settings_path());
     let ids: Vec<String> = settings
         .get("providerInstances")
@@ -236,6 +234,24 @@ pub(crate) fn warm(providers: &Arc<Providers>) {
     for id in ids {
         let _ = lookup(providers, &id);
     }
+}
+
+/// `ProviderRegistry.refreshInstance` (of every instance for `None`): an ACP agent's sign-in
+/// methods are read again with its status.
+pub(super) async fn refresh(providers: &Arc<Providers>, only: Option<&str>) -> Vec<Value> {
+    let statuses = providers.status.refresh_only(only).await;
+    let methods = statuses
+        .iter()
+        .filter(|status| status["driver"] == "acpRegistry" && status["enabled"] == true)
+        .filter_map(|status| str_field(status, "instanceId"))
+        .filter(|id| only.is_none_or(|only| only == *id))
+        .filter_map(|id| match lookup(providers, id) {
+            Lookup::Controller(Controller::Flow(flow)) => Some(flow),
+            _ => None,
+        })
+        .map(|flow| async move { flow.refresh_methods().await });
+    futures_util::future::join_all(methods).await;
+    statuses
 }
 
 /// `getController`.

@@ -16,22 +16,32 @@ use std::ops::Range;
 
 use serde_json::Value;
 use t3_protocol::common::{RunStatus, ThreadId, TurnItemId};
-use t3_protocol::shell::{ProjectShell, ShellLocation, ShellStreamItem, ThreadShell, ThreadStatus};
+use t3_protocol::serde_util::Extra;
+use t3_protocol::shell::{
+    ProjectShell, ServerKey, ShellLocation, ShellStreamItem, ThreadShell, ThreadStatus,
+};
 use t3_protocol::thread::{
     AppThread, DomainEvent, DomainEventBody, ItemStatus, ProjectedTurnItem, Run, RuntimeRequest,
-    RuntimeRequestStatus, TextDelta, TextDeltaTarget, ThreadSnapshot, ThreadStreamItem, TurnItem,
-    TurnItemBody, UserInputQuestion,
+    RuntimeRequestStatus, TextDelta, TextDeltaTarget, ThreadProjection, ThreadSnapshot,
+    ThreadStreamItem, TurnItem, TurnItemBody, UserInputQuestion,
 };
 use t3_protocol::utf16;
 
-/// Projects and threads from the shell stream.
+/// One server's place in its shell stream.
+#[derive(Debug, Clone, Default)]
+struct Feed {
+    /// The last applied sequence; deltas at or below it are dropped.
+    cursor: u64,
+    /// The snapshot (or replay) has been delivered.
+    synchronized: bool,
+}
+
+/// Projects and threads from the shell streams of every server the client follows. Ids are
+/// unique across servers; each row says where it came from (`server`).
 #[derive(Debug, Clone, Default)]
 pub struct ShellState {
-    /// The last applied sequence; deltas at or below it are dropped.
-    pub cursor: u64,
-    /// The snapshot (or replay) has been delivered.
-    pub synchronized: bool,
-    /// In server order.
+    feeds: HashMap<ServerKey, Feed>,
+    /// In server order, one server after another.
     pub projects: Vec<ProjectShell>,
     pub threads: HashMap<ThreadId, ThreadShell>,
 }
@@ -39,19 +49,20 @@ pub struct ShellState {
 impl ShellState {
     /// Applies one shell item; `Ok(true)` when projects or threads changed. A patch this state
     /// can't apply asks for a fresh snapshot (`shellReducer.ts` `missingPatchTarget`).
-    pub fn apply(&mut self, item: ShellStreamItem) -> Result<bool, NeedsResync> {
+    pub fn apply(&mut self, server: ServerKey, item: ShellStreamItem) -> Result<bool, NeedsResync> {
+        let feed = self.feeds.entry(server).or_default();
         Ok(match item {
             ShellStreamItem::Synchronized { through_sequence } => {
                 if let Some(sequence) = through_sequence {
-                    self.cursor = self.cursor.max(sequence);
+                    feed.cursor = feed.cursor.max(sequence);
                 }
-                let changed = !self.synchronized;
-                self.synchronized = true;
+                let changed = !feed.synchronized;
+                feed.synchronized = true;
                 changed
             }
             ShellStreamItem::SnapshotRequired => false,
             ShellStreamItem::Cursor { sequence } => {
-                self.cursor = self.cursor.max(sequence);
+                feed.cursor = feed.cursor.max(sequence);
                 false
             }
             ShellStreamItem::Snapshot {
@@ -63,44 +74,105 @@ impl ShellState {
                 let mut changed = false;
                 for project in snapshot.projects {
                     if let Some(held) = self.projects.iter_mut().find(|p| p.id == project.id) {
-                        *held = project;
+                        *held = ProjectShell { server, ..project };
                         changed = true;
                     }
                 }
                 changed
             }
             ShellStreamItem::Snapshot { snapshot, .. } => {
-                self.cursor = snapshot.snapshot_sequence;
-                self.projects = snapshot.projects;
-                self.threads = snapshot
-                    .threads
-                    .into_iter()
-                    .map(|thread| (thread.id.clone(), thread))
-                    .collect();
+                feed.cursor = snapshot.snapshot_sequence;
+                self.hold(server, snapshot.projects, snapshot.threads);
                 true
             }
             delta => {
                 let Some(sequence) = delta.sequence() else {
                     return Ok(false);
                 };
-                if sequence <= self.cursor {
+                if sequence <= feed.cursor {
                     return Ok(false);
                 }
-                self.cursor = sequence;
-                self.apply_delta(delta)?
+                feed.cursor = sequence;
+                self.apply_delta(server, delta)?
             }
         })
     }
 
-    /// The stream was re-requested on a new socket; a fresh snapshot follows.
-    pub fn resubscribed(&mut self) {
-        self.synchronized = false;
-        self.cursor = 0;
+    /// Whether the server's snapshot has been delivered on its current socket.
+    pub fn is_synchronized(&self, server: ServerKey) -> bool {
+        self.feeds
+            .get(&server)
+            .is_some_and(|feed| feed.synchronized)
     }
 
-    fn apply_delta(&mut self, delta: ShellStreamItem) -> Result<bool, NeedsResync> {
+    pub fn cursor(&self, server: ServerKey) -> u64 {
+        self.feeds.get(&server).map_or(0, |feed| feed.cursor)
+    }
+
+    /// The stream was re-requested on a new socket; a fresh snapshot follows and the held rows
+    /// stay until it arrives.
+    pub fn resubscribed(&mut self, server: ServerKey) {
+        self.feeds.insert(server, Feed::default());
+    }
+
+    /// Replaces one server's rows: with its snapshot, or, until that arrives, with rows kept from
+    /// an earlier run.
+    pub fn hold(
+        &mut self,
+        server: ServerKey,
+        projects: Vec<ProjectShell>,
+        threads: Vec<ThreadShell>,
+    ) {
+        self.threads.retain(|_, thread| thread.server != server);
+        self.threads.extend(
+            (threads.into_iter())
+                .map(|thread| (thread.id.clone(), ThreadShell { server, ..thread })),
+        );
+        let at = self.projects.iter().position(|p| p.server == server);
+        self.projects.retain(|project| project.server != server);
+        let at = at.unwrap_or(self.projects.len());
+        self.projects.splice(
+            at..at,
+            projects
+                .into_iter()
+                .map(|project| ProjectShell { server, ..project }),
+        );
+    }
+
+    /// Drops everything one server sent.
+    pub fn remove_server(&mut self, server: ServerKey) {
+        self.feeds.remove(&server);
+        self.projects.retain(|project| project.server != server);
+        self.threads.retain(|_, thread| thread.server != server);
+    }
+
+    /// Only one server's rows, for a view of that server.
+    pub fn of_server(&self, server: ServerKey) -> Self {
+        let threads = self.threads.iter();
+        Self {
+            feeds: (self.feeds.get(&server).cloned())
+                .map(|feed| (server, feed))
+                .into_iter()
+                .collect(),
+            projects: (self.projects.iter())
+                .filter(|project| project.server == server)
+                .cloned()
+                .collect(),
+            threads: threads
+                .filter(|(_, thread)| thread.server == server)
+                .map(|(id, thread)| (id.clone(), thread.clone()))
+                .collect(),
+        }
+    }
+
+    fn apply_delta(
+        &mut self,
+        server: ServerKey,
+        delta: ShellStreamItem,
+    ) -> Result<bool, NeedsResync> {
         Ok(match delta {
-            ShellStreamItem::ProjectUpdated { project, .. } => {
+            ShellStreamItem::ProjectUpdated { mut project, .. } => {
+                project.server = server;
                 match self.projects.iter_mut().find(|p| p.id == project.id) {
                     Some(held) => *held = *project,
                     None => self.projects.push(*project),
@@ -113,9 +185,12 @@ impl ShellState {
                 before != self.projects.len()
             }
             ShellStreamItem::ThreadUpdated {
-                location, thread, ..
+                location,
+                mut thread,
+                ..
             } => match location {
                 ShellLocation::Active => {
+                    thread.server = server;
                     self.threads.insert(thread.id.clone(), *thread);
                     true
                 }
@@ -135,7 +210,9 @@ impl ShellState {
                     return Err(NeedsResync);
                 };
                 fields.extend(patch);
-                *held = serde_json::from_value(Value::Object(fields)).map_err(|_| NeedsResync)?;
+                let patched: ThreadShell =
+                    serde_json::from_value(Value::Object(fields)).map_err(|_| NeedsResync)?;
+                *held = ThreadShell { server, ..patched };
                 true
             }
             ShellStreamItem::ThreadRemoved { thread_id, .. } => {
@@ -340,6 +417,9 @@ pub struct ThreadDetail {
     /// The provider's own conversations and turns, which decide how far a rewind can go.
     pub provider_threads: Vec<Value>,
     pub provider_turns: Vec<Value>,
+    pub plans: Vec<Value>,
+    pub provider_sessions: Vec<Value>,
+    pub context_transfers: Vec<Value>,
     pub context_handoffs: Vec<Value>,
     pub runtime_requests: Vec<RuntimeRequest>,
     /// `projection.checkpoints` and `checkpointScopes`, for turn diffs (the diff panel).
@@ -382,6 +462,9 @@ impl ThreadDetail {
             attempts: projection.attempts,
             provider_threads: projection.provider_threads,
             provider_turns: projection.provider_turns,
+            plans: projection.plans,
+            provider_sessions: projection.provider_sessions,
+            context_transfers: projection.context_transfers,
             context_handoffs: projection.context_handoffs,
             runtime_requests: projection.runtime_requests,
             checkpoints: projection.checkpoints,
@@ -394,6 +477,35 @@ impl ThreadDetail {
             synchronized: false,
             versions: HashMap::new(),
             next_version: 0,
+        }
+    }
+
+    /// What [`Self::from_snapshot`] reads, to keep the thread on disk.
+    pub fn into_snapshot(self) -> ThreadSnapshot {
+        ThreadSnapshot {
+            snapshot_sequence: self.cursor,
+            projection: ThreadProjection {
+                updated_at: self.thread.updated_at.clone(),
+                thread: self.thread,
+                runs: self.runs,
+                attempts: self.attempts,
+                nodes: self.own_turn.into_iter().collect(),
+                subagents: self.subagents,
+                provider_sessions: self.provider_sessions,
+                provider_threads: self.provider_threads,
+                provider_turns: self.provider_turns,
+                runtime_requests: self.runtime_requests,
+                messages: Vec::new(),
+                plans: self.plans,
+                turn_items: self.items,
+                checkpoint_scopes: self.checkpoint_scopes,
+                checkpoints: self.checkpoints,
+                context_handoffs: self.context_handoffs,
+                context_transfers: self.context_transfers,
+                visible_turn_items: self.rows,
+                extra: Extra::new(),
+            },
+            extra: Extra::new(),
         }
     }
 
@@ -498,6 +610,11 @@ impl ThreadDetail {
                     | "provider-thread.updated"
                     | "provider-turn.updated"
                     | "context-handoff.updated"
+                    | "plan.updated"
+                    | "provider-session.attached"
+                    | "provider-session.updated"
+                    | "context-transfer.created"
+                    | "context-transfer.updated"
             ) =>
             {
                 if event_type == "provider-thread.updated"
@@ -513,11 +630,29 @@ impl ThreadDetail {
                     "provider-thread.updated" => &mut self.provider_threads,
                     "provider-turn.updated" => &mut self.provider_turns,
                     "context-handoff.updated" => &mut self.context_handoffs,
+                    "plan.updated" => &mut self.plans,
+                    "provider-session.attached" | "provider-session.updated" => {
+                        &mut self.provider_sessions
+                    }
+                    "context-transfer.created" | "context-transfer.updated" => {
+                        &mut self.context_transfers
+                    }
                     _ => &mut self.subagents,
                 };
                 upsert_by(list, payload, |held, new| {
                     held.get("id").is_some() && held.get("id") == new.get("id")
                 });
+                ThreadChange {
+                    rows: RowsChange::None,
+                    meta: true,
+                }
+            }
+            DomainEventBody::Other {
+                event_type,
+                payload,
+            } if event_type == "provider-session.detached" => {
+                let gone = &payload["providerSessionId"];
+                self.provider_sessions.retain(|held| held["id"] != *gone);
                 ThreadChange {
                     rows: RowsChange::None,
                     meta: true,

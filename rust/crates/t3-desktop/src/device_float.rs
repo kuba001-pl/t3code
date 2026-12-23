@@ -16,12 +16,14 @@ use gpui_kit::{
     canvas, div, px,
 };
 
+use t3_client::t3_protocol::shell::ServerKey;
+
 use crate::device_panel::{self, Device};
 use crate::device_stream::{DeviceStream, Phase, Status};
 use crate::right_panel::{RightPanel, RightPanelEvent};
 use crate::session::{Page, Session};
 use crate::theme::RADIUS;
-use crate::ui::{icon, theme, tip};
+use crate::ui::{Tipped, icon, theme};
 
 use crate::thread_details::CLEARANCE;
 
@@ -481,7 +483,7 @@ pub struct DeviceFloat {
     right_panel: Entity<RightPanel>,
     /// Players by thread id (`usePreviewMiniPlayerStore`).
     players: HashMap<String, Player>,
-    stream: Option<(String, Entity<DeviceStream>)>,
+    stream: Option<((ServerKey, String), Entity<DeviceStream>)>,
     /// The chat canvas: its window origin and size.
     container: Rc<Cell<Bounds<Pixels>>>,
     composer_height: f32,
@@ -594,7 +596,8 @@ impl DeviceFloat {
                 device.update(cx, |panel, cx| panel.set_floating(floating, cx));
             }
         }
-        let wanted = self.shown(cx).map(|(_, player)| player.device.id.clone());
+        let machine = self.session.read(cx).current;
+        let wanted = (self.shown(cx)).map(|(_, player)| (machine, player.device.id.clone()));
         if wanted != self.stream.as_ref().map(|(id, _)| id.clone()) {
             if let Some((_, stream)) = self.stream.take()
                 && let Some(image) = stream.update(cx, |stream, _| stream.image.take())
@@ -607,7 +610,7 @@ impl DeviceFloat {
             if let Some(id) = wanted
                 && let Some((base, token)) = self.session.read(cx).media().cloned()
             {
-                let stream = cx.new(|cx| DeviceStream::new(base, token, id.clone(), cx));
+                let stream = cx.new(|cx| DeviceStream::new(base, token, id.1.clone(), cx));
                 cx.observe(&stream, |this, _, cx| {
                     this.relayout(cx);
                     cx.notify();
@@ -929,7 +932,7 @@ impl DeviceFloat {
                 .rounded(px(6.))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
-                .tooltip(tip(label))
+                .tip(label)
                 .child(icon(glyph, px(14.), theme.muted_foreground))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         };

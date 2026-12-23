@@ -16,7 +16,7 @@ use crate::composer::{Composer, ConfirmRemoveImage};
 use crate::device_float::{DeviceFloat, InsetsChanged};
 use crate::palette::{Palette, PaletteEvent};
 use crate::right_panel::RightPanel;
-use crate::session::{Connection, RequestThreadExit, Selection, Session, ThreadExit};
+use crate::session::{RequestThreadExit, Selection, Session, ThreadExit};
 use crate::sidebar::Sidebar;
 use crate::terminal::drawer::{ConfirmClose, TerminalDrawer, ToggleTerminal};
 use crate::thread_details::commit::CommitDialog;
@@ -25,6 +25,7 @@ use crate::thread_details::publish::PublishDialog;
 use crate::thread_details::script_editor::{DeleteScript, ScriptEditor};
 use crate::thread_details::{Placed, Request, ThreadDetails};
 use crate::thread_view::ThreadView;
+use crate::ui::Tipped as _;
 use crate::ui::{ButtonKind, button, icon, theme};
 use crate::{
     CloseRightPanelSurface, CopyReference, NewLocalThread, NewRightPanelSurface, NewScratchThread,
@@ -132,7 +133,12 @@ impl Workspace {
         composer.update(cx, |composer, _| {
             composer.context_strip = Some(branch_toolbar.clone().into());
         });
-        let thread_view = cx.new(|cx| ThreadView::new(session.clone(), composer.clone(), cx));
+        let thread_view = cx.new(|cx| {
+            let mut view = ThreadView::new(session.clone(), composer.clone(), cx);
+            view.header =
+                Some(cx.new(|cx| crate::chat_header::ChatHeader::new(session.clone(), cx)));
+            view
+        });
         let terminal = cx.new(|cx| TerminalDrawer::new(session.clone(), cx));
         let right_panel =
             cx.new(|cx| RightPanel::new(session.clone(), terminal.clone(), window, cx));
@@ -177,6 +183,14 @@ impl Workspace {
                 let height = view.read(cx).composer_height.get();
                 this.device_float
                     .update(cx, |float, cx| float.set_composer_height(height, cx));
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &branch_toolbar,
+            |this, _, event: &crate::branch_toolbar::OpenIssue, cx| {
+                this.right_panel
+                    .update(cx, |panel, cx| panel.open_issue(&event.0, cx));
             },
         )
         .detach();
@@ -389,12 +403,26 @@ impl Workspace {
         cx.subscribe_in(
             &session,
             window,
+            |this, _, _: &crate::session::OpenWorkflowRuns, window, cx| {
+                if let Some(view) = &this.workflows {
+                    view.update(cx, |view, cx| {
+                        view.go(crate::workflows::Place::Runs, window, cx);
+                    });
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
             |this, _, event: &crate::session::OpenWorkflowRun, window, cx| {
                 if this.workflows.is_none() {
                     this.workflows = Some(this.make_workflows(window, cx));
                 }
                 if let Some(view) = &this.workflows {
-                    view.update(cx, |view, cx| view.open_run(event.0.clone(), cx));
+                    view.update(cx, |view, cx| {
+                        view.open_run_on(event.0, event.1.clone(), cx);
+                    });
                 }
             },
         )
@@ -444,6 +472,23 @@ impl Workspace {
                 let thread = event.0.clone();
                 this.show_thread_dialog(window, cx, |session, window, cx| {
                     crate::thread_move::HandoffDialog::new(session, thread, window, cx)
+                });
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, session, event: &crate::session::RequestAddToMachine, window, cx| {
+                let projects = &session.read(cx).shell.projects;
+                let Some(project) = projects.iter().find(|p| p.id == event.project).cloned() else {
+                    return;
+                };
+                let target = event.target;
+                this.show_thread_dialog(window, cx, |session, window, cx| {
+                    crate::add_to_machine::AddToMachineDialog::new(
+                        session, project, target, window, cx,
+                    )
                 });
             },
         )
@@ -671,6 +716,21 @@ impl Workspace {
         cx.notify();
     }
 
+    /// `toggleThemeEditorForTheme`: a new theme from the one in use.
+    fn toggle_theme_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.theme_editor.take().is_some() {
+            crate::set_appearance_mode(crate::appearance_mode(cx), cx);
+            cx.notify();
+            return;
+        }
+        let shown = theme(cx).appearance;
+        let session = crate::theme_editor::Session {
+            seed: crate::theme_half(shown, cx),
+            ..Default::default()
+        };
+        self.open_theme_editor(session, window, cx);
+    }
+
     /// Opens "Set up devices"; finishing it opens the Device panel.
     pub fn open_device_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::device_setup::{DeviceSetup, DeviceSetupEvent};
@@ -849,21 +909,18 @@ impl Workspace {
     /// What the details card asks of the rest of the window.
     fn details_request(&mut self, event: &Request, window: &mut Window, cx: &mut Context<Self>) {
         let details = self.details.clone();
-        let folder = self.branch_toolbar.read(cx).folder().map(str::to_owned);
         match event {
-            Request::Commit => {
-                if let Some(folder) = folder {
-                    self.show_thread_dialog(window, cx, |session, window, cx| {
-                        CommitDialog::new(session, details, folder, window, cx)
-                    });
-                }
+            Request::Commit(folder) => {
+                let folder = folder.clone();
+                self.show_thread_dialog(window, cx, |session, window, cx| {
+                    CommitDialog::new(session, details, folder, window, cx)
+                });
             }
-            Request::Publish => {
-                if let Some(folder) = folder {
-                    self.show_thread_dialog(window, cx, |session, window, cx| {
-                        PublishDialog::new(session, folder, window, cx)
-                    });
-                }
+            Request::Publish(folder) => {
+                let folder = folder.clone();
+                self.show_thread_dialog(window, cx, |session, window, cx| {
+                    PublishDialog::new(session, folder, window, cx)
+                });
             }
             Request::DefaultBranch(pending) => {
                 let pending = pending.clone();
@@ -872,6 +929,7 @@ impl Workspace {
                 });
             }
             Request::Diff => self.right_panel.update(cx, RightPanel::toggle_diff),
+            Request::Usage => self.open_usage(window, cx),
             Request::Script(script) => self.edit_script(script.as_ref(), window, cx),
             Request::RunScript(script) => self
                 .terminal
@@ -904,6 +962,25 @@ impl Workspace {
                 .right_panel
                 .update(cx, |panel, cx| panel.open_issue(issue, cx)),
             Request::Issue(issue) => cx.open_url(issue["url"].as_str().unwrap_or_default()),
+            Request::OpenThread(thread, intent) => {
+                let event = crate::subagents::OpenSubagent {
+                    thread: thread.clone(),
+                    intent: *intent,
+                };
+                self.right_panel
+                    .update(cx, |panel, cx| panel.open_subagent(&event, cx));
+            }
+            Request::Subagents => self.right_panel.update(cx, |panel, cx| {
+                panel.open(crate::right_panel::Surface::Subagents, cx);
+            }),
+            Request::Automations(task) => {
+                self.open_settings("/settings/scheduled-tasks", window, cx);
+                if let (Some(task), Some(settings)) = (task.clone(), self.settings.clone()) {
+                    settings.update(cx, |settings, cx| {
+                        crate::settings::pages::scheduled_tasks::edit(settings, task, cx);
+                    });
+                }
+            }
             Request::Compose(task) => self
                 .composer
                 .update(cx, |composer, cx| composer.append_task(task, window, cx)),
@@ -1041,7 +1118,7 @@ impl Workspace {
     /// Opens settings on `path` (or moves the open modal there).
     pub fn open_settings(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         use crate::settings::{Page, SettingsEvent, SettingsView};
-        if self.session.read(cx).client().is_none() {
+        if self.session.read(cx).machines.is_empty() {
             return;
         }
         let page = Page::from_path(path).unwrap_or(Page::General);
@@ -1101,7 +1178,7 @@ impl Workspace {
 
     /// The Usage modal; Escape, the close button or the backdrop close it.
     pub fn open_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.usage.is_some() || self.session.read(cx).client().is_none() {
+        if self.usage.is_some() || self.session.read(cx).machines.is_empty() {
             return;
         }
         if self.settings.is_some() {
@@ -1161,16 +1238,45 @@ impl Workspace {
 
     /// `commandPalette.toggle`.
     pub fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.is_some() {
-            self.close_palette(false, window, cx);
+        if let Some(palette) = self.palette.clone() {
+            // From a file search the shortcut goes to the commands.
+            if !palette.update(cx, |palette, cx| palette.leave_finder(window, cx)) {
+                self.close_palette(false, window, cx);
+            }
             return;
         }
-        if self.session.read(cx).client().is_none() {
+        if self.session.read(cx).machines.is_empty() {
             return;
         }
         self.palette_return = window.focused(cx);
+        // `closeOpenPopups`: a press outside everything, which closes what is open under it.
+        window.defer(cx, |window, cx| {
+            let position = gpui_kit::point(px(-1.), px(-1.));
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                    button: gpui_kit::MouseButton::Left,
+                    position,
+                    modifiers: gpui_kit::Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                    button: gpui_kit::MouseButton::Left,
+                    position,
+                    modifiers: gpui_kit::Modifiers::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        });
         let copy = self.right_panel.read(cx).copy_target(cx);
-        let palette = cx.new(|cx| Palette::new(self.session.clone(), copy, window, cx));
+        let palette = {
+            let links = self.composer.read(cx).prompt_links(cx);
+            cx.new(|cx| Palette::new(self.session.clone(), copy, links, window, cx))
+        };
         self._palette_events = Some(cx.subscribe_in(
             &palette,
             window,
@@ -1187,6 +1293,19 @@ impl Workspace {
                     this.right_panel
                         .update(cx, |panel, cx| panel.open(surface.clone(), cx));
                 }
+                PaletteEvent::OpenFile { path, line } => {
+                    this.close_palette(false, window, cx);
+                    this.right_panel.update(cx, |panel, cx| {
+                        panel.open_file(path, true, cx);
+                        panel.files.update(cx, |files, cx| {
+                            files.reveal_line(path.clone(), *line, cx);
+                        });
+                    });
+                }
+                PaletteEvent::ToggleThemeEditor => {
+                    this.close_palette(false, window, cx);
+                    this.toggle_theme_editor(window, cx);
+                }
                 PaletteEvent::LinkPullRequest(thread) => {
                     this.link_pull_request(thread.clone(), window, cx);
                 }
@@ -1194,6 +1313,18 @@ impl Workspace {
         ));
         self.palette = Some(palette);
         cx.notify();
+    }
+
+    /// `filePicker.toggle` and `projectSearch.toggle`.
+    fn toggle_finder(&mut self, contents: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_none() {
+            self.toggle_palette(window, cx);
+        }
+        if let Some(palette) = self.palette.clone() {
+            palette.update(cx, |palette, cx| {
+                palette.toggle_finder(contents, window, cx);
+            });
+        }
     }
 
     pub fn close_palette(
@@ -1254,7 +1385,7 @@ impl Workspace {
                     .group_hover("sidebar-rail", move |style| style.bg(line)),
             )
             .when(self.sidebar_drag.is_none(), |rail| {
-                rail.tooltip(crate::ui::tip("Drag to resize sidebar"))
+                rail.tip("Drag to resize sidebar")
             })
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,
@@ -1288,7 +1419,12 @@ impl Workspace {
                     move |event: &gpui_kit::MouseMoveEvent, phase, window, cx| {
                         if phase == gpui_kit::DispatchPhase::Bubble {
                             moved.update(cx, |this, cx| {
-                                this.drag_sidebar(f32::from(event.position.x), window, cx);
+                                // A press and release within one frame ends before this listens.
+                                if event.pressed_button.is_some() {
+                                    this.drag_sidebar(f32::from(event.position.x), window, cx);
+                                } else {
+                                    this.finish_sidebar_drag(cx);
+                                }
                             });
                         }
                     },
@@ -1444,8 +1580,12 @@ impl Workspace {
             .shell
             .projects
             .iter()
-            .any(|project| session.is_scratch_project(project));
-        let groups = session.pickable_projects().count() + usize::from(has_scratch);
+            .any(|project| session.is_scratch(project));
+        let groups = crate::project_groups::groups(session, cx);
+        let groups = (groups.iter())
+            .filter(|group| !session.is_scratch(group.representative))
+            .count()
+            + usize::from(has_scratch);
         if shift || groups <= 1 {
             if session.current_project(cx).is_some() {
                 self.new_local_thread(window, cx);
@@ -1649,7 +1789,7 @@ impl Workspace {
         }
         if let Some((cwd, _)) = files.read(cx).workspace(cx) {
             self.session
-                .update(cx, |session, cx| session.open_in_editor(cwd, cx));
+                .update(cx, |session, cx| session.open_in_preferred(cwd, false, cx));
         }
     }
 
@@ -1658,15 +1798,12 @@ impl Workspace {
     /// thread); otherwise onboarding is recorded as done, like `persistCompletion`.
     fn check_first_run(&mut self, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
-        if matches!(session.connection, Connection::Pairing { .. }) {
+        if session.needs_pairing() {
             self.first_run_decided = false;
             self.welcome_open = false;
             return;
         }
-        if self.first_run_decided
-            || session.client().is_none()
-            || !session.shell.synchronized
-            || session.providers.is_empty()
+        if self.first_run_decided || session.is_loading() || session.primary().providers.is_empty()
         {
             return;
         }
@@ -1759,7 +1896,7 @@ impl Workspace {
                                 .when(busy, |button| button.opacity(0.64))
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        this.session.update(cx, Session::retry);
+                                        this.session.update(cx, Session::reload_pairing);
                                     },
                                 )),
                             ),
@@ -1812,14 +1949,18 @@ impl Workspace {
                     .child(
                         button("forget", "Pair again", ButtonKind::Outline, &theme).on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.session.update(cx, Session::sign_out);
+                                this.session.update(cx, |session, cx| {
+                                    session.remove_machine(session.current, cx);
+                                });
                             }),
                         ),
                     )
                     .child(
                         button("retry", "Retry", ButtonKind::Primary, &theme).on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.session.update(cx, Session::retry);
+                                this.session.update(cx, |session, cx| {
+                                    session.retry(session.current, cx);
+                                });
                             }),
                         ),
                     ),
@@ -1842,7 +1983,6 @@ impl Render for Workspace {
         let panel_width = self
             .right_panel
             .update(cx, |panel, cx| panel.width(window, cx));
-        let connection = self.session.read(cx).connection.clone();
         let page = self.session.read(cx).page;
         match page {
             crate::session::Page::Issues => {
@@ -1999,6 +2139,16 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
                 this.toggle_palette(window, cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &crate::ToggleFilePicker, window, cx| {
+                    this.toggle_finder(false, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::ToggleProjectSearch, window, cx| {
+                    this.toggle_finder(true, window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings("/settings/general", window, cx);
             }))
@@ -2030,6 +2180,11 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &PinThread, _, cx| {
+                if let Some(palette) = this.palette.clone()
+                    && palette.update(cx, Palette::pin_highlighted)
+                {
+                    return;
+                }
                 this.session.update(cx, |session, cx| {
                     if let Selection::Thread(id) = session.selection.clone() {
                         let thread = session.shell.threads.get(&id);
@@ -2046,15 +2201,20 @@ impl Render for Workspace {
                     session.undo_thread_action(cx);
                 });
             }));
-        match connection {
-            Connection::Pairing { error, busy } => root.child(self.pairing_screen(error, busy, cx)),
-            Connection::Failed(message) if self.session.read(cx).client().is_none() => {
-                root.child(self.failed_screen(message, cx))
+        let session = self.session.read(cx);
+        // Until the only server has answered there is nothing to show but how that is going.
+        let waiting = !session.has_several_machines() && session.client().is_none();
+        match session.failure() {
+            error if session.needs_pairing() => {
+                let error = session.pairing.error.clone().or(error);
+                let busy = session.pairing.busy;
+                root.child(self.pairing_screen(error, busy, cx))
             }
-            _ if self.welcome_open && self.session.read(cx).client().is_some() => {
+            Some(message) if waiting => root.child(self.failed_screen(message, cx)),
+            _ if self.welcome_open && session.client().is_some() => {
                 root.child(self.welcome.clone())
             }
-            Connection::Connecting if self.session.read(cx).client().is_none() => root.child(
+            None if waiting => root.child(
                 div()
                     .flex()
                     .size_full()
@@ -2163,8 +2323,15 @@ impl Render for Workspace {
         .children(self.settings.clone())
         .children(self.theme_editor.clone())
         .children(self.usage.clone())
-        .children(self.palette_leaving.clone())
-        .children(self.palette.clone())
+        .children(
+            // Over the menus still open under it.
+            (self
+                .palette_leaving
+                .clone()
+                .into_iter()
+                .chain(self.palette.clone()))
+            .map(|palette| gpui_kit::deferred(palette).with_priority(5)),
+        )
         .children(self.custom_snooze.clone())
         .children(self.guest_share.clone())
         .children(self.thread_dialog.clone())

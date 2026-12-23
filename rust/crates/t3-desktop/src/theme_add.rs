@@ -1062,7 +1062,6 @@ impl ThemeAdd {
                                 div().absolute().top(px(32.)).right_0().child(
                                     popup(theme)
                                         .id("theme-sort-popup")
-                                        .occlude()
                                         .w(px(160.))
                                         .p_1()
                                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {

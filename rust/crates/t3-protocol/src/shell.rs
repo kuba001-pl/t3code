@@ -139,9 +139,14 @@ pub struct ProjectShell {
     pub default_model_selection: Option<ModelSelection>,
     pub created_at: IsoDateTime,
     pub updated_at: IsoDateTime,
+    #[serde(skip)]
+    pub server: ServerKey,
     #[serde(flatten)]
     pub extra: Extra,
 }
+
+/// Which of a client's servers a row came from. The client sets it; it is never on the wire.
+pub type ServerKey = u32;
 
 /// `"idle"` or a run status (`C/orchestrationV2.ts:2606-2609`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +201,8 @@ pub struct ThreadShell {
     pub settled_override: Option<String>,
     pub settled_at: Option<IsoDateTime>,
     pub deleted_at: Option<IsoDateTime>,
+    #[serde(skip)]
+    pub server: ServerKey,
     #[serde(flatten)]
     pub extra: Extra,
 }

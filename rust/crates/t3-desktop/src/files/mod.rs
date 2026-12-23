@@ -42,37 +42,21 @@ const EXPLORER_WIDTH_KEY: &str = "fileExplorerWidth";
 const EXPANDED_KEY: &str = "fileTreeExpandedDirectories";
 /// `useProjectPathSearch` asks for 200 matches.
 const SEARCH_LIMIT: usize = 200;
-/// "Open with" actions, one per `EDITORS` entry but the file manager (`editor:<id>`).
-const OPEN_WITH: [&str; 21] = [
-    "editor:cursor",
-    "editor:trae",
-    "editor:kiro",
-    "editor:vscode",
-    "editor:vscode-insiders",
-    "editor:vscodium",
-    "editor:zed",
-    "editor:antigravity",
-    "editor:idea",
-    "editor:aqua",
-    "editor:clion",
-    "editor:datagrip",
-    "editor:dataspell",
-    "editor:goland",
-    "editor:phpstorm",
-    "editor:pycharm",
-    "editor:rider",
-    "editor:rubymine",
-    "editor:rustrover",
-    "editor:webstorm",
-    "editor:devin",
-];
-
 /// What the surface shows: the workspace (`None`) or a path, and the breadcrumb trail kept
 /// after moving up from a deeper path (`folderTrail`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Target {
     pub path: Option<String>,
     pub trail: Option<String>,
+}
+
+/// A line a search opened its file at (`revealLine`).
+pub struct Reveal {
+    pub path: String,
+    pub line: usize,
+    /// The file shows as source until its rendered view is asked for.
+    pub source: bool,
+    pub scrolled: bool,
 }
 
 /// What the surface asks the right panel to do (`onOpenFile`, `onNavigateFolder`, …).
@@ -152,6 +136,8 @@ pub struct FilesPanel {
     /// The pointer is over the tree, which shows every indent guide.
     pub tree_hovered: bool,
     pub selected: Option<String>,
+    /// The selected row's folders are still being listed; it is scrolled to when they are.
+    uncentered: bool,
     pub search: Entity<InputState>,
     pub query: String,
     /// The last search answer: its query, matches and whether more exist.
@@ -172,6 +158,7 @@ pub struct FilesPanel {
     pub table: Option<(Arc<Text>, Entity<table::TablePreview>)>,
     /// The editor's caret line (1-based), drawn as the current line.
     pub active_line: usize,
+    pub revealed: Option<Reveal>,
     pub code: ListState,
     pub tree_scroll: UniformListScrollHandle,
     pub crumb_menu: Option<CrumbMenu>,
@@ -240,6 +227,7 @@ impl FilesPanel {
             cursor: None,
             tree_hovered: false,
             selected: None,
+            uncentered: false,
             search,
             query: String::new(),
             search_result: None,
@@ -255,6 +243,7 @@ impl FilesPanel {
             wrap_override: None,
             table: None,
             active_line: 1,
+            revealed: None,
             code: ListState::new(0, ListAlignment::Top, px(800.)),
             tree_scroll: UniformListScrollHandle::new(),
             crumb_menu: None,
@@ -275,26 +264,7 @@ impl FilesPanel {
 
     /// `activeCwd`: the thread's worktree, else its project's folder.
     pub fn workspace(&self, cx: &App) -> Option<(String, String)> {
-        let session = self.session.read(cx);
-        let (worktree, project) = match &session.selection {
-            Selection::Thread(id) => {
-                let thread = session.shell.threads.get(id)?;
-                (thread.worktree_path.clone(), thread.project_id.clone())
-            }
-            Selection::Draft { project, .. } => (None, project.clone()),
-            Selection::None => return None,
-        };
-        let name = session
-            .shell
-            .projects
-            .iter()
-            .find(|p| p.id == project)
-            .map(|p| p.title.clone())?;
-        let cwd = worktree
-            .filter(|path| !path.is_empty())
-            .or_else(|| session.project_root(&project))
-            .filter(|path| !path.is_empty())?;
-        Some((cwd, name))
+        self.session.read(cx).workspace()
     }
 
     pub fn absolute(&self, path: &str) -> Option<String> {
@@ -343,6 +313,17 @@ impl FilesPanel {
         cx.notify();
     }
 
+    /// Marks `line` of the file at `path` and scrolls to it, or forgets the line marked.
+    pub fn reveal_line(&mut self, path: String, line: Option<usize>, cx: &mut Context<Self>) {
+        self.revealed = line.map(|line| Reveal {
+            path,
+            line,
+            source: true,
+            scrolled: false,
+        });
+        cx.notify();
+    }
+
     /// Follows the selected thread's workspace; a new one starts a fresh tree.
     fn sync_root(&mut self, cx: &mut Context<Self>) {
         let Some((cwd, _)) = self.workspace(cx) else {
@@ -351,9 +332,9 @@ impl FilesPanel {
         let environment = self
             .session
             .read(cx)
-            .environment_id
-            .clone()
-            .unwrap_or_default();
+            .environment_id()
+            .unwrap_or_default()
+            .to_owned();
         let root = format!("{environment}:{cwd}");
         if self.root.as_deref() == Some(root.as_str()) {
             return;
@@ -524,10 +505,12 @@ impl FilesPanel {
                 self.list(&ancestor, cx);
             }
         }
-        if self.selected.as_deref() != Some(path) {
+        if self.selected.as_deref() != Some(path) || self.uncentered {
             self.selected = Some(path.to_owned());
             self.cursor = Some(path.to_owned());
-            if let Some(index) = self.rows().iter().position(|row| row.path == path) {
+            let index = self.rows().iter().position(|row| row.path == path);
+            self.uncentered = index.is_none();
+            if let Some(index) = index {
                 self.tree_scroll
                     .scroll_to_item(index, gpui_kit::ScrollStrategy::Center);
             }
@@ -974,14 +957,41 @@ impl FilesPanel {
         let Some(path) = self.target.path.clone() else {
             return false;
         };
-        self.open_in_editor(&path, cx);
+        self.open_in_preferred(&path, cx);
         true
     }
 
-    pub fn open_in_editor(&self, path: &str, cx: &mut Context<Self>) {
+    /// The target is a file, as far as its read has told.
+    fn shows_file(&self) -> Option<bool> {
+        match self.file.as_ref().map(|file| &file.state) {
+            _ if self.target.path.is_none() => Some(false),
+            Some(FileState::Folder) => Some(false),
+            Some(FileState::Loading) | None => None,
+            Some(_) => Some(true),
+        }
+    }
+
+    /// `fileManagerActionForPath`: the file manager opens folders and shows files in theirs, so
+    /// it waits for the read that tells which one this is.
+    pub fn editor_opens(&self, editor: Option<&str>, cx: &App) -> bool {
+        editor != Some("file-manager")
+            || match self.shows_file() {
+                Some(true) => self.session.read(cx).reveals_files(),
+                Some(false) => true,
+                None => false,
+            }
+    }
+
+    pub fn open_in_preferred(&self, path: &str, cx: &mut Context<Self>) {
+        let editor = (self.session).update(cx, |session, cx| session.editor_choice(cx).preferred);
+        if !self.editor_opens(editor, cx) {
+            return;
+        }
+        let is_file = self.shows_file() != Some(false);
         if let Some(absolute) = self.absolute(path) {
-            self.session
-                .update(cx, |session, cx| session.open_in_editor(absolute, cx));
+            self.session.update(cx, |session, cx| {
+                session.open_in_preferred(absolute, is_file, cx);
+            });
         }
     }
 
@@ -1211,28 +1221,19 @@ impl FilesPanel {
     /// The tree's entry menu (`showEntryContextMenu`).
     pub fn open_row_menu(&mut self, row: Row, position: Point<Pixels>, cx: &mut Context<Self>) {
         use crate::context_menu::{Item, MenuState};
-        let config = &self.session.read(cx).server_config;
-        let file_manager = config["availableEditors"]
-            .as_array()
-            .is_some_and(|editors| editors.iter().any(|e| e == "file-manager"));
-        let editors: Vec<Item> = config["availableEditors"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|editor| {
-                let action = OPEN_WITH
-                    .iter()
-                    .find(|action| Some(&action["editor:".len()..]) == editor.as_str())?;
-                Some(Item::new(
-                    *action,
-                    crate::editors::label(&action["editor:".len()..]),
-                ))
-            })
+        let choice = (self.session).update(cx, |session, cx| session.editor_choice(cx));
+        let session = self.session.read(cx);
+        let config = &session.server_config;
+        let here = choice.by == crate::editors::OpensBy::Server;
+        let editors: Vec<Item> = (choice.available.iter())
+            .filter(|_| choice.can_open())
+            .filter(|editor| **editor != "file-manager")
+            .map(|editor| Item::new(*editor, crate::editors::label(editor)))
             .collect();
         let mut items = Vec::new();
-        if file_manager {
+        if here && choice.available.contains(&"file-manager") {
             items.push(Item::new("open", "Open").icon("pencil"));
-            if config["shellRevealInFileManager"] == true {
+            if session.reveals_files() {
                 let label = match config["shellRevealInFileManagerKind"].as_str() {
                     Some("finder") => "Reveal in Finder",
                     Some("file-explorer") => "Reveal in File Explorer",
@@ -1285,43 +1286,14 @@ impl FilesPanel {
                 if let Some(absolute) = self.absolute(&row.path) {
                     let mut payload =
                         serde_json::json!({"cwd": absolute, "editor": "file-manager"});
-                    if id == "reveal-in-folder" {
-                        payload["reveal"] = true.into();
-                    }
                     let title = if id == "open" {
                         "Could not open file"
                     } else {
+                        payload["reveal"] = true.into();
                         "Unable to reveal file"
                     };
-                    self.session.update(cx, |session, cx| {
-                        session.rpc("shell.openInEditor", payload, cx, move |_, result, cx| {
-                            if result.is_err() {
-                                crate::toast::show(
-                                    crate::toast::Toast::new(crate::toast::Kind::Error, title)
-                                        .description(absolute),
-                                    cx,
-                                );
-                            }
-                        });
-                    });
-                }
-            }
-            editor if editor.starts_with("editor:") => {
-                if let Some(absolute) = self.absolute(&row.path) {
-                    let editor = &editor["editor:".len()..];
-                    let title = format!("Could not open in {}", crate::editors::label(editor));
-                    let payload = serde_json::json!({ "cwd": absolute, "editor": editor });
-                    self.session.update(cx, |session, cx| {
-                        session.rpc("shell.openInEditor", payload, cx, move |_, result, cx| {
-                            if result.is_err() {
-                                crate::toast::show(
-                                    crate::toast::Toast::new(crate::toast::Kind::Error, title)
-                                        .description(absolute),
-                                    cx,
-                                );
-                            }
-                        });
-                    });
+                    self.session
+                        .update(cx, |session, cx| session.open_on_host(payload, title, cx));
                 }
             }
             "download" => self.download(&row.path, cx),
@@ -1330,7 +1302,13 @@ impl FilesPanel {
                 crate::mentions::file_link(&row.path),
             )),
             "add-to-chat" => self.add_to_chat(&row.path, cx),
-            _ => {}
+            editor => {
+                if let Some(absolute) = self.absolute(&row.path) {
+                    self.session.update(cx, |session, cx| {
+                        session.open_with(editor, absolute, !row.dir, cx);
+                    });
+                }
+            }
         }
         cx.notify();
     }

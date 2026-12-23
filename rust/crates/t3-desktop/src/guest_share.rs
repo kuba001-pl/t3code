@@ -127,7 +127,9 @@ impl GuestShareDialog {
     }
 
     pub fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = self.session.read(cx).client().cloned() else {
+        let session = self.session.read(cx);
+        let machine = session.machine_of_thread(&self.thread_id);
+        let Some(client) = machine.client().cloned() else {
             return;
         };
         if matches!(self.state, Creating::Busy) {

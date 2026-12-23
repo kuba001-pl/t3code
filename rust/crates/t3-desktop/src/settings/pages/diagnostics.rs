@@ -2933,24 +2933,41 @@ fn telemetry_export(
     window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
-    if !view.scope_machine {
-        let (label, address) = {
-            let session = view.session.read(cx);
-            (
-                session.environment_label.clone().unwrap_or_default(),
-                session
-                    .media()
-                    .map(|(url, _)| {
-                        let host = url.host_str().unwrap_or_default().to_owned();
-                        match url.port() {
-                            Some(port) => format!("{host}:{port}"),
-                            None => host,
-                        }
-                    })
-                    .unwrap_or_default(),
-            )
-        };
+    if view.scope.is_none() {
         let hover = theme.accent;
+        let environments = (view.host.read(cx).listed_machines().iter())
+            .map(|machine| {
+                let key = machine.key;
+                div()
+                    .id(SharedString::from(format!("telemetry-export-{key}")))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_h(px(44.))
+                    .px_4()
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .child(icon(machine.icon(), px(16.), theme.muted_foreground))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child(machine.saved.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .children(machine.address()),
+                    )
+                    .child(icon("chevron-right", px(16.), theme.muted_foreground))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_scope(Some(key), cx)))
+                    .into_any_element()
+            })
+            .collect();
         let body = div()
             .py_4()
             .child(
@@ -2971,42 +2988,7 @@ fn telemetry_export(
                             .text_color(theme.muted_foreground)
                             .child("Choose one environment to configure its telemetry exports."),
                     )
-                    .child(widgets::group(
-                        vec![
-                            div()
-                                .id("telemetry-export-environment")
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .min_h(px(44.))
-                                .px_4()
-                                .cursor_pointer()
-                                .hover(move |style| style.bg(hover))
-                                .child(icon("monitor", px(16.), theme.muted_foreground))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.foreground)
-                                        .child(label),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(address),
-                                )
-                                .child(icon("chevron-right", px(16.), theme.muted_foreground))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.scope_machine = true;
-                                    cx.notify();
-                                }))
-                                .into_any_element(),
-                        ],
-                        theme,
-                    )),
+                    .child(widgets::group(environments, theme)),
             )
             .into_any_element();
         return section(

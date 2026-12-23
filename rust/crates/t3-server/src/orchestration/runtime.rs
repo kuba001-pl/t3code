@@ -10,6 +10,8 @@ use t3_protocol::commands::{Command, DispatchMode, ThreadLaunch, WorkspaceStrate
 
 use super::commands;
 use super::engine::{CommitError, Engine, OwnedCommand, Plan, Published, Refusal};
+use super::queue_hold::Trigger;
+use super::queued_start::QueueStep;
 use super::sink::Effect;
 use super::thread::read_thread_snapshot;
 use super::{ids, mutations, parse_payload, str_field, worker};
@@ -38,7 +40,7 @@ impl Orchestrator {
     pub fn new(db: Arc<Db>, config: ServerConfig) -> Arc<Self> {
         let engine = Arc::new(Engine::new(db, config));
         let providers = Arc::new(Providers::new(engine.clone()));
-        crate::provider::auth::warm(&providers);
+        providers.start_checks();
         Arc::new(Self {
             providers,
             engine,
@@ -63,14 +65,19 @@ impl Orchestrator {
             .await?;
         self.reconcile(worker::Trigger::Startup).await;
         self.recover_delegated_tasks().await;
+        self.recover_unread_steers().await;
         tokio::spawn(worker::run(self.clone()));
         tokio::spawn(self.clone().react_to_delegation());
         if let Some(mut requests) = self.providers.continuations.take_receiver() {
             let orchestrator = self.clone();
             tokio::spawn(async move {
                 while let Some(command) = requests.recv().await {
+                    let thread = str_field(&command, "threadId").map(str::to_owned);
                     if let Err(error) = Box::pin(orchestrator.dispatch_server_json(command)).await {
                         eprintln!("provider continuation dispatch failed: {error}");
+                        if let Some(thread) = thread {
+                            orchestrator.providers.pi.refuse_wake(&thread).await;
+                        }
                     }
                 }
             });
@@ -100,8 +107,13 @@ impl Orchestrator {
             }
             Err(error) => eprintln!("shutdown: failed to read restart continuations: {error}"),
         }
+        let live = self.providers.live_session_ids().await;
         self.providers.shutdown().await;
-        match self.engine.read(worker::shutdown_session_events).await {
+        match self
+            .engine
+            .read(move |connection| worker::shutdown_session_events(connection, &live))
+            .await
+        {
             Ok(events) if !events.is_empty() => {
                 if let Err(error) = self.engine.write(events, Vec::new()).await {
                     eprintln!("shutdown: failed to record stopped provider sessions: {error}");
@@ -393,9 +405,20 @@ impl Orchestrator {
                     "Expected OrchestrationV2Command, got an undecodable payload: {error}"
                 ))
             })?;
-            if let Command::MessageDispatch(message) = &command {
-                // The run-end start can lag behind a new send; start the queue first.
-                self.start_next_queued_run(&message.thread_id).await;
+            let Command::MessageDispatch(message) = &command else {
+                return self.dispatch(command).await;
+            };
+            let thread_id = message.thread_id.clone();
+            // A steer follow-up takes its place first and starts the queue after it commits.
+            if message.extra.contains_key("steerFollowUpOfRunId") {
+                let sequence = self.dispatch(command).await?;
+                self.start_queued_run(&thread_id, None, Trigger::RunEnded)
+                    .await;
+                return Ok(sequence);
+            }
+            // The run-end start can lag behind a new send; start the queue first.
+            if !self.providers.starts.is_starting(&thread_id) {
+                self.start_next_queued_run(&thread_id).await;
             }
             return self.dispatch(command).await;
         }
@@ -492,7 +515,9 @@ impl Orchestrator {
                     "thread.merge_back" => mutations::decide_merge_back(connection, &cmd, &now),
                     "checkpoint.rollback" => mutations::decide_rollback(connection, &cmd, &now),
                     "queued-run.cancel" => mutations::decide_queued_cancel(connection, &cmd, &now),
-                    "queued-run.edit" => mutations::decide_queued_edit(connection, &cmd, &now),
+                    "queued-run.edit" => {
+                        mutations::decide_queued_edit(connection, &cmd, &settings, &now)
+                    }
                     "queue.resume" | "queued-run.start" => {
                         mutations::decide_queue_resume(connection, &cmd, &now)
                     }
@@ -514,6 +539,7 @@ impl Orchestrator {
                         cmd.str("queuedRunId").unwrap_or_default(),
                         cmd.str("targetRunId").unwrap_or_default(),
                         &live,
+                        &settings,
                     )
                     .map(|(events, effects)| Plan { events, effects }),
                     "queued-run.reorder" => {
@@ -639,7 +665,12 @@ impl Orchestrator {
                 && crate::host::managed_policy::runtime_mode_ceiling().is_some())
         {
             drop(_guard);
-            self.start_queued_run(&thread_id, selected_run.as_deref())
+            let trigger = if kind == "thread.runtime-mode.set" {
+                Trigger::Other
+            } else {
+                Trigger::User
+            };
+            self.start_queued_run(&thread_id, selected_run.as_deref(), trigger)
                 .await;
         } else if matches!(
             kind.as_str(),
@@ -992,13 +1023,102 @@ impl Orchestrator {
         });
     }
 
-    /// The run-end reaction: once the thread is idle, its next queued run starts.
+    /// The run-end reaction: once the thread is idle, its unread steers take their places and the
+    /// next queued run starts.
     pub async fn start_next_queued_run(&self, thread_id: &str) {
-        self.start_queued_run(thread_id, None).await;
+        self.release_unattended_holds(thread_id).await;
+        self.requeue_unread_steers(thread_id).await;
+        self.start_queued_run(thread_id, None, Trigger::RunEnded)
+            .await;
     }
 
-    /// `startNextQueuedRun`, optionally for the run `queued-run.start` picked.
-    async fn start_queued_run(&self, thread_id: &str, selected: Option<&str>) {
+    /// Steers the last process ended before the provider read them.
+    async fn recover_unread_steers(&self) {
+        match self.engine.read(super::unread_steers::threads).await {
+            Ok(threads) => {
+                for thread_id in threads {
+                    self.requeue_unread_steers(&thread_id).await;
+                    self.start_queued_run(&thread_id, None, Trigger::Other)
+                        .await;
+                }
+            }
+            Err(error) => eprintln!("recovery: failed to read unread steers: {error}"),
+        }
+    }
+
+    async fn requeue_unread_steers(&self, thread_id: &str) {
+        let id = thread_id.to_owned();
+        let decided = {
+            let lock = self.engine.thread_lock(thread_id);
+            let _guard = lock.lock().await;
+            let decided = self
+                .engine
+                .read(move |connection| Ok(super::unread_steers::decide(connection, &id)))
+                .await;
+            match decided {
+                Ok(Ok((events, sends))) => {
+                    if !events.is_empty()
+                        && let Err(error) = self.engine.write(events, Vec::new()).await
+                    {
+                        eprintln!("ending unread steers of {thread_id} failed: {error}");
+                    }
+                    sends
+                }
+                Ok(Err(refusal)) => {
+                    eprintln!("unread steers of {thread_id} not read: {refusal}");
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("unread steers of {thread_id} not read: {error}");
+                    return;
+                }
+            }
+        };
+        for send in decided {
+            let sent = match serde_json::from_value::<Command>(send) {
+                Ok(command) => self.dispatch(command).await.map(|_| ()),
+                Err(error) => Err(CommitError::Invalid(error.to_string())),
+            };
+            if let Err(error) = sent {
+                eprintln!("requeueing an unread steer of {thread_id} failed: {error}");
+            }
+        }
+    }
+
+    async fn release_unattended_holds(&self, thread_id: &str) {
+        let lock = self.engine.thread_lock(thread_id);
+        let _guard = lock.lock().await;
+        let id = thread_id.to_owned();
+        let released = self
+            .engine
+            .read(move |connection| Ok(super::queue_hold::release_unattended(connection, &id)))
+            .await;
+        let written = match released {
+            Ok(Ok(events)) if events.is_empty() => return,
+            Ok(Ok(events)) => self.engine.write(events, Vec::new()).await.map(|_| ()),
+            Ok(Err(refusal)) => Err(CommitError::Refused(refusal)),
+            Err(error) => Err(error.into()),
+        };
+        if let Err(error) = written {
+            eprintln!("releasing the held queue of {thread_id} failed: {error}");
+        }
+    }
+
+    /// `startNextQueuedRun`, optionally for the run `queued-run.start` picked. A hold that lets
+    /// buffered wakes through starts the first of them.
+    async fn start_queued_run(&self, thread_id: &str, selected: Option<&str>, trigger: Trigger) {
+        if self.start_queued_once(thread_id, selected, trigger).await {
+            self.start_queued_once(thread_id, None, Trigger::Other)
+                .await;
+        }
+    }
+
+    async fn start_queued_once(
+        &self,
+        thread_id: &str,
+        selected: Option<&str>,
+        trigger: Trigger,
+    ) -> bool {
         let lock = self.engine.thread_lock(thread_id);
         let _guard = lock.lock().await;
         let id = thread_id.to_owned();
@@ -1024,7 +1144,7 @@ impl Orchestrator {
             if mode
                 .is_some_and(|mode| crate::mcp::tools::access::runtime_mode_above(&mode, ceiling))
             {
-                return;
+                return false;
             }
         }
         let decided = self
@@ -1034,20 +1154,25 @@ impl Orchestrator {
                     connection,
                     &id,
                     selected.as_deref(),
+                    trigger,
                     &settings,
                 ))
             })
             .await;
         match decided {
-            Ok(Ok(Some((events, effects)))) => {
-                if let Err(error) = self.engine.write(events, effects).await {
-                    eprintln!("starting the queued run of {thread_id} failed: {error}");
-                }
-            }
+            Ok(Ok(Some(QueueStep {
+                events,
+                effects,
+                wakes_go,
+            }))) => match self.engine.write(events, effects).await {
+                Ok(_) => return wakes_go,
+                Err(error) => eprintln!("starting the queued run of {thread_id} failed: {error}"),
+            },
             Ok(Ok(None)) => {}
             Ok(Err(refusal)) => eprintln!("queued run of {thread_id} not started: {refusal}"),
             Err(error) => eprintln!("queued run of {thread_id} not started: {error}"),
         }
+        false
     }
 
     /// `orchestration.dispatchCommand` for the typed turn-flow commands.
@@ -1119,8 +1244,15 @@ impl Orchestrator {
         if let Command::RunInterrupt { run_id, .. } = &command {
             self.providers.starts.cancel(run_id);
         }
+        // A message is decided on the stored run alone, so it does not wait for a slow start.
+        let passes_start = matches!(command, Command::MessageDispatch(_))
+            && self.providers.starts.is_starting(&thread_id);
         let lock = self.engine.thread_lock(&thread_id);
-        let _guard = lock.lock().await;
+        let _guard = if passes_start {
+            None
+        } else {
+            Some(lock.lock().await)
+        };
         let owned = OwnedCommand {
             command_id: command.command_id().to_owned(),
             command_type: command_type.to_owned(),
@@ -1216,6 +1348,20 @@ impl Orchestrator {
                         // interrupt, stops delegated tasks.
                         let stop_tasks = take_delegated_stop(&mut plan);
                         if hold_queue == Some(true) {
+                            // Stop still commits when a child cannot be read.
+                            let mut events = plan.events.clone();
+                            match super::stop_tasks::cancel_idle_orphans(
+                                connection,
+                                &thread_id,
+                                &now_iso(),
+                                &mut events,
+                            ) {
+                                Ok(()) => plan.events = events,
+                                Err(error) => eprintln!(
+                                    "Stop could not cancel orphaned delegated follow-ups on {thread_id}: {}",
+                                    error.0
+                                ),
+                            }
                             plan.effects.extend(stop_tasks);
                         }
                         Ok(plan)

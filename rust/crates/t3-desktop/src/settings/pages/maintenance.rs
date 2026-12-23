@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Page, SettingsView, page_section, title};
 use crate::theme::Theme;
+use crate::ui::Tipped as _;
 
 const CLEANUP_UNSUPPORTED: &str = "Update the selected environments to use storage cleanup, or choose a machine that supports it.";
 
@@ -107,9 +108,9 @@ pub fn render(
         .size(px(20.))
         .rounded(px(4.))
         .child(crate::ui::icon("info", px(14.), theme.muted_foreground))
-        .tooltip(crate::ui::tip(
+        .tip(
             "This shared policy gates background work such as Git refreshes and provider health probes after their individual intervals elapse.",
-        ));
+        );
     let background = vec![
         Row::new(title("background-activity"))
             .reset(Some(info.into_any_element()))

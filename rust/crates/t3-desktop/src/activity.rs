@@ -1,4 +1,4 @@
-//! `server.reportClientActivity`: tells the server this client is in the foreground, so its
+//! `server.reportClientActivity`: tells every connected machine this client is in the foreground, so its
 //! background-work gates (provider status refreshes and other opportunistic work) treat the
 //! desktop like a web tab. A port of `apps/web/src/lib/backgroundActivityReporter.ts`:
 //!
@@ -12,12 +12,14 @@
 //! The desktop subscribes to no `vcs-status` or diagnostics streams yet, so its scopes are the
 //! web's baseline: provider status.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{Context, Entity, Subscription, Task, Window};
 use serde_json::{Value, json};
+use t3_client::t3_protocol::shell::ServerKey;
 
-use crate::session::{Connection, Session};
+use crate::session::Session;
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(75);
 const REPORT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -33,6 +35,15 @@ pub struct Activity {
     visible: bool,
     focused: bool,
     last_interaction_ms: i64,
+    leases: HashMap<ServerKey, Lease>,
+    debounce: Option<Task<()>>,
+    _tasks: Vec<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// What one connected machine was last told.
+#[derive(Default)]
+struct Lease {
     /// Bumped on every (re)connect: a new socket is a new server-side session to lease.
     generation: u64,
     connected: bool,
@@ -42,42 +53,47 @@ pub struct Activity {
     in_flight: Option<(u64, String, u64)>,
     latest_attempt: u64,
     latest_fingerprint: Option<(String, u64)>,
-    debounce: Option<Task<()>>,
     retry: Option<Task<()>>,
     report: Option<Task<()>>,
-    _tasks: Vec<Task<()>>,
-    _subscriptions: Vec<Subscription>,
 }
 
 impl Activity {
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subscriptions = vec![
             cx.observe(&session, |this: &mut Self, session, cx| {
-                let session = session.read(cx);
-                let connected =
-                    session.client().is_some() && session.connection == Connection::Connected;
-                if connected != this.connected {
-                    this.connected = connected;
-                    if connected {
-                        this.generation += 1;
-                        this.last_sent = None;
-                        this.retry = None;
-                        this.request(cx);
-                    } else {
-                        this.last_sent = None;
-                        this.in_flight = None;
-                        this.retry = None;
+                let machines = &session.read(cx).machines;
+                this.leases
+                    .retain(|key, _| machines.iter().any(|machine| machine.key == *key));
+                let mut arrived = false;
+                for machine in machines {
+                    let connected = machine.is_connected();
+                    let lease = this.leases.entry(machine.key).or_default();
+                    if connected != lease.connected {
+                        lease.connected = connected;
+                        lease.generation += u64::from(connected);
+                        lease.last_sent = None;
+                        lease.in_flight = None;
+                        lease.retry = None;
+                        arrived |= connected;
                     }
+                }
+                if arrived {
+                    this.request(cx);
                 }
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 this.focused = window.is_window_active();
+                if this.focused {
+                    this.session.read(cx).retry_waiting();
+                }
                 this.request(cx);
             }),
             cx.observe_window_visibility(window, |this, _, window, cx| {
                 this.visible = window.is_visible();
                 if !this.visible {
-                    this.retry = None;
+                    for lease in this.leases.values_mut() {
+                        lease.retry = None;
+                    }
                 }
                 this.request(cx);
             }),
@@ -96,15 +112,8 @@ impl Activity {
             visible: window.is_visible(),
             focused: window.is_window_active(),
             last_interaction_ms: crate::time::now_ms(),
-            generation: 0,
-            connected: false,
-            last_sent: None,
-            in_flight: None,
-            latest_attempt: 0,
-            latest_fingerprint: None,
+            leases: HashMap::new(),
             debounce: None,
-            retry: None,
-            report: None,
             _tasks: vec![interval],
             _subscriptions: subscriptions,
         }
@@ -123,38 +132,52 @@ impl Activity {
     /// The last accepted report, for the automation driver.
     #[cfg(automation)]
     pub fn describe(&self) -> String {
-        format!(
-            "generation={} attempts={} accepted={:?} in_flight={}",
-            self.generation,
-            self.latest_attempt,
-            self.last_sent
-                .as_ref()
-                .map(|(fingerprint, _, at)| (fingerprint, at.elapsed().as_secs())),
-            self.in_flight.is_some()
-        )
+        let lease = |(key, lease): (&ServerKey, &Lease)| {
+            format!(
+                "machine={key} generation={} attempts={} accepted={:?} in_flight={}",
+                lease.generation,
+                lease.latest_attempt,
+                lease
+                    .last_sent
+                    .as_ref()
+                    .map(|(fingerprint, _, at)| (fingerprint, at.elapsed().as_secs())),
+                lease.in_flight.is_some()
+            )
+        };
+        let mut leases: Vec<String> = self.leases.iter().map(lease).collect();
+        leases.sort();
+        leases.join("\n")
     }
 
     fn request(&mut self, cx: &mut Context<Self>) {
         self.debounce = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DEBOUNCE).await;
-            let _ = this.update(cx, |this, cx| this.send(false, cx));
+            let _ = this.update(cx, |this, cx| {
+                let keys: Vec<ServerKey> = this.leases.keys().copied().collect();
+                for key in keys {
+                    this.send(key, false, cx);
+                }
+            });
         }));
     }
 
-    fn send(&mut self, is_retry: bool, cx: &mut Context<Self>) {
-        let session = self.session.read(cx);
+    fn send(&mut self, key: ServerKey, is_retry: bool, cx: &mut Context<Self>) {
+        let session = self.session.read(cx).machine(key);
         let Some(client) = session.client().cloned() else {
             return;
         };
-        if session.connection != Connection::Connected {
+        if !session.is_connected() {
             return;
         }
-        let Some(environment_id) = session.environment_id.clone() else {
+        let Some(environment_id) = session.environment_id().map(str::to_owned) else {
             return;
         };
         if is_retry && !self.visible {
             return;
         }
+        let Some(lease) = self.leases.get_mut(&key) else {
+            return;
+        };
         let observed_ms = crate::time::now_ms();
         let mut payload = json!({
             "environmentId": environment_id,
@@ -169,30 +192,30 @@ impl Activity {
         });
         let fingerprint = payload.to_string();
         payload["observedAt"] = Value::from(crate::time::iso_from_ms(observed_ms));
-        let generation = self.generation;
-        if let Some((sent, sent_generation, at)) = &self.last_sent
+        let generation = lease.generation;
+        if let Some((sent, sent_generation, at)) = &lease.last_sent
             && *sent == fingerprint
             && *sent_generation == generation
             && at.elapsed() < UNCHANGED_SKIP_WINDOW
         {
             return;
         }
-        if let Some((_, in_flight, in_flight_generation)) = &self.in_flight
+        if let Some((_, in_flight, in_flight_generation)) = &lease.in_flight
             && *in_flight == fingerprint
             && *in_flight_generation == generation
         {
             return;
         }
-        self.retry = None;
-        self.latest_attempt += 1;
-        let attempt = self.latest_attempt;
-        self.latest_fingerprint = Some((fingerprint.clone(), generation));
+        lease.retry = None;
+        lease.latest_attempt += 1;
+        let attempt = lease.latest_attempt;
+        lease.latest_fingerprint = Some((fingerprint.clone(), generation));
         // A new report on the wire invalidates the last accepted one, so a failed or superseded
         // attempt can't suppress a quick state restore.
-        self.last_sent = None;
-        self.in_flight = Some((attempt, fingerprint.clone(), generation));
+        lease.last_sent = None;
+        lease.in_flight = Some((attempt, fingerprint.clone(), generation));
         let started = Instant::now();
-        self.report = Some(cx.spawn(async move |this, cx| {
+        lease.report = Some(cx.spawn(async move |this, cx| {
             let call = std::pin::pin!(client.call::<Value>("server.reportClientActivity", payload));
             let timeout = std::pin::pin!(cx.background_executor().timer(REPORT_TIMEOUT));
             let ok = matches!(
@@ -200,7 +223,16 @@ impl Activity {
                 futures_util::future::Either::Left((Ok(_), _))
             );
             let _ = this.update(cx, |this, cx| {
-                this.settled(attempt, &fingerprint, generation, started, ok, is_retry, cx);
+                this.settled(
+                    key,
+                    attempt,
+                    &fingerprint,
+                    generation,
+                    started,
+                    ok,
+                    is_retry,
+                    cx,
+                );
             });
         }));
     }
@@ -208,6 +240,7 @@ impl Activity {
     #[allow(clippy::too_many_arguments)]
     fn settled(
         &mut self,
+        key: ServerKey,
         attempt: u64,
         fingerprint: &str,
         generation: u64,
@@ -216,33 +249,37 @@ impl Activity {
         is_retry: bool,
         cx: &mut Context<Self>,
     ) {
-        if self
+        let visible = self.visible;
+        let Some(lease) = self.leases.get_mut(&key) else {
+            return;
+        };
+        if lease
             .in_flight
             .as_ref()
             .is_some_and(|(at, _, _)| *at == attempt)
         {
-            self.in_flight = None;
+            lease.in_flight = None;
         }
-        if attempt != self.latest_attempt {
+        if attempt != lease.latest_attempt {
             // A superseded report with other state may have landed last; re-assert once.
-            if self.latest_fingerprint.as_ref() != Some(&(fingerprint.to_owned(), generation)) {
+            if lease.latest_fingerprint.as_ref() != Some(&(fingerprint.to_owned(), generation)) {
                 self.request(cx);
             }
             return;
         }
         if !ok {
-            self.last_sent = None;
-            if !is_retry && self.visible {
-                self.retry = Some(cx.spawn(async move |this, cx| {
+            lease.last_sent = None;
+            if !is_retry && visible {
+                lease.retry = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(RETRY_DELAY).await;
-                    let _ = this.update(cx, |this, cx| this.send(true, cx));
+                    let _ = this.update(cx, |this, cx| this.send(key, true, cx));
                 }));
             }
             return;
         }
-        self.retry = None;
-        if generation == self.generation {
-            self.last_sent = Some((fingerprint.to_owned(), generation, started));
+        lease.retry = None;
+        if generation == lease.generation {
+            lease.last_sent = Some((fingerprint.to_owned(), generation, started));
         }
     }
 }

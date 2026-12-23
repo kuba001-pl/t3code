@@ -10,10 +10,10 @@ use super::delivery::ran_after;
 use super::sink::{Effect, Event};
 use super::str_field;
 
-const MAX_LABEL_LENGTH: usize = 160;
+pub(super) const MAX_LABEL_LENGTH: usize = 160;
 
 /// `compactLabel`: whitespace collapsed, bounded in UTF-16 units like the TS string it mirrors.
-fn compact_label(value: &Value, max: usize) -> Option<String> {
+pub(super) fn compact_label(value: &Value, max: usize) -> Option<String> {
     let text = value
         .as_str()?
         .split_whitespace()
@@ -41,7 +41,7 @@ fn utf16_len(text: &str) -> usize {
 }
 
 /// `labelWithId`: a bounded label that keeps its id suffix whole whenever it fits.
-fn label_with_id(name: &Value, fallback: &str, suffix: &str) -> String {
+pub(super) fn label_with_id(name: &Value, fallback: &str, suffix: &str) -> String {
     let budget = MAX_LABEL_LENGTH.saturating_sub(utf16_len(suffix));
     if budget < 2 {
         return compact_label(&json!(format!("{fallback}{suffix}")), MAX_LABEL_LENGTH)
@@ -210,32 +210,16 @@ pub fn lost_work(
     if tasks.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let mut lost = LostWork::load(connection, thread_id)?;
-    lost.work.push((
-        provider_thread_id.to_owned(),
-        tasks.iter().map(cancelled_roster_task_work).collect(),
-    ));
-    let Some(run_id) = latest_started_run(&lost.runs, provider_thread_id)
-        .and_then(|run| str_field(run, "id"))
-        .map(str::to_owned)
-    else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-    let mut events = lost.note_events(thread_id, &crate::time::now_iso());
-    for event in &mut events {
-        event.cleanup = false;
-    }
-    let effect = Effect {
-        id: format!("effect:restart-continuation:{run_id}"),
-        command_id: format!("command:provider-exit-continuation:{run_id}"),
-        thread_id: thread_id.to_owned(),
-        request: json!({
-            "type": "provider-runtime.continue",
-            "sourceRunId": run_id,
-            "cause": "provider_exit",
-        }),
-    };
-    Ok((events, vec![effect]))
+    let work = tasks
+        .iter()
+        .map(|task| {
+            (
+                provider_thread_id.to_owned(),
+                cancelled_roster_task_work(task),
+            )
+        })
+        .collect();
+    Ok(LostWork::load(connection, thread_id)?.wake(thread_id, work))
 }
 
 /// The background work a reconcile cut on one thread, by the provider thread that awaited it
@@ -291,10 +275,7 @@ impl LostWork {
              )
              ORDER BY run.ordinal ASC"
         ))?;
-        let provider_threads = rows(
-            "SELECT payload_json FROM orchestration_v2_projection_provider_threads
-             WHERE thread_id = ?1 ORDER BY rowid",
-        )?;
+        let provider_threads = super::thread::provider_threads(connection, thread_id)?;
         Ok(Self {
             runs,
             provider_threads,
@@ -315,6 +296,46 @@ impl LostWork {
             Some((_, entries)) => entries.push(work),
             None => self.work.push((provider_thread_id, vec![work])),
         }
+    }
+
+    pub fn runs(&self) -> &[Value] {
+        &self.runs
+    }
+
+    /// Notes `work`, each with the provider thread that awaited it, and wakes the runs that
+    /// started it.
+    pub fn wake(
+        &mut self,
+        thread_id: &str,
+        work: Vec<(String, Value)>,
+    ) -> (Vec<Event>, Vec<Effect>) {
+        for (provider_thread_id, work) in work {
+            match self
+                .work
+                .iter_mut()
+                .find(|(id, _)| *id == provider_thread_id)
+            {
+                Some((_, all)) => all.push(work),
+                None => self.work.push((provider_thread_id, vec![work])),
+            }
+        }
+        let mut events = self.note_events(thread_id, &crate::time::now_iso());
+        let mut effects = Vec::new();
+        for event in &mut events {
+            event.cleanup = false;
+            let run_id = str_field(&event.payload, "runId").unwrap_or_default();
+            effects.push(Effect {
+                id: format!("effect:restart-continuation:{run_id}"),
+                command_id: format!("command:provider-exit-continuation:{run_id}"),
+                thread_id: thread_id.to_owned(),
+                request: json!({
+                    "type": "provider-runtime.continue",
+                    "sourceRunId": run_id,
+                    "cause": "provider_exit",
+                }),
+            });
+        }
+        (events, effects)
     }
 
     /// `recordCancelledBackgroundItem`.

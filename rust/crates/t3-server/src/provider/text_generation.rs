@@ -2,14 +2,16 @@
 //! settings `textGenerators`, else the selected provider instance's CLI (`codex exec`,
 //! `claude -p`), falling back to another installed instance when the selection cannot run.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncWriteExt;
 
-use super::Providers;
+use super::{Providers, attachments, claude_catalog, codex_launch, lock};
 use crate::orchestration::str_field;
 use crate::orchestration::title_prompt::{self, OUTPUT_SCHEMA};
 use crate::server_config::read_settings;
@@ -19,8 +21,6 @@ const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(120);
 /// `TEXT_GENERATION_FALLBACK_DRIVERS`, in fallback order.
 const FALLBACK_DRIVERS: &[&str] = &["codex", "claudeAgent", "cursor", "muse", "pi", "opencode"];
-/// Drivers whose text generation this server runs.
-const RUNNABLE_DRIVERS: &[&str] = &["codex", "claudeAgent"];
 const CODEX_NO_PLUGIN_ARGS: &[&str] = &[
     "--config",
     "features.connectors=false",
@@ -37,6 +37,8 @@ pub struct TitleRequest {
     pub prompt: String,
     pub selection: Value,
     pub project_id: String,
+    /// The message's attachments; its images are shown to a model that takes them.
+    pub attachments: Vec<Value>,
 }
 
 /// One text generation request (`TextGenerationOperations.Request`): the prompt, the JSON schema
@@ -51,6 +53,16 @@ pub struct TextRequest {
     pub accepts: fn(&Value) -> bool,
     pub selection: Value,
     pub project_id: String,
+    /// The message's attachments; its images are shown to a model that takes them.
+    pub attachments: Vec<Value>,
+}
+
+impl TextRequest {
+    pub(super) fn images(&self) -> impl Iterator<Item = &Value> {
+        self.attachments
+            .iter()
+            .filter(|attachment| attachment["type"] == "image")
+    }
 }
 
 /// A `TextGenerationError`: its detail and, for model API failures, its cause.
@@ -90,7 +102,7 @@ fn default_text_model(driver: &str) -> &'static str {
         "claudeAgent" => "claude-haiku-5-5",
         "cursor" => "composer-2.5",
         "opencode" => "opencode/big-pickle",
-        "fx" | "kiro" => "default",
+        "fx" | "kiro" | "pi" | "muse" | "acpRegistry" => "default",
         _ => "gpt-6-luna",
     }
 }
@@ -139,6 +151,7 @@ impl Providers {
                 accepts: |value| title_prompt::decode_reply(value).is_some(),
                 selection: request.selection,
                 project_id: request.project_id,
+                attachments: request.attachments,
             })
             .await?;
         title_prompt::decode_reply(&reply)
@@ -256,7 +269,12 @@ impl Providers {
         match driver.as_str() {
             "codex" => {
                 let snapshot = super::status::cached_snapshot(&config.caches_dir(), &chosen);
-                run_codex(&entry, snapshot.as_ref(), &selection, &request)
+                let images = request
+                    .images()
+                    .filter_map(|image| attachments::resolve_path(&config.attachments_dir(), image))
+                    .filter(|path| path.is_file())
+                    .collect();
+                run_codex(&entry, snapshot.as_ref(), &selection, &request, images)
                     .await
                     .map_err(GenError::from)
             }
@@ -267,16 +285,69 @@ impl Providers {
                 } else {
                     PathBuf::from(&request.cwd)
                 };
-                run_claude(&entry, &directory, &selection, &request)
+                let attachments = config.attachments_dir();
+                run_claude(&entry, &directory, &selection, &request, &attachments)
                     .await
                     .map_err(GenError::from)
             }
-            other if !RUNNABLE_DRIVERS.contains(&other) => Err(GenError::from(format!(
+            "opencode" => {
+                let attachments = config.attachments_dir();
+                let launch =
+                    super::status_opencode::launch_of(&entry, &super::opencode::host_cwd());
+                let text = super::opencode_text::generate(
+                    &chosen,
+                    &launch,
+                    &selection,
+                    &request,
+                    &attachments,
+                )
+                .await?;
+                decode_reply(&request, "OpenCode", &text)
+            }
+            "cursor" => super::agent_text::cursor(self, &chosen, &entry, &selection, &request)
+                .await
+                .map_err(GenError::from),
+            "pi" => {
+                let text = super::agent_text::pi(&entry, &selection, &request).await?;
+                decode_reply(&request, "Pi", &text)
+            }
+            "muse" => {
+                let snapshot = super::status::cached_snapshot(&config.caches_dir(), &chosen);
+                let models = snapshot.as_ref().and_then(|s| s["models"].as_array());
+                let models = models.map(Vec::as_slice).unwrap_or_default();
+                let text = super::agent_text::muse(&entry, models, &selection, &request).await?;
+                decode_reply(&request, "Muse", &text)
+            }
+            "acpRegistry" => {
+                let launchable = super::acp_registry_install::launchable(
+                    &config.base_dir,
+                    &config.caches_dir(),
+                    &entry,
+                )
+                .await;
+                let entry =
+                    launchable.map_err(|_| "The ACP text generation request failed.".to_owned())?;
+                let text =
+                    super::agent_text::acp(&chosen, &entry, &selection, &request.prompt).await?;
+                decode_reply(&request, "ACP agent", &text)
+            }
+            other => Err(GenError::from(format!(
                 "Text generation with {other} is not supported by this server yet."
             ))),
-            _ => unreachable!(),
         }
     }
+}
+
+/// `decodeJsonReply`.
+pub(super) fn decode_reply(
+    request: &TextRequest,
+    provider: &str,
+    text: &str,
+) -> Result<Value, GenError> {
+    serde_json::from_str::<Value>(&extract_json_object(text))
+        .ok()
+        .filter(request.accepts)
+        .ok_or_else(|| format!("{provider} returned invalid structured output.").into())
 }
 
 /// A one-shot CLI run: stdout, stderr and the exit code, or the spawn failure.
@@ -285,6 +356,7 @@ async fn run_cli(
     args: &[String],
     cwd: &Path,
     env: &[(String, String)],
+    unset: &[&str],
     stdin: &str,
     timeout: Duration,
 ) -> Result<Option<(String, String, i32)>, std::io::Error> {
@@ -296,6 +368,9 @@ async fn run_cli(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    for name in unset {
+        command.env_remove(name);
+    }
     for (key, value) in env {
         command.env(key, value);
     }
@@ -365,6 +440,7 @@ async fn run_codex(
     snapshot: Option<&Value>,
     selection: &Value,
     request: &TextRequest,
+    images: Vec<PathBuf>,
 ) -> Result<Value, String> {
     let config = &instance["config"];
     let binary = str_field(config, "binaryPath")
@@ -380,18 +456,17 @@ async fn run_codex(
         env.push((key, value));
     }
     env.extend(super::acp_flavor::instance_env(instance));
-    if let Some(home) = str_field(config, "homePath").filter(|path| !path.is_empty()) {
-        env.push(("CODEX_HOME".into(), super::codex::expand_home(home)));
+    if let Some(home) = super::codex_home::Layout::of(instance).effective {
+        env.push(("CODEX_HOME".into(), home.display().to_string()));
     }
     let cwd = PathBuf::from(&request.cwd);
     let list_failed =
         || "Codex could not list its MCP servers to turn them off for this request.".to_owned();
-    let mut list_args: Vec<String> = CODEX_NO_PLUGIN_ARGS
-        .iter()
-        .map(|a| (*a).to_owned())
-        .collect();
+    let launch_args = codex_launch::configured_args(instance);
+    let mut list_args = codex_launch::mcp_list_args(&launch_args);
+    list_args.extend(CODEX_NO_PLUGIN_ARGS.iter().map(|a| (*a).to_owned()));
     list_args.extend(["mcp", "list", "--json"].map(str::to_owned));
-    let listed = run_cli(&binary, &list_args, &cwd, &env, "", MCP_LIST_TIMEOUT)
+    let listed = run_cli(&binary, &list_args, &cwd, &env, &[], "", MCP_LIST_TIMEOUT)
         .await
         .map_err(|_| list_failed())?
         .ok_or_else(list_failed)?;
@@ -453,7 +528,9 @@ async fn run_codex(
     });
     let (_schema_dir, schema_path) = temp_file("codex-schema", &request.schema)?;
     let (_output_dir, output_path) = temp_file("codex-output", "")?;
-    let mut args = vec!["exec".to_owned()];
+    let launch_args = codex_launch::exec_args(&launch_args);
+    let takes_daybreak = codex_launch::takes_daybreak(&launch_args, &binary, &cwd, &env).await;
+    let mut servers_off = Vec::new();
     if !servers.is_empty() {
         let table = servers
             .iter()
@@ -465,9 +542,18 @@ async fn run_codex(
             })
             .collect::<Vec<_>>()
             .join(",");
-        args.extend(["--config".to_owned(), format!("mcp_servers={{{table}}}")]);
+        servers_off = vec!["--config".to_owned(), format!("mcp_servers={{{table}}}")];
     }
+    let mut args = vec!["exec".to_owned()];
+    args.extend(servers_off.iter().cloned());
+    args.extend(launch_args.iter().cloned());
     args.extend(CODEX_NO_PLUGIN_ARGS.iter().map(|a| (*a).to_owned()));
+    // A launch argument's own table replaces ours.
+    let own_table = regex::Regex::new(r"\bmcp_servers\s*=")
+        .is_ok_and(|table| launch_args.iter().any(|arg| table.is_match(arg)));
+    if own_table {
+        args.extend(servers_off);
+    }
     for name in &servers {
         if !name.contains('.') && !name.contains('=') {
             args.extend([
@@ -495,11 +581,12 @@ async fn run_codex(
             "features.codex_hooks=false",
             "--config",
             "features.hooks=false",
-            "--config",
-            "daybreak=false",
         ]
         .map(str::to_owned),
     );
+    if takes_daybreak {
+        args.extend(["--config", "daybreak=false"].map(str::to_owned));
+    }
     if let Some(tier) = tier {
         args.extend(["--config".to_owned(), format!("service_tier=\"{tier}\"")]);
     }
@@ -508,12 +595,23 @@ async fn run_codex(
         schema_path.display().to_string(),
         "--output-last-message".to_owned(),
         output_path.display().to_string(),
-        "-".to_owned(),
     ]);
-    let (stdout, stderr, code) = run_cli(&binary, &args, &cwd, &env, &request.prompt, CLI_TIMEOUT)
-        .await
-        .map_err(|error| spawn_error("codex", &error, "Failed to spawn Codex CLI process"))?
-        .ok_or_else(|| "Codex CLI request timed out.".to_owned())?;
+    for image in images {
+        args.extend(["--image".to_owned(), image.display().to_string()]);
+    }
+    args.push("-".to_owned());
+    let (stdout, stderr, code) = run_cli(
+        &binary,
+        &args,
+        &cwd,
+        &env,
+        &[],
+        &request.prompt,
+        CLI_TIMEOUT,
+    )
+    .await
+    .map_err(|error| spawn_error("codex", &error, "Failed to spawn Codex CLI process"))?
+    .ok_or_else(|| "Codex CLI request timed out.".to_owned())?;
     if code != 0 {
         let detail = if stderr.trim().is_empty() {
             stdout.trim()
@@ -570,36 +668,63 @@ async fn run_claude(
     directory: &Path,
     selection: &Value,
     request: &TextRequest,
+    attachments_dir: &Path,
 ) -> Result<Value, String> {
+    /// Models that refused images as such, which are not sent any again.
+    static TEXT_ONLY: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    static IMAGES_UNSUPPORTED: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)image[^\n]*(?:not support|unsupported)|(?:not support|unsupported)[^\n]*image",
+        )
+        .expect("a valid built-in pattern")
+    });
     std::fs::create_dir_all(directory)
         .map_err(|_| "Failed to create title directory".to_owned())?;
     let base = super::claude::launch_base(instance);
-    let model = str_field(selection, "model").unwrap_or_default().to_owned();
-    let effort = super::status::claude_effort(&model, &selection["options"]);
-    let mut settings = json!({"disableAllHooks": true});
-    if let Some(thinking) = option(selection, "thinking").and_then(Value::as_bool) {
-        settings["alwaysThinkingEnabled"] = json!(thinking);
+    let options = &selection["options"];
+    let picked = str_field(selection, "model").unwrap_or_default();
+    let listed = claude_catalog::model_slug(picked);
+    let model = claude_catalog::api_model(listed.as_deref().unwrap_or(picked), options);
+    let effort = claude_catalog::effort(picked, options);
+    let own_settings = base.launch_args.settings(Path::new(&request.cwd))?;
+    let mut settings = own_settings.unwrap_or_default();
+    settings.insert("disableAllHooks".into(), json!(true));
+    if listed.is_some() {
+        let picks = claude_catalog::selection_settings(picked, options);
+        settings.extend(
+            picks
+                .into_iter()
+                .filter(|(name, value)| name != "fastMode" || *value == true),
+        );
     }
-    if option(selection, "fastMode") == Some(&json!(true)) {
-        settings["fastMode"] = json!(true);
-    }
+    let settings = Value::Object(settings).to_string();
+    let images = if lock(&TEXT_ONLY).contains(&model) {
+        Vec::new()
+    } else {
+        claude_images(request, attachments_dir)
+    };
+    let timed_out = || "Claude CLI request timed out.".to_owned();
     let managed = Path::new("/etc/claude-code/managed-mcp.json").exists();
-    let args = |persistence: bool| {
-        let mut args: Vec<String> = [
-            "-p",
-            "--output-format",
-            "json",
-            "--json-schema",
-            &request.schema,
-            "--model",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        args.push(model.clone());
+    // `claude -p` takes images only in a stream-json message.
+    let args = |persistence: bool, with_images: bool| {
+        let format: &[&str] = if with_images {
+            &[
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ]
+        } else {
+            &["--output-format", "json"]
+        };
+        let mut args = vec!["-p".to_owned()];
+        args.extend(format.iter().map(|arg| (*arg).to_owned()));
+        args.extend(["--json-schema", &request.schema, "--model", &model].map(str::to_owned));
         if let Some(effort) = &effort {
             args.extend(["--effort".to_owned(), effort.clone()]);
         }
-        args.extend(["--settings".to_owned(), settings.to_string()]);
+        args.extend(["--settings".to_owned(), settings.clone()]);
         args.extend(["--tools", "", "--disable-slash-commands"].map(str::to_owned));
         if persistence {
             args.push(NO_SESSION_PERSISTENCE.to_owned());
@@ -610,29 +735,64 @@ async fn run_claude(
         args.extend(["--permission-mode", "dontAsk"].map(str::to_owned));
         args
     };
-    let mut env: Vec<(String, String)> = std::env::vars().collect();
-    for (key, value) in &base.env {
-        env.retain(|(known, _)| known != key);
-        env.push((key.clone(), value.clone()));
-    }
-    let run = |args: Vec<String>| {
-        let binary = base.binary.clone();
-        let env = env.clone();
-        let prompt = request.prompt.clone();
-        let directory = directory.to_path_buf();
-        async move { run_cli(&binary, &args, &directory, &env, &prompt, CLI_TIMEOUT).await }
+    let attempt = async |with_images: bool| {
+        let stdin = if with_images {
+            let mut content = vec![json!({"type": "text", "text": request.prompt})];
+            content.extend(images.iter().cloned());
+            let message = json!({"type": "user", "message": {"role": "user", "content": content}});
+            format!("{message}\n")
+        } else {
+            request.prompt.clone()
+        };
+        let run = async |persistence: bool| {
+            run_cli(
+                &base.binary,
+                &args(persistence, with_images),
+                directory,
+                &base.env,
+                super::claude::HOST_SESSION_VARIABLES,
+                &stdin,
+                CLI_TIMEOUT,
+            )
+            .await
+            .map_err(|error| spawn_error("claude", &error, "Failed to spawn Claude CLI process"))?
+            .ok_or_else(timed_out)
+        };
+        let mut result = run(true).await?;
+        if result.2 != 0
+            && result
+                .1
+                .contains(&format!("error: unknown option '{NO_SESSION_PERSISTENCE}'"))
+        {
+            result = run(false).await?;
+        }
+        if with_images {
+            // One message per line, the result last.
+            result.0 = result
+                .0
+                .trim()
+                .lines()
+                .next_back()
+                .unwrap_or_default()
+                .to_owned();
+        }
+        Ok::<_, String>(result)
     };
-    let spawn_failed =
-        |error: std::io::Error| spawn_error("claude", &error, "Failed to spawn Claude CLI process");
-    let mut result = run(args(true)).await.map_err(spawn_failed)?;
-    if let Some((_, stderr, code)) = &result
-        && *code != 0
-        && stderr.contains(&format!("error: unknown option '{NO_SESSION_PERSISTENCE}'"))
-    {
-        result = run(args(false)).await.map_err(spawn_failed)?;
-    }
-    let (stdout, stderr, code) =
-        result.ok_or_else(|| "Claude CLI request timed out.".to_owned())?;
+    let work = async {
+        let with_images = attempt(!images.is_empty()).await?;
+        if with_images.2 == 0 || images.is_empty() {
+            return Ok(with_images);
+        }
+        let without = attempt(false).await?;
+        let refusal = format!("{}\n{}", with_images.0, with_images.1);
+        if without.2 == 0 && IMAGES_UNSUPPORTED.is_match(&refusal) {
+            lock(&TEXT_ONLY).insert(model.clone());
+        }
+        Ok(without)
+    };
+    let (stdout, stderr, code) = tokio::time::timeout(CLI_TIMEOUT, work)
+        .await
+        .unwrap_or_else(|_| Err(timed_out()))?;
     if code != 0 {
         let detail = claude_error_result(stdout.trim()).unwrap_or_else(|| {
             if stderr.trim().is_empty() {
@@ -662,6 +822,16 @@ async fn run_claude(
         .map(|envelope| envelope["structured_output"].clone())
         .filter(request.accepts)
         .ok_or_else(|| "Claude returned invalid structured output.".to_owned())
+}
+
+/// The message's images as content blocks (`readImageBlocks`).
+fn claude_images(request: &TextRequest, dir: &Path) -> Vec<Value> {
+    let block = |image: &Value| {
+        let image = attachments::read_image(dir, image).ok()?;
+        Some(json!({"type": "image", "source":
+            {"type": "base64", "media_type": image.mime_type, "data": image.data}}))
+    };
+    request.images().filter_map(block).collect()
 }
 
 /// The generator's name for messages: its label, else the host it reaches.

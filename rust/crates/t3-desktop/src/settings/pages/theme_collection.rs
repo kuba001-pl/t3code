@@ -13,16 +13,12 @@ use super::wizard;
 use crate::settings::{SettingsView, widgets};
 use crate::theme::{Appearance, RADIUS, RADIUS_XL, Theme};
 use crate::theme_palette as palette;
-use crate::ui::{icon, tip};
+use crate::ui::{Tipped, icon};
 
 const OPEN: &str = "theme-arc";
 
 fn shown_key(collection: &str) -> String {
     format!("theme-variant:{collection}")
-}
-
-fn modes(card: &Card) -> Vec<Appearance> {
-    card.saved.as_ref().map(palette::modes).unwrap_or_default()
 }
 
 /// `collectionVariantLabels`: the labels without the words they all begin with.
@@ -113,7 +109,7 @@ pub fn card(
     let mut defaults = Vec::new();
     for mode in both {
         let options: Vec<usize> = (0..themes.len())
-            .filter(|at| modes(&themes[*at]).contains(&mode))
+            .filter(|at| themes[*at].modes().contains(&mode))
             .collect();
         let Some(first) = options.first().copied() else {
             continue;
@@ -151,7 +147,7 @@ pub fn card(
                     .top_2()
                     .size(px(56.))
                     .cursor_pointer()
-                    .tooltip(tip(format!("{name}: {}", labels[picked])))
+                    .tip(format!("{name}: {}", labels[picked]))
                     .on_click(choose(picked))
                     .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                         if *over {
@@ -242,7 +238,7 @@ pub fn card(
                         } else {
                             widgets::fade(theme.border, 0.7)
                         })
-                        .tooltip(tip(format!("Use {} for {key} mode", labels[at])))
+                        .tip(format!("Use {} for {key} mode", labels[at]))
                         .on_click(choose(at))
                         .child(circle(saved(at), mode, 24., theme)),
                 );

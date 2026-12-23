@@ -14,6 +14,7 @@ use super::source_control_hosts::{Piece, flow};
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
+use crate::ui::Tipped as _;
 use crate::ui::icon;
 
 const LIST: &str = "issue-trackers";
@@ -305,10 +306,7 @@ fn details(
             .rounded(crate::theme::RADIUS)
             .cursor_pointer()
             .hover(move |style| style.bg(widgets::fade(destructive, 0.1)))
-            .tooltip(crate::ui::tip(format!(
-                "Disconnect {}",
-                str_of(&tracker, "displayName")
-            )))
+            .tip(format!("Disconnect {}", str_of(&tracker, "displayName")))
             .child(icon("x", px(14.), destructive))
             .on_click(
                 cx.listener(move |view, _, _, cx| submit(view, &id, &tracker, None, false, cx)),
@@ -484,7 +482,7 @@ fn submit(
                     view.inputs.retain(|key, _| !key.starts_with(&form));
                 }
                 Ok(_) => {}
-                Err(error) => put(view, &error_key, super::request_error(&error)),
+                Err(error) => put(view, &error_key, error),
             }
             reload(view, cx);
             cx.notify();
@@ -740,7 +738,7 @@ fn bind(
                 }
                 Err(error) => crate::toast::show(
                     crate::toast::Toast::new(crate::toast::Kind::Error, "Setting not saved")
-                        .description(super::request_error(&error)),
+                        .description(error),
                     cx,
                 ),
             }

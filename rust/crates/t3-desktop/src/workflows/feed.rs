@@ -587,7 +587,7 @@ impl WorkflowsView {
             "agent" => shell.map(|shell| {
                 let glyph = crate::ui::provider_icon(
                     &shell.provider_instance_id,
-                    self.session.read(cx),
+                    self.session.read(cx).machine(shell.server),
                     px(14.),
                     theme,
                 );
@@ -1209,7 +1209,7 @@ impl WorkflowsView {
         let mark = match shell {
             Some(shell) => crate::ui::provider_icon(
                 &shell.provider_instance_id,
-                self.session.read(cx),
+                self.session.read(cx).machine(shell.server),
                 px(14.),
                 theme,
             ),

@@ -209,23 +209,38 @@ impl Engine {
         if events.is_empty() && effects.is_empty() {
             return Ok(());
         }
+        self.write_decided(move |connection| {
+            if owned {
+                events.retain(|event| {
+                    event.kind != "provider-thread.updated"
+                        || !sink::taken_over(connection, &event.payload)
+                });
+            }
+            Ok((events, effects))
+        })
+        .await
+    }
+
+    /// Writes what `decide` makes of the stored state, in the same transaction.
+    pub async fn write_decided(
+        &self,
+        decide: impl FnOnce(&Connection) -> Result<(Vec<Event>, Vec<Effect>), Refusal> + Send + 'static,
+    ) -> Result<(), CommitError> {
         let _lane = self.lane.lock().await;
         let db = self.db.clone();
-        let has_effects = !effects.is_empty();
-        let outcome = tokio::task::spawn_blocking(move || {
+        let (outcome, has_effects) = tokio::task::spawn_blocking(move || {
             db.write(|connection| {
-                if owned {
-                    events.retain(|event| {
-                        event.kind != "provider-thread.updated"
-                            || !sink::taken_over(connection, &event.payload)
-                    });
-                }
-                sink::commit(connection, None, events, &effects).map_err(|error| match error {
-                    SinkError::Sqlite(error) => error,
-                    SinkError::Conflict(message) => {
-                        rusqlite::Error::ToSqlConversionFailure(message.into())
-                    }
-                })
+                let conflict =
+                    |message: String| rusqlite::Error::ToSqlConversionFailure(message.into());
+                let (events, effects) =
+                    decide(connection).map_err(|refusal| conflict(refusal.0))?;
+                let outcome = sink::commit(connection, None, events, &effects).map_err(
+                    |error| match error {
+                        SinkError::Sqlite(error) => error,
+                        SinkError::Conflict(message) => conflict(message),
+                    },
+                )?;
+                Ok((outcome, !effects.is_empty()))
             })
         })
         .await

@@ -99,7 +99,7 @@ impl Sidebar {
         rows: &Rows,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
-        let grouped = rows.session.thread_groups();
+        let grouped = rows.session.lists_groups();
         let of = |thread: &ThreadShell| grouped.then(|| group(thread)).flatten();
         threads
             .chunk_by(|a, b| match (of(a), of(b)) {

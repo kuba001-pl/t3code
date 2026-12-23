@@ -10,7 +10,7 @@ use gpui_kit::{
 
 use super::view::group_digits;
 use crate::theme::Theme;
-use crate::ui::{icon, text_width, theme, tip};
+use crate::ui::{Tipped, icon, text_width, theme};
 
 const ROW_HEADER: f32 = 56.;
 const MAX_COLUMNS: usize = 1024;
@@ -246,7 +246,7 @@ impl TablePreview {
                     .border_color(border.opacity(0.4))
                     .truncate()
                     .child(label.clone())
-                    .tooltip(tip(label))
+                    .tip(label)
             }))
             .child(
                 div()

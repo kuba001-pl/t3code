@@ -20,7 +20,7 @@ use super::{DiffPanel, Entry, Reveal};
 use crate::assets::{MONO_FONT, UI_FONT};
 use crate::highlight::{Palette, Syntax};
 use crate::theme::Theme;
-use crate::ui::{icon, tip};
+use crate::ui::{Tipped, icon};
 
 /// One row of the code view: a patch row, or the boundary that loads the next files.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,12 +243,21 @@ fn number_width(diff: &FileDiff) -> f32 {
     25.2 + CH * digits
 }
 
-fn expand_tabs(text: &str) -> SharedString {
-    if text.contains('\t') {
-        text.replace('\t', "  ").into()
-    } else {
+/// `text` with its tabs as `TAB`, and where a byte of it went.
+fn expand_tabs(text: &str) -> (SharedString, impl Fn(usize) -> usize + '_) {
+    const TAB: &str = "  ";
+    let tabs = text
+        .match_indices('\t')
+        .map(|(at, _)| at)
+        .collect::<Vec<_>>();
+    let shown = if tabs.is_empty() {
         SharedString::from(text.to_owned())
-    }
+    } else {
+        text.replace('\t', TAB).into()
+    };
+    (shown, move |at| {
+        at + tabs.partition_point(|tab| *tab < at) * (TAB.len() - 1)
+    })
 }
 
 /// A line's syntax runs with its changed words' background (`--diffs-bg-*-emphasis`) laid over.
@@ -259,10 +268,7 @@ pub(crate) fn highlighted(
     emphasis_bg: Hsla,
     palette: &dyn HighlightStyleResolver,
 ) -> StyledText {
-    let shown = expand_tabs(text);
-    if (names.is_empty() && emphasis.is_empty()) || shown.len() != text.len() {
-        return StyledText::new(shown);
-    }
+    let (shown, place) = expand_tabs(text);
     let mut points: Vec<usize> = names
         .iter()
         .flat_map(|(range, _)| [range.start, range.end])
@@ -286,7 +292,7 @@ pub(crate) fn highlighted(
             style.background_color = Some(emphasis_bg);
         }
         if style != gpui_kit::HighlightStyle::default() {
-            runs.push((start..end, style));
+            runs.push((place(start)..place(end), style));
         }
     }
     StyledText::new(shown).with_highlights(runs)
@@ -448,11 +454,11 @@ impl Snapshot {
                     px(12.),
                     theme.muted_foreground,
                 ))
-                .tooltip(tip(if error {
+                .tip(if error {
                     "Retry loading diff"
                 } else {
                     "This file is too large to show in full. Counts include all changes."
-                }))
+                })
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     if error {
@@ -475,7 +481,7 @@ impl Snapshot {
             .when(!hovered, Styled::invisible)
             .hover(|style| style.bg(theme.accent))
             .child(icon("copy", px(12.), theme.muted_foreground))
-            .tooltip(tip("Copy path"))
+            .tip("Copy path")
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy_path.clone()));
@@ -580,11 +586,11 @@ impl Snapshot {
                                 px(16.),
                                 theme.muted_foreground.opacity(0.8),
                             ))
-                            .tooltip(tip(if collapsed {
+                            .tip(if collapsed {
                                 "Expand diff"
                             } else {
                                 "Collapse diff"
-                            }))
+                            })
                             .on_click({
                                 let panel = panel.clone();
                                 move |_, _, cx| {
@@ -1188,7 +1194,7 @@ pub fn loading_state(label: &'static str, theme: &Theme) -> AnyElement {
         )
         .child(header_skeleton(160., theme))
         .child(header_skeleton(240., theme))
-        .tooltip(tip(label))
+        .tip(label)
         .into_any_element()
 }
 

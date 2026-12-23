@@ -311,6 +311,16 @@ pub fn parse_proc_environ_thread(raw: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
+/// The agent command a process belongs to: Codex names each command it starts
+/// (`CODEX_COMMAND_ITEM_ENV`).
+pub fn command_name<'a>(mut environment: impl Iterator<Item = &'a str>) -> Option<String> {
+    environment
+        .find_map(|entry| entry.strip_prefix("CODEX_TOOL_CALL_ID="))
+        .map(js_trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
 /// A browser an agent's tool drives listens only for DevTools, which is not a page to preview.
 pub fn has_devtools_port_argument(command_line: &str) -> bool {
     static DEVTOOLS: LazyLock<Regex> =

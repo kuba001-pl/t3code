@@ -92,7 +92,7 @@ impl CopyTarget {
         let thread = session.shell.threads.get(id)?;
         Some(match pull_request_url(thread) {
             Some(url) => Self::pull_request(url),
-            None => Self::thread(session.environment_id.as_deref(), id, &thread.title),
+            None => Self::thread(session.environment_id(), id, &thread.title),
         })
     }
 

@@ -17,7 +17,7 @@ use t3_client::t3_protocol::thread::TurnItemBody;
 use crate::session::ThreadModel;
 use crate::theme::{RADIUS_XL, Theme};
 use crate::timeline::Row;
-use crate::ui::{icon, theme, tip};
+use crate::ui::{Tipped, icon, theme};
 
 const SPACING: f32 = 8.;
 const MIN_ITEMS: usize = 2;
@@ -250,7 +250,7 @@ impl Minimap {
             .rounded(px(6.))
             .opacity(0.)
             .hover(move |style| style.opacity(1.).bg(hover))
-            .tooltip(tip(label))
+            .tip(label)
             .child(icon(
                 glyph,
                 px(16.),

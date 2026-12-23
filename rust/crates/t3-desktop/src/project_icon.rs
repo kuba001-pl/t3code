@@ -38,7 +38,11 @@ pub fn favicon_key(project: &ProjectShell) -> String {
         .get("faviconPath")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    format!("{}\u{0}{path}", project.workspace_root)
+    // Two machines can hold different projects at the same path.
+    format!(
+        "{}\u{0}{}\u{0}{path}",
+        project.server, project.workspace_root
+    )
 }
 
 pub fn favicon_known(key: &str) -> bool {

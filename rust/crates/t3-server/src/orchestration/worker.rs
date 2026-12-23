@@ -270,6 +270,14 @@ pub fn reconcile(
                WHERE status = 'active' AND thread_id IS NOT NULL
              UNION SELECT thread_id FROM orchestration_v2_projection_provider_sessions
                WHERE status IN ('starting', 'ready', 'running') AND thread_id IS NOT NULL
+             UNION SELECT thread_id FROM orchestration_v2_projection_subagents
+               WHERE origin = 'provider_native' AND status IN ('pending', 'running', 'waiting')
+             UNION SELECT subagent.child_thread_id
+               FROM orchestration_v2_projection_subagents AS subagent
+               JOIN orchestration_v2_projection_nodes AS node
+                 ON node.thread_id = subagent.child_thread_id
+               WHERE node.status IN ('pending', 'running', 'waiting')
+                 AND node.run_id IS NULL AND node.kind = 'root_turn'
              UNION SELECT item.thread_id FROM orchestration_v2_projection_turn_items AS item
                WHERE item.type IN ('command_execution', 'dynamic_tool', 'subagent')
                  AND item.status IN ('pending', 'running', 'waiting')
@@ -279,12 +287,6 @@ pub fn reconcile(
                  )
              UNION SELECT thread_id FROM orchestration_v2_projection_runtime_requests
                WHERE status = 'pending'
-             UNION SELECT thread_id FROM orchestration_v2_projection_subagents
-               WHERE origin = 'provider_native' AND status IN ('pending', 'running', 'waiting')
-             UNION SELECT task.child_thread_id FROM orchestration_v2_projection_subagents AS task
-               JOIN orchestration_v2_projection_nodes AS node ON node.thread_id = task.child_thread_id
-               WHERE node.kind = 'root_turn' AND node.run_id IS NULL
-                 AND node.status IN ('pending', 'running', 'waiting')
              ORDER BY 1",
         )?;
         for thread in statement.query_map([], |row| row.get::<_, String>(0))? {
@@ -325,12 +327,59 @@ pub fn reconcile(
             thread["lineage"]["relationshipToParent"] == "subagent"
                 && thread["creationSource"] == "provider"
         });
-        let runs = payloads(
-            "SELECT payload_json FROM orchestration_v2_projection_runs
+        // A run that only waits for its checkpoint ended its turn, and the capture runs again.
+        let mut runs = payloads(
+            "SELECT payload_json FROM orchestration_v2_projection_runs AS run
              WHERE thread_id = ?1 AND status IN ('preparing', 'starting', 'running', 'waiting')
+               AND NOT (status = 'waiting' AND EXISTS (
+                 SELECT 1 FROM orchestration_v2_effect_outbox AS capture
+                 WHERE capture.command_id = 'command:effect:checkpoint.capture:' || run.run_id
+                   AND capture.effect_type = 'checkpoint.capture'
+                   AND capture.status IN ('pending', 'running')))
              ORDER BY json_extract(payload_json, '$.ordinal')",
             &thread_id,
         )?;
+        // A user's message the provider never accepted goes back to the head of the held queue.
+        let mut unsent = Vec::new();
+        for mut run in std::mem::take(&mut runs) {
+            if rewind_unaccepted(connection, &mut run)? && sent_by_user(connection, &run)? {
+                events.extend(unsent_prompt_events(connection, &run, &now)?);
+                unsent.push(run);
+            } else {
+                runs.push(run);
+            }
+        }
+        let renumber = !unsent.is_empty();
+        unsent.extend(
+            super::commands::queued_runs(connection, &thread_id)
+                .map_err(|refusal| rusqlite::Error::ToSqlConversionFailure(refusal.0.into()))?,
+        );
+        // Queued messages wait for the user; an agent's own reports are read from its runtime again.
+        for (index, mut run) in unsent.into_iter().enumerate() {
+            if user_message(connection, &run)?
+                .as_ref()
+                .is_some_and(super::queued_start::is_buffered_notification)
+            {
+                runs.push(run);
+            } else if renumber || run["queueHeld"] != true {
+                run["status"] = json!("queued");
+                run["queueHeld"] = json!(true);
+                if renumber {
+                    run["queuePosition"] = json!(index + 1);
+                }
+                let (id, instance) = (run["id"].clone(), run["providerInstanceId"].clone());
+                events.push(
+                    Event::new(
+                        &thread_id,
+                        "run.updated",
+                        &now,
+                        super::commands::canonical_run(run),
+                    )
+                    .run(id.as_str())
+                    .instance(instance.as_str()),
+                );
+            }
+        }
         let mut expired = Vec::new();
         for request in payloads(
             "SELECT payload_json FROM orchestration_v2_projection_runtime_requests
@@ -586,10 +635,10 @@ pub fn reconcile(
             );
         }
         events.extend(lost.cancel_stale_items(connection, &thread_id, &cut_runs, &now)?);
-        let ended = super::orphans::native_subagents(connection, &thread_id, &events, &now)?;
-        events.extend(ended);
-        let ended = super::orphans::root_turns(connection, &thread_id, &events, &now)?;
-        events.extend(ended);
+        // No provider process survives the server, so nothing else can end these.
+        events.extend(orphaned_subagent_events(
+            connection, &thread_id, &events, &now,
+        )?);
         for mut provider_thread in payloads(
             "SELECT payload_json FROM orchestration_v2_projection_provider_threads
              WHERE thread_id = ?1 AND (status = 'active'
@@ -645,12 +694,164 @@ pub fn reconcile(
     Ok(out)
 }
 
+fn user_message(connection: &Connection, run: &Value) -> rusqlite::Result<Option<Value>> {
+    super::sink::read_payload(
+        connection,
+        "orchestration_v2_projection_messages",
+        "message_id",
+        str_field(run, "userMessageId").unwrap_or_default(),
+    )
+}
+
+/// `retryableMessageIds`: nobody reviews a scheduled, agent-sent or delegated prompt in a queue.
+fn sent_by_user(connection: &Connection, run: &Value) -> rusqlite::Result<bool> {
+    Ok(user_message(connection, run)?.is_some_and(|message| {
+        message["createdBy"] == "user"
+            && ["scheduledTaskId", "notification", "delegatedCompletion"]
+                .iter()
+                .all(|key| message[*key].is_null())
+    }))
+}
+
+/// `rewindUnacceptedRuns`: a run is marked running before its provider accepts the prompt, so
+/// only a provider turn of one of its attempts proves the prompt arrived. True for a run that
+/// never started and waits on no request.
+fn rewind_unaccepted(connection: &Connection, run: &mut Value) -> rusqlite::Result<bool> {
+    if !matches!(str_field(run, "status"), Some("starting" | "running")) {
+        return Ok(false);
+    }
+    let run_id = str_field(run, "id").unwrap_or_default().to_owned();
+    let exists = |sql: &str| connection.query_row(sql, [&run_id], |row| row.get::<_, bool>(0));
+    if exists(
+        "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_turns t
+           JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = t.run_attempt_id
+           WHERE a.run_id = ?1)",
+    )? {
+        return Ok(false);
+    }
+    run["status"] = json!("starting");
+    run["startedAt"] = Value::Null;
+    Ok(super::background_note::never_started(run)
+        && !exists(
+            "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests r
+               JOIN orchestration_v2_projection_nodes n ON n.node_id = r.node_id
+               WHERE n.run_id = ?1 AND r.status = 'pending')",
+        )?)
+}
+
+/// The attempt, root node and message of a prompt that waits in the queue again.
+fn unsent_prompt_events(
+    connection: &Connection,
+    run: &Value,
+    now: &str,
+) -> rusqlite::Result<Vec<Event>> {
+    let thread_id = str_field(run, "threadId").unwrap_or_default();
+    let run_id = str_field(run, "id");
+    let instance = str_field(run, "providerInstanceId");
+    let mut events = Vec::new();
+    for (kind, table, id_column, id, node) in [
+        (
+            "run-attempt.updated",
+            "orchestration_v2_projection_run_attempts",
+            "attempt_id",
+            "activeAttemptId",
+            "rootNodeId",
+        ),
+        (
+            "node.updated",
+            "orchestration_v2_projection_nodes",
+            "node_id",
+            "rootNodeId",
+            "id",
+        ),
+    ] {
+        let id = str_field(run, id).unwrap_or_default();
+        if let Some(mut row) = super::sink::read_payload(connection, table, id_column, id)?
+            && row["status"] == "running"
+        {
+            row["status"] = json!("pending");
+            row["startedAt"] = Value::Null;
+            let node = str_field(&row, node).map(str::to_owned);
+            events.push(
+                Event::new(thread_id, kind, now, row)
+                    .run(run_id)
+                    .node(node.as_deref())
+                    .instance(instance),
+            );
+        }
+    }
+    let mut statement = connection.prepare(
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items
+         WHERE run_id = ?1 AND type = 'user_message'",
+    )?;
+    let items = statement.query_map([run_id], |row| row.get::<_, String>(0))?;
+    for item in items {
+        let mut item = parse_payload(&item?)?;
+        if item["messageId"] == run["userMessageId"] {
+            item["inputIntent"] = json!("queued_turn");
+            item["status"] = json!("pending");
+            item["startedAt"] = Value::Null;
+            item["completedAt"] = Value::Null;
+            item["updatedAt"] = json!(now);
+            events.push(Event::new(thread_id, "turn-item.updated", now, item).run(run_id));
+        }
+    }
+    Ok(events)
+}
+
+fn orphaned_subagent_events(
+    connection: &Connection,
+    thread_id: &str,
+    emitted: &[Event],
+    now: &str,
+) -> rusqlite::Result<Vec<Event>> {
+    let failed =
+        |refusal: super::engine::Refusal| rusqlite::Error::ToSqlConversionFailure(refusal.0.into());
+    let mut ending = super::force_stop::SubagentEnding::new(connection, "cancelled", now, emitted);
+    for subagent in super::delegation::subagents(connection, thread_id)
+        .map_err(failed)?
+        .iter()
+        .filter(|subagent| subagent["origin"] == "provider_native")
+    {
+        let id = str_field(subagent, "id").unwrap_or_default();
+        let item: Option<String> = connection
+            .query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_turn_items
+                 WHERE thread_id = ?1 AND type = 'subagent'
+                   AND status IN ('pending', 'running', 'waiting')
+                   AND json_extract(payload_json, '$.subagentId') = ?2
+                 LIMIT 1",
+                params![thread_id, id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let item = item.as_deref().map(parse_payload).transpose()?;
+        ending.subagent(subagent, item.as_ref()).map_err(failed)?;
+    }
+    let thread = super::sink::read_payload(
+        connection,
+        "orchestration_v2_projection_threads",
+        "thread_id",
+        thread_id,
+    )?;
+    let instance = thread
+        .as_ref()
+        .and_then(|thread| str_field(thread, "providerInstanceId"));
+    ending.runless_turns(thread_id, instance).map_err(failed)?;
+    Ok(ending.events.into_iter().map(Event::cleanup).collect())
+}
+
 /// `ProviderSessionManager.shutdown`: each live session's release records it stopped for every
 /// thread attached to it (`writeReleasedSessionEvents`, reason `server_shutdown`), from the
 /// session as the process held it (its last recorded state), then cancels the approvals it was
 /// waiting on (`writeReleasedRuntimeRequestEvents`; questions stay for the reconcile).
-pub fn shutdown_session_events(connection: &Connection) -> rusqlite::Result<Vec<Event>> {
-    release_session_events(connection, None, false)
+/// `live` are the sessions still registered: one whose last failure left its process up is stopped
+/// like the others.
+pub fn shutdown_session_events(
+    connection: &Connection,
+    live: &[String],
+) -> rusqlite::Result<Vec<Event>> {
+    release_session_events(connection, None, live, Release::ServerShutdown)
 }
 
 /// The release records of the given live sessions (`releaseEntry`, reason `manual_shutdown`):
@@ -659,23 +860,38 @@ pub fn manual_release_events(
     connection: &Connection,
     session_ids: &[String],
 ) -> rusqlite::Result<Vec<Event>> {
-    release_session_events(connection, Some(session_ids), true)
+    release_session_events(connection, Some(session_ids), &[], Release::Closed)
+}
+
+fn released_work_events(
+    connection: &Connection,
+    thread_id: String,
+    session_id: &str,
+    now: &str,
+) -> rusqlite::Result<Vec<Event>> {
+    use super::lost_runtime::{released, released_events};
+    let failed =
+        |refusal: super::engine::Refusal| rusqlite::Error::ToSqlConversionFailure(refusal.0.into());
+    let mut events = Vec::new();
+    for thread in released(connection, &[thread_id], session_id, false).map_err(failed)? {
+        events.extend(released_events(connection, &thread, now).map_err(failed)?.0);
+    }
+    Ok(events)
 }
 
 fn release_session_events(
     connection: &Connection,
     only: Option<&[String]>,
-    include_questions: bool,
+    live: &[String],
+    release: Release,
 ) -> rusqlite::Result<Vec<Event>> {
     let now = now_iso();
     let mut statement = connection.prepare(
-        "SELECT s.provider_session_id, s.payload_json, COALESCE(b.thread_id, s.thread_id)
+        "SELECT s.provider_session_id, s.payload_json, COALESCE(b.thread_id, s.thread_id), s.status
          FROM orchestration_v2_projection_provider_sessions s
          LEFT JOIN orchestration_v2_projection_provider_session_bindings b
            ON b.provider_session_id = s.provider_session_id
-         WHERE s.status IN ('starting', 'ready', 'running')
-           -- A Muse session whose thread did not load stays registered.
-           OR (s.status = 'error' AND json_extract(s.payload_json, '$.driver') = 'muse')
+         WHERE s.status IN ('starting', 'ready', 'running', 'error')
          ORDER BY s.provider_session_id, b.rowid",
     )?;
     let rows = statement.query_map([], |row| {
@@ -683,13 +899,14 @@ fn release_session_events(
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, Option<String>>(2)?,
+            row.get::<_, String>(3)? == "error",
         ))
     })?;
     let mut events = Vec::new();
     for row in rows {
-        let (session_id, projected, thread) = row?;
+        let (session_id, projected, thread, failed) = row?;
         let Some(thread) = thread else { continue };
-        if only.is_some_and(|ids| !ids.contains(&session_id)) {
+        if (only.is_some() || failed) && !only.unwrap_or(live).contains(&session_id) {
             continue;
         }
         let recorded: Option<String> = connection
@@ -727,8 +944,11 @@ fn release_session_events(
             &session_id,
             driver.as_deref(),
             &now,
-            include_questions,
+            release,
         )?);
+        if only.is_some() {
+            events.extend(released_work_events(connection, thread, &session_id, &now)?);
+        }
     }
     Ok(events)
 }
@@ -752,18 +972,30 @@ fn question_item(
     text.map(|text| parse_payload(&text)).transpose()
 }
 
-/// `writeReleasedRuntimeRequestEvents` for a manual or server shutdown: the session's pending
-/// live approvals (and, outside a server shutdown, questions) are cancelled with their nodes and
-/// cards.
-fn released_request_events(
+/// Why a session went away, as `writeReleasedRuntimeRequestEvents` tells them apart.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Release {
+    ServerShutdown,
+    Closed,
+    Failed,
+}
+
+/// `writeReleasedRuntimeRequestEvents`: the session's pending live requests end with their nodes
+/// and cards. A server shutdown leaves questions to the reconcile.
+pub fn released_request_events(
     connection: &Connection,
     thread: &str,
     session_id: &str,
     driver: Option<&str>,
     now: &str,
-    include_questions: bool,
+    release: Release,
 ) -> rusqlite::Result<Vec<Event>> {
-    const REASON: &str = "Provider session was closed before this runtime request was resolved.";
+    let (status, row_status, how) = match release {
+        Release::Failed => ("expired", "failed", "failed"),
+        Release::ServerShutdown | Release::Closed => ("cancelled", "cancelled", "was closed"),
+    };
+    let reason = format!("Provider session {how} before this runtime request was resolved.");
+    let include_questions = release != Release::ServerShutdown;
     let mut statement = connection.prepare(
         "SELECT payload_json FROM orchestration_v2_projection_runtime_requests
          WHERE thread_id = ?1 AND status = 'pending' AND (?3 OR kind != 'user_input')
@@ -781,8 +1013,8 @@ fn released_request_events(
         let mut request = parse_payload(&request)?;
         let request_id = str_field(&request, "id").unwrap_or_default().to_owned();
         let node_id = str_field(&request, "nodeId").unwrap_or_default().to_owned();
-        request["status"] = json!("cancelled");
-        request["responseCapability"] = json!({"type": "not_resumable", "reason": REASON});
+        request["status"] = json!(status);
+        request["responseCapability"] = json!({"type": "not_resumable", "reason": reason});
         request["resolvedAt"] = json!(now);
         events.push(
             Event::new(thread, "runtime-request.updated", now, request)
@@ -797,7 +1029,7 @@ fn released_request_events(
         )?;
         if let Some(mut node) = node {
             let run = str_field(&node, "runId").map(str::to_owned);
-            node["status"] = json!("cancelled");
+            node["status"] = json!(row_status);
             node["completedAt"] = json!(now);
             events.push(
                 Event::new(thread, "node.updated", now, node)
@@ -820,7 +1052,7 @@ fn released_request_events(
             let mut item = parse_payload(&item)?;
             let run = str_field(&item, "runId").map(str::to_owned);
             let node = str_field(&item, "nodeId").map(str::to_owned);
-            item["status"] = json!("cancelled");
+            item["status"] = json!(row_status);
             item["completedAt"] = json!(now);
             item["updatedAt"] = json!(now);
             events.push(
@@ -929,7 +1161,7 @@ async fn start_run(
     will_retry: bool,
 ) -> Result<(), String> {
     let starts = &orchestrator.providers.starts;
-    let cancelled = starts.begin(run_id);
+    let cancelled = starts.begin(run_id, thread_id);
     let lock = orchestrator.engine.thread_lock(thread_id);
     let _guard = lock.lock().await;
     let started = tokio::select! {
@@ -989,6 +1221,7 @@ async fn start_run(
             match error {
                 crate::provider::ProviderError::SessionOpen(_) => StartFailure::SessionOpen,
                 crate::provider::ProviderError::ThreadLoad(_) => StartFailure::ThreadLoad,
+                crate::provider::ProviderError::TurnRecovery(_) => StartFailure::TurnRecovery,
                 _ => StartFailure::Other,
             },
         ),
@@ -1056,6 +1289,74 @@ async fn clean_up_thread(
     }
 }
 
+/// Stop: the turn ends, then what it left running is settled.
+async fn execute_interrupt(orchestrator: &Orchestrator, effect: &Claimed) -> Result<(), String> {
+    let provider_turn_id = str_field(&effect.payload, "providerTurnId")
+        .unwrap_or_default()
+        .to_owned();
+    let thread_id = effect.thread_id.clone();
+    let interrupted = orchestrator
+        .providers
+        .stop_turn(
+            str_field(&effect.payload, "providerSessionId").unwrap_or_default(),
+            str_field(&effect.payload, "providerThreadId").unwrap_or_default(),
+            &provider_turn_id,
+        )
+        .await;
+    // Settling here would end the run while the agent may still be running; the user
+    // decides with Force stop instead.
+    if let Err(crate::provider::ProviderError::Unresponsive(_)) = interrupted {
+        return orchestrator
+            .engine
+            .command(
+                OwnedCommand {
+                    command_id: format!("{}:unresponsive", effect.effect_id),
+                    command_type: "thread.interrupt.unresponsive".into(),
+                    thread_id: effect.thread_id.clone(),
+                },
+                move |connection| {
+                    super::force_stop::decide_interrupt_unresponsive(
+                        connection,
+                        &thread_id,
+                        &provider_turn_id,
+                    )
+                },
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+    }
+    let interrupted = interrupted.map_err(|error| error.to_string());
+    let live = orchestrator
+        .providers
+        .live_session_ids()
+        .await
+        .into_iter()
+        .collect();
+    let provider_thread_id = str_field(&effect.payload, "providerThreadId").map(str::to_owned);
+    let settled = orchestrator
+        .engine
+        .command(
+            OwnedCommand {
+                command_id: format!("{}:background-work-settled", effect.effect_id),
+                command_type: "thread.background-work.settle".into(),
+                thread_id: effect.thread_id.clone(),
+            },
+            // A turn still ending settles its run and work itself.
+            move |connection| {
+                super::force_stop::settle_after_interrupt(
+                    connection,
+                    &thread_id,
+                    provider_thread_id.as_deref(),
+                    &provider_turn_id,
+                    &live,
+                )
+            },
+        )
+        .await;
+    interrupted.and(settled.map(|_| ()).map_err(|error| error.to_string()))
+}
+
 async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
     let payload = &effect.payload;
     let will_retry = effect.attempt_count < MAX_ATTEMPTS;
@@ -1087,60 +1388,44 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
         "provider-runtime.continue" => {
             super::restart::continue_restarted_run(&orchestrator, &effect.thread_id, payload).await
         }
-        "runtime-request.respond" => orchestrator
-            .providers
-            .respond(
-                str_field(payload, "providerSessionId").unwrap_or_default(),
-                str_field(payload, "requestId").unwrap_or_default(),
-                str_field(payload, "decision"),
-                str_field(payload, "feedback"),
-                payload.get("answers").and_then(Value::as_object),
-            )
-            .await
-            .map_err(|error| error.to_string()),
-        "provider-turn.interrupt" => {
-            let interrupted = orchestrator
+        "runtime-request.respond" => {
+            let request_id = str_field(payload, "requestId").unwrap_or_default();
+            let answered = orchestrator
                 .providers
-                .interrupt(
+                .respond(
                     str_field(payload, "providerSessionId").unwrap_or_default(),
-                    str_field(payload, "providerThreadId").unwrap_or_default(),
-                    str_field(payload, "providerTurnId").unwrap_or_default(),
-                )
-                .await
-                .map_err(|error| error.to_string());
-            let live = orchestrator
-                .providers
-                .live_session_ids()
-                .await
-                .into_iter()
-                .collect();
-            let thread_id = effect.thread_id.clone();
-            let provider_thread_id = str_field(payload, "providerThreadId").map(str::to_owned);
-            let provider_turn_id = str_field(payload, "providerTurnId")
-                .unwrap_or_default()
-                .to_owned();
-            let settled = orchestrator
-                .engine
-                .command(
-                    OwnedCommand {
-                        command_id: format!("{}:background-work-settled", effect.effect_id),
-                        command_type: "thread.background-work.settle".into(),
-                        thread_id: effect.thread_id.clone(),
-                    },
-                    // A turn still ending settles its run and work itself.
-                    move |connection| {
-                        super::force_stop::settle_after_interrupt(
-                            connection,
-                            &thread_id,
-                            provider_thread_id.as_deref(),
-                            &provider_turn_id,
-                            &live,
-                        )
-                    },
+                    request_id,
+                    str_field(payload, "decision"),
+                    str_field(payload, "feedback"),
+                    payload.get("answers").and_then(Value::as_object),
                 )
                 .await;
-            interrupted.and(settled.map(|_| ()).map_err(|error| error.to_string()))
+            if answered.is_err() && !will_retry {
+                let (thread_id, request_id) = (effect.thread_id.clone(), request_id.to_owned());
+                let noted = orchestrator
+                    .engine
+                    .command(
+                        OwnedCommand {
+                            command_id: format!("{}:delivery-failed", effect.command_id),
+                            command_type: "runtime-request.delivery.fail".into(),
+                            thread_id: thread_id.clone(),
+                        },
+                        move |connection| {
+                            super::commands::decide_delivery_fail(
+                                connection,
+                                &thread_id,
+                                &request_id,
+                            )
+                        },
+                    )
+                    .await;
+                if let Err(error) = noted {
+                    eprintln!("orchestration: answer delivery failure not recorded: {error}");
+                }
+            }
+            answered.map_err(|error| error.to_string())
         }
+        "provider-turn.interrupt" => execute_interrupt(&orchestrator, &effect).await,
         "checkpoint.capture" => {
             super::checkpoints::execute_capture(
                 &orchestrator,
@@ -1408,70 +1693,74 @@ async fn execute_title(
     request: &Value,
 ) -> Result<(), String> {
     let kind = request["kind"].clone();
-    let (owned_thread, owned_request, owned_kind) =
-        (thread_id.to_owned(), request_id.to_owned(), kind.clone());
-    let gathered = orchestrator
-        .engine
-        .read(move |connection| {
-            super::titles::gather(connection, &owned_thread, &owned_request, &owned_kind)
-        })
-        .await
-        .map_err(|error| error.to_string())?;
-    let settings = crate::server_config::read_settings(&orchestrator.engine.config.settings_path());
-    let (title, failure) = match gathered {
-        super::titles::Gathered::Stale => return Ok(()),
-        super::titles::Gathered::Failed(message) => (None, Some(message.to_owned())),
-        super::titles::Gathered::Generate(inputs) => {
-            let (selection, instructions) =
-                super::titles::title_settings(&settings, &inputs.project_id);
-            let prompt = super::title_prompt::build_prompt(&super::title_prompt::TitlePrompt {
-                linked_context: None,
-                message: &inputs.message,
-                project_title: Some(&inputs.project_title),
-                previous_title: inputs.previous_title.as_deref(),
-                fork_source: inputs.fork_source.as_ref(),
-                attachments: &inputs.attachments,
-                instructions: Some(&instructions),
-            });
-            // An initial title retries twice, 2 s then 4 s apart, unless the provider refused.
-            let attempts = if str_field(&kind, "type") == Some("initial") {
-                3
-            } else {
-                1
-            };
-            let mut outcome = Err(String::new());
-            for attempt in 0..attempts {
-                if attempt > 0 {
-                    tokio::time::sleep(Duration::from_secs(2 << (attempt - 1))).await;
-                }
-                outcome = orchestrator
-                    .providers
-                    .generate_thread_title(crate::provider::text_generation::TitleRequest {
-                        cwd: inputs.cwd.clone(),
-                        prompt: prompt.clone(),
-                        selection: selection.clone(),
-                        project_id: inputs.project_id.clone(),
-                    })
-                    .await
-                    .and_then(|(raw, _)| super::title_prompt::generated_title(&raw));
-                match &outcome {
-                    Err(detail) if super::titles::retryable(detail) => {}
-                    _ => break,
-                }
+    // An initial title retries twice, 2 s then 4 s apart, unless the provider refused.
+    let attempts = if str_field(&kind, "type") == Some("initial") {
+        3
+    } else {
+        1
+    };
+    let mut attempt = 1;
+    let (settings, title, failure) = loop {
+        // Read again each time: a newer request for a title ends this one.
+        let (owned_thread, owned_request, owned_kind) =
+            (thread_id.to_owned(), request_id.to_owned(), kind.clone());
+        let gathered = orchestrator
+            .engine
+            .read(move |connection| {
+                super::titles::gather(connection, &owned_thread, &owned_request, &owned_kind)
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        let settings =
+            crate::server_config::read_settings(&orchestrator.engine.config.settings_path());
+        let inputs = match gathered {
+            super::titles::Gathered::Stale => return Ok(()),
+            super::titles::Gathered::Failed(message) => {
+                break (settings, None, Some(message.to_owned()));
             }
-            match outcome {
-                Ok(title) => {
-                    let unchanged = title.trim() == "New thread"
-                        || inputs
-                            .previous_title
-                            .as_deref()
-                            .is_some_and(|previous| title.trim() == previous.trim());
-                    (if unchanged { None } else { Some(title) }, None)
-                }
-                Err(detail) => {
-                    eprintln!("thread title generation failed for {thread_id}: {detail}");
-                    (None, Some(super::titles::failure_message(&detail)))
-                }
+            super::titles::Gathered::Generate(inputs) => inputs,
+        };
+        let (selection, instructions) =
+            super::titles::title_settings(&settings, &inputs.project_id);
+        let prompt = super::title_prompt::build_prompt(&super::title_prompt::TitlePrompt {
+            linked_context: None,
+            message: &inputs.message,
+            project_title: Some(&inputs.project_title),
+            previous_title: inputs.previous_title.as_deref(),
+            fork_source: inputs.fork_source.as_ref(),
+            attachments: &inputs.attachments,
+            instructions: Some(&instructions),
+        });
+        let outcome = orchestrator
+            .providers
+            .generate_thread_title(crate::provider::text_generation::TitleRequest {
+                cwd: inputs.cwd,
+                prompt,
+                selection,
+                project_id: inputs.project_id,
+                attachments: inputs.attachments,
+            })
+            .await
+            .and_then(|(raw, _)| super::title_prompt::generated_title(&raw));
+        match outcome {
+            Ok(title) => {
+                let unchanged = title.trim() == "New thread"
+                    || inputs
+                        .previous_title
+                        .is_some_and(|previous| title.trim() == previous.trim());
+                break (settings, (!unchanged).then_some(title), None);
+            }
+            Err(detail) if attempt == attempts || !super::titles::retryable(&detail) => {
+                eprintln!("thread title generation failed for {thread_id}: {detail}");
+                break (
+                    settings,
+                    None,
+                    Some(super::titles::failure_message(&detail)),
+                );
+            }
+            Err(_) => {
+                tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                attempt += 1;
             }
         }
     };
@@ -1709,6 +1998,8 @@ enum StartFailure {
     SessionOpen,
     /// `provider-thread-load-failure`: "Provider turn failed to start".
     ThreadLoad,
+    /// `provider-turn-recovery-failure`: "Provider turn recovery failed".
+    TurnRecovery,
     /// `SessionOpen`, for a session whose folder is gone.
     SessionWorkspaceMissing,
     /// "Couldn't recreate thread workspace".
@@ -1792,6 +2083,10 @@ async fn fail_run(
             StartFailure::Setup => (
                 "worktree-setup-failure",
                 "Couldn't set up restored workspace",
+            ),
+            StartFailure::TurnRecovery => (
+                "provider-turn-recovery-failure",
+                "Provider turn recovery failed",
             ),
             StartFailure::ThreadLoad | StartFailure::Other => (
                 "provider-thread-load-failure",
@@ -1890,6 +2185,55 @@ mod tests {
             settlement("checkpoint.capture", 1, Ok(())),
             Settlement::Succeeded
         );
+    }
+
+    #[test]
+    fn a_restart_keeps_a_finished_run_whose_checkpoint_is_still_captured() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(include_str!("../persistence/baseline_schema.sql"))
+            .unwrap();
+        let at = "2026-01-01T00:00:00.000Z";
+        let run = json!({"id": "run:1", "threadId": "t1", "ordinal": 1, "status": "waiting",
+            "startedAt": at, "rootNodeId": "node:1", "providerInstanceId": "codex"});
+        connection
+            .execute(
+                "INSERT INTO orchestration_v2_projection_runs
+                   (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+                 VALUES ('run:1', 't1', 1, 'codex', 'waiting', ?1, ?2)",
+                params![at, run.to_string()],
+            )
+            .unwrap();
+        let capture = super::super::commands::checkpoint_capture_effect("t1", "run:1", "scope:1");
+        connection
+            .execute(
+                "INSERT INTO orchestration_v2_effect_outbox (effect_id, command_id, thread_id,
+                   effect_type, payload_json, status, available_at, created_at, updated_at)
+                 VALUES (?1, ?2, 't1', 'checkpoint.capture', ?3, 'running', ?4, ?4, ?4)",
+                params![
+                    capture.id,
+                    capture.command_id,
+                    capture.request.to_string(),
+                    at
+                ],
+            )
+            .unwrap();
+        let ended = |status: &str| {
+            connection
+                .execute(
+                    "UPDATE orchestration_v2_effect_outbox SET status = ?1",
+                    [status],
+                )
+                .unwrap();
+            reconcile(&connection, Trigger::Startup, &serde_json::Map::new())
+                .unwrap()
+                .iter()
+                .flat_map(|thread| &thread.events)
+                .any(|event| event.kind == "run.updated" && event.payload["status"] == "cancelled")
+        };
+        assert!(!ended("running"));
+        assert!(!ended("pending"));
+        assert!(ended("failed"));
     }
 
     #[test]

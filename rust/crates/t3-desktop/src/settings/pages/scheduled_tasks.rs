@@ -549,6 +549,26 @@ fn next_run_label(iso: &str) -> String {
     format!("in {}d", (hours as f64 / 24.).round() as i64)
 }
 
+/// `taskScheduleLine`: when the task runs, on one line.
+pub fn schedule_line(task: &Value, zone: Option<&str>) -> String {
+    let zone = zone_label(zone, task["nextRunAt"].as_str());
+    let schedule = schedule_label(&task["schedule"], zone.as_deref());
+    if let Some(policy) = task["blockedByPolicy"].as_str() {
+        format!("{schedule} · {policy}")
+    } else if task["enabled"] != true {
+        format!("{schedule} · paused")
+    } else if let Some(next) = task["nextRunAt"].as_str() {
+        format!("{schedule} · next {}", next_run_label(next))
+    } else {
+        schedule
+    }
+}
+
+/// Opens the editor on a task another part of the window shows.
+pub fn edit(view: &mut SettingsView, task: Value, cx: &mut Context<SettingsView>) {
+    super::scheduled_editor::open(view, Some(task), None, cx);
+}
+
 /// `scheduledTasks.setEnabled` / `runNow` / `delete`, then a fresh snapshot.
 fn act(
     view: &mut SettingsView,

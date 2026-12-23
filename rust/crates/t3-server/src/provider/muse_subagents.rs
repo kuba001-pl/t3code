@@ -32,6 +32,8 @@ pub struct Shared {
     ended_at: HashMap<String, String>,
     /// `agentTitles`.
     titles: HashMap<String, String>,
+    /// `latestSubscriptionUsage`: the last `usage/changed` report.
+    pub usage: Option<Value>,
     /// `finishedBackground`: what ended while no turn of its own ran, for the next wake.
     finished: Vec<Report>,
     /// A turn Muse started by itself, held for its continuation run.

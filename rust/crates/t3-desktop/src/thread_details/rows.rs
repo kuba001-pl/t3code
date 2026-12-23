@@ -43,6 +43,55 @@ pub fn row(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
         .hover(move |style| style.bg(fill))
 }
 
+/// `ThreadDetailsSection`'s heading, with its controls at the end.
+pub fn heading(title: impl Into<SharedString>, actions: Option<AnyElement>, theme: &Theme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .min_h(px(32.))
+        .mb_1()
+        .px(px(10.))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(11.))
+                .line_height(px(16.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .child(title.into()),
+        )
+        .children(actions)
+}
+
+/// `part="icon"`: a small square control inside a row.
+pub fn action(
+    id: impl Into<ElementId>,
+    glyph: impl IntoElement,
+    enabled: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let fill = hover_fill(theme);
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(24.))
+        .rounded(px(6.))
+        .map(|button| {
+            if enabled {
+                button.cursor_pointer().hover(move |style| style.bg(fill))
+            } else {
+                button.opacity(0.64)
+            }
+        })
+        .child(glyph)
+}
+
 /// A row's text, cut at the end.
 pub fn label(text: impl Into<SharedString>) -> Div {
     div().flex_1().min_w_0().truncate().child(text.into())
@@ -135,18 +184,22 @@ pub fn select(
         .on_click(on_click)
         .child(label)
         .child(hairline(open, theme))
-        .child(secondary((id, 1usize), open, true, theme))
+        .child(secondary((id, 1usize), false, true, theme))
+}
+
+/// `part="row" tone="muted"`.
+pub fn muted(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
+    let hover_ink = theme.foreground.opacity(0.8);
+    let fill = hover_fill(theme);
+    plain(id, theme)
+        .text_color(theme.muted_foreground)
+        .cursor_pointer()
+        .hover(move |style| style.bg(fill).text_color(hover_ink))
 }
 
 /// `ThreadDetailsMoreButton`.
 pub fn more(id: &'static str, expanded: bool, remaining: usize, theme: &Theme) -> Stateful<Div> {
-    let ink = theme.muted_foreground;
-    let hover_ink = theme.foreground.opacity(0.8);
-    let fill = hover_fill(theme);
-    plain(id, theme)
-        .text_color(ink)
-        .cursor_pointer()
-        .hover(move |style| style.bg(fill).text_color(hover_ink))
+    muted(id, theme)
         .child(icon(
             if expanded {
                 "chevron-up"
@@ -154,7 +207,7 @@ pub fn more(id: &'static str, expanded: bool, remaining: usize, theme: &Theme) -
                 "chevron-down"
             },
             px(16.),
-            ink,
+            theme.muted_foreground,
         ))
         .child(if expanded {
             "Show less".to_owned()

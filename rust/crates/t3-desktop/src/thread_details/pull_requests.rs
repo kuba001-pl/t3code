@@ -19,7 +19,7 @@ use crate::pr_detail::{self, PrRef, logic};
 use crate::session::{Selection, request};
 use crate::theme::{RADIUS, Theme};
 use crate::toast::{Kind, Toast};
-use crate::ui::{host_mark, host_of_url, icon, popup, tip};
+use crate::ui::{Tipped, host_mark, host_of_url, icon, popup};
 
 const DETAIL_INTERVAL: Duration = Duration::from_secs(600);
 /// `FINDING_LIMIT` and `bounded`'s length.
@@ -592,7 +592,7 @@ impl ThreadDetails {
                 .child(rows::label(label.clone()))
                 .map(|half| match detail.clone() {
                     Some(detail) => half.tooltip(pr_tip(detail, theme.clone())),
-                    None => half.tooltip(tip(label.clone())),
+                    None => half.tip(label.clone()),
                 })
                 .on_click(open)
         };
@@ -687,7 +687,6 @@ impl ThreadDetails {
                         div().absolute().top(px(28.)).left_0().child(
                             popup(theme)
                                 .id("details-checks-popover")
-                                .occlude()
                                 .w(px(320.))
                                 .p_4()
                                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -755,7 +754,7 @@ impl ThreadDetails {
                         .min_w_0()
                         .truncate()
                         .text_color(theme.foreground)
-                        .tooltip(tip(hint))
+                        .tip(hint)
                         .child(name),
                 )
                 .child(
@@ -898,7 +897,7 @@ impl ThreadDetails {
             .text_color(ink)
             .child(label)
             .children(suffix.map(|name| icon(name, px(12.), ink)))
-            .tooltip(tip(hint))
+            .tip(hint)
             .map(|pill| {
                 if busy {
                     return pill.opacity(0.64);
@@ -976,7 +975,7 @@ impl ThreadDetails {
                 }
                 this.pulls.acting = None;
                 this.read_pull(reference, cx);
-                this.git_menu_opened(cx);
+                this.git_menu_opened(this.git_folder(cx), cx);
                 cx.notify();
             },
         );
@@ -1039,16 +1038,16 @@ impl ThreadDetails {
                 let prepared = result.and_then(|reply| {
                     let branch = reply["branch"].as_str().map(str::to_owned);
                     let worktree = reply["worktreePath"].as_str().map(str::to_owned);
-                    let seed = (worktree, branch.ok_or("The checkout has no branch.")?);
+                    let seed = (branch.ok_or("The checkout has no branch.")?, worktree);
                     Ok((seed, reply["isOnPullRequestHead"] != false))
                 });
                 let done = match prepared {
                     Ok((seed, on_head)) => {
                         // Another page may have opened meanwhile; its composer stays as it is.
                         if this.session.read(cx).selection == draft {
+                            let (branch, worktree) = seed;
                             this.session.update(cx, |session, cx| {
-                                session.draft_seed = Some(seed);
-                                cx.notify();
+                                session.start_on_branch(branch, worktree, cx);
                             });
                             cx.emit(Request::Compose(prompt));
                         }
@@ -1148,6 +1147,11 @@ impl ThreadDetails {
                     .text_color(muted)
                     .child(div().flex_none().child(text(link, "displayKey").to_owned()))
                     .child(host_mark(text(link, "tracker"), px(12.), muted))
+                    .children(
+                        detail
+                            .and_then(|detail| detail["assignees"].as_array())
+                            .and_then(|people| crate::linked_items::faces(people, theme)),
+                    )
                     .children(comments.map(|count| {
                         div()
                             .flex()
@@ -1197,9 +1201,9 @@ fn watch_eye(
                 .group_hover(group, |style| style.opacity(1.))
                 .child(icon("eye-off", px(glyph), muted)),
         )
-        .tooltip(tip(
+        .tip(
             "Watching: the agent wakes when checks finish, someone comments, or the branch conflicts. Click to stop.",
-        ))
+        )
 }
 
 /// The row's glass tooltip: title, state, branches, checks and size.

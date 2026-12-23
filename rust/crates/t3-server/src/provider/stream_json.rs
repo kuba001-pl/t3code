@@ -42,21 +42,6 @@ pub struct StreamJsonClient {
     pub frames: mpsc::WeakUnboundedSender<Value>,
 }
 
-const CLAUDE_HOST_SESSION_VARIABLES: &[&str] = &[
-    "CLAUDECODE",
-    "CLAUDE_CODE_SESSION_ID",
-    "CLAUDE_CODE_HOST_SESSION_ID",
-    "CLAUDE_CODE_CHILD_SESSION",
-    "CLAUDE_CODE_SESSION_ATTENDED",
-    "CLAUDE_CODE_MESSAGING_SOCKET",
-    "CLAUDE_CODE_MESSAGING_TOKEN",
-    "CLAUDE_CODE_EXECPATH",
-    "CLAUDE_CODE_DESKTOP_APP_VERSION",
-    "CLAUDE_EFFORT",
-    "CLAUDE_PID",
-    "CLAUDE_AGENT_SDK_VERSION",
-];
-
 /// The SDK's `Math.random().toString(36).substring(2, 15)`: up to 13 base-36 digits.
 fn request_id() -> String {
     const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
@@ -112,13 +97,12 @@ impl StreamJsonClient {
         command.args(args).current_dir(cwd);
         // `mergeClaudeProcessEnvironment`: a claude spawned with a launching Claude Code
         // session's variables would act as part of that session.
-        for name in CLAUDE_HOST_SESSION_VARIABLES {
+        for name in super::claude::HOST_SESSION_VARIABLES {
             command.env_remove(name);
         }
         command
             .env_remove("ELECTRON_RUN_AS_NODE")
             .env_remove("FORCE_CODE_TERMINAL")
-            .env("CLAUDE_CODE_ENTRYPOINT", "t3-code")
             .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

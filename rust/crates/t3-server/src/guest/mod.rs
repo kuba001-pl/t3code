@@ -26,6 +26,7 @@ use crate::orchestration::str_field;
 use crate::orchestration::thread::{Bodies, Sketch, ThreadReadError, read_thread_sketch};
 
 pub use uploads::Upload;
+pub(crate) use uploads::{destination_host_path, image_sources};
 
 const SIGNING_SECRET_NAME: &str = "guest-share-signing-key";
 const SHARE_ID_BYTES: usize = 16;
@@ -762,9 +763,9 @@ pub async fn media(
     let share_id = str_field(&share, "id").unwrap_or_default();
     let shown = sent_replies(share_id).iter().any(|text| {
         shows_image_syntax(text)
-            && uploads::image_sources(text)
+            && image_sources(text)
                 .iter()
-                .any(|source| uploads::destination_host_path(source).as_deref() == Some(path))
+                .any(|source| destination_host_path(source).as_deref() == Some(path))
     });
     if !shown {
         return Err(Access::Unavailable);

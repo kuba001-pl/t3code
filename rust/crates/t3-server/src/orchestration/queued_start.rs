@@ -7,13 +7,13 @@ use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 
 use super::commands::{
-    FRESH_CONTEXT_DETACH_REASON, SystemWrite, active_or_capturing_run, canonical_provider_thread,
-    canonical_run, canonical_user_item, instance_driver, next_run_ordinal, project_root,
-    queued_runs,
+    FRESH_CONTEXT_DETACH_REASON, active_or_capturing_run, canonical_provider_thread, canonical_run,
+    canonical_user_item, instance_driver, next_run_ordinal, project_root, queued_runs,
 };
 use super::engine::{Refusal, require};
 use super::handoff::{self, ProviderHandoff};
 use super::handoff_turn::{self, Records};
+use super::queue_hold::{self, Hold, Trigger};
 use super::sink::{Effect, Event, read_payload};
 use super::switch::{
     handoff_source_point, is_handoff_source, last_delivered_run, provider_threads, same_selection,
@@ -36,7 +36,7 @@ pub(super) fn follows_current_conversation(message: &Value) -> bool {
 }
 
 /// `isBufferedProviderNotification`.
-fn is_buffered_notification(message: &Value) -> bool {
+pub(super) fn is_buffered_notification(message: &Value) -> bool {
     let present = |key: &str| message.get(key).is_some_and(|v| !v.is_null());
     str_field(message, "createdBy") == Some("agent")
         && str_field(message, "creationSource") == Some("provider")
@@ -243,7 +243,7 @@ fn plan_switch(
                 settings
                     .get("providerInstances")
                     .and_then(|instances| instances.get(instance))
-                    .map_or(&Value::Null, |instance| &instance["config"]),
+                    .unwrap_or(&Value::Null),
             )
         };
         if current_driver != target_driver
@@ -328,6 +328,13 @@ pub(super) fn model_switch_since(
         .map(|from| json!({"from": from, "to": to})))
 }
 
+pub struct QueueStep {
+    pub events: Vec<Event>,
+    pub effects: Vec<Effect>,
+    /// The queue is held, but a buffered wake in it can start.
+    pub wakes_go: bool,
+}
+
 /// `startNextQueuedRun` once the thread is idle: the next unheld queued run starts. A system
 /// write, so it records no receipt.
 #[allow(clippy::too_many_lines)]
@@ -335,8 +342,9 @@ pub fn decide_start_next_queued(
     connection: &Connection,
     thread_id: &str,
     selected: Option<&str>,
+    trigger: Trigger,
     settings: &Map<String, Value>,
-) -> Result<Option<SystemWrite>, Refusal> {
+) -> Result<Option<QueueStep>, Refusal> {
     let Ok(thread) = super::mutations::load_thread(connection, thread_id) else {
         return Ok(None);
     };
@@ -381,6 +389,23 @@ pub fn decide_start_next_queued(
         .to_owned();
     let records = Records::load(connection, thread_id).map_err(sql)?;
     let runs = &records.runs;
+    match queue_hold::decide(connection, &thread, runs, &instance_id, trigger, settings)? {
+        Some(Hold::Wait) => return Ok(None),
+        Some(Hold::Runs { wakes_go, held }) => {
+            return Ok(Some(QueueStep {
+                events: held,
+                effects: Vec::new(),
+                wakes_go,
+            }));
+        }
+        None => {}
+    }
+    super::goal_command::ensure_supported(
+        settings,
+        &instance_id,
+        str_field(&message, "text").unwrap_or_default(),
+        message["attachments"].as_array().map_or(0, Vec::len),
+    )?;
     // Queued ordinals move after runs that started while they waited.
     let queued_ordinal = stored_run["ordinal"].as_i64().unwrap_or_default();
     let newer: Vec<String> = runs
@@ -578,7 +603,11 @@ pub fn decide_start_next_queued(
                     .instance(instance.as_deref())
             })
             .collect();
-        return Ok(Some((events, Vec::new())));
+        return Ok(Some(QueueStep {
+            events,
+            effects: Vec::new(),
+            wakes_go: false,
+        }));
     }
     let to_detach: Vec<&Value> = releasable
         .into_iter()
@@ -1030,5 +1059,9 @@ pub fn decide_start_next_queued(
         thread_id: thread_id.to_owned(),
         request: json!({"type": "provider-turn.start", "runId": run_id}),
     });
-    Ok(Some((events, effects)))
+    Ok(Some(QueueStep {
+        events,
+        effects,
+        wakes_go: false,
+    }))
 }

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 struct Start {
+    thread_id: String,
     committed: bool,
     cancelled: bool,
     notify: Arc<Notify>,
@@ -24,17 +25,25 @@ impl Starts {
     }
 
     /// Registers a start; the returned notify fires when an interrupt cancels it.
-    pub fn begin(&self, run_id: &str) -> Arc<Notify> {
+    pub fn begin(&self, run_id: &str, thread_id: &str) -> Arc<Notify> {
         let notify = Arc::new(Notify::new());
         self.lock().insert(
             run_id.to_owned(),
             Start {
+                thread_id: thread_id.to_owned(),
                 committed: false,
                 cancelled: false,
                 notify: notify.clone(),
             },
         );
         notify
+    }
+
+    /// A run of the thread is being started: its provider has not taken the prompt yet.
+    pub fn is_starting(&self, thread_id: &str) -> bool {
+        self.lock()
+            .values()
+            .any(|start| start.thread_id == thread_id)
     }
 
     pub fn end(&self, run_id: &str) {
@@ -73,10 +82,10 @@ mod tests {
     #[test]
     fn an_interrupt_only_undoes_an_uncommitted_start() {
         let starts = Starts::default();
-        starts.begin("r1");
+        starts.begin("r1", "t");
         assert!(starts.cancel("r1"));
         assert!(!starts.commit("r1"));
-        starts.begin("r2");
+        starts.begin("r2", "t");
         assert!(starts.commit("r2"));
         assert!(!starts.cancel("r2"));
         assert!(!starts.cancel("unknown"));

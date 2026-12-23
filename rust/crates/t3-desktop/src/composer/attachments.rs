@@ -13,17 +13,17 @@ use gpui_kit::{
     Task, Window, deferred, div, img, px,
 };
 use serde_json::{Value, json};
-use t3_client::t3_protocol::common::{RuntimeMode, ThreadId};
+use t3_client::t3_protocol::common::{ProjectId, RuntimeMode, ThreadId};
 
 use super::Composer;
 use super::draft_store::{Draft, DraftStore, Stored, StoredFile, without_missing};
 use crate::attachment_view::AttachFile;
 use crate::attachments::{self, Attachment, Kind, Source, Upload};
 use crate::bridge::{self, Pump};
-use crate::session::{Connection, DraftHome, Outgoing, Selection, Session};
+use crate::session::{DraftHome, Outgoing, Selection, Session, picks};
 use crate::theme::{RADIUS, Theme};
 use crate::toast::{self, Toast};
-use crate::ui::{icon, theme, tip};
+use crate::ui::{Tipped, icon, theme};
 
 /// `PASTED_TEXT_ATTACHMENT_THRESHOLD_BYTES` and `PROVIDER_SEND_TURN_MAX_INPUT_CHARS`.
 const PASTE_THRESHOLD: usize = 32 * 1024;
@@ -142,7 +142,14 @@ impl gpui_kit::Global for SavedDrafts {}
 
 fn saved(cx: &mut App) -> &mut SavedDrafts {
     if cx.try_global::<SavedDrafts>().is_none() {
-        let drafts = DraftStore::open(cx).into_iter().map(|(key, stored)| {
+        let stored = DraftStore::open(cx);
+        for (key, picks) in stored
+            .iter()
+            .filter_map(|(key, d)| Some((key, d.picks.clone()?)))
+        {
+            picks::edit(key, cx, |held| *held = picks);
+        }
+        let drafts = stored.into_iter().map(|(key, stored)| {
             let draft = SavedDraft {
                 attached: stored.files.len(),
                 home: stored.home,
@@ -195,6 +202,22 @@ impl SavedDrafts {
         saved.discarded.insert(thread.to_owned());
         draft.stored = DraftStore::take(thread, cx);
         Some(draft)
+    }
+
+    /// Drops the drafts of a removed machine's threads and projects.
+    pub fn forget(threads: &HashSet<ThreadId>, projects: &HashSet<ProjectId>, cx: &mut App) {
+        let gone = |id: &str, draft: &SavedDraft| {
+            let home = draft.home.as_ref();
+            threads.contains(id) || home.is_some_and(|home| projects.contains(&home.project))
+        };
+        let removed: Vec<String> = saved_drafts(cx)
+            .extract_if(|id, draft| gone(id, draft))
+            .map(|(id, _)| id)
+            .collect();
+        for id in removed {
+            DraftStore::take(&id, cx);
+            picks::forget(&id, cx);
+        }
     }
 
     /// Takes a discard back, unless the thread has a new draft by now.
@@ -321,6 +344,7 @@ impl Composer {
 
     /// The draft of `surface` as the composer holds it, for the disk.
     fn note(&self, surface: &Surface, cx: &mut App) {
+        let picks = picks::of(&surface.key, cx).cloned();
         let text = match self.question_request {
             Some(_) => self.stashed_prompt.clone().unwrap_or_default().into(),
             None => self.input.read(cx).value(),
@@ -331,6 +355,7 @@ impl Composer {
             reply: self.reply.as_ref(),
             files: (self.attachments.lists.get(&surface.key)).map_or(&[], Vec::as_slice),
             home: surface.home.as_ref(),
+            picks: picks.as_ref(),
         };
         DraftStore::note(&surface.key, &draft, cx);
     }
@@ -346,19 +371,22 @@ impl Composer {
         let Some(saved) = saved_drafts(cx).get(key) else {
             return;
         };
-        let (text, contexts, reply, home) = (
+        let (text, contexts, reply, home, unread) = (
             saved.text.clone(),
             saved.terminal_contexts.clone(),
             saved.reply.clone(),
             saved.home.clone(),
+            saved.unread.clone(),
         );
-        if !saved.unread.is_empty() {
+        let picks = picks::of(key, cx).cloned();
+        if !unread.is_empty() {
             let stored = Stored {
                 text,
                 contexts,
                 reply,
-                files: saved.unread.clone(),
+                files: unread,
                 home,
+                picks,
             };
             DraftStore::put(key, stored, cx);
             return;
@@ -369,6 +397,7 @@ impl Composer {
             reply: reply.as_ref(),
             files: self.attachments.lists.get(key).map_or(&[], Vec::as_slice),
             home: home.as_ref(),
+            picks: picks.as_ref(),
         };
         DraftStore::note(key, &draft, cx);
     }
@@ -847,7 +876,7 @@ impl Composer {
 
     /// Uploads that failed while the connection was down start again when it is back.
     pub(super) fn follow_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let offline = self.session.read(cx).connection != Connection::Connected;
+        let offline = !self.session.read(cx).is_connected();
         if std::mem::replace(&mut self.attachments.offline, offline) && !offline {
             self.retry_failed(window, cx);
         }
@@ -1269,11 +1298,11 @@ impl Composer {
                         .hover(move |style| style.bg(hover))
                         .child(icon("paperclip", px(16.), theme.muted_foreground).mt(px(2.)))
                         .when(!open, |button| {
-                            button.tooltip(tip(if local {
+                            button.tip(if local {
                                 "Attach files or a folder"
                             } else {
                                 "Attach files"
-                            }))
+                            })
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle_attach_menu(window, cx);
@@ -1498,7 +1527,7 @@ fn tile(file: &Attachment, theme: &Theme, cx: &Context<Composer>) -> AnyElement 
                 tile_button(format!("retry-{}", file.id), "refresh-cw")
                     .left(px(4.))
                     .bottom(px(4.))
-                    .tooltip(tip(reason.clone()))
+                    .tip(reason.clone())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.start_upload(&retry, window, cx);
@@ -1570,7 +1599,7 @@ fn file_row(file: &Attachment, theme: &Theme, cx: &Context<Composer>) -> AnyElem
         .children(match &file.upload {
             Upload::Failed(reason) => Some(
                 button(format!("retry-{}", file.id), "refresh-cw")
-                    .tooltip(tip(reason.clone()))
+                    .tip(reason.clone())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.start_upload(&retry, window, cx);
                     })),
@@ -1628,7 +1657,7 @@ pub(super) fn draft_chip(
     crate::chips::attachment_chip(glyph, &attachment.name, suffix, ink)
         .id(gpui_kit::SharedString::from(format!("draft-{id}")))
         .cursor_pointer()
-        .tooltip(tip(attachment.tooltip()))
+        .tip(attachment.tooltip())
         .on_click(move |_, window, cx| {
             let _ = composer.update(cx, |this, cx| this.open_attachment(&id, window, cx));
         })

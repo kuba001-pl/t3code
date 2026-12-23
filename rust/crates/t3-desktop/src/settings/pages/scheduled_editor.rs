@@ -148,8 +148,7 @@ fn capability(view: &SettingsView, name: &str, cx: &gpui_kit::App) -> bool {
 
 fn connected(view: &SettingsView, cx: &gpui_kit::App) -> bool {
     let session = view.session.read(cx);
-    session.client().is_some()
-        && matches!(session.connection, crate::session::Connection::Connected)
+    session.client().is_some() && session.is_connected()
 }
 
 #[derive(Clone)]
@@ -2761,14 +2760,9 @@ pub fn render(
 
     let machine = {
         let session = view.session.read(cx);
-        crate::settings::machine_icon(&session.server_settings, &session.server_config)
+        session.icon()
     };
-    let environment = view
-        .session
-        .read(cx)
-        .environment_label
-        .clone()
-        .unwrap_or_else(|| "Unavailable environment".into());
+    let environment = view.session.read(cx).environment_label().to_owned();
     let runs_on = select(
         view,
         "sched-environment",

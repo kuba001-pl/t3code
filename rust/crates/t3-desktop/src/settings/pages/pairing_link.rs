@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
-use super::connections::{SCOPES, session_permissions};
+use super::connections::{SCOPES, held_scopes};
 use super::dialogs;
 use super::wizard;
 use crate::settings::SettingsView;
@@ -80,8 +80,8 @@ fn toggle(current: &[String], scope: &str, checked: bool) -> Vec<String> {
 }
 
 /// The picks this client may hand out (`selectedScopes`).
-fn selected(view: &SettingsView) -> Vec<String> {
-    let delegatable = session_permissions(view).unwrap_or_default();
+fn selected(view: &SettingsView, cx: &gpui_kit::App) -> Vec<String> {
+    let delegatable = held_scopes(view, cx);
     picked(view)
         .into_iter()
         .filter(|scope| delegatable.contains(scope))
@@ -89,7 +89,7 @@ fn selected(view: &SettingsView) -> Vec<String> {
 }
 
 fn create(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
-    let scopes = selected(view);
+    let scopes = selected(view, cx);
     if scopes.is_empty() || view.scratch.contains_key(BUSY) {
         return;
     }
@@ -178,9 +178,9 @@ pub fn render(
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
     let busy = view.scratch.contains_key(BUSY);
-    let delegatable = session_permissions(view).unwrap_or_default();
+    let delegatable = held_scopes(view, cx);
     let picks = picked(view);
-    let chosen = selected(view);
+    let chosen = selected(view, cx);
     let fresh = !view.inputs.contains_key(LABEL);
     let label_field = dialogs::input(
         view,

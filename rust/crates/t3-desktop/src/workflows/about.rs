@@ -7,6 +7,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 use serde_json::Value;
+use t3_client::t3_protocol::shell::ServerKey;
 
 use super::feed::{state_word, workflow_chip};
 use super::model::{self, Node, Snapshot};
@@ -16,6 +17,8 @@ use crate::ui::theme;
 
 pub struct RunsAbout {
     session: Entity<Session>,
+    /// The machine `item`'s project is on.
+    server: ServerKey,
     item: Value,
     nodes: Vec<Node>,
 }
@@ -24,26 +27,28 @@ impl RunsAbout {
     pub fn new(session: Entity<Session>) -> Self {
         Self {
             session,
+            server: ServerKey::default(),
             item: Value::Null,
             nodes: Vec::new(),
         }
     }
 
     /// Reads the runs about `item` (`WorkflowRunsAboutInput`).
-    pub fn show(&mut self, item: Value, cx: &mut Context<Self>) {
+    pub fn show(&mut self, server: ServerKey, item: Value, cx: &mut Context<Self>) {
         if self.item != item {
             self.nodes.clear();
         }
         self.item = item.clone();
+        self.server = server;
         let session = self.session.clone();
-        if session.read(cx).server_settings["workflowsEnabled"] != true {
+        if session.read(cx).machine(server).server_settings["workflowsEnabled"] != true {
             self.nodes.clear();
             return;
         }
         let this = cx.entity().downgrade();
         session.update(cx, |session, cx| {
             let asked = item.clone();
-            session.rpc("workflows.about", item, cx, move |_, result, cx| {
+            session.rpc_on(server, "workflows.about", item, cx, move |_, result, cx| {
                 let nodes = result
                     .ok()
                     .and_then(|mut about| {
@@ -104,8 +109,10 @@ impl Render for RunsAbout {
                     .hover(move |style| style.bg(hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let run_id = run_id.clone();
-                        this.session
-                            .update(cx, |session, cx| session.show_workflow_run(run_id, cx));
+                        let server = this.server;
+                        this.session.update(cx, |session, cx| {
+                            session.show_workflow_run_on(server, run_id, cx);
+                        });
                     }))
                     .child(workflow_chip(&node.run.workflow, &theme))
                     .child(

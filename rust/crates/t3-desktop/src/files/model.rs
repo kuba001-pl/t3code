@@ -35,30 +35,42 @@ pub fn parent_of(path: &str) -> &str {
     path.rfind('/').map_or("", |index| &path[..index])
 }
 
-/// ICU's root collation in short: punctuation, then digits, then letters.
-fn collation_key(c: char) -> (u8, char) {
-    let class = if c.is_alphabetic() {
-        2
-    } else if c.is_numeric() {
-        1
-    } else {
-        0
-    };
-    (class, c)
+/// `compareSegmentValues`: numbers in a name by their value, the rest letter by letter,
+/// ignoring case.
+fn compare_names(a: &str, b: &str) -> Ordering {
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let (mut left, mut right) = (a.as_str(), b.as_str());
+    while !left.is_empty() && !right.is_empty() {
+        let digits = |text: &str| {
+            text.find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(text.len())
+        };
+        let (left_digits, right_digits) = (digits(left), digits(right));
+        if left_digits > 0 && right_digits > 0 {
+            let (x, y) = (&left[..left_digits], &right[..right_digits]);
+            let (x, y) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
+            let order = x.len().cmp(&y.len()).then_with(|| x.cmp(y));
+            if order != Ordering::Equal {
+                return order;
+            }
+            (left, right) = (&left[left_digits..], &right[right_digits..]);
+            continue;
+        }
+        let (x, y) = (left.chars().next(), right.chars().next());
+        if x != y {
+            return x.cmp(&y);
+        }
+        let width = x.map_or(0, char::len_utf8);
+        (left, right) = (&left[width..], &right[width..]);
+    }
+    left.len().cmp(&right.len()).then_with(|| a.cmp(&b))
 }
 
-/// `defaultChildrenComparator`: folders, then dot-names, then case-insensitive names.
+/// `comparePreparedEntries`: folders, then names.
 pub fn compare(a: &Entry, b: &Entry) -> Ordering {
     b.dir
         .cmp(&a.dir)
-        .then_with(|| b.name().starts_with('.').cmp(&a.name().starts_with('.')))
-        .then_with(|| {
-            let a = a.name().to_lowercase();
-            let b = b.name().to_lowercase();
-            a.chars()
-                .map(collation_key)
-                .cmp(b.chars().map(collation_key))
-        })
+        .then_with(|| compare_names(a.name(), b.name()))
 }
 
 /// One visible row.
@@ -295,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn sorts_folders_then_dot_names_then_names() {
+    fn sorts_folders_then_names_by_their_numbers() {
         let mut entries = [
             file("b.ts"),
             file("A.ts"),
@@ -303,10 +315,14 @@ mod tests {
             file(".env"),
             dir(".git"),
             file("_x"),
+            file("part-10.ts"),
+            file("part-9.ts"),
         ];
         entries.sort_by(compare);
         let names: Vec<_> = entries.iter().map(Entry::name).collect();
-        assert_eq!(names, [".git", "src", ".env", "_x", "A.ts", "b.ts"]);
+        let files = [".env", "_x", "A.ts", "b.ts", "part-9.ts", "part-10.ts"];
+        assert_eq!(names[..2], [".git", "src"]);
+        assert_eq!(names[2..], files);
     }
 
     #[test]

@@ -7,8 +7,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
+use super::muse_adapter::LATEST_DATE_MS;
 use super::muse_rpc;
-use super::status::{PROBE_ENV, parse_version};
+use super::status::{PROBE_ENV, UsageReport, parse_version};
 
 /// `DEFAULT_TIMEOUT_MS`.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(4);
@@ -142,6 +143,46 @@ fn catalog_models(catalog: &Value) -> Option<Vec<Value>> {
             "isDefault": model["isDefault"] == true, "capabilities": model_capabilities(Some(model))}));
     }
     Some(models)
+}
+
+/// `museUsageToLimits`: a `usage/changed` report as Limits windows, with its tier as the plan.
+/// `None` when it does not fit `MuseSubscriptionUsage`.
+pub(super) fn usage_report(usage: &Value) -> Option<UsageReport> {
+    let date = |value: &Value| {
+        value
+            .as_f64()
+            .filter(|ms| *ms > 0.0 && *ms <= LATEST_DATE_MS)
+            .map(|ms| crate::time::format_iso(ms as i64))
+    };
+    let used = |window: &Value| {
+        window["usedPercent"]
+            .as_f64()
+            .filter(|used| *used >= 0.0)
+            .map(|used| {
+                if used > 100.0 {
+                    json!(100)
+                } else {
+                    window["usedPercent"].clone()
+                }
+            })
+    };
+    let (window, weekly) = (&usage["window"], &usage["weekly"]);
+    let duration = window["windowDurationMins"]
+        .as_f64()
+        .filter(|mins| *mins > 0.0)?;
+    let tier = usage["tier"].as_str()?.trim();
+    Some(UsageReport {
+        checked_at: date(&usage["observedAtMs"])?,
+        windows: vec![
+            json!({"id": "session", "kind": "session", "label": "Session",
+                "usedPercent": used(window)?, "resetsAt": date(&window["resetsAtMs"])?,
+                "windowDurationMins": if duration.fract() == 0.0 { json!(duration as i64) } else { json!(duration) }}),
+            json!({"id": "weekly", "kind": "weekly", "label": "Weekly",
+                "usedPercent": used(weekly)?, "resetsAt": date(&weekly["resetsAtMs"])?,
+                "windowDurationMins": 7 * 24 * 60}),
+        ],
+        plan: (!tier.is_empty()).then(|| tier.to_owned()),
+    })
 }
 
 fn fields(installed: bool, version: Option<&str>, status: &str, message: Option<&str>) -> Value {

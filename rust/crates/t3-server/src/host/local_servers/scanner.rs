@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
+use crate::provider::Providers;
+
 use super::parse::{
     self, Owner, Server, Snapshot, Terminal, has_devtools_port_argument, js_trim, local_server_key,
     normalize_configured_urls, parse_lsof_output, parse_proc_environ_thread, parse_proc_net_tcp,
@@ -389,8 +391,13 @@ impl Scanner {
     }
 
     /// `stopServer`: SIGTERM, then SIGKILL, for the job behind a listed server.
-    pub async fn stop_server(&self, pid: u32, port: u16) -> Result<(), StopError> {
-        self.signal_until_stopped(pid, port).await?;
+    pub async fn stop_server(
+        &self,
+        providers: &Providers,
+        pid: u32,
+        port: u16,
+    ) -> Result<(), StopError> {
+        self.signal_until_stopped(providers, pid, port).await?;
         // Subscribers see the server leave now rather than on the next poll.
         if self.state.lock().expect("scanner state").retain_count > 0 {
             self.poll_tick().await;
@@ -398,7 +405,12 @@ impl Scanner {
         Ok(())
     }
 
-    async fn signal_until_stopped(&self, pid: u32, port: u16) -> Result<(), StopError> {
+    async fn signal_until_stopped(
+        &self,
+        providers: &Providers,
+        pid: u32,
+        port: u16,
+    ) -> Result<(), StopError> {
         if cfg!(windows) {
             return Err(StopError::Unsupported);
         }
@@ -425,8 +437,23 @@ impl Scanner {
         }
         let group = stoppable_process_group(&table, pid, i64::from(std::process::id()))
             .ok_or(StopError::SharedGroup)?;
-        if !signal_group(group, rustix::process::Signal::TERM)? {
-            return Ok(());
+        // Told before the signal, since the CLI can report the exit before a later step runs.
+        let command = match table.get(&group).map(|leader| leader.parent) {
+            Some(parent) => tokio::task::spawn_blocking(move || agent_command(group, parent))
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        if let Some(command) = &command {
+            providers.note_command_stop(command).await;
+        }
+        let signalled = signal_group(group, rustix::process::Signal::TERM);
+        if !matches!(signalled, Ok(true)) {
+            if let Some(command) = &command {
+                providers.abandon_command_stop(command).await;
+            }
+            return signalled.map(|_| ());
         }
         // While one of the group's original members is still in it, the group has not been
         // reused, so SIGKILL goes only to the job that ignored SIGTERM.
@@ -484,6 +511,25 @@ async fn read_group_table() -> Result<HashMap<i64, GroupRow>, StopError> {
             Some((pid, GroupRow { parent, group }))
         })
         .collect())
+}
+
+/// `agentCommandsInGroup`: the agent command a group's leader runs. A job the command moved to a
+/// group of its own inherits the name from its parent, and stopping that job does not end the
+/// command.
+fn agent_command(leader: i64, parent: i64) -> Option<String> {
+    let inherited = read_command_name(parent)?;
+    read_command_name(leader)?.filter(|command| inherited.as_ref() != Some(command))
+}
+
+/// `None` when the process cannot be read.
+fn read_command_name(pid: i64) -> Option<Option<String>> {
+    if cfg!(target_os = "linux") {
+        let raw = read_string(&format!("/proc/{pid}/environ")).ok()?;
+        return Some(parse::command_name(raw.split('\0')));
+    }
+    let args = ["-E", "-ww", "-o", "command=", "-p", &pid.to_string()];
+    let stdout = run_command("ps", &args, PS_TIMEOUT, PS_MAX_OUTPUT_BYTES).ok()?;
+    Some(parse::command_name(stdout.split_whitespace()))
 }
 
 /// `stoppableProcessGroup`: `None` when the group also holds this server, one of its ancestors,

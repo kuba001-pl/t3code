@@ -23,7 +23,7 @@ use crate::session::Session;
 use crate::settings::pages::pairing_link::checkbox;
 use crate::settings::widgets;
 use crate::theme::{RADIUS, Theme};
-use crate::ui::{icon, theme, tip};
+use crate::ui::{Tipped, icon, theme};
 
 pub struct CommitDialog {
     session: Entity<Session>,
@@ -58,7 +58,10 @@ impl CommitDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let typed = details.update(cx, |details, _| std::mem::take(&mut details.runner.message));
+        let typed = details.update(cx, |details, _| {
+            details.runner.draft_in(&folder);
+            std::mem::take(&mut details.runner.message)
+        });
         let message = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 12)
@@ -68,7 +71,8 @@ impl CommitDialog {
         let stops = [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()];
         let focus = message.focus_handle(cx);
         window.focus(&focus, cx);
-        let name = {
+        let repository = details.read(cx).repository_name(&folder, cx);
+        let name = repository.unwrap_or_else(|| {
             let session = session.read(cx);
             let project = session.current_project(cx);
             let mut projects = session.shell.projects.iter();
@@ -76,7 +80,7 @@ impl CommitDialog {
                 .find(|candidate| Some(&candidate.id) == project.as_ref())
                 .map(|project| project.title.clone())
                 .unwrap_or_default()
-        };
+        });
         let mut this = Self {
             session,
             details,
@@ -178,7 +182,7 @@ impl CommitDialog {
             files: (picked.len() != files.len()).then_some(picked),
             feature_branch,
             expected_branch: branch,
-            ..Run::new(Action::Commit)
+            ..Run::new(Action::Commit, self.folder.clone())
         };
         self.details
             .update(cx, |details, cx| details.start(run, cx));
@@ -265,7 +269,7 @@ impl CommitDialog {
                                 .truncate()
                                 .text_ellipsis_start()
                                 .when(out, |name| name.text_color(muted))
-                                .tooltip(tip(path.clone()))
+                                .tip(path.clone())
                                 .child(path),
                         )
                         .child(if out {

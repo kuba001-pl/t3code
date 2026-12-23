@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, Page, SettingsView, page_section, title};
 use crate::theme::Theme;
+use crate::ui::Tipped as _;
 use crate::ui::icon;
 
 /// A muted inline link inside a description (`<a className="underline">`).
@@ -24,79 +25,68 @@ fn link(id: &str, label: &str, theme: &Theme) -> gpui_kit::Stateful<gpui_kit::Di
         .child(label.to_owned())
 }
 
+/// `WorkflowSkippedRunsRow`.
+fn skipped_runs(
+    view: &mut SettingsView,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    const KEY: &str = "workflowSkippedRunsKept";
+    const MOST: u64 = 10_000;
+    let mixed = view.mixed(KEY, cx);
+    let kept = view.value(KEY, cx).as_u64().unwrap_or_default();
+    let (shown, placeholder) = if mixed {
+        (String::new(), "Mixed")
+    } else {
+        (kept.to_string(), "")
+    };
+    let id = "workflow-skipped-runs";
+    let field = view.text_field(
+        id,
+        &shown,
+        placeholder,
+        Some(96.),
+        window,
+        cx,
+        move |this, text, cx| match text.trim().parse::<u64>() {
+            Ok(next) if mixed || next != kept => {
+                this.update(vec![(KEY, next.min(MOST).into())], cx);
+            }
+            _ => cx.notify(),
+        },
+    );
+    Row::new(title(id))
+        .description("How many skipped runs each workflow keeps in its history. Older skipped runs are deleted; runs that did something are always kept.")
+        .reset(view.reset_for(id, KEY, theme, cx))
+        .control(field)
+        .render(theme)
+}
+
 pub fn labs(
     view: &mut SettingsView,
     theme: &Theme,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
-    let guest = Row::new(title("guest-links"))
-        .description_element(
-            div()
-                .flex()
-                .flex_wrap()
-                .child("Share a thread with a guest who watches it live in a browser and sends messages you approve. Needs T3 Connect: sign in and link this machine in\u{a0}")
-                .child(
-                    link("labs-access-link", "Sharing & access", theme)
-                        .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Access, cx))),
-                )
-                .child(". Turning it off stops every guest link."),
-        )
-        .control({
-            let on = view.bool("guestSharingEnabled", cx);
-            view.switch(
-                "guest-links",
-                on,
-                move |this, cx| this.update(vec![("guestSharingEnabled", Value::Bool(!on))], cx),
-                theme,
-                cx,
-            )
-        })
-        .render(theme);
-    let simlock = Row::new(title("simlock-hosts"))
-        .description_element(
-            div()
-                .flex()
-                .flex_wrap()
-                .child("Let the Device panel lease simulators and emulators from your own pool, added in\u{a0}")
-                .child(
-                    link("labs-devices-link", "Devices", theme)
-                        .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Devices, cx))),
-                )
-                .child(". An alpha that may change or break. T3 Code never installs Simlock."),
-        )
-        .control({
-            let on = view.bool("simlockDeviceHostsEnabled", cx);
-            view.switch(
-                "simlock-hosts",
-                on,
-                move |this, cx| {
-                    this.update(vec![("simlockDeviceHostsEnabled", Value::Bool(!on))], cx);
-                },
-                theme,
-                cx,
-            )
-        })
-        .render(theme);
-    let x86sim = Row::new(title("x86sim-apple-devices"))
-        .description_element(
-            div()
-                .flex()
-                .flex_wrap()
-                .child("Run iPhone, iPad and other Apple simulators in the Device panel on machines without Xcode, using this build's own simulator engine. Highly experimental: expect missing apps, crashes and breaking changes. On a Mac with Xcode, the Device panel uses Xcode's simulators either way. Turning it off shuts down these simulators and closes them in every thread."),
-        )
-        .control({
-            let on = view.bool("x86simEnabled", cx);
-            view.switch(
-                "x86sim-apple-devices",
-                on,
-                move |this, cx| this.update(vec![("x86simEnabled", Value::Bool(!on))], cx),
-                theme,
-                cx,
-            )
-        })
-        .render(theme);
-    let beta = vec![
+    let access = link("labs-access-link", "Sharing & access", theme)
+        .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Access, cx)));
+    let guest = widgets::with_link(
+        "Share a thread with a guest who watches it live in a browser and sends messages you approve. Needs T3 Connect: sign in and link this machine in ",
+        access,
+        ". Turning it off stops every guest link.",
+    );
+    let devices = link("labs-devices-link", "Devices", theme)
+        .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Devices, cx)));
+    let simlock = widgets::with_link(
+        "Let the Device panel lease simulators and emulators from your own pool, added in ",
+        devices,
+        ". An alpha that may change or break. T3 Code never installs Simlock.",
+    );
+    let skipped_runs = view
+        .bool("workflowsEnabled", cx)
+        .then(|| skipped_runs(view, theme, window, cx));
+    let mut beta = vec![
         view.switch_row(
             "boring-sidebar",
             "Group sidebar threads into project folders. Pinned threads stay on top, and Snoozed and Settled stay below the folders.",
@@ -111,7 +101,7 @@ pub fn labs(
             theme,
             cx,
         ),
-        guest,
+        view.switch_row("guest-links", guest, "guestSharingEnabled", theme, cx),
         view.switch_row(
             "workflows-beta",
             "Run multi-step workflows from files in the workflows folder of this server's T3 home. Open them from the command palette. While off, nothing in that folder runs; runs wait until it is on again.",
@@ -119,6 +109,9 @@ pub fn labs(
             theme,
             cx,
         ),
+    ];
+    beta.extend(skipped_runs);
+    beta.extend([
         view.switch_row(
             "background-compaction-beta",
             "Prepare context while the agent works with Codex, Claude, Pi, OpenCode 1.x. In Codex tests, pauses fell from 7–8 seconds to about 20 ms. Codex requires remote compaction v2 and applies changes on the next turn.",
@@ -133,9 +126,15 @@ pub fn labs(
             theme,
             cx,
         ),
-        simlock,
-        x86sim,
-    ];
+        view.switch_row("simlock-hosts", simlock, "simlockDeviceHostsEnabled", theme, cx),
+        view.switch_row(
+            "x86sim-apple-devices",
+            "Run iPhone, iPad and other Apple simulators in the Device panel on machines without Xcode, using this build's own simulator engine. Highly experimental: expect missing apps, crashes and breaking changes. On a Mac with Xcode, the Device panel uses Xcode's simulators either way. Turning it off shuts down these simulators and closes them in every thread.",
+            "x86simEnabled",
+            theme,
+            cx,
+        ),
+    ]);
     vec![page_section("beta", "Beta", beta, theme)]
 }
 
@@ -158,7 +157,7 @@ pub fn about(
             .text_color(theme.muted_foreground)
             .cursor_pointer()
             .child(version)
-            .tooltip(crate::ui::tip("Copy version"))
+            .tip("Copy version")
             .on_click(move |_, _, cx| {
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(version.to_owned()));
                 crate::toast::show(
@@ -467,7 +466,7 @@ fn archived_row(
                         theme.foreground
                     },
                 ))
-                .tooltip(crate::ui::tip(label))
+                .tip(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let payload = json!({
                         "type": kind,

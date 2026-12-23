@@ -262,48 +262,69 @@ fn discovered_models(models: &[Value]) -> Vec<Value> {
 }
 
 /// `providerModelsFromSettings` with empty capabilities for custom models.
-pub(crate) fn with_custom_models(mut models: Vec<Value>, config: &Value) -> Vec<Value> {
-    let entries: Vec<(String, String)> = config["customModels"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| {
-            let (slug, name) = match entry {
-                Value::String(slug) => (slug.trim().to_owned(), slug.trim().to_owned()),
-                entry => {
-                    let slug = entry["slug"].as_str()?.trim().to_owned();
-                    let name = entry["name"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|name| !name.is_empty())
-                        .map_or_else(|| slug.clone(), str::to_owned);
-                    (slug, name)
-                }
-            };
-            (!slug.is_empty()).then_some((slug, name))
-        })
-        .collect();
-    if entries.is_empty() {
-        return models;
+pub(crate) fn with_custom_models(models: Vec<Value>, config: &Value) -> Vec<Value> {
+    models_with_custom(models, config, &json!({"optionDescriptors": []}))
+}
+
+/// A `customModels` setting (`readCustomModelEntries`).
+pub(crate) struct CustomModel {
+    pub slug: String,
+    name: String,
+    capabilities: Option<Value>,
+}
+
+pub(crate) fn custom_model_entries(config: &Value) -> Vec<CustomModel> {
+    let mut entries: Vec<CustomModel> = Vec::new();
+    let trimmed = |value: &Value| {
+        let text = value.as_str()?.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    };
+    for raw in config["customModels"].as_array().into_iter().flatten() {
+        let Some(slug) = trimmed(if raw.is_string() { raw } else { &raw["slug"] }) else {
+            continue;
+        };
+        if entries.iter().any(|entry| entry.slug == slug) {
+            continue;
+        }
+        entries.push(CustomModel {
+            name: trimmed(&raw["name"]).unwrap_or_else(|| slug.clone()),
+            capabilities: raw["capabilities"].as_object().map(|capabilities| {
+                let descriptors = capabilities.get("optionDescriptors");
+                json!({"optionDescriptors": descriptors.cloned().unwrap_or_else(|| json!([]))})
+            }),
+            slug,
+        });
     }
+    entries
+}
+
+/// `providerModelsFromSettings`: the user's models behind the provider's, which take the names the
+/// user gave them. A model without its own options gets `capabilities`.
+pub(crate) fn models_with_custom(
+    mut models: Vec<Value>,
+    config: &Value,
+    capabilities: &Value,
+) -> Vec<Value> {
+    let entries = custom_model_entries(config);
     for model in &mut models {
-        if let Some((_, name)) = entries
+        if let Some(entry) = entries
             .iter()
-            .find(|(slug, name)| model["slug"] == slug.as_str() && name != slug)
+            .find(|entry| model["slug"] == entry.slug.as_str() && entry.name != entry.slug)
             && let Value::Object(fields) = model
         {
             fields.remove("shortName");
-            fields.insert("name".into(), json!(name));
+            fields.insert("name".into(), json!(entry.name));
         }
     }
-    let mut seen: std::collections::HashSet<String> = models
-        .iter()
-        .filter_map(|model| model["slug"].as_str().map(str::to_owned))
-        .collect();
-    for (slug, name) in entries {
-        if seen.insert(slug.clone()) {
-            models.push(json!({"slug": slug, "name": name, "isCustom": true,
-                "capabilities": {"optionDescriptors": []}}));
+    for entry in entries {
+        if models
+            .iter()
+            .all(|model| model["slug"] != entry.slug.as_str())
+        {
+            models.push(
+                json!({"slug": entry.slug, "name": entry.name, "isCustom": true,
+                "capabilities": entry.capabilities.as_ref().unwrap_or(capabilities)}),
+            );
         }
     }
     models

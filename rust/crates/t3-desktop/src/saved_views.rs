@@ -17,6 +17,7 @@ use gpui_kit::Focusable as _;
 use crate::menu;
 use crate::settings::widgets::{fade, field_bg, shadow_xs};
 use crate::theme::{RADIUS, RADIUS_2XL, Theme};
+use crate::ui::Tipped as _;
 use crate::ui::icon;
 
 /// `SAVED_VIEW_NAME_MAX_LENGTH`.
@@ -218,7 +219,7 @@ pub fn menu_rows<T: SavedViewsHost>(
                     muted,
                 ))
                 .child(div().flex_1().min_w_0().truncate().child(view.name.clone()))
-                .tooltip(crate::ui::tip(view.name.clone()))
+                .tip(view.name.clone())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.close_views_menu();
                     this.saved_views().selected = Some(id.clone());
