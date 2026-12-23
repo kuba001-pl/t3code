@@ -1,5 +1,6 @@
 //! What the git row offers for a repository's status (`GitActionsControl.logic.ts`).
 
+use crate::i18n::t;
 use serde_json::Value;
 
 /// `VcsStatusResult`, from the status stream's local and remote halves.
@@ -67,8 +68,8 @@ impl Terms {
                 long: "change request",
             },
             _ => Self {
-                short: "PR",
-                long: "pull request",
+                short: t("PR"),
+                long: t("pull request"),
             },
         }
     }
@@ -137,15 +138,15 @@ impl QuickAction {
 /// `resolveQuickAction`.
 pub fn quick_action(status: Option<&Status>, busy: bool) -> QuickAction {
     if busy {
-        return QuickAction::hint("Commit", "Git action in progress.");
+        return QuickAction::hint(t("Commit"), t("Git action in progress."));
     }
     let Some(s) = status else {
-        return QuickAction::hint("Commit", "Git status is unavailable.");
+        return QuickAction::hint(t("Commit"), t("Git status is unavailable."));
     };
     let Terms { short, long } = s.terms();
     if s.branch.is_none() {
         return QuickAction::hint(
-            "Commit",
+            t("Commit"),
             format!("Create and checkout a ref before pushing or opening a {long}."),
         );
     }
@@ -154,25 +155,32 @@ pub fn quick_action(status: Option<&Status>, busy: bool) -> QuickAction {
     let push_only = s.open_pr || s.default_ref;
     if s.changes {
         if behind || (!s.upstream && !s.primary_remote) {
-            return QuickAction::run("Commit", Action::Commit);
+            return QuickAction::run(t("Commit"), Action::Commit);
         }
         if push_only {
-            return QuickAction::run("Commit & push", Action::CommitPush);
+            return QuickAction::run(t("Commit & push"), Action::CommitPush);
         }
-        return QuickAction::run(format!("Commit, push & {short}"), Action::CommitPushPr);
+        return QuickAction::run(
+            tr!("Commit, push & {shortLabel}", shortLabel = short),
+            Action::CommitPushPr,
+        );
     }
-    let up_to_date = || QuickAction::hint("Commit", "Branch is up to date. No action needed.");
+    let up_to_date =
+        || QuickAction::hint(t("Commit"), t("Branch is up to date. No action needed."));
     let push = || {
         if push_only {
-            QuickAction::run("Push", Action::Push)
+            QuickAction::run(t("Push"), Action::Push)
         } else {
-            QuickAction::run(format!("Push & create {short}"), Action::CreatePr)
+            QuickAction::run(
+                tr!("Push & create {shortLabel}", shortLabel = short),
+                Action::CreatePr,
+            )
         }
     };
     if !s.upstream {
         if !s.primary_remote {
             return QuickAction {
-                label: "Publish repository".into(),
+                label: t("Publish repository").into(),
                 kind: Quick::Publish,
                 hint: None,
             };
@@ -180,22 +188,25 @@ pub fn quick_action(status: Option<&Status>, busy: bool) -> QuickAction {
         return match (ahead, s.open_pr) {
             (true, _) => push(),
             (false, true) => up_to_date(),
-            (false, false) => QuickAction::hint("Push", "No local commits to push."),
+            (false, false) => QuickAction::hint(t("Push"), t("No local commits to push.")),
         };
     }
     match (ahead, behind) {
         (true, true) => QuickAction::hint(
-            "Sync ref",
-            "Branch has diverged from upstream. Rebase/merge first.",
+            t("Sync ref"),
+            t("Branch has diverged from upstream. Rebase/merge first."),
         ),
         (false, true) => QuickAction {
-            label: "Pull".into(),
+            label: t("Pull").into(),
             kind: Quick::Pull,
             hint: None,
         },
         (true, false) => push(),
         (false, false) if !s.open_pr && s.ahead_of_default > 0 && !s.default_ref => {
-            QuickAction::run(format!("Create {short}"), Action::CreatePr)
+            QuickAction::run(
+                tr!("Create {shortLabel}", shortLabel = short),
+                Action::CreatePr,
+            )
         }
         (false, false) => up_to_date(),
     }
@@ -218,17 +229,17 @@ pub fn menu_items(status: Option<&Status>, busy: bool) -> Vec<MenuItem> {
     let reason = |ready: bool, why: &dyn Fn() -> String| {
         (busy || !ready).then(|| {
             if busy {
-                "Git action in progress.".to_owned()
+                t("Git action in progress.").to_owned()
             } else {
                 why()
             }
         })
     };
     let mut items = vec![MenuItem {
-        label: "Commit".into(),
+        label: t("Commit").into(),
         action: Action::Commit,
         disabled: reason(s.changes, &|| {
-            "Worktree is clean. Make changes before committing.".into()
+            t("Worktree is clean. Make changes before committing.").into()
         }),
     }];
     if !s.primary_remote {
@@ -236,21 +247,21 @@ pub fn menu_items(status: Option<&Status>, busy: bool) -> Vec<MenuItem> {
     }
     let on_branch = s.branch.is_some();
     items.push(MenuItem {
-        label: "Push".into(),
+        label: t("Push").into(),
         action: Action::Push,
         disabled: reason(on_branch && s.behind == 0 && s.ahead > 0, &|| {
             if !on_branch {
-                "Detached HEAD: check out a branch before pushing.".into()
+                t("Detached HEAD: check out a branch before pushing.").into()
             } else if s.behind > 0 {
-                "Branch is behind upstream. Pull/rebase before pushing.".into()
+                t("Branch is behind upstream. Pull/rebase before pushing.").into()
             } else {
-                "No local commits to push.".into()
+                t("No local commits to push.").into()
             }
         }),
     });
     if !s.open_pr {
         items.push(MenuItem {
-            label: format!("Create {short}"),
+            label: tr!("Create {shortLabel}", shortLabel = short),
             action: Action::CreatePr,
             disabled: reason(
                 on_branch && s.ahead_of_default > 0 && s.behind == 0,
@@ -289,24 +300,24 @@ pub fn default_branch_copy(
     let pushes_only = matches!(action, Action::Push | Action::CommitPush);
     let (title, does, proceed) = match (pushes_only, commits) {
         (true, true) => (
-            "Commit & push to default ref?".to_owned(),
+            t("Commit & push to default ref?").to_owned(),
             "commit and push changes".to_owned(),
-            format!("Commit & push to {branch}"),
+            tr!("Commit & push to {branch}", branch),
         ),
         (true, false) => (
-            "Push to default ref?".to_owned(),
+            t("Push to default ref?").to_owned(),
             "push local commits".to_owned(),
-            format!("Push to {branch}"),
+            tr!("Push to {branch}", branch),
         ),
         (false, true) => (
             format!("Commit, push & create {short} from default ref?"),
             format!("commit, push, and create a {long}"),
-            format!("Commit, push & create {short}"),
+            tr!("Commit, push & create {shortLabel}", shortLabel = short),
         ),
         (false, false) => (
             format!("Push & create {short} from default ref?"),
             format!("push local commits and create a {long}"),
-            format!("Push & create {short}"),
+            tr!("Push & create {shortLabel}", shortLabel = short),
         ),
     };
     DefaultBranchCopy {

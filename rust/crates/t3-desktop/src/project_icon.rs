@@ -14,6 +14,7 @@ use gpui_kit::{
 use serde_json::Value;
 use t3_client::t3_protocol::shell::ProjectShell;
 
+use crate::i18n::t;
 use crate::prefs::mono_font;
 use crate::theme::Theme;
 use crate::ui::icon;
@@ -100,7 +101,7 @@ pub fn monogram(name: &str) -> String {
         .map(|word| word.chars().collect())
         .collect();
     let Some(first_word) = words.first() else {
-        return "PR".into();
+        return t("PR").into();
     };
     let first = first_word[0];
     let second = first_word[1..]

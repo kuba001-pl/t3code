@@ -12,6 +12,7 @@ use gpui_kit::{
 
 use gpui_kit::prelude::FluentBuilder as _;
 
+use crate::i18n::t;
 use crate::theme::{RADIUS, RADIUS_2XL, Theme};
 
 #[derive(Default)]
@@ -348,7 +349,7 @@ pub fn focusable(button: Stateful<Div>, focus: &FocusHandle, theme: &Theme) -> S
 
 /// The footer's `Button variant="outline"` that cancels.
 pub fn cancel_button(small: bool, focus: &FocusHandle, theme: &Theme) -> Stateful<Div> {
-    outline_button(small, "dialog-cancel", "Cancel", focus, theme)
+    outline_button(small, "dialog-cancel", t("Cancel"), focus, theme)
 }
 
 /// Another `Button variant="outline"` in a footer.
@@ -464,7 +465,7 @@ pub fn render(
     let backdrop = crate::ui::backdrop(theme);
     let action = confirm.action.as_ref();
     let small = action.is_some_and(|action| action.small);
-    let label = action.map_or("Confirm", |action| action.label);
+    let label = action.map_or(t("Confirm"), |action| action.label);
     let (fill, hover, ink) = if action.is_none_or(|action| action.destructive) {
         let red = theme.destructive;
         (red, red.opacity(0.9), gpui_kit::white())

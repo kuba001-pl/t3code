@@ -8,6 +8,7 @@ use gpui_kit::{
 };
 use gpui_kit::{Div, InteractiveElement as _, px};
 
+use crate::i18n::t;
 use crate::settings::widgets::{outline_button, outline_button_with};
 use crate::theme::{RADIUS, Theme};
 use crate::ui::{empty_media, icon};
@@ -133,7 +134,7 @@ pub fn notice(
         .child(retry(outline_button(
             "list-retry",
             None,
-            "Retry",
+            t("Retry"),
             true,
             theme,
         )))

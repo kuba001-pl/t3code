@@ -11,6 +11,7 @@ use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
 
 use super::{Selection, Session};
 use crate::bridge;
+use crate::i18n::t;
 use crate::toast::{Kind, Toast};
 
 const DONE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -80,15 +81,15 @@ pub fn name(clone: &Value) -> &str {
 /// `projectCloneProgressSummary`.
 pub fn progress(clone: &Value) -> String {
     let stage = match text(clone, "stage") {
-        "counting" => "Counting objects",
-        "receiving" => "Receiving objects",
-        "resolving" => "Resolving deltas",
-        "checkout" => "Checking out files",
-        _ => "Connecting",
+        "counting" => t("Counting objects"),
+        "receiving" => t("Receiving objects"),
+        "resolving" => t("Resolving deltas"),
+        "checkout" => t("Checking out files"),
+        _ => t("Connecting"),
     };
     let percent = clone["percent"].as_i64().map(|at| format!("{at}%"));
     let detail = if clone["stalled"] == true {
-        Some("Stalled".to_owned())
+        Some(t("Stalled").to_owned())
     } else {
         clone["detail"].as_str().map(str::to_owned)
     };
@@ -247,15 +248,15 @@ impl Session {
             }
         };
         match text(clone, "phase") {
-            "running" => Toast::new(Kind::Loading, format!("Cloning {name}"))
+            "running" => Toast::new(Kind::Loading, tr!("Cloning {name}", name))
                 .description(progress(clone))
                 .timeout(Duration::ZERO)
-                .action("Cancel", on(Self::cancel_clone)),
-            "done" => Toast::new(Kind::Success, format!("Cloned {name}"))
+                .action(t("Cancel"), on(Self::cancel_clone)),
+            "done" => Toast::new(Kind::Success, tr!("Cloned {name}", name))
                 .description(path)
                 .timeout(DONE_TIMEOUT)
                 .action(
-                    "Open project",
+                    t("Open project"),
                     on(|this, server, project, cx| {
                         this.quiet_clones.insert(project.clone());
                         crate::toast::dismiss(&toast_id(&project), cx);
@@ -264,17 +265,17 @@ impl Session {
                 ),
             phase => {
                 let cancelled = phase == "cancelled";
-                let error = clone["error"].as_str().unwrap_or("The clone failed.");
+                let error = clone["error"].as_str().unwrap_or(t("The clone failed."));
                 let toast = if cancelled {
-                    Toast::new(Kind::Info, format!("Cancelled cloning {name}")).description(path)
+                    Toast::new(Kind::Info, tr!("Cancelled cloning {name}", name)).description(path)
                 } else {
-                    Toast::new(Kind::Error, format!("Failed to clone {name}"))
+                    Toast::new(Kind::Error, tr!("Failed to clone {name}", name))
                         .description(error.to_owned())
                 };
                 toast
                     .timeout(Duration::ZERO)
-                    .second_action("Remove project", on(Self::remove_cloned))
-                    .action("Retry", on(Self::retry_clone))
+                    .second_action(t("Remove project"), on(Self::remove_cloned))
+                    .action(t("Retry"), on(Self::retry_clone))
             }
         }
     }
@@ -344,7 +345,7 @@ impl Session {
             let mut files = Vec::with_capacity(reads.len());
             for (path, read) in reads {
                 let contents = match read.await {
-                    Ok(file) if file["truncated"] == true => Err("Too large to copy.".to_owned()),
+                    Ok(file) if file["truncated"] == true => Err(t("Too large to copy.").to_owned()),
                     Ok(file) => Ok(whole_text(&file)),
                     Err(error) => Err(error),
                 };
@@ -434,7 +435,7 @@ impl Session {
                 let error = clone.and_then(|clone| clone["error"].as_str());
                 let running = clone.is_some_and(|clone| text(clone, "phase") == "running");
                 (wait.seen && !running)
-                    .then(|| Err(error.unwrap_or("Could not start the clone.").to_owned()))
+                    .then(|| Err(error.unwrap_or(t("Could not start the clone.")).to_owned()))
             };
             match answer {
                 Some(answer) => (wait.ready)(self, answer, cx),
@@ -528,8 +529,11 @@ impl Session {
                 this.copies.remove(&project);
                 if !failures.is_empty() {
                     let machine = &this.machine(server).saved.label;
-                    let files = if failures.len() == 1 { "file" } else { "files" };
-                    let title = format!("Could not copy {} {files} to {machine}", failures.len());
+                    let title = tr!(
+                        "Could not copy {count} files to {target}",
+                        count = failures.len(),
+                        target = machine
+                    );
                     this.copies
                         .insert(project, Copy::Failed { title, failures });
                 }
@@ -545,13 +549,13 @@ impl Session {
         if let Some(clone) = self.open_clone() {
             let running = text(clone, "phase") == "running";
             return Some(if running {
-                "Cloning repository"
+                t("Cloning repository")
             } else {
-                "Repository not cloned"
+                t("Repository not cloned")
             });
         }
         let copy = self.copies.get(self.open_project_id()?)?;
-        (!matches!(copy, Copy::Failed { .. })).then_some("Copying files")
+        (!matches!(copy, Copy::Failed { .. })).then_some(t("Copying files"))
     }
 
     /// The files that did not reach the open project: a title and a line for each.
@@ -587,13 +591,13 @@ impl Session {
 
     pub fn cancel_clone(&mut self, server: ServerKey, project: String, cx: &mut Context<Self>) {
         let method = "projectClone.cancel";
-        self.clone_action(server, method, project, "Failed to cancel clone", cx);
+        self.clone_action(server, method, project, t("Failed to cancel clone"), cx);
     }
 
     pub fn retry_clone(&mut self, server: ServerKey, project: String, cx: &mut Context<Self>) {
         self.quiet_clones.remove(&project);
         let method = "projectClone.retry";
-        self.clone_action(server, method, project, "Failed to retry clone", cx);
+        self.clone_action(server, method, project, t("Failed to retry clone"), cx);
     }
 
     /// `useRemoveClonedProject`. Not forced: a thread started since must not go with it.
@@ -610,7 +614,7 @@ impl Session {
             cx,
             move |this, result, cx| {
                 if let Err(error) = result {
-                    let toast = Toast::new(Kind::Error, "Failed to remove project");
+                    let toast = Toast::new(Kind::Error, t("Failed to remove project"));
                     crate::toast::show(toast.description(error), cx);
                     return;
                 }

@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use super::Choice;
 use super::dialogs::{self, put, text};
 use super::source_control::redact;
+use crate::i18n::t;
 use crate::settings::widgets;
 use crate::settings::{SettingsView, pages::wizard};
 use crate::theme::Theme;
@@ -132,7 +133,7 @@ fn save(
                     );
                 }
                 Err(error) => crate::toast::show(
-                    crate::toast::Toast::new(crate::toast::Kind::Error, "Setting not saved")
+                    crate::toast::Toast::new(crate::toast::Kind::Error, t("Setting not saved"))
                         .description(error),
                     cx,
                 ),
@@ -146,8 +147,19 @@ fn save(
 /// A piece of a paragraph that mixes prose with commands and a link.
 pub enum Piece {
     Text(String),
-    Code(&'static str),
+    Code(String),
     Link(&'static str, String),
+}
+
+/// A message whose marked parts are code.
+fn coded(pieces: Vec<crate::i18n::Piece>) -> Vec<Piece> {
+    pieces
+        .into_iter()
+        .map(|piece| match piece.mark {
+            Some(_) => Piece::Code(piece.text),
+            None => Piece::Text(piece.text),
+        })
+        .collect()
 }
 
 /// Wraps like prose, a word at a time.
@@ -277,7 +289,7 @@ fn declared(
                 widgets::outline_button(
                     SharedString::from(format!("source-control-{kind}-remove")),
                     None,
-                    "Remove",
+                    t("Remove"),
                     true,
                     theme,
                 )
@@ -321,33 +333,31 @@ fn tokens(
         .map(|(host, _)| host.as_str())
         .collect();
     let summary = if hosts.is_empty() {
-        format!(
-            "No token saved; the server uses {} or the {} login.",
-            host.variable, host.cli
+        tr!(
+            "No token saved; the server uses {envVar} or the {cliName} login.",
+            envVar = host.variable,
+            cliName = host.cli
         )
     } else {
-        format!("Saved for {}.", hosts.join(", "))
+        tr!("Saved for {hosts}.", hosts = hosts.join(", "))
     };
     let busy = view.scratch.contains_key(SAVING);
     let link_host = if typed.is_empty() { host.host } else { &typed };
-    let intro = flow(
-        &format!("{kind}-token"),
-        vec![
-            Piece::Text("A token saved here is used before ".into()),
-            Piece::Code(host.variable),
-            Piece::Text(" and the ".into()),
-            Piece::Code(host.cli),
-            Piece::Text(format!(
-                " login, so {} works without the {}. Give it {}. ",
-                host.label, host.cli_label, host.access
-            )),
-            Piece::Link(
-                "Create a token",
-                format!("https://{link_host}/{}", host.new_token),
-            ),
-        ],
-        theme,
+    let sentence = tr_pieces!(
+        "A token saved here is used before {} and the {} login, so {} works without the {}. Give it {}.",
+        _ = host.variable,
+        _ = host.cli,
+        _ = host.label,
+        _ = host.cli_label,
+        _ = t(host.access)
     );
+    let mut pieces = coded(sentence);
+    pieces.push(Piece::Text(" ".into()));
+    pieces.push(Piece::Link(
+        t("Create a token"),
+        format!("https://{link_host}/{}", host.new_token),
+    ));
+    let intro = flow(&format!("{kind}-token"), pieces, theme);
     let set = {
         // Other tokens' redaction markers keep their values, so the whole map goes back.
         let (tokens, token_key) = (tokens.clone(), token_key.clone());
@@ -374,9 +384,9 @@ fn tokens(
     let host_field =
         dialogs::small_input(view, &host_key, host.host, false, busy, theme, window, cx);
     let placeholder = if configured {
-        "Stored secret, enter a new value to replace"
+        t("Stored secret, enter a new value to replace")
     } else {
-        "Not set"
+        t("Not set")
     };
     // The placeholder follows the host typed beside it.
     if let Some(input) = view.inputs.get(&token_key).cloned() {
@@ -404,14 +414,13 @@ fn tokens(
             div()
                 .flex()
                 .gap_3()
-                .child(
-                    div()
-                        .w(px(192.))
-                        .flex_none()
-                        .child(dialogs::labeled("Host", host_field, theme)),
-                )
+                .child(div().w(px(192.)).flex_none().child(dialogs::labeled(
+                    t("Host"),
+                    host_field,
+                    theme,
+                )))
                 .child(div().flex_1().min_w_0().child(dialogs::labeled(
-                    "Token",
+                    t("Token"),
                     token_field,
                     theme,
                 ))),
@@ -439,7 +448,7 @@ fn tokens(
                                 widgets::outline_button(
                                     SharedString::from(format!("{kind}-token-remove")),
                                     None,
-                                    "Remove",
+                                    t("Remove"),
                                     true,
                                     theme,
                                 )
@@ -454,7 +463,7 @@ fn tokens(
                         .child(
                             wizard::primary_button(
                                 format!("{kind}-token-save"),
-                                "Save",
+                                t("Save"),
                                 !ready,
                                 theme,
                             )
@@ -567,11 +576,10 @@ fn accounts(
         return prose()
             .child(flow(
                 "login",
-                vec![
-                    Piece::Text("Sign in with ".into()),
-                    Piece::Code(host.login),
-                    Piece::Text(" on the server host, then rescan to choose accounts here.".into()),
-                ],
+                coded(tr_pieces!(
+                    "Sign in with {} on the server host, then rescan to choose accounts here.",
+                    _ = host.login
+                )),
                 theme,
             ))
             .into_any_element();
@@ -617,14 +625,11 @@ fn accounts(
                 .text_color(muted)
                 .child(flow(
                     "logins",
-                    vec![
-                        Piece::Text("Choose which ".into()),
-                        Piece::Code(host.cli),
-                        Piece::Text(format!(
-                            " login each {} host uses, or turn a host off.",
-                            host.label
-                        )),
-                    ],
+                    coded(tr_pieces!(
+                        "Choose which {} login each {} host uses, or turn a host off.",
+                        _ = host.cli,
+                        _ = host.label
+                    )),
                     theme,
                 )),
         )
@@ -669,7 +674,7 @@ fn accounts(
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .child("Signed in as")
+                                    .child(t("Signed in as"))
                                     .child(
                                         div()
                                             .id(SharedString::from(format!(
@@ -704,8 +709,8 @@ fn accounts(
         );
         if group.selectable.len() > 1 {
             let active = match &group.active {
-                Some(account) => format!("Active {} account ({})", host.cli, shown(account)),
-                None => format!("Active {} account", host.cli),
+                Some(account) => tr!("Active {} account ({})", _ = host.cli, _ = shown(account)),
+                None => tr!("Active {} account", _ = host.cli),
             };
             let mut options = vec![Choice::new(ACTIVE_ACCOUNT, active)];
             options.extend(
@@ -717,7 +722,7 @@ fn accounts(
             let current = pinned.filter(|_| !stale).unwrap_or(ACTIVE_ACCOUNT);
             let (set, host) = (set.clone(), group.host.clone());
             block = block.child(
-                line().child(prose().child("Account")).child(
+                line().child(prose().child(t("Account"))).child(
                     div()
                         .when(busy || !enabled, |field| field.opacity(0.64))
                         .child(view.select(
@@ -745,15 +750,15 @@ fn accounts(
             let set = set.clone();
             block = block.child(
                 line()
-                    .child(prose().text_color(theme.warning).child(format!(
+                    .child(prose().text_color(theme.warning).child(tr!(
                         "The chosen login is no longer signed in, so the active {} login is used.",
-                        host.cli
+                        _ = host.cli
                     )))
                     .child(
                         widgets::outline_button(
                             SharedString::from(format!("active-{kind}-{host_name}")),
                             None,
-                            "Use active login",
+                            t("Use active login"),
                             true,
                             theme,
                         )
@@ -766,15 +771,15 @@ fn accounts(
         block = block.children(group.broken.iter().map(|(account, error)| {
             let reason = error
                 .clone()
-                .unwrap_or_else(|| format!("{} reports this login as invalid.", host.cli));
-            prose()
-                .text_color(widgets::fade(muted, 0.7))
-                .child(format!("{} can't be used: {reason}", shown(account)))
+                .unwrap_or_else(|| tr!("{tool} reports this login as invalid.", tool = host.cli));
+            prose().text_color(widgets::fade(muted, 0.7)).child(tr!(
+                "{} can't be used: {}",
+                _ = shown(account),
+                _ = reason
+            ))
         }));
         block = block.children(group.variable.as_ref().map(|variable| {
-            prose().text_color(theme.warning).child(format!(
-                "{variable} is set on the server, so it overrides the account chosen here until it is unset."
-            ))
+            prose().text_color(theme.warning).child(tr!("{} is set on the server, so it overrides the account chosen here until it is unset.", _ = variable))
         }));
         body = body.child(block);
     }

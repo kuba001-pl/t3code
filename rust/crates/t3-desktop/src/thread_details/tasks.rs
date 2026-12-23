@@ -12,6 +12,7 @@ use t3_client::store::ThreadDetail;
 
 use super::ThreadDetails;
 use super::rows::heading;
+use crate::i18n::t;
 use crate::settings::widgets::nested_scroll;
 use crate::theme::Theme;
 use crate::ui::icon;
@@ -63,14 +64,14 @@ impl ThreadDetails {
                 .h(px(24.))
                 .px(px(10.))
                 .text_xs()
-                .child(div().flex_none().text_color(muted).child("Tasks"))
+                .child(div().flex_none().text_color(muted).child(t("Tasks")))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
                         .text_color(theme.foreground.opacity(0.8))
-                        .child(current.map_or("All done".into(), text)),
+                        .child(current.map_or(t("All done").into(), text)),
                 )
                 .child(count);
             return Some(row.into_any_element());
@@ -111,7 +112,7 @@ impl ThreadDetails {
                 .px(px(10.))
                 .py_1()
                 .text_color(muted.opacity(0.6))
-                .child("All done")
+                .child(t("All done"))
         });
         let rows = shown.into_iter().map(|step| {
             let (glyph, mark, ink) = match step["status"].as_str() {
@@ -157,7 +158,7 @@ impl ThreadDetails {
             .when(expanded, |list| nested_scroll(list, &self.tasks_scroll));
         Some(
             div()
-                .child(heading("Tasks", Some(toggle.into_any_element()), theme))
+                .child(heading(t("Tasks"), Some(toggle.into_any_element()), theme))
                 .child(list)
                 .into_any_element(),
         )

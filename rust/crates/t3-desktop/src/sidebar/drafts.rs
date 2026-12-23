@@ -9,6 +9,7 @@ use gpui_kit::{
 use super::{ICON_SIZE, Pick, Sidebar, draft_mark};
 use crate::composer::{DraftRow, SavedDrafts};
 use crate::context_menu::{Item, MenuState};
+use crate::i18n::t;
 use crate::project_icon::project_icon;
 use crate::session::{OpenProjectSettings, Page, Session};
 use crate::theme::Theme;
@@ -75,7 +76,7 @@ impl Sidebar {
                 .group_hover(group.clone(), |style| style.opacity(1.))
                 .text_color(theme.muted_foreground)
                 .hover(move |style| style.text_color(ink))
-                .tip("Discard draft")
+                .tip(t("Discard draft"))
                 .child(icon("x", px(12.), theme.muted_foreground))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -156,7 +157,7 @@ impl Sidebar {
     ) {
         let path = self.session.read(cx).project_root(&row.home.project);
         let mut entries: Vec<(SharedString, Pick)> = Vec::new();
-        let copy = Item::new("copy", "Copy").icon("copy");
+        let copy = Item::new("copy", t("Copy")).icon("copy");
         let copy = match path {
             Some(path) => {
                 entries.push((
@@ -165,7 +166,7 @@ impl Sidebar {
                         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(path));
                     }),
                 ));
-                copy.submenu(vec![Item::new("copy-path", "Path").icon("folder")])
+                copy.submenu(vec![Item::new("copy-path", t("Path")).icon("folder")])
             }
             None => copy.disabled(true),
         };
@@ -187,8 +188,8 @@ impl Sidebar {
         ));
         let items = vec![
             copy,
-            Item::new("project-settings", "Project settings").icon("settings"),
-            Item::new("discard", "Discard draft")
+            Item::new("project-settings", t("Project settings")).icon("settings"),
+            Item::new("discard", t("Discard draft"))
                 .icon("trash-2")
                 .destructive()
                 .separated(),

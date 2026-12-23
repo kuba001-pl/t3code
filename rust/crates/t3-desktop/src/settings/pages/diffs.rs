@@ -4,6 +4,7 @@ use gpui_kit::{AnyElement, Context, Window, rgb};
 use serde_json::Value;
 
 use super::{Choice, choices};
+use crate::i18n::t;
 use crate::settings::widgets::Row;
 use crate::settings::{SettingsView, page_section, title};
 use crate::theme::Theme;
@@ -17,13 +18,13 @@ pub fn render(
     let collapsed = view.bool("diffFilesCollapsed", cx);
     let file_state = Row::new(title("default-diff-file-state"))
         .description(
-            "Start with files expanded or collapsed when opening diffs or a pull request's Code tab.",
+            t("Start with files expanded or collapsed when opening diffs or a pull request's Code tab."),
         )
         .reset(view.reset_for("default-diff-file-state", "diffFilesCollapsed", theme, cx))
         .control(view.select(
             "default-diff-file-state",
             &Value::from(if collapsed { "collapsed" } else { "expanded" }),
-            choices(&[("expanded", "Expanded"), ("collapsed", "Collapsed")]),
+            choices(&[("expanded", t("Expanded")), ("collapsed", t("Collapsed"))]),
             160.,
             theme,
             cx,
@@ -42,20 +43,22 @@ pub fn render(
     let blue = rgb(if dark { 0x51_a2_ff } else { 0x15_5d_fc }).into();
     let orange = rgb(if dark { 0xff_89_04 } else { 0xf5_49_00 }).into();
     let colors = Row::new(title("diff-color-scheme"))
-        .description("Choose colors for additions and deletions, including change counts.")
+        .description(t(
+            "Choose colors for additions and deletions, including change counts.",
+        ))
         .reset(view.reset_for("diff-color-scheme", "diffColorScheme", theme, cx))
         .control(view.select(
             "diff-color-scheme",
             &view.value("diffColorScheme", cx),
             vec![
                 Choice {
-                    selected_label: Some("Red & green".into()),
+                    selected_label: Some(t("Red & green").into()),
                     swatches: vec![red, green],
-                    ..Choice::new("red-green", "Red & green (default)")
+                    ..Choice::new("red-green", t("Red & green (default)"))
                 },
                 Choice {
                     swatches: vec![blue, orange],
-                    ..Choice::new("blue-orange", "Blue & orange")
+                    ..Choice::new("blue-orange", t("Blue & orange"))
                 },
             ],
             160.,
@@ -67,16 +70,16 @@ pub fn render(
     let diffs = vec![
         view.select_row(
             "diff-layout",
-            "Show diffs stacked or side by side. The toggle in the diff toolbar changes this too.",
+            t("Show diffs stacked or side by side. The toggle in the diff toolbar changes this too."),
             "diffLayout",
-            choices(&[("stacked", "Stacked"), ("split", "Split")]),
+            choices(&[("stacked", t("Stacked")), ("split", t("Split"))]),
             160.,
             theme,
             cx,
         ),
         view.switch_row(
             "hide-whitespace-changes",
-            "Set whether the diff panel ignores whitespace-only edits by default.",
+            t("Set whether the diff panel ignores whitespace-only edits by default."),
             "diffIgnoreWhitespace",
             theme,
             cx,
@@ -87,21 +90,21 @@ pub fn render(
     let pull_requests = vec![
         view.switch_row(
             "proactive-panels",
-            "Open active subagents and linked pull requests first. Otherwise, open Changes for edits to at least 3 files or 50 lines.",
+            t("Open active subagents and linked pull requests first. Otherwise, open Changes for edits to at least 3 files or 50 lines."),
             "proactivePanelsEnabled",
             theme,
             cx,
         ),
         view.switch_row(
             "pull-request-links-open-in-app",
-            "Clicking a pull request link opens it in T3 Code. Turn off to open pull request links like any other link, on your git host.",
+            t("Clicking a pull request link opens it in T3 Code. Turn off to open pull request links like any other link, on your git host."),
             "pullRequestLinksOpenInApp",
             theme,
             cx,
         ),
     ];
     vec![
-        page_section("diffs", "Diffs", diffs, theme),
-        page_section("pull-requests", "Pull requests", pull_requests, theme),
+        page_section("diffs", t("Diffs"), diffs, theme),
+        page_section("pull-requests", t("Pull requests"), pull_requests, theme),
     ]
 }

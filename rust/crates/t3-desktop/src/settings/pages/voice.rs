@@ -10,6 +10,7 @@ use gpui_kit::{
 use serde_json::Value;
 
 use super::Choice;
+use crate::i18n::t;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section, title};
 use crate::theme::Theme;
@@ -59,7 +60,7 @@ fn dictionary_editor(
     let input = view.bare_text_field(
         &field_id,
         "",
-        "Add words, separated by commas",
+        t("Add words, separated by commas"),
         window,
         cx,
         |_, _, cx| cx.notify(),
@@ -144,7 +145,7 @@ fn dictionary_editor(
                     widgets::outline_button(
                         SharedString::from(format!("{id}-add")),
                         Some("plus"),
-                        "Add",
+                        t("Add"),
                         false,
                         theme,
                     )
@@ -213,7 +214,7 @@ fn microphone_list(theme: &Theme) -> AnyElement {
                     div()
                         .text_sm()
                         .text_color(theme.foreground)
-                        .child("System default"),
+                        .child(t("System default")),
                 )
                 .child(
                     div()
@@ -223,7 +224,7 @@ fn microphone_list(theme: &Theme) -> AnyElement {
                         .text_xs()
                         .line_height(px(16.))
                         .text_color(success)
-                        .child("In use"),
+                        .child(t("In use")),
                 )
                 .child(div().flex_1())
                 // The drag handle, then the move buttons and the (empty) remove slot, `icon-xs`.
@@ -266,8 +267,10 @@ pub fn render(
         window,
         cx,
     );
-    let dictionary = Row::new("Your dictionary")
-        .description("Names and terms to spell your way, saved on this device.")
+    let dictionary = Row::new(t("Your dictionary"))
+        .description(t(
+            "Names and terms to spell your way, saved on this device.",
+        ))
         .children(div().pb_2().child(dictionary_field))
         .render(theme);
     let shared_field = dictionary_editor(
@@ -279,15 +282,15 @@ pub fn render(
         cx,
     );
     let shortcut_modes = [
-        ("auto", "Auto", "Tap to toggle, hold to talk"),
-        ("hold", "Hold", "Record while held"),
-        ("toggle", "Toggle", "Tap to start, tap to stop"),
+        ("auto", t("Auto"), t("Tap to toggle, hold to talk")),
+        ("hold", t("Hold"), t("Record while held")),
+        ("toggle", t("Toggle"), t("Tap to start, tap to stop")),
     ];
     let mode = view.value("voiceShortcutMode", cx);
     let hint = shortcut_modes
         .iter()
         .find(|(value, _, _)| mode == *value)
-        .map_or("Tap to toggle, hold to talk", |(_, _, hint)| hint);
+        .map_or(t("Tap to toggle, hold to talk"), |(_, _, hint)| hint);
     let shortcut = view.select(
         "dictation-shortcut-mode",
         &mode,
@@ -310,10 +313,10 @@ pub fn render(
             group(
                 "Microphone",
                 vec![
-                    Row::new("Microphone")
-                        .description(
+                    Row::new(t("Microphone"))
+                        .description(t(
                             "Voice input uses the first connected microphone in this list.",
-                        )
+                        ))
                         .control(
                             widgets::outline_button(
                                 "voice-refresh-microphones",
@@ -329,15 +332,15 @@ pub fn render(
                         )
                         .children(div().pb_2().child(microphone_list(theme)))
                         .render(theme),
-                    Row::new("Test microphone")
-                        .description(
+                    Row::new(t("Test microphone"))
+                        .description(t(
                             "Record ten seconds and play it back. The audio stays on this device.",
-                        )
+                        ))
                         .control(
                             widgets::outline_button(
                                 "voice-test-microphone",
                                 Some("mic"),
-                                "Record",
+                                t("Record"),
                                 false,
                                 theme,
                             )
@@ -345,7 +348,7 @@ pub fn render(
                             .into_any_element(),
                         )
                         .render(theme),
-                    Row::new("Dictation shortcut")
+                    Row::new(t("Dictation shortcut"))
                         .description(format!("{hint}."))
                         .control(shortcut)
                         .render(theme),
@@ -357,7 +360,7 @@ pub fn render(
                 vec![
                     view.switch_row(
                         "speech-silence-filtering",
-                        "Skip silence and background noise before transcribing.",
+                        t("Skip silence and background noise before transcribing."),
                         "speechSilenceFiltering",
                         theme,
                         cx,
@@ -375,8 +378,8 @@ pub fn render(
             group(
                 "Dictionary",
                 vec![
-                    Row::new("Shared dictionary")
-                        .description("Used by everyone who dictates on this environment.")
+                    Row::new(t("Shared dictionary"))
+                        .description(t("Used by everyone who dictates on this environment."))
                         .children(div().pb_2().child(shared_field))
                         .render(theme),
                 ],
@@ -388,28 +391,33 @@ pub fn render(
     );
     let transcription = vec![
         Row::new(title("voice-transcription-destination"))
-            .description("Where your speech is turned into text.")
-            .control(inert_select("mic-off", "Not set", theme))
+            .description(t("Where your speech is turned into text."))
+            .control(inert_select("mic-off", t("Not set"), theme))
             .render(theme),
         dictionary,
-        Row::new("Clean up transcripts")
+        Row::new(t("Clean up transcripts"))
             .description(
-                "Off by default. Sends the transcript and nearby draft text, never audio, to the cleanup model.",
+                t("Off by default. Sends the transcript and nearby draft text, never audio, to the cleanup model."),
             )
             .control(widgets::switch("speech-cleanup", false, true, theme))
             .render(theme),
         advanced,
     ];
     let read_aloud = vec![
-        Row::new("Speech provider")
+        Row::new(t("Speech provider"))
             .description(
-                "Read completed replies with the play button beside Copy. Hosted providers receive the response text through the selected environment; a local model runs on it.",
+                t("Read completed replies with the play button beside Copy. Hosted providers receive the response text through the selected environment; a local model runs on it."),
             )
-            .control(inert_select("volume-x", "Off", theme))
+            .control(inert_select("volume-x", t("Off"), theme))
             .render(theme),
     ];
     vec![
-        page_section("voice-transcription", "Transcription", transcription, theme),
-        page_section("read-aloud-section", "Read aloud", read_aloud, theme),
+        page_section(
+            "voice-transcription",
+            t("Transcription"),
+            transcription,
+            theme,
+        ),
+        page_section("read-aloud-section", t("Read aloud"), read_aloud, theme),
     ]
 }

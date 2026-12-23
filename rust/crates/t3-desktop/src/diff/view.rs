@@ -18,6 +18,7 @@ use gpui_kit::{
 use super::patch::{Change, FileDiff, Kind, Line, Row};
 use super::{DiffPanel, Entry, Reveal};
 use crate::highlight::{Palette, Syntax};
+use crate::i18n::t;
 use crate::prefs::{mono_font, ui_font};
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon};
@@ -499,9 +500,9 @@ impl Snapshot {
                     theme.muted_foreground,
                 ))
                 .tip(if error {
-                    "Retry loading diff"
+                    t("Retry loading diff")
                 } else {
-                    "This file is too large to show in full. Counts include all changes."
+                    t("This file is too large to show in full. Counts include all changes.")
                 })
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
@@ -525,7 +526,7 @@ impl Snapshot {
             .when(!hovered, Styled::invisible)
             .hover(|style| style.bg(theme.accent))
             .child(icon("copy", px(12.), theme.muted_foreground))
-            .tip("Copy path")
+            .tip(t("Copy path"))
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy_path.clone()));
@@ -631,9 +632,9 @@ impl Snapshot {
                                 theme.muted_foreground.opacity(0.8),
                             ))
                             .tip(if collapsed {
-                                "Expand diff"
+                                t("Expand diff")
                             } else {
-                                "Collapse diff"
+                                t("Collapse diff")
                             })
                             .on_click({
                                 let panel = panel.clone();

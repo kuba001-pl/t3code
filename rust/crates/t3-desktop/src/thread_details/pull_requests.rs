@@ -14,6 +14,7 @@ use t3_client::t3_protocol::common::ProjectId;
 
 use super::git_logic::Terms;
 use super::{Menu, Request, ThreadDetails, rows};
+use crate::i18n::t;
 use crate::pr_detail::render::{amber, check_glyph, emerald};
 use crate::pr_detail::{self, PrRef, logic};
 use crate::session::{Selection, request};
@@ -647,14 +648,14 @@ impl ThreadDetails {
             "failing" => (
                 "circle-x",
                 theme.destructive,
-                "Some checks were not successful",
+                t("Some checks were not successful"),
             ),
             "pending" => (
                 "circle-dot",
                 amber(theme, true),
-                "Some checks haven't completed yet",
+                t("Some checks haven't completed yet"),
             ),
-            _ => ("circle-check", emerald(theme), "All checks have passed"),
+            _ => ("circle-check", emerald(theme), t("All checks have passed")),
         };
         let menu = Menu::Checks(index);
         let open = self.menu == Some(menu);
@@ -771,7 +772,7 @@ impl ThreadDetails {
                         .text_color(theme.primary)
                         .cursor_pointer()
                         .hover(Styled::underline)
-                        .child("Details")
+                        .child(t("Details"))
                         .on_click(move |_, _, cx| cx.open_url(&url))
                 }))
         });
@@ -792,7 +793,7 @@ impl ThreadDetails {
                         crate::settings::widgets::ghost_button(
                             "details-checks-all",
                             None,
-                            Some(if all { "Show less" } else { "Show all" }.into()),
+                            Some(if all { t("Show less") } else { t("Show all") }.into()),
                             24.,
                             theme,
                         )
@@ -831,27 +832,31 @@ impl ThreadDetails {
         let destructive = matches!(action, Action::Resolve | Action::Fix);
         let (label, hint) = match action {
             Action::Resolve => (
-                if preparing { "Preparing..." } else { "Resolve" },
-                if here {
-                    "Resolve the conflicts in this thread".to_owned()
+                if preparing {
+                    t("Preparing...")
                 } else {
-                    "Check the branch out and resolve the conflicts in a new thread".to_owned()
+                    t("Resolve")
+                },
+                if here {
+                    t("Resolve the conflicts in this thread").to_owned()
+                } else {
+                    t("Check the branch out and resolve the conflicts in a new thread").to_owned()
                 },
             ),
             Action::Ready => (
-                if acting { "Marking..." } else { "Ready" },
+                if acting { t("Marking...") } else { t("Ready") },
                 format!("Mark this {} as ready for review", terms.long),
             ),
             Action::Fix => (
-                "Fix",
+                t("Fix"),
                 if here {
-                    "Fix the failing checks in this thread".to_owned()
+                    t("Fix the failing checks in this thread").to_owned()
                 } else {
-                    "Fix the failing checks in a new thread".to_owned()
+                    t("Fix the failing checks in a new thread").to_owned()
                 },
             ),
             Action::Merge => (
-                if acting { "Merging..." } else { "Merge" },
+                if acting { t("Merging...") } else { t("Merge") },
                 format!(
                     "Merge this {} ({})",
                     terms.long,
@@ -963,9 +968,9 @@ impl ThreadDetails {
                 match result {
                     Ok(_) => {
                         let title = if action == "merge" {
-                            "Merge requested"
+                            t("Merge requested")
                         } else {
-                            "Marked ready for review"
+                            t("Marked ready for review")
                         };
                         crate::toast::show(Toast::new(Kind::Success, title), cx);
                     }
@@ -993,8 +998,8 @@ impl ThreadDetails {
     ) {
         if here {
             cx.emit(Request::Compose(prompt));
-            let toast = Toast::new(Kind::Success, "Added to the composer")
-                .description("The task is in the composer. Read it over, then send.");
+            let toast = Toast::new(Kind::Success, t("Added to the composer"))
+                .description(t("The task is in the composer. Read it over, then send."));
             crate::toast::show(toast, cx);
             return;
         }
@@ -1052,11 +1057,11 @@ impl ThreadDetails {
                             cx.emit(Request::Compose(prompt));
                         }
                         if on_head {
-                            Toast::new(Kind::Success, "Checkout ready").description(
+                            Toast::new(Kind::Success, t("Checkout ready")).description(t(
                                 "The task is in the composer. Read it over, then send.",
-                            )
+                            ))
                         } else {
-                            let title = "Checked out, but not confirmed on the latest commit";
+                            let title = t("Checked out, but not confirmed on the latest commit");
                             Toast::new(Kind::Warning, title).description(format!(
                             "This checkout could not be confirmed at the {long}'s latest commit, so its code may differ. Local commits or uncommitted work keep a checkout where it is."
                         ))
@@ -1202,7 +1207,7 @@ fn watch_eye(
                 .child(icon("eye-off", px(glyph), muted)),
         )
         .tip(
-            "Watching: the agent wakes when checks finish, someone comments, or the branch conflicts. Click to stop.",
+            t("Watching: the agent wakes when checks finish, someone comments, or the branch conflicts. Click to stop."),
         )
 }
 
@@ -1239,10 +1244,10 @@ impl gpui_kit::Render for PrTip {
         };
         let (glyph, tone) = crate::branch_toolbar::pr_state_glyph(state, theme);
         let label = match state {
-            "draft" => "Draft",
-            "merged" => "Merged",
-            "closed" => "Closed",
-            _ => "Open",
+            "draft" => t("Draft"),
+            "merged" => t("Merged"),
+            "closed" => t("Closed"),
+            _ => t("Open"),
         };
         let line = |glyph: &'static str, tone, content: AnyElement| {
             div()
@@ -1345,9 +1350,9 @@ impl gpui_kit::Render for PrTip {
                             line(
                                 "triangle-alert",
                                 theme.destructive,
-                                words(format!(
+                                words(tr!(
                                     "Merge conflicts with {}",
-                                    text(detail, "baseBranch")
+                                    _ = text(detail, "baseBranch")
                                 )),
                             )
                             .text_color(theme.destructive),

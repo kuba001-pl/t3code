@@ -5,6 +5,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{App, AppContext as _, Context, Entity, Focusable as _, Subscription, Window};
 use t3_client::t3_protocol::common::ThreadId;
 
+use crate::i18n::t;
 use crate::session::Session;
 use crate::toast::{Kind, Toast, show};
 
@@ -51,7 +52,7 @@ impl Rename {
     pub fn save(self, session: &Entity<Session>, cx: &mut App) {
         let title = self.input.read(cx).value().trim().to_owned();
         if title.is_empty() {
-            let warning = Toast::new(Kind::Warning, "Thread title cannot be empty");
+            let warning = Toast::new(Kind::Warning, t("Thread title cannot be empty"));
             show(warning, cx);
             return;
         }
@@ -63,7 +64,7 @@ impl Rename {
             let command = "thread.metadata.update";
             session.thread_command(command, &self.thread_id, fields, cx, |_, error, cx| {
                 if let Some(error) = error {
-                    let failure = Toast::new(Kind::Error, "Failed to rename thread");
+                    let failure = Toast::new(Kind::Error, t("Failed to rename thread"));
                     show(failure.description(error), cx);
                 }
             });

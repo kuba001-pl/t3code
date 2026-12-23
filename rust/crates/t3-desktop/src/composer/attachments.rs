@@ -20,6 +20,7 @@ use super::draft_store::{Draft, DraftStore, Stored, StoredFile, without_missing}
 use crate::attachment_view::AttachFile;
 use crate::attachments::{self, Attachment, Kind, Source, Upload};
 use crate::bridge::{self, Pump};
+use crate::i18n::t;
 use crate::session::{DraftHome, Outgoing, Selection, Session, picks};
 use crate::theme::{RADIUS, Theme};
 use crate::toast::{self, Toast};
@@ -254,8 +255,7 @@ impl SavedDraft {
         let preview = match text.trim().lines().next() {
             Some(line) => line.to_owned(),
             None => match self.attached + self.terminal_contexts.len() {
-                1 => "1 attachment".to_owned(),
-                count => format!("{count} attachments"),
+                count => tr!("{count} attachments", count),
             },
         };
         Some(DraftRow {
@@ -594,7 +594,7 @@ impl Composer {
             toast::show(
                 Toast::new(
                     toast::Kind::Error,
-                    "This question cannot accept attachments.",
+                    t("This question cannot accept attachments."),
                 ),
                 cx,
             );
@@ -616,7 +616,7 @@ impl Composer {
             if file.folder {
                 match path.filter(|_| local) {
                     Some(path) => links.push(path),
-                    None => error = Some(FOLDER_REMOTE.to_owned()),
+                    None => error = Some(t(FOLDER_REMOTE).to_owned()),
                 }
                 continue;
             }
@@ -627,14 +627,14 @@ impl Composer {
             }
             let refused = match (kind, limit) {
                 (Kind::File, None) => {
-                    Some("This server does not support file attachments.".to_owned())
+                    Some(t("This server does not support file attachments.").to_owned())
                 }
                 (Kind::File, Some(limit)) if file.size > limit => {
                     Some(attachments::too_large(&file.name, limit))
                 }
-                (Kind::UnsupportedImage, _) => Some(format!(
-                    "'{}' is not a supported image type. Attach GIF, HEIC, HEIF, JPEG, PNG, or WebP images.",
-                    file.name
+                (Kind::UnsupportedImage, _) => Some(tr!(
+                    "'{name}' is not a supported image type. Attach GIF, HEIC, HEIF, JPEG, PNG, or WebP images.",
+                    name = file.name
                 )),
                 (Kind::Image, _) if file.size > attachments::MAX_SOURCE_IMAGE_BYTES => {
                     Some(attachments::incompressible(&file.name))
@@ -649,14 +649,17 @@ impl Composer {
                 continue;
             }
             if count >= attachments::MAX_ATTACHMENTS {
-                error = Some(format!(
-                    "You can attach up to {} files per message.",
-                    attachments::MAX_ATTACHMENTS
+                error = Some(tr!(
+                    "You can attach up to {max} files per message.",
+                    max = attachments::MAX_ATTACHMENTS
                 ));
                 continue;
             }
             if file.size == 0 {
-                error = Some(format!("'{}' is empty or could not be read.", file.name));
+                error = Some(tr!(
+                    "'{name}' is empty or could not be read.",
+                    name = file.name
+                ));
                 continue;
             }
             count += 1;
@@ -849,7 +852,7 @@ impl Composer {
             return;
         };
         let Some((client, base)) = access else {
-            attachment.upload = Upload::Failed("Not connected".into());
+            attachment.upload = Upload::Failed(t("Not connected").into());
             self.attachments.held = false;
             cx.notify();
             return;
@@ -1201,13 +1204,13 @@ impl Composer {
         let full = self.attached(cx).len() >= attachments::MAX_ATTACHMENTS;
         let refused = if limit.is_none() || full || !self.question_takes_files(cx) {
             Some((
-                "Pasted text is too large for this message",
-                "Remove some text or an attachment, then paste again.",
+                t("Pasted text is too large for this message"),
+                t("Remove some text or an attachment, then paste again."),
             ))
         } else if limit.is_some_and(|limit| text.len() as u64 > limit) {
             Some((
-                "Pasted text is too large to attach",
-                "Reduce the clipboard contents or save a smaller excerpt as a file.",
+                t("Pasted text is too large to attach"),
+                t("Reduce the clipboard contents or save a smaller excerpt as a file."),
             ))
         } else {
             None
@@ -1236,9 +1239,15 @@ impl Composer {
         let key = self.attachment_key(cx);
         self.stage(key, vec![file], window, cx);
         toast::show(
-            Toast::new(toast::Kind::Info, format!("Large paste attached as {name}")).description(
-                format!("{size} · Use Ctrl+Shift+V to keep a large paste inline."),
-            ),
+            Toast::new(
+                toast::Kind::Info,
+                tr!("Large paste attached as {name}", name),
+            )
+            .description(tr!(
+                "{size} · Use {shortcut} to keep a large paste inline.",
+                size,
+                shortcut = "Ctrl+Shift+V"
+            )),
             cx,
         );
         true
@@ -1259,7 +1268,7 @@ impl Composer {
                 Ok(Ok(None)) | Err(_) => return,
                 Ok(Err(_)) => {
                     let title = if folders {
-                        "Couldn't open the folder picker"
+                        t("Couldn't open the folder picker")
                     } else {
                         "Couldn't open the file picker"
                     };
@@ -1319,10 +1328,10 @@ impl Composer {
                     }))
                     .child(
                         crate::menu::surface(theme)
-                            .child(row("attach-files", "file", "Files…").on_click(
+                            .child(row("attach-files", "file", t("Files…")).on_click(
                                 cx.listener(|this, _, window, cx| this.pick(false, window, cx)),
                             ))
-                            .child(row("attach-folder", "folder", "Folder…").on_click(
+                            .child(row("attach-folder", "folder", t("Folder…")).on_click(
                                 cx.listener(|this, _, window, cx| this.pick(true, window, cx)),
                             )),
                     ),
@@ -1346,9 +1355,9 @@ impl Composer {
                         .child(icon("paperclip", px(16.), theme.muted_foreground).mt(px(2.)))
                         .when(!open, |button| {
                             button.tip(if local {
-                                "Attach files or a folder"
+                                t("Attach files or a folder")
                             } else {
-                                "Attach files"
+                                t("Attach files")
                             })
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1473,9 +1482,8 @@ impl Composer {
                 .filter(|held| held.upload == Upload::Preparing)
                 .count()
             {
-                0 => "Sending message".into(),
-                1 => "Sending once image is ready".into(),
-                count => format!("Sending once {count} images are ready"),
+                0 => t("Sending message").into(),
+                count => tr!("Sending once {count} images are ready", count),
             }
         })
     }
@@ -1512,7 +1520,7 @@ fn tile_button(id: String, glyph: &'static str) -> gpui_kit::Stateful<gpui_kit::
 fn tile(file: &Attachment, theme: &Theme, cx: &Context<Composer>) -> AnyElement {
     let (open, remove, retry) = (file.id.clone(), file.id.clone(), file.id.clone());
     let status = match &file.upload {
-        Upload::Preparing => Some("Preparing".to_owned()),
+        Upload::Preparing => Some(t("Preparing").to_owned()),
         Upload::Sending(percent) => Some(format!("{percent}%")),
         _ => None,
     };
@@ -1668,8 +1676,8 @@ pub(super) fn held_row(label: String, theme: &Theme, cx: &Context<Composer>) -> 
     super::notice_row(
         "loader-circle",
         label,
-        "Edit or press Esc to cancel",
-        super::notice_button("cancel-held", "Cancel", theme).on_click(cx.listener(
+        t("Edit or press Esc to cancel"),
+        super::notice_button("cancel-held", t("Cancel"), theme).on_click(cx.listener(
             |this, _, _, cx| {
                 this.cancel_hold(cx);
             },

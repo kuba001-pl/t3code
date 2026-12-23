@@ -11,6 +11,7 @@ use t3_client::{ConnectError, Route, describe, http, protocol_error};
 use url::{Host, Url};
 
 use crate::credentials::{config_dir, write_private};
+use crate::i18n::t;
 
 const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -204,15 +205,15 @@ impl RouteKind {
 /// `connectionRouteLabelText`.
 pub fn route_label(url: &str) -> String {
     match RouteKind::of(url) {
-        RouteKind::Loopback => "This device".into(),
+        RouteKind::Loopback => t("This device").into(),
         RouteKind::Lan => "LAN".into(),
-        RouteKind::Tailnet if url.starts_with("https:") => "Tailscale HTTPS".into(),
+        RouteKind::Tailnet if url.starts_with("https:") => t("Tailscale HTTPS").into(),
         RouteKind::Tailnet => "Tailscale".into(),
         RouteKind::Vpn => "VPN".into(),
         RouteKind::Public => Url::parse(url)
             .ok()
             .and_then(|url| url.host_str().map(str::to_owned))
-            .unwrap_or_else(|| "Remote link".into()),
+            .unwrap_or_else(|| t("Remote link").into()),
     }
 }
 
@@ -302,8 +303,8 @@ pub fn pairing_fields(host: &str, code: &str) -> Result<(String, String), &'stat
         return Ok(fields);
     }
     match (host.trim(), code.trim()) {
-        ("", _) => Err("Enter a backend host."),
-        (_, "") => Err("Enter a pairing code."),
+        ("", _) => Err(t("Enter a backend host.")),
+        (_, "") => Err(t("Enter a pairing code.")),
         (host, code) => Ok((host.to_owned(), code.to_owned())),
     }
 }
@@ -364,8 +365,9 @@ pub async fn pair(
     let descriptor = describe(&base, DESCRIBE_TIMEOUT).await.map_err(detail)?;
     let (id, label) = (descriptor.environment_id.clone(), descriptor.label.clone());
     if expected.as_ref().is_some_and(|expected| *expected != id) {
-        return Err(format!(
-            "That address reaches {label}, a different machine. Add it as its own environment instead."
+        return Err(tr!(
+            "That address reaches {host}, a different machine. Add it as its own environment instead.",
+            host = label
         ));
     }
     let known = saved.iter().find(|saved| saved.id.as_ref() == Some(&id));
@@ -373,9 +375,9 @@ pub async fn pair(
         && let Some(known) = known
         && !known.has_address(base.as_str())
     {
-        return Err(format!(
-            "That address claims to be {}, which is already saved. Add it as a route from that environment's settings instead.",
-            known.label
+        return Err(tr!(
+            "That address claims to be {host}, which is already saved. Add it as a route from that environment's settings instead.",
+            host = known.label
         ));
     }
     if let Some(error) = protocol_error(&descriptor)

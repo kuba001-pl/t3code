@@ -7,6 +7,7 @@ use serde_json::Value;
 use t3_client::t3_protocol::common::{ProjectId, new_id};
 use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
 
+use crate::i18n::t;
 use crate::session::Session;
 use crate::settings::store::ClientSettings;
 
@@ -93,9 +94,9 @@ pub fn set_pinned(
     cx: &mut App,
 ) {
     let failure = if pinned {
-        "Failed to pin project"
+        t("Failed to pin project")
     } else {
-        "Failed to unpin project"
+        t("Failed to unpin project")
     };
     let report = move |title: String, detail: String, cx: &mut App| {
         let toast = crate::toast::Toast::new(crate::toast::Kind::Error, title);
@@ -105,7 +106,10 @@ pub fn set_pinned(
     let several = members.len() > 1;
     let mut machines = members.iter().map(|(server, _)| state.machine(*server));
     if let Some(away) = machines.find(|machine| !machine.is_connected()) {
-        let detail = format!("Connect {} and try again.", away.saved.label);
+        let detail = tr!(
+            "Connect {environment} and try again.",
+            environment = away.saved.label
+        );
         report(failure.into(), detail, cx);
         return;
     }
@@ -124,7 +128,11 @@ pub fn set_pinned(
             };
             if let Err(error) = answer.await {
                 let title = if several {
-                    format!("{failure} on {label}")
+                    tr!(
+                        "{provider} on {environment}",
+                        provider = failure,
+                        environment = label
+                    )
                 } else {
                     failure.to_owned()
                 };

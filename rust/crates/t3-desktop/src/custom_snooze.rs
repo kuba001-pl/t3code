@@ -13,27 +13,13 @@ use gpui_kit::{
 };
 use t3_client::t3_protocol::common::ThreadId;
 
+use crate::i18n::t;
 use crate::settings::widgets::{fade, field_bg, shadow_xs};
 use crate::theme::{RADIUS, RADIUS_2XL, Theme};
 use crate::time;
 use crate::ui::{icon, theme};
 
 const DAY_MS: i64 = 86_400_000;
-const MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
-const WEEKDAYS: [&str; 7] = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
 const UNITS: [(Unit, &str); 3] = [
     (Unit::Minutes, "Minutes"),
     (Unit::Hours, "Hours"),
@@ -136,7 +122,7 @@ fn resolve_duration(amount: &str, unit: Unit, now_ms: i64) -> Option<String> {
 }
 
 fn date_label((year, month, day): (i64, i64, i64)) -> String {
-    format!("{} {day}, {year}", time::MONTHS[(month - 1) as usize])
+    crate::i18n::medium_date((year, month, day))
 }
 
 impl CustomSnooze {
@@ -191,8 +177,8 @@ impl CustomSnooze {
             Some(until) => cx.emit(CustomSnoozeEvent::Snooze(self.threads.clone(), until)),
             None => {
                 self.error = Some(match self.mode {
-                    Mode::Date => "Choose a valid date and time in the future.",
-                    Mode::Duration => "Enter a positive duration.",
+                    Mode::Date => t("Choose a valid date and time in the future."),
+                    Mode::Duration => t("Enter a positive duration."),
                 });
                 cx.notify();
             }
@@ -295,8 +281,8 @@ impl CustomSnooze {
             .p(px(2.))
             .rounded(RADIUS)
             .bg(fade(theme.input, 0.4))
-            .child(toggle(Mode::Date, "Date and time", cx))
-            .child(toggle(Mode::Duration, "Duration", cx))
+            .child(toggle(Mode::Date, t("Date and time"), cx))
+            .child(toggle(Mode::Duration, t("Duration"), cx))
             .into_any_element()
     }
 
@@ -348,7 +334,7 @@ impl CustomSnooze {
                     .flex_1()
                     .min_w_0()
                     .gap_2()
-                    .child(Self::label("Date", theme))
+                    .child(Self::label(t("Date"), theme))
                     .child(
                         div()
                             .relative()
@@ -363,7 +349,7 @@ impl CustomSnooze {
                     .flex_1()
                     .min_w_0()
                     .gap_2()
-                    .child(Self::label("Time", theme))
+                    .child(Self::label(t("Time"), theme))
                     .child(
                         Self::frame(theme, time_focused)
                             .pl(px(12.))
@@ -433,7 +419,7 @@ impl CustomSnooze {
                 .line_height(px(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(muted)
-                .child(WEEKDAYS[weekday])
+                .child(crate::i18n::calendar_weekday(weekday))
         }));
         let rows = (0..weeks).map(|week| {
             div().flex().children((0..7).map(|column| {
@@ -526,7 +512,7 @@ impl CustomSnooze {
                                     .line_height(px(20.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
-                                    .child(format!("{} {year}", MONTHS[(month - 1) as usize])),
+                                    .child(crate::i18n::month_caption(year, month)),
                             )
                             .child(next),
                     )
@@ -570,7 +556,7 @@ impl CustomSnooze {
         let unit_label = UNITS
             .iter()
             .find(|(unit, _)| *unit == self.unit)
-            .map_or("Hours", |(_, label)| label);
+            .map_or(t("Hours"), |(_, label)| t(label));
         // `alignItemWithTrigger`: the chosen unit sits over the trigger's label.
         let chosen = UNITS
             .iter()
@@ -609,7 +595,7 @@ impl CustomSnooze {
                                     .cursor_pointer()
                                     .when(unit == self.unit, |item| item.bg(accent))
                                     .hover(move |style| style.bg(accent))
-                                    .child(*label)
+                                    .child(t(label))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.unit = unit;
                                         this.unit_open = false;
@@ -631,7 +617,7 @@ impl CustomSnooze {
                     .flex_1()
                     .min_w_0()
                     .gap_2()
-                    .child(Self::label("Snooze for", theme))
+                    .child(Self::label(t("Snooze for"), theme))
                     .child(
                         Self::frame(theme, focused)
                             .overflow_hidden()
@@ -656,7 +642,7 @@ impl CustomSnooze {
                     .flex_1()
                     .min_w_0()
                     .gap_2()
-                    .child(Self::label("Unit", theme))
+                    .child(Self::label(t("Unit"), theme))
                     .child(
                         div()
                             .relative()
@@ -727,7 +713,7 @@ impl CustomSnooze {
                     .text_color(theme.muted_foreground)
                     .hover(move |style| style.bg(accent).text_color(foreground))
                     .child(icon("settings-2", px(16.), theme.muted_foreground))
-                    .child("Edit snooze options")
+                    .child(t("Edit snooze options"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(CustomSnoozeEvent::EditOptions))),
             )
             .child(
@@ -737,7 +723,7 @@ impl CustomSnooze {
                     .shadow(shadow_xs(theme))
                     .text_color(theme.foreground)
                     .hover(move |style| style.bg(outline_hover))
-                    .child("Cancel")
+                    .child(t("Cancel"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(CustomSnoozeEvent::Close))),
             )
             .child(
@@ -753,7 +739,7 @@ impl CustomSnooze {
                     }])
                     .text_color(theme.primary_foreground)
                     .hover(move |style| style.bg(primary_hover))
-                    .child("Snooze")
+                    .child(t("Snooze"))
                     .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
             )
             .into_any_element()
@@ -841,14 +827,14 @@ impl Render for CustomSnooze {
                                     .line_height(px(28.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child("Custom snooze"),
+                                    .child(t("Custom snooze")),
                             )
                             .child(
                                 div()
                                     .text_sm()
                                     .line_height(px(20.))
                                     .text_color(theme.muted_foreground)
-                                    .child("Choose when snoozed threads return to your inbox."),
+                                    .child(t("Choose when snoozed threads return to your inbox.")),
                             ),
                     )
                     .child(

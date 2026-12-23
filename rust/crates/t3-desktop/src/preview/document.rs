@@ -19,6 +19,7 @@ use super::notebook::html_style;
 use super::worker::{REQUEST_TIME, Worker};
 use super::{border, notice, pager, plural, redraw, scroll_list, texture, tool};
 use crate::attachments::size_label;
+use crate::i18n::t;
 use crate::theme::Theme;
 use crate::ui::theme;
 
@@ -244,7 +245,7 @@ pub fn reading_tools<V: 'static>(
         .child(step(
             "document-smaller",
             "minus",
-            "Decrease reading size",
+            t("Decrease reading size"),
             zoom > 0.5,
             zoom - 0.25,
         ))
@@ -257,14 +258,14 @@ pub fn reading_tools<V: 'static>(
         .child(step(
             "document-larger",
             "plus",
-            "Increase reading size",
+            t("Increase reading size"),
             zoom < 2.,
             zoom + 0.25,
         ))
         .child(step(
             "document-size-reset",
             "rotate-ccw",
-            "Reset reading size",
+            t("Reset reading size"),
             zoom != 1.,
             1.,
         ))
@@ -281,14 +282,18 @@ impl Render for DocumentView {
             plural(count, "page", "pages")
         };
         let details = format!("{pages} · {}", size_label(self.size));
-        let what = if self.slides { "Slide" } else { "Page" };
         let pager = (count > 1).then(|| {
-            let label = format!("{what} {} of {count}", self.page + 1);
+            let page = self.page + 1;
+            let label = if self.slides {
+                tr!("Slide {number} of {count}", number = page, count)
+            } else {
+                tr!("Page {page} of {count}", page, count)
+            };
             let label = div().flex_1().text_center().child(label);
             let titles = if self.slides {
-                ["Previous slide", "Next slide"]
+                [t("Previous slide"), t("Next slide")]
             } else {
-                ["Previous page", "Next page"]
+                [t("Previous page"), t("Next page")]
             };
             let ends = [self.page > 0, self.page + 1 < count];
             let turn = |this: &mut Self, by: isize, cx: &mut Context<Self>| {
@@ -355,7 +360,7 @@ impl Render for DocumentView {
             .min_h_0()
             .children(pager)
             .child(notice(
-                "Text and images. Layout and embedded objects may differ from the original.",
+                t("Text and images. Layout and embedded objects may differ from the original."),
                 &theme,
             ))
             .child(reading_tools(details, self.zoom, &theme, cx, Self::resize))

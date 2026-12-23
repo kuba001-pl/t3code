@@ -28,6 +28,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 use t3_client::t3_protocol::shell::ServerKey;
 
+use crate::i18n::t;
 use crate::session::Session;
 use crate::session::machine::Machine;
 use crate::theme::{RADIUS, RADIUS_2XL, Theme};
@@ -142,31 +143,31 @@ impl Page {
     /// `SETTINGS_SECTION_LABELS` plus the detail pages' breadcrumb labels.
     pub fn label(self) -> &'static str {
         match self {
-            Page::General => "General",
-            Page::Appearance => "Appearance",
-            Page::Chat => "Chat",
-            Page::Diffs => "Diffs & pull requests",
-            Page::Keybindings => "Keybindings",
-            Page::Voice => "Voice",
-            Page::SnapShot => "SnapShots",
-            Page::Providers => "Providers",
-            Page::Tools => "Tools",
-            Page::Threads => "Threads",
-            Page::Browser => "Browser",
-            Page::Devices => "Devices",
-            Page::ScheduledTasks => "Scheduled tasks",
-            Page::Projects => "Projects",
-            Page::SourceControl => "Source control & issues",
-            Page::Worktrees => "Worktrees",
-            Page::Connections => "Environments",
-            Page::Access => "Sharing & access",
-            Page::Secrets => "Secrets",
-            Page::Maintenance => "Maintenance",
-            Page::Labs => "Labs",
-            Page::About => "About",
-            Page::Archived => "Archive",
-            Page::Diagnostics => "Diagnostics",
-            Page::Licenses => "Open source licenses",
+            Page::General => t("General"),
+            Page::Appearance => t("Appearance"),
+            Page::Chat => t("Chat"),
+            Page::Diffs => t("Diffs & pull requests"),
+            Page::Keybindings => t("Keybindings"),
+            Page::Voice => t("Voice"),
+            Page::SnapShot => t("SnapShots"),
+            Page::Providers => t("Providers"),
+            Page::Tools => t("Tools"),
+            Page::Threads => t("Threads"),
+            Page::Browser => t("Browser"),
+            Page::Devices => t("Devices"),
+            Page::ScheduledTasks => t("Scheduled tasks"),
+            Page::Projects => t("Projects"),
+            Page::SourceControl => t("Source control & issues"),
+            Page::Worktrees => t("Worktrees"),
+            Page::Connections => t("Environments"),
+            Page::Access => t("Sharing & access"),
+            Page::Secrets => t("Secrets"),
+            Page::Maintenance => t("Maintenance"),
+            Page::Labs => t("Labs"),
+            Page::About => t("About"),
+            Page::Archived => t("Archive"),
+            Page::Diagnostics => t("Diagnostics"),
+            Page::Licenses => t("Open source licenses"),
         }
     }
 
@@ -459,9 +460,10 @@ impl Saves {
     fn settle(&mut self, label: String, error: Option<String>, cx: &mut gpui_kit::App) {
         self.pending -= 1;
         match error {
-            Some(error) => self
-                .failed
-                .push(format!("Could not save on {label}: {error}")),
+            Some(error) => {
+                self.failed
+                    .push(tr!("Could not save on {label}: {error}", label, error))
+            }
             None => self.saved.push(label),
         }
         if self.pending > 0 {
@@ -475,10 +477,13 @@ impl Saves {
         }
         let mut lines = std::mem::take(&mut self.failed);
         let title = if self.saved.is_empty() {
-            "Setting not saved"
+            t("Setting not saved")
         } else {
-            lines.push(format!("Saved on {}.", self.saved.join(", ")));
-            "Setting saved on some environments"
+            lines.push(tr!(
+                "Saved on {environments}.",
+                environments = self.saved.join(", ")
+            ));
+            t("Setting saved on some environments")
         };
         crate::toast::show(
             crate::toast::Toast::new(crate::toast::Kind::Error, title)
@@ -565,7 +570,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search")));
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let subscriptions = vec![
@@ -790,14 +795,14 @@ impl SettingsView {
         if targets.is_empty() {
             let session = self.session.read(cx);
             let description = match self.scope {
-                Some(_) => format!(
-                    "Connect {} to save this setting.",
-                    session.environment_label()
+                Some(_) => tr!(
+                    "Connect {environment} to save this setting.",
+                    environment = session.environment_label()
                 ),
-                None => "Connect an environment to save this setting.".into(),
+                None => t("Connect an environment to save this setting.").into(),
             };
             crate::toast::show(
-                crate::toast::Toast::new(crate::toast::Kind::Warning, "Setting not saved")
+                crate::toast::Toast::new(crate::toast::Kind::Warning, t("Setting not saved"))
                     .description(description),
                 cx,
             );
@@ -1001,7 +1006,7 @@ impl SettingsView {
             .iter()
             .map(|(heading, hidden, pages)| {
                 (
-                    *heading,
+                    t(heading),
                     *hidden,
                     pages
                         .iter()
@@ -1253,7 +1258,7 @@ impl SettingsView {
                         .text_xs()
                         .line_height(px(16.))
                         .text_color(theme.sidebar_muted_foreground)
-                        .child("No settings found")
+                        .child(t("No settings found"))
                         .into_any_element(),
                 );
             }
@@ -1427,7 +1432,7 @@ impl SettingsView {
             widgets::ghost_button(
                 "settings-restore-defaults",
                 Some("rotate-ccw"),
-                Some("Restore device defaults".into()),
+                Some(t("Restore device defaults").into()),
                 24.,
                 theme,
             )
@@ -1454,7 +1459,7 @@ impl SettingsView {
                     .items_center()
                     .gap_3()
                     .min_w_0()
-                    .child(crumb("Settings", false))
+                    .child(crumb(t("Settings"), false))
                     .child(
                         div()
                             .text_sm()
@@ -1474,7 +1479,7 @@ impl SettingsView {
                     .children(restore)
                     .child(
                         widgets::ghost_button("settings-close", Some("x"), None, 28., theme)
-                            .tip("Close (Esc)")
+                            .tip(t("Close (Esc)"))
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close))),
                     ),
             )
@@ -1565,8 +1570,11 @@ impl SettingsView {
         // A project scope manages that project on the Projects page; elsewhere it would write
         // project overrides, which this client doesn't edit yet.
         let on_projects = self.page == Page::Projects;
-        let mut project_options =
-            vec![("All projects".to_owned(), selected_project.is_none(), true)];
+        let mut project_options = vec![(
+            t("All projects").to_owned(),
+            selected_project.is_none(),
+            true,
+        )];
         project_options.extend(projects.into_iter().map(|(id, title)| {
             let selected = self.selected_project.as_ref() == Some(&id);
             (title, selected, on_projects)
@@ -1582,7 +1590,7 @@ impl SettingsView {
             .child(menu(
                 self,
                 "scope-project",
-                selected_project.unwrap_or_else(|| "All projects".into()),
+                selected_project.unwrap_or_else(|| t("All projects").into()),
                 project_options,
                 cx,
             ))
@@ -1603,7 +1611,7 @@ impl SettingsView {
             ID,
             shown.map(Machine::icon),
             shown.map_or_else(
-                || "All environments".into(),
+                || t("All environments").into(),
                 |machine| host.distinct_label(machine),
             ),
             theme,
@@ -1616,7 +1624,7 @@ impl SettingsView {
                     crate::menu::radio(
                         "scope-environment-all",
                         Some(icon("layers", px(14.), theme.foreground).into_any_element()),
-                        "All environments",
+                        t("All environments"),
                         picked.is_none(),
                         theme,
                     )
@@ -1729,7 +1737,7 @@ fn scope_environment(
     crate::menu::radio_row(group.clone(), content, selected, theme)
         .children(crate::menu::tick(selected, theme))
         .group(group.clone())
-        .children((!machine.is_connected()).then(|| small("Offline".into()).flex_none()))
+        .children((!machine.is_connected()).then(|| small(t("Offline").into()).flex_none()))
         .child(
             div()
                 .id("pin")

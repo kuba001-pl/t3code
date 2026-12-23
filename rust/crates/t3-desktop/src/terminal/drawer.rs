@@ -25,6 +25,7 @@ use t3_client::t3_protocol::common::ThreadId;
 use super::connection::{self, TerminalKey};
 use super::pane::{AddSelection, OpenPath, PaneActivated, PaneEnded, TerminalPane};
 use crate::bridge::{self, Pump};
+use crate::i18n::t;
 use crate::session::{Selection, Session};
 use crate::ui::{Tipped, icon, theme, tip_box};
 
@@ -393,7 +394,7 @@ pub fn terminal_label(terminal_id: &str) -> String {
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
         let tail = &rest[digits.len()..];
         if !digits.is_empty() && (tail.is_empty() || tail.len() == 37 && tail.starts_with('-')) {
-            return format!("Terminal {digits}");
+            return tr!("Terminal {number}", number = digits);
         }
     }
     terminal_id.to_owned()
@@ -1079,7 +1080,7 @@ impl TerminalDrawer {
     pub fn panel_title(&self, surface: &str, cx: &App) -> SharedString {
         let thread_id = self.thread_id(cx).unwrap_or_default();
         self.panel(surface, cx).map_or_else(
-            || "Terminal".into(),
+            || t("Terminal").into(),
             |panel| self.label(&thread_id, &panel.active).into(),
         )
     }
@@ -1698,7 +1699,7 @@ impl TerminalDrawer {
             self.action_button(
                 id("terminal-split"),
                 "square-split-horizontal",
-                split_label("Split Terminal Horizontally", "Mod+D"),
+                split_label(t("Split Terminal Horizontally"), "Mod+D"),
                 at_limit || read_only,
                 sidebar,
                 cx,
@@ -1707,7 +1708,7 @@ impl TerminalDrawer {
             self.action_button(
                 id("terminal-split-vertical"),
                 "square-split-vertical",
-                split_label("Split Terminal Vertically", "Mod+Shift+D"),
+                split_label(t("Split Terminal Vertically"), "Mod+Shift+D"),
                 at_limit || read_only,
                 sidebar,
                 cx,
@@ -1716,7 +1717,7 @@ impl TerminalDrawer {
             self.action_button(
                 id("terminal-new"),
                 "plus",
-                suffix("New Terminal", "Mod+N"),
+                suffix(t("New Terminal"), "Mod+N"),
                 read_only,
                 sidebar,
                 cx,
@@ -1725,7 +1726,7 @@ impl TerminalDrawer {
             self.action_button(
                 id("terminal-close"),
                 "trash-2",
-                suffix("Close Terminal", "Mod+W"),
+                suffix(t("Close Terminal"), "Mod+W"),
                 read_only,
                 sidebar,
                 cx,
@@ -1783,9 +1784,9 @@ impl TerminalDrawer {
             let is_active_group = group.terminals.iter().any(|id| id == active);
             let count = group.terminals.len();
             let (group_icon, group_label) = match (count > 1, group.split) {
-                (false, _) => ("square", "Single"),
-                (true, Split::Vertical) => ("square-split-vertical", "Stacked"),
-                (true, Split::Horizontal) => ("square-split-horizontal", "Side by side"),
+                (false, _) => ("square", t("Single")),
+                (true, Split::Vertical) => ("square-split-vertical", t("Stacked")),
+                (true, Split::Horizontal) => ("square-split-horizontal", t("Side by side")),
             };
             let target = if is_active_group {
                 active.to_owned()
@@ -1837,9 +1838,13 @@ impl TerminalDrawer {
                 let is_active = terminal_id == active;
                 let label = self.label(thread_id, terminal_id);
                 let close_label = if is_active {
-                    format!("Close {label} ({})", shortcut_label("Mod+W"))
+                    tr!(
+                        "Close {terminal} ({shortcut})",
+                        terminal = label,
+                        shortcut = shortcut_label("Mod+W")
+                    )
                 } else {
-                    format!("Close {label}")
+                    tr!("Close {title}", title = label)
                 };
                 let fg = if is_active {
                     theme.foreground

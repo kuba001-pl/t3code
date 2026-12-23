@@ -12,6 +12,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 use super::feed::{state_word, workflow_chip};
 use super::model::{self, Node, Snapshot};
 use super::runs::xs;
+use crate::i18n::t;
 use crate::session::Session;
 use crate::ui::theme;
 
@@ -90,7 +91,7 @@ impl Render for RunsAbout {
                 xs(theme.muted_foreground)
                     .font_weight(FontWeight::MEDIUM)
                     .mb_1()
-                    .child("Workflow runs"),
+                    .child(t("Workflow runs")),
             )
             .children(self.nodes.iter().enumerate().map(|(at, node)| {
                 let run_id = node.run.run_id.clone();

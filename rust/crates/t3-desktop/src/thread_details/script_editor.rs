@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use super::commit::textarea_box;
 use super::scripts::{ICONS, command_of, glyph};
 use crate::dialog::{self, Dismissed};
+use crate::i18n::t;
 use crate::session::Session;
 use crate::settings::pages::keybindings::recorded_key;
 use crate::settings::widgets;
@@ -82,7 +83,7 @@ impl ScriptEditor {
         let id = from["id"].as_str().map(str::to_owned);
         let name = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Test")
+                .placeholder(t("Test"))
                 .default_value(text("name"))
         });
         let preview = cx.new(|cx| {
@@ -179,11 +180,11 @@ impl ScriptEditor {
         let name = self.name.read(cx).value().trim().to_owned();
         let command = self.command.read(cx).value().trim().to_owned();
         let missing = if name.is_empty() {
-            Some("Name is required.")
+            Some(t("Name is required."))
         } else if command.is_empty() {
-            Some("Command is required.")
+            Some(t("Command is required."))
         } else if self.editing && !self.exists(cx) {
-            Some("Script not found.")
+            Some(t("Script not found."))
         } else {
             None
         };
@@ -387,7 +388,7 @@ impl ScriptEditor {
             .line_height(px(20.))
             .text_color(theme.foreground)
             .when(!enabled, |row| row.opacity(0.6))
-            .child(SWITCHES[index])
+            .child(t(SWITCHES[index]))
             .child(widgets::switch(
                 ("script-switch", index),
                 on,
@@ -465,7 +466,7 @@ impl Render for ScriptEditor {
             Some(key) => div().child(key.clone()),
             None => div()
                 .text_color(theme.foreground.opacity(0.5))
-                .child("Press shortcut"),
+                .child(t("Press shortcut")),
         };
         let key_focus = self.key_focus.clone();
         let key_field = key_field
@@ -513,7 +514,7 @@ impl Render for ScriptEditor {
             ))
             .child(
                 group("Keybinding", key_field, &theme).child(hint(
-                    "Press a shortcut. Use Backspace to clear. Shortcuts are environment-wide. Projects using the same action share its shortcut.",
+                    t("Press a shortcut. Use Backspace to clear. Shortcuts are environment-wide. Projects using the same action share its shortcut."),
                     &theme,
                 )),
             )
@@ -525,7 +526,7 @@ impl Render for ScriptEditor {
                     &theme,
                 )
                 .child(hint(
-                    "Open this URL in the in-app preview when this action runs.",
+                    t("Open this URL in the in-app preview when this action runs."),
                     &theme,
                 )),
             )
@@ -545,9 +546,9 @@ impl Render for ScriptEditor {
                     .child(error)
             }));
         let label = match (self.saving, self.editing) {
-            (true, _) => "Saving…",
-            (_, true) => "Save changes",
-            _ => "Save action",
+            (true, _) => t("Saving…"),
+            (_, true) => t("Save changes"),
+            _ => t("Save action"),
         };
         let saving = self.saving || self.locked(cx);
         let body = crate::settings::lock::area(body, self.locked(cx), true);
@@ -566,7 +567,7 @@ impl Render for ScriptEditor {
         let footer = dialog::bare_footer()
             .when(self.editing, |footer| {
                 footer.child(
-                    dialog::outline_button(false, "script-delete", "Delete", delete, &theme)
+                    dialog::outline_button(false, "script-delete", t("Delete"), delete, &theme)
                         .mr_auto()
                         .text_color(theme.destructive)
                         .when(saving, |button| button.opacity(0.64))
@@ -597,13 +598,13 @@ impl Render for ScriptEditor {
             id: "script-editor",
             width: 512.,
             title: if self.editing {
-                "Edit Action"
+                t("Edit Action")
             } else {
-                "Add Action"
+                t("Add Action")
             }
             .into(),
             description: Some(
-                "Actions are project-scoped commands you can run from the top bar or keybindings."
+                t("Actions are project-scoped commands you can run from the top bar or keybindings.")
                     .into(),
             ),
             stops,
@@ -675,7 +676,7 @@ impl Session {
             .iter()
             .find(|script| script["id"] == id)
             .and_then(|script| script["name"].as_str())
-            .unwrap_or("Unknown")
+            .unwrap_or(t("Unknown"))
             .to_owned();
         scripts.retain(|script| script["id"] != id);
         let key = crate::keybindings::shortcut_of(&command_of(id), cx);
@@ -684,9 +685,9 @@ impl Session {
             let done = move |_: &mut Self, result: Result<(), String>, cx: &mut Context<Self>| {
                 use crate::toast::{Kind, Toast};
                 let toast = match result {
-                    Ok(()) => Toast::new(Kind::Success, format!("Deleted action \"{name}\"")),
+                    Ok(()) => Toast::new(Kind::Success, tr!("Deleted action \"{name}\"", name)),
                     Err(error) => {
-                        Toast::new(Kind::Error, "Could not delete action").description(error)
+                        Toast::new(Kind::Error, t("Could not delete action")).description(error)
                     }
                 };
                 crate::toast::show(toast, cx);

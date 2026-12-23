@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use t3_client::t3_protocol::shell::ThreadShell;
 
 use crate::bridge;
+use crate::i18n::t;
 use crate::session::{Machine, Session};
 
 /// A pull request the panel reads (`PullRequestRef`).
@@ -123,10 +124,10 @@ pub enum Tab {
 impl Tab {
     fn label(self) -> &'static str {
         match self {
-            Tab::Summary => "Summary",
-            Tab::Guide => "Guide",
-            Tab::Timeline => "Timeline",
-            Tab::Code => "Code",
+            Tab::Summary => t("Summary"),
+            Tab::Guide => t("Guide"),
+            Tab::Timeline => t("Timeline"),
+            Tab::Code => t("Code"),
         }
     }
 }
@@ -579,12 +580,12 @@ impl PrDetail {
                         if review {
                             "Could not submit the review"
                         } else {
-                            "Could not post the comment"
+                            t("Could not post the comment")
                         },
                         error.to_string(),
                         cx,
                     ),
-                    None => toast_error("Could not post the comment", String::new(), cx),
+                    None => toast_error(t("Could not post the comment"), String::new(), cx),
                 }
                 cx.notify();
             });
@@ -649,8 +650,8 @@ impl PrDetail {
 
     fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search threads or projects..."));
+        let input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(t("Search threads or projects...")));
         let handle = gpui_kit::Focusable::focus_handle(input.read(cx), cx);
         window.focus(&handle, cx);
         cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
@@ -687,7 +688,7 @@ impl PrDetail {
         command["url"] = json!(url);
         command["source"] = json!("manual");
         self.picker = None;
-        self.dispatch(command, "Could not link the pull request", cx);
+        self.dispatch(command, t("Could not link the pull request"), cx);
     }
 
     fn dispatch(&mut self, command: Value, failure: &'static str, cx: &mut Context<Self>) {
@@ -776,7 +777,7 @@ impl PrDetail {
             // `ReactionBar` reports a failure without the reason.
             let _ = this.update(cx, |this, cx| match result {
                 Some(Ok(_)) => this.load(false, cx),
-                _ => toast_error("The reaction could not be saved", String::new(), cx),
+                _ => toast_error(t("The reaction could not be saved"), String::new(), cx),
             });
         }));
     }
@@ -965,11 +966,11 @@ impl PrDetail {
 
 pub fn action_failure(action: &str) -> &'static str {
     match action {
-        "merge" => "Could not merge this pull request",
-        "close" => "Could not close this pull request",
-        "reopen" => "Could not reopen this pull request",
-        "ready" => "Could not mark this pull request ready for review",
-        "draft" => "Could not convert this pull request to a draft",
+        "merge" => t("Could not merge this pull request"),
+        "close" => t("Could not close this pull request"),
+        "reopen" => t("Could not reopen this pull request"),
+        "ready" => t("Could not mark this ready for review"),
+        "draft" => t("Could not convert this to a draft"),
         _ => "Could not update this pull request",
     }
 }

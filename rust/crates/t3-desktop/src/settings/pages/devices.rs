@@ -7,6 +7,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
+use crate::i18n::t;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView, title};
 use crate::theme::Theme;
@@ -42,7 +43,7 @@ pub fn render(
                         crate::toast::show(
                             crate::toast::Toast::new(
                                 crate::toast::Kind::Error,
-                                "Device settings not saved on all environments",
+                                t("Device settings not saved on all environments"),
                             )
                             .description(error),
                             cx,
@@ -58,8 +59,19 @@ pub fn render(
                 .flex()
                 .flex_wrap()
                 .gap_1()
-                .child("Open simulators and emulators in the Device panel. Hub:")
-                .child(version_link("device-hub-version", "Version unknown", theme)),
+                .child(
+                    tr!(
+                        "Open simulators and emulators in the Device panel. Hub: {}",
+                        _ = ""
+                    )
+                    .trim_end()
+                    .to_owned(),
+                )
+                .child(version_link(
+                    "device-hub-version",
+                    t("Version unknown"),
+                    theme,
+                )),
         )
         .control(view.switch(
             "device-hub",
@@ -79,10 +91,17 @@ pub fn render(
                 .flex()
                 .flex_wrap()
                 .gap_1()
-                .child("New agent sessions can open and drive these devices. agent-device:")
+                .child(
+                    tr!(
+                        "New agent sessions can open and drive these devices. agent-device: {}",
+                        _ = ""
+                    )
+                    .trim_end()
+                    .to_owned(),
+                )
                 .child(version_link(
                     "agent-device-version",
-                    "Version unknown",
+                    t("Version unknown"),
                     theme,
                 )),
         )
@@ -98,7 +117,8 @@ pub fn render(
             widgets::switch("agent-device-access-switch", agent, true, theme).into_any_element()
         })
         .render(theme);
-    let devices = crate::settings::page_section("devices", "Devices", vec![hub, agent_row], theme);
+    let devices =
+        crate::settings::page_section("devices", t("Devices"), vec![hub, agent_row], theme);
 
     let state = match view.loaded("device-state") {
         Some(Load::Ready(value)) => value.clone(),
@@ -122,7 +142,7 @@ pub fn render(
                         widgets::menu_item(
                             "device-add-ssh",
                             None,
-                            "Machine over SSH",
+                            t("Machine over SSH"),
                             false,
                             false,
                             theme,
@@ -138,7 +158,7 @@ pub fn render(
                             widgets::menu_item(
                                 "device-add-eas",
                                 None,
-                                "Expo Simulators",
+                                t("Expo Simulators"),
                                 false,
                                 false,
                                 theme,
@@ -155,9 +175,9 @@ pub fn render(
         .with_priority(1)
     });
     let mut cards = vec![source_row(
-        "Local simulators",
+        t("Local simulators"),
         None,
-        "Simulators and emulators installed on this environment's machine.",
+        t("Simulators and emulators installed on this environment's machine."),
         platform_icons(&state, theme),
         theme,
     )];
@@ -179,7 +199,7 @@ pub fn render(
             cx,
             move |this, cx| open_ssh_editor(this, Some(&edit_host), cx),
             Some((
-                "Test connection",
+                t("Test connection"),
                 std::rc::Rc::new(
                     move |this: &mut SettingsView, cx: &mut Context<SettingsView>| {
                         test_saved_host(this, test_host.clone(), cx);
@@ -228,7 +248,7 @@ pub fn render(
     }
     let sources = widgets::section(
         "device-sources",
-        "Device sources",
+        t("Device sources"),
         Some(
             div()
                 .relative()
@@ -277,7 +297,7 @@ fn add_source_button(id: SharedString, theme: &Theme) -> gpui_kit::Stateful<gpui
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .child(glyph("plus"))
-        .child("Add source")
+        .child(t("Add source"))
         .child(glyph("chevron-down"))
 }
 
@@ -461,7 +481,7 @@ pub fn save_ssh_hosts(
             .map(|(index, _)| index)
             .collect();
         if matches.len() > 1 {
-            return Err("Multiple hosts match this SSH destination. Select the environment to edit its hosts.".into());
+            return Err(t("Multiple hosts match this SSH destination. Select the environment to edit its hosts.").into());
         }
         Ok(matches.first().copied())
     };
@@ -476,7 +496,7 @@ pub fn save_ssh_hosts(
             && let Some(index) = by_destination
             && hosts[index]["label"] != original["label"]
         {
-            return Err("This device host no longer exists.".into());
+            return Err(t("This device host no longer exists.").into());
         }
         let existing = match (by_id, by_destination) {
             (Some(index), _) | (None, Some(index)) => Some(index),
@@ -507,9 +527,9 @@ pub fn save_ssh_hosts(
                 crate::toast::Toast::new(
                     crate::toast::Kind::Error,
                     if remove {
-                        "Device host not removed everywhere"
+                        t("Device host not removed everywhere")
                     } else {
-                        "Device host not saved everywhere"
+                        t("Device host not saved everywhere")
                     },
                 )
                 .description(error),
@@ -564,12 +584,19 @@ fn test_saved_host(view: &mut SettingsView, host: Value, cx: &mut Context<Settin
         let toast = match result {
             Ok(_) => crate::toast::Toast::new(
                 crate::toast::Kind::Success,
-                format!("{label}: connection checks passed"),
+                tr!("{host}: connection checks passed", host = label),
             )
-            .description("Connected or already available locally on each selected environment."),
+            .description(t(
+                "Connected or already available locally on each selected environment.",
+            )),
             Err(error) => crate::toast::Toast::new(
                 crate::toast::Kind::Error,
-                format!("{label}: 1 of 1 environments failed"),
+                tr!(
+                    "{host}: {count} of {total} environments failed",
+                    host = label,
+                    count = 1,
+                    total = 1
+                ),
             )
             .description(format!("{environment}: {error}")),
         };
@@ -586,7 +613,7 @@ pub fn call(
     on_done: impl FnOnce(&mut SettingsView, Result<Value, String>, &mut Context<SettingsView>) + 'static,
 ) {
     let Some(client) = view.session.read(cx).client().cloned() else {
-        on_done(view, Err("Not connected.".into()), cx);
+        on_done(view, Err(t("Not connected yet.").into()), cx);
         return;
     };
     let request = crate::bridge::spawn(async move { client.call::<Value>(method, input).await });
@@ -643,7 +670,7 @@ fn row_actions(
                         widgets::menu_item(
                             SharedString::from(format!("device-row-remove-{key}")),
                             None,
-                            "Remove",
+                            t("Remove"),
                             false,
                             false,
                             theme,
@@ -670,7 +697,7 @@ fn row_actions(
             widgets::outline_button(
                 SharedString::from(format!("device-row-edit-{key}")),
                 None,
-                "Edit",
+                t("Edit"),
                 false,
                 theme,
             )

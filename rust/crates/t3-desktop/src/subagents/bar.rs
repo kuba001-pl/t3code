@@ -10,6 +10,7 @@ use t3_client::t3_protocol::common::CreationSource;
 use t3_client::t3_protocol::shell::ThreadShell;
 
 use super::logic::is_active;
+use crate::i18n::t;
 use crate::session::Session;
 use crate::theme::Theme;
 use crate::time::{format_duration, now_ms, parse_iso_ms, until_next};
@@ -69,16 +70,16 @@ impl Render for BarStatus {
 /// `formatProviderSubagentStatus`.
 fn status_text(status: Option<&str>, seconds: Option<i64>) -> String {
     let Some(status) = status else {
-        return "Starting".into();
+        return t("Starting").into();
     };
     let label = match status {
-        "idle" => "Idle",
-        "waiting" => "Waiting",
-        "completed" => "Completed",
-        "interrupted" => "Interrupted",
-        "failed" => "Failed",
-        "cancelled" | "rolled_back" => "Cancelled",
-        _ => "Working",
+        "idle" => t("Idle"),
+        "waiting" => t("Waiting"),
+        "completed" => t("Completed"),
+        "interrupted" => t("Interrupted"),
+        "failed" => t("Failed"),
+        "cancelled" | "rolled_back" => t("Cancelled"),
+        _ => t("Working"),
     };
     let joint = match status {
         "completed" => " in ",
@@ -160,7 +161,7 @@ pub fn bar(
                 div()
                     .flex_none()
                     .text_color(theme.muted_foreground)
-                    .child("Runs on its own"),
+                    .child(t("Runs on its own")),
             )
         })
         .children(open_parent)

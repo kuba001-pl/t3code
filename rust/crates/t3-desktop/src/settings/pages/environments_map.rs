@@ -20,6 +20,7 @@ use super::fleet::{
 };
 use super::{environments_details, links};
 use crate::environments::RouteKind;
+use crate::i18n::t;
 use crate::menu;
 use crate::peer_links::{Access, Health};
 use crate::session::machine::Machine;
@@ -171,7 +172,7 @@ pub(super) fn graph(view: &SettingsView, cx: &gpui_kit::App) -> Graph {
             mintable: manages_access && !links::reachable_urls(machine).is_empty(),
         }
     });
-    Graph::new("This device", inputs.collect(), crate::time::now_ms())
+    Graph::new(t("This device"), inputs.collect(), crate::time::now_ms())
 }
 
 fn machine_of<'a>(view: &SettingsView, id: &str, cx: &'a gpui_kit::App) -> Option<&'a Machine> {
@@ -187,7 +188,7 @@ pub(super) fn machine_key(view: &SettingsView, id: &str, cx: &gpui_kit::App) -> 
 /// `routeKindLabel`, with "Tailscale HTTPS" told apart.
 fn route_label(url: &str) -> String {
     match RouteKind::of(url) {
-        RouteKind::Loopback => "This device".into(),
+        RouteKind::Loopback => t("This device").into(),
         _ => crate::environments::route_label(url),
     }
 }
@@ -195,22 +196,21 @@ fn route_label(url: &str) -> String {
 /// `environmentStatusText`: a state short enough for a card.
 fn status_text(machine: &Machine, outgoing: &Outgoing) -> String {
     match phase(machine) {
-        Phase::Off => "Off".into(),
-        Phase::Refused => "Sign-in refused".into(),
-        Phase::Connecting => "Connecting…".into(),
-        Phase::Reconnecting => "Reconnecting…".into(),
-        Phase::Unsupported => "Client not supported".into(),
-        Phase::Failed => "Connection failed".into(),
-        Phase::Closed => "Not connected".into(),
+        Phase::Off => t("Off").into(),
+        Phase::Refused => t("Sign-in refused").into(),
+        Phase::Connecting => t("Connecting…").into(),
+        Phase::Reconnecting => t("Reconnecting…").into(),
+        Phase::Unsupported => t("Client not supported").into(),
+        Phase::Failed => t("Connection failed").into(),
+        Phase::Closed => t("Not connected").into(),
         Phase::Connected => match outgoing {
-            Outgoing::Loading => "Loading links…".into(),
-            Outgoing::Failed(_) => "Links could not be loaded".into(),
-            Outgoing::Off => "Linked environments is off".into(),
-            Outgoing::Unknown => "Links not readable from here".into(),
+            Outgoing::Loading => t("Loading links…").into(),
+            Outgoing::Failed(_) => t("Links could not be loaded").into(),
+            Outgoing::Off => t("Linked environments is off").into(),
+            Outgoing::Unknown => t("Links not readable from here").into(),
             Outgoing::Loaded(links) => match links.len() {
                 0 => "No links out".into(),
-                1 => "1 link out".into(),
-                count => format!("{count} links out"),
+                count => crate::i18n::counted(count, "{n} link out", "{n} links out"),
             },
         },
     }
@@ -557,7 +557,7 @@ fn toolbar(
     cx: &mut Context<SettingsView>,
 ) -> Div {
     let fresh = !view.inputs.contains_key(FIND);
-    let input = view.bare_text_field(FIND, "", "Find a machine", window, cx, |_, _, _| {});
+    let input = view.bare_text_field(FIND, "", t("Find a machine"), window, cx, |_, _, _| {});
     if fresh && let Some(state) = view.inputs.get(FIND).cloned() {
         use gpui_kit::component::input::InputEvent;
         view.field_subscriptions.push(cx.subscribe_in(
@@ -587,9 +587,8 @@ fn toolbar(
         field
     };
     let count = found.map(|count| match count {
-        0 => "No machine by that name".to_owned(),
-        1 => "1 match".to_owned(),
-        count => format!("{count} matches"),
+        0 => t("No machine by that name").to_owned(),
+        count => tr!("{count} matches", count),
     });
     let ticked = view.map.ticked.len();
     div()
@@ -633,12 +632,12 @@ fn toolbar(
                         .gap_1()
                         .text_size(px(11.))
                         .text_color(theme.foreground)
-                        .child(format!("{ticked} selected"))
+                        .child(tr!("{count} selected", count = ticked))
                         .child(
                             widgets::ghost_button(
                                 "environments-map-clear",
                                 None,
-                                Some("Clear".into()),
+                                Some(t("Clear").into()),
                                 24.,
                                 theme,
                             )
@@ -683,8 +682,8 @@ fn link_several(
         several => several.iter().find(picked).copied(),
     };
     let source = source.map(|source| graph.nodes[source].id.clone());
-    let button = widgets::outline_button(MENU, None, "Link several…", true, theme)
-        .tip(SELECT_SEVERAL)
+    let button = widgets::outline_button(MENU, None, t("Link several…"), true, theme)
+        .tip(t(SELECT_SEVERAL))
         .on_click(cx.listener(move |this, _, _, cx| match &source {
             Some(source) => open_several(this, source, cx),
             None => this.toggle_menu(MENU, cx),
@@ -695,7 +694,7 @@ fn link_several(
             let node = &graph.nodes[*source];
             let id = node.id.clone();
             menu::row(SharedString::from(format!("from-{id}")), theme)
-                .child(menu::Name(format!("From {}", node.label).into()))
+                .child(menu::Name(tr!("From {branch}", branch = node.label).into()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.open_menu = None;
                     open_several(this, &id, cx);
@@ -727,16 +726,19 @@ fn help(view: &SettingsView, graph: &Graph, theme: &Theme, cx: &mut Context<Sett
             px(14.),
             theme.muted_foreground,
         ))
-        .tip("How to use the map")
+        .tip(t("How to use the map"))
         .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(HELP, cx)));
     let open = view.open_menu.as_ref().is_some_and(|open| open == HELP);
     let can_link = (1..graph.nodes.len()).any(|node| is_ready(graph, node));
     let popup = open.then(|| {
-        let mut lines = vec!["Select a machine to manage it."];
+        let mut lines = vec![t("Select a machine to manage it.")];
         if can_link {
-            lines.extend(["Drag a plus onto a machine to link them.", SELECT_SEVERAL]);
+            lines.extend([
+                t("Drag a plus onto a machine to link them."),
+                t(SELECT_SEVERAL),
+            ]);
         }
-        lines.push("A link reaches one machine and stops there.");
+        lines.push(t("A link reaches one machine and stops there."));
         let line = |text: &'static str| {
             div()
                 .flex()
@@ -820,14 +822,20 @@ fn dropped_notice(
                 div()
                     .relative()
                     .child(
-                        widgets::outline_button(PICK, None, "Link one with a code…", true, theme)
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(PICK, cx))),
+                        widgets::outline_button(
+                            PICK,
+                            None,
+                            t("Link one with a code…"),
+                            true,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(PICK, cx))),
                     )
                     .children(popup),
             )
             .child(
                 widgets::ghost_button("environments-map-dismiss", Some("x"), None, 24., theme)
-                    .tip("Dismiss")
+                    .tip(t("Dismiss"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.map.dropped = None;
                         cx.notify();
@@ -838,23 +846,33 @@ fn dropped_notice(
 
 fn needs_code(count: usize) -> String {
     match count {
-        1 => "1 machine needs a pairing code".into(),
-        count => format!("{count} machines each need a pairing code"),
+        count => crate::i18n::counted(
+            count,
+            "{n} machine needs a pairing code",
+            "{n} machines each need a pairing code",
+        ),
     }
 }
 
 /// `actionText`: what dropping on a machine would do.
 fn action_text(graph: &Graph, source: usize, target: usize, action: Option<LinkAction>) -> String {
     match action {
-        None | Some(LinkAction::Single(None)) => "Cannot link to this".into(),
+        None | Some(LinkAction::Single(None)) => t("Cannot link to this").into(),
         Some(LinkAction::CodeOnly(machines)) => needs_code(machines.len()),
-        Some(LinkAction::Batch(machines)) if machines.len() == 1 => "Link to 1 machine".into(),
-        Some(LinkAction::Batch(machines)) => format!("Link to {} machines", machines.len()),
+        Some(LinkAction::Batch(machines)) => crate::i18n::counted(
+            machines.len(),
+            "Link to {n} machine",
+            "Link to {n} machines",
+        ),
         Some(LinkAction::Single(Some(_))) => {
             let Some(offer) = graph.offer(source, target) else {
-                return "Cannot link to this".into();
+                return t("Cannot link to this").into();
             };
-            let verb = if offer.renews { "Renew link" } else { "Link" };
+            let verb = if offer.renews {
+                "Renew link"
+            } else {
+                t("Link")
+            };
             let code = if offer.path == OfferPath::PairingCode {
                 " with a pairing code"
             } else {
@@ -1261,9 +1279,9 @@ fn canvas(
             .child(text)
     };
     let titles = [
-        Some(title(0., "This app")),
-        layout.machines_x.map(|x| title(x, "Environments")),
-        layout.targets_x.map(|x| title(x, "Linked machines")),
+        Some(title(0., t("This app"))),
+        layout.machines_x.map(|x| title(x, t("Environments"))),
+        layout.targets_x.map(|x| title(x, t("Linked machines"))),
     ];
     let mut parts: Vec<AnyElement> = Vec::new();
     for lit_pass in [false, true] {
@@ -1296,7 +1314,7 @@ fn canvas(
                 over,
                 graph.link_action(&state.ticked, source, Some(over)),
             ),
-            None => "Drop on a machine to link".into(),
+            None => t("Drop on a machine to link").into(),
         };
         parts.push(hint(&scene, local(drag.at), text));
     }
@@ -1826,7 +1844,7 @@ fn target_card(
     let label = access.about().0;
     let (text, color) = match (shown, health.needs_attention()) {
         (None, trouble) => (
-            format!("{count} links in"),
+            crate::i18n::counted(count, "{n} link in", "{n} links in"),
             if trouble {
                 health_tone(health, theme)
             } else {
@@ -1890,7 +1908,7 @@ fn link_handle(scene: &Scene<'_>, node: usize, cx: &Context<SettingsView>) -> An
         .cursor(CursorStyle::Crosshair)
         .occlude()
         .child(icon("plus", scene.n(12.), theme.primary_foreground))
-        .tip(format!("Link {} to another machine", item.label))
+        .tip(tr!("Link {label} to another machine", label = item.label))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -1992,7 +2010,7 @@ fn footer(
             .child(text)
     };
     let two_way = (!graph.reverse.is_empty())
-        .then(|| entry(shape("icons/legend-two-way.svg", 8.), "Two-way"));
+        .then(|| entry(shape("icons/legend-two-way.svg", 8.), t("Two-way")));
     let held = view.map.held.is_some();
     let control = |id: &'static str, name: &'static str, hint: &'static str, enabled: bool| {
         let hover = theme.accent;
@@ -2028,10 +2046,10 @@ fn footer(
                 .whitespace_nowrap()
                 .text_size(px(11.))
                 .text_color(theme.muted_foreground)
-                .child(entry(line(RouteState::InUse), "In use"))
-                .child(entry(line(RouteState::Standby), "Standby"))
-                .child(entry(line(RouteState::Down), "Offline"))
-                .child(entry(shape("icons/legend-link.svg", 6.), "Link"))
+                .child(entry(line(RouteState::InUse), t("In use")))
+                .child(entry(line(RouteState::Standby), t("Standby")))
+                .child(entry(line(RouteState::Down), t("Offline")))
+                .child(entry(shape("icons/legend-link.svg", 6.), t("Link")))
                 .children(two_way),
         )
         .child(
@@ -2047,18 +2065,18 @@ fn footer(
                 .bg(theme.popover.opacity(0.9))
                 .shadow(widgets::shadow_xs(theme))
                 .child(
-                    control("environments-map-zoom-out", "minus", "Zoom out", true)
+                    control("environments-map-zoom-out", "minus", t("Zoom out"), true)
                         .on_click(cx.listener(|this, _, _, cx| zoom(this, 0.8, None, cx))),
                 )
                 .child(
-                    control("environments-map-zoom-in", "plus", "Zoom in", true)
+                    control("environments-map-zoom-in", "plus", t("Zoom in"), true)
                         .on_click(cx.listener(|this, _, _, cx| zoom(this, 1.25, None, cx))),
                 )
                 .child(
                     control(
                         "environments-map-fit",
                         "maximize",
-                        "Fit the map to view",
+                        t("Fit the map to view"),
                         held,
                     )
                     .when(held, |button| {

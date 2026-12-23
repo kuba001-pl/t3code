@@ -9,6 +9,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use super::{Choice, choices};
+use crate::i18n::t;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section, title};
 use crate::theme::Theme;
@@ -20,26 +21,26 @@ pub fn permission_choices() -> Vec<Choice> {
     [
         (
             "approval-required",
-            "Supervised",
-            "Ask before commands and file changes.",
+            t("Supervised"),
+            t("Ask before commands and file changes."),
             "lock",
         ),
         (
             "auto-accept-edits",
-            "Auto-accept edits",
-            "Auto-approve edits, ask before other actions.",
+            t("Auto-accept edits"),
+            t("Auto-approve edits, ask before other actions."),
             "pen-line",
         ),
         (
             "auto",
-            "Auto",
-            "Supported providers approve routine actions; others still ask.",
+            t("Auto"),
+            t("Supported providers approve routine actions; others still ask."),
             "shield-check",
         ),
         (
             "full-access",
-            "Full access",
-            "Allow commands and edits without prompts.",
+            t("Full access"),
+            t("Allow commands and edits without prompts."),
             "shield-off",
         ),
     ]
@@ -70,7 +71,9 @@ pub fn render(
     );
     let new_projects = vec![
         Row::new(title("add-project-starts-in"))
-            .description("Leave empty to use \"~/\" when the Add Project browser opens.")
+            .description(t(
+                "Leave empty to use \"~/\" when the Add Project browser opens.",
+            ))
             .reset(view.reset_for(
                 "add-project-starts-in",
                 "addProjectBaseDirectory",
@@ -81,7 +84,7 @@ pub fn render(
             .render(theme),
         view.switch_row(
             "ghq-clone-layout",
-            "Clones go to github.com/owner/repo under the folder above, like ghq.",
+            t("Clones go to github.com/owner/repo under the folder above, like ghq."),
             "ghqCloneLayout",
             theme,
             cx,
@@ -89,29 +92,33 @@ pub fn render(
     ];
 
     let new_threads = vec![
-        Row::new("Model")
-            .description(
+        Row::new(t("Model"))
+            .description(t(
                 "Default model for new threads, selected automatically. Projects can override it.",
-            )
+            ))
             .reset(view.reset_for("default-model", "defaultModelSelection", theme, cx))
             .control(view.model_picker("default-model", "defaultModelSelection", false, theme, cx))
             .render(theme),
         Row::new(title("fallback-model"))
-            .description("Used for new threads when the default model's provider is out of usage.")
+            .description(t(
+                "Used for new threads when the default model's provider is out of usage.",
+            ))
             .reset(view.reset_for("fallback-model", "fallbackModelSelection", theme, cx))
             .control(view.model_picker("fallback-model", "fallbackModelSelection", true, theme, cx))
             .render(theme),
         view.select_row(
             "default-permissions",
-            "Default permissions for new threads. Projects can override them.",
+            t("Default permissions for new threads. Projects can override them."),
             "defaultRuntimeMode",
             permission_choices(),
             160.,
             theme,
             cx,
         ),
-        Row::new("Workspace")
-            .description("Where new threads start. Projects and their t3.json can override it.")
+        Row::new(t("Workspace"))
+            .description(t(
+                "Where new threads start. Projects and their t3.json can override it.",
+            ))
             .reset(view.reset_for("new-threads", "defaultThreadEnvMode", theme, cx))
             .control(view.select(
                 "new-threads",
@@ -119,7 +126,10 @@ pub fn render(
                     Value::Null => Value::from("local"),
                     mode => mode,
                 },
-                choices(&[("local", "Current checkout"), ("worktree", "New worktree")]),
+                choices(&[
+                    ("local", t("Current checkout")),
+                    ("worktree", t("New worktree")),
+                ]),
                 160.,
                 theme,
                 cx,
@@ -133,14 +143,14 @@ pub fn render(
     let usage_limits = vec![
         view.switch_row(
             "auto-resume-limited-threads",
-            "Automatically resume threads when their usage limits reset. You can cancel auto-resume in each thread.",
+            t("Automatically resume threads when their usage limits reset. You can cancel auto-resume in each thread."),
             "autoResumeLimitedThreads",
             theme,
             cx,
         ),
         view.switch_row(
             "snooze-limited-threads",
-            "Snooze threads until their usage limits reset. Enable auto-resume to continue the agent after the reset.",
+            t("Snooze threads until their usage limits reset. Enable auto-resume to continue the agent after the reset."),
             "snoozeLimitedThreads",
             theme,
             cx,
@@ -152,13 +162,13 @@ pub fn render(
     let mut auto_settle = vec![
         view.switch_row(
             "auto-settle-merged-threads",
-            "Settle a thread when its pull request merges. Closed pull requests still settle automatically.",
+            t("Settle a thread when its pull request merges. Closed pull requests still settle automatically."),
             "sidebarAutoSettleOnMerge",
             theme,
             cx,
         ),
         Row::new(title("auto-settle-inactive-threads"))
-            .description("Sidebar threads with no activity for this long settle automatically.")
+            .description(t("Sidebar threads with no activity for this long settle automatically."))
             .reset(view.reset_for(
                 "auto-settle-inactive-threads",
                 "sidebarAutoSettleAfterDays",
@@ -197,7 +207,7 @@ pub fn render(
         );
         auto_settle.push(
             Row::new(title("days-before-auto-settle"))
-                .description("Any new activity un-settles a thread automatically.")
+                .description(t("Any new activity un-settles a thread automatically."))
                 .control(field)
                 .render(theme),
         );
@@ -210,9 +220,9 @@ pub fn render(
             .is_some_and(|value| value["threadAutoSettlementScope"].as_bool() == Some(true));
         if scoped {
             auto_settle.push(
-                Row::new("Keep threads with a PR")
+                Row::new(t("Keep threads with a PR"))
                     .description(
-                        "Inactivity does not settle threads with a pull request. Merge and close still do.",
+                        t("Inactivity does not settle threads with a pull request. Merge and close still do."),
                     )
                     .control({
                         let keep = view.bool("sidebarAutoSettleKeepPullRequests", cx);
@@ -238,7 +248,7 @@ pub fn render(
     let instructions_field = view.text_field(
         "thread-title-instructions",
         &instructions,
-        "Keep titles to a few words. Lead with the main subject.",
+        t("Keep titles to a few words. Lead with the main subject."),
         None,
         window,
         cx,
@@ -246,7 +256,9 @@ pub fn render(
     );
     let advanced = vec![
         Row::new(title("thread-title-instructions"))
-            .description("Appended to the prompt for new and regenerated thread titles.")
+            .description(t(
+                "Appended to the prompt for new and regenerated thread titles.",
+            ))
             .reset(view.reset_for(
                 "thread-title-instructions",
                 "threadTitleInstructions",
@@ -261,14 +273,14 @@ pub fn render(
             "responseStreamingMode",
             vec![
                 Choice {
-                    description: Some("Text appears once the agent finishes its turn.".into()),
-                    ..Choice::new("turn", "Wait for the full response")
+                    description: Some(t("Text appears once the agent finishes its turn.").into()),
+                    ..Choice::new("turn", t("Wait for the full response"))
                 },
                 Choice {
                     description: Some(
-                        "Each paragraph or code block appears as soon as it is complete.".into(),
+                        t("Each paragraph or code block appears as soon as it is complete.").into(),
                     ),
-                    ..Choice::new("paragraph", "Show finished paragraphs")
+                    ..Choice::new("paragraph", t("Show finished paragraphs"))
                 },
             ],
             192.,
@@ -279,7 +291,7 @@ pub fn render(
     let text_generation = vec![
         Row::new(title("text-generation-model"))
             .description(
-                "For thread titles and other generated text. Source control has its own setting. Text generators from Providers also appear here.",
+                t("For thread titles and other generated text. Source control has its own setting. Text generators from Providers also appear here."),
             )
             .reset(view.reset_for(
                 "text-generation-model",
@@ -297,7 +309,7 @@ pub fn render(
             .render(theme),
         view.switch_row(
             "prompt-suggestions",
-            "Show a predicted next message in the empty composer after a Claude or Codex turn. Tab uses it. Each is an extra cached request on your plan. Needs Codex 0.165+. Claude threads update on restart.",
+            t("Show a predicted next message in the empty composer after a Claude or Codex turn. Tab uses it. Each is an extra cached request on your plan. Needs Codex 0.165+. Claude threads update on restart."),
             "promptSuggestionsEnabled",
             theme,
             cx,
@@ -306,12 +318,17 @@ pub fn render(
     ];
 
     vec![
-        page_section("new-projects", "New projects", new_projects, theme),
-        page_section("project-defaults", "New threads", new_threads, theme),
-        page_section("snooze", "Snooze", snooze, theme),
-        page_section("usage-limits", "Usage limits", usage_limits, theme),
-        page_section("auto-settle", "Auto-settle", auto_settle, theme),
-        page_section("text-generation", "Text generation", text_generation, theme),
+        page_section("new-projects", t("New projects"), new_projects, theme),
+        page_section("project-defaults", t("New threads"), new_threads, theme),
+        page_section("snooze", t("Snooze"), snooze, theme),
+        page_section("usage-limits", t("Usage limits"), usage_limits, theme),
+        page_section("auto-settle", t("Auto-settle"), auto_settle, theme),
+        page_section(
+            "text-generation",
+            t("Text generation"),
+            text_generation,
+            theme,
+        ),
     ]
 }
 
@@ -636,7 +653,7 @@ fn snooze_presets(
                     theme,
                 )
                 .child(icon("x", px(16.), theme.muted_foreground))
-                .tip("Remove")
+                .tip(t("Remove"))
                 .on_click(cx.listener(move |this, _, _, cx| remove(this, cx))),
             );
         rows.push(line.into_any_element());
@@ -654,7 +671,7 @@ fn snooze_presets(
     let hover = theme.accent;
     Row::new(title("snooze-options"))
         .description(
-            "Choices in every snooze menu, listed soonest first. Weekdays mean the next one after today.",
+            t("Choices in every snooze menu, listed soonest first. Weekdays mean the next one after today."),
         )
         .reset(view.reset_for("snooze-options", "snoozePresets", theme, cx))
         .children(
@@ -670,7 +687,7 @@ fn snooze_presets(
                         .text_xs()
                         .line_height(px(16.))
                         .text_color(theme.muted_foreground)
-                        .child(format!("Menu now: {}", menu.join(" · "))),
+                        .child(tr!("Menu now: {options}", options = menu.join(" · "))),
                 )
                 .child(
                     div()
@@ -688,7 +705,7 @@ fn snooze_presets(
                         .cursor_pointer()
                         .hover(move |style| style.bg(hover).text_color(foreground))
                         .child(icon("plus", px(16.), theme.muted_foreground))
-                        .child("Add option")
+                        .child(t("Add option"))
                         .on_click(cx.listener(move |this, _, _, cx| add(this, cx))),
                 ),
         )
@@ -760,8 +777,8 @@ impl SettingsView {
         let open = self.open_menu.as_ref() == Some(&menu_id);
         let label = match current {
             Some(at) => entries[at].1.clone(),
-            None if shown.is_null() => "None".to_owned(),
-            None => shown["model"].as_str().unwrap_or("None").to_owned(),
+            None if shown.is_null() => t("None").to_owned(),
+            None => shown["model"].as_str().unwrap_or(t("None")).to_owned(),
         };
         let lead = current.map(|at| {
             let (value, _, _) = &entries[at];
@@ -795,7 +812,7 @@ impl SettingsView {
         if open {
             let mut options: Vec<(Value, String, Option<AnyElement>)> = Vec::new();
             if none {
-                options.push((Value::Null, "None".into(), None));
+                options.push((Value::Null, t("None").into(), None));
             }
             for (value, label, mark) in entries {
                 options.push((value, label, Some(mark)));

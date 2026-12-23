@@ -6,6 +6,7 @@ use gpui_kit::{
     ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
+use crate::i18n::t;
 use crate::theme::{RADIUS, Theme};
 use crate::ui::icon;
 
@@ -210,8 +211,8 @@ pub fn more(id: &'static str, expanded: bool, remaining: usize, theme: &Theme) -
             theme.muted_foreground,
         ))
         .child(if expanded {
-            "Show less".to_owned()
+            t("Show less").to_owned()
         } else {
-            format!("Show {remaining} more")
+            tr!("Show {} more", _ = remaining)
         })
 }

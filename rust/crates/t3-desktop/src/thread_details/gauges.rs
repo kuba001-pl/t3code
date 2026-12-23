@@ -15,6 +15,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 
 use super::ThreadDetails;
 use super::rows::hover_fill;
+use crate::i18n::t;
 use crate::session::machine::Machine;
 use crate::settings::pages::diagnostics::bytes;
 use crate::theme::Theme;
@@ -86,7 +87,7 @@ pub(super) fn rows(
         .children(gauges.into_iter().enumerate().map(|(index, mut gauge)| {
             let group = gpui_kit::SharedString::from(format!("gauge-{index}"));
             if gauge.opens_usage {
-                gauge.details.push("Open usage".into());
+                gauge.details.push(t("Open usage").into());
             }
             let ink = theme.foreground;
             let track = theme
@@ -282,15 +283,15 @@ fn load_gauges(sample: &Value, machine: &Machine) -> Vec<Gauge> {
     let cpus = number("cpuCount").unwrap_or_default() as i64;
     let load = number("cpuUtilization").map(|part| percent(part, 1.));
     let mut gauges = vec![Gauge {
-        label: "CPU".into(),
+        label: t("CPU").into(),
         fill: load,
         tone: worst,
         tick: None,
-        value: load.map_or("Unavailable".into(), |load| format!("{load}%")),
+        value: load.map_or(t("Unavailable").into(), |load| format!("{load}%")),
         headline: if worst == Tone::Plain {
             format!("{cpus} CPU{}", if cpus == 1 { "" } else { "s" })
         } else {
-            "Work waits for a free CPU or for the disk, so agents run slowly.".into()
+            t("Work waits for a free CPU or for the disk, so agents run slowly.").into()
         },
         details: Vec::new(),
         opens_usage: false,
@@ -299,15 +300,15 @@ fn load_gauges(sample: &Value, machine: &Machine) -> Vec<Gauge> {
     let available = number("availableMemoryBytes").unwrap_or_default();
     let tone = Tone::of_pressure(&pressure["memory"]);
     gauges.push(Gauge {
-        label: "Memory".into(),
+        label: t("Memory").into(),
         fill: (total > 0.).then(|| percent(total - available, total)),
         tone,
         tick: None,
         value: format!("{} / {}", bytes(total - available), bytes(total)),
         headline: if tone == Tone::Plain {
-            format!("{} available", bytes(available))
+            tr!("{available} available", available = bytes(available))
         } else {
-            "Agents keep waiting while the system frees up memory.".into()
+            t("Agents keep waiting while the system frees up memory.").into()
         },
         details: Vec::new(),
         opens_usage: false,
@@ -371,7 +372,8 @@ fn disk_gauge(sample: &Value, pressure: &Value) -> Option<Gauge> {
         Tone::Error => {
             lines.push(format!("Almost out of disk space{left}"));
             lines.push(
-                "Agents fail once the disk is full. Free space or remove unused worktrees.".into(),
+                t("Agents fail once the disk is full. Free space or remove unused worktrees.")
+                    .into(),
             );
         }
         Tone::Warning => lines.push(format!("Running low on disk space{left}")),
@@ -380,32 +382,40 @@ fn disk_gauge(sample: &Value, pressure: &Value) -> Option<Gauge> {
     let used = percent(all.used(), all.total);
     match disks.as_slice() {
         [disk] if same(disk) => {
-            lines.push(format!(
-                "{} free of {}",
-                bytes(disk.free),
-                bytes(disk.total)
+            lines.push(tr!(
+                "{free} free of {total}",
+                free = bytes(disk.free),
+                total = bytes(disk.total)
             ));
-            lines.push(format!("{used}% used · 1 disk · {}", disk.name));
+            lines.push(tr!(
+                "{percent}% used · 1 disk · {name}",
+                percent = used,
+                name = disk.name
+            ));
         }
         [_, _, ..] => {
-            lines.push(format!(
-                "{} free across {} disks",
-                bytes(all.free),
-                disks.len()
+            lines.push(tr!(
+                "{free} free across {count} disks",
+                free = bytes(all.free),
+                count = disks.len()
             ));
-            lines.push(format!(
-                "{} / {} used ({used}%)",
-                bytes(all.used()),
-                bytes(all.total)
+            lines.push(tr!(
+                "{used} / {total} used ({percent}%)",
+                used = bytes(all.used()),
+                total = bytes(all.total),
+                percent = used
             ));
         }
         _ => {
-            lines.push(format!(
-                "{} free of {}",
-                bytes(shown.free),
-                bytes(shown.total)
+            lines.push(tr!(
+                "{free} free of {total}",
+                free = bytes(shown.free),
+                total = bytes(shown.total)
             ));
-            lines.push(format!("{}% used", percent(shown.used(), shown.total)));
+            lines.push(tr!(
+                "{used}% used",
+                used = percent(shown.used(), shown.total)
+            ));
         }
     }
     if !matches!(disks.as_slice(), [] | [_]) || matches!(disks.as_slice(), [disk] if !same(disk)) {
@@ -421,7 +431,7 @@ fn disk_gauge(sample: &Value, pressure: &Value) -> Option<Gauge> {
     }
     let headline = lines.remove(0);
     Some(Gauge {
-        label: "Disk".into(),
+        label: t("Disk").into(),
         fill: Some(percent(shown.used(), shown.total)),
         tone,
         tick: None,
@@ -541,7 +551,11 @@ impl ContextUsage {
         let used = self.max.map(|max| percent(self.used, max));
         let mut details = Vec::new();
         if let Some(max) = self.max {
-            details.push(format!("{} of {} tokens", grouped(self.used), grouped(max)));
+            details.push(tr!(
+                "{used} of {max} tokens",
+                used = grouped(self.used),
+                max = grouped(max)
+            ));
         }
         if let Some(input) = self.input {
             let cached = self
@@ -555,14 +569,16 @@ impl ContextUsage {
         }
         details.extend(
             self.output
-                .map(|output| format!("Output: {}", grouped(output))),
+                .map(|output| tr!("Output: {tokens}", tokens = grouped(output))),
         );
-        details.extend(
-            self.compacts_at
-                .map(|at| format!("Compacts automatically at about {} tokens.", grouped(at))),
-        );
+        details.extend(self.compacts_at.map(|at| {
+            tr!(
+                "Compacts automatically at about {tokens} tokens.",
+                tokens = grouped(at)
+            )
+        }));
         Gauge {
-            label: "Context".into(),
+            label: t("Context").into(),
             fill: used,
             tone: match used {
                 Some(used) if used >= 90. => Tone::Error,
@@ -577,8 +593,11 @@ impl ContextUsage {
                 None => tokens(self.used),
             },
             headline: match used {
-                Some(used) => format!("Context: {used}% used"),
-                None => format!("Context: {} tokens used", tokens(self.used)),
+                Some(used) => tr!("Context: {used}% used", used),
+                None => tr!(
+                    "Context: {usedTokens} tokens used",
+                    usedTokens = tokens(self.used)
+                ),
             },
             details,
             opens_usage: false,

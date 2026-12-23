@@ -21,6 +21,7 @@ use t3_preview::protocol::{Failure, LinkTarget, PageText, Reply, Request};
 
 use super::worker::{OPEN_TIME, REQUEST_TIME, Worker};
 use super::{border, scroll_key, texture, tool};
+use crate::i18n::t;
 use crate::settings::widgets::ghost_button;
 use crate::theme::Theme;
 use crate::ui::{css_shadow, theme};
@@ -376,7 +377,7 @@ impl PdfView {
             });
             return;
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in PDF"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Find in PDF")));
         input.update(cx, |input, cx| input.focus(window, cx));
         let typed = cx.subscribe(&input, |this, input, event: &InputEvent, cx| match event {
             InputEvent::Change => {
@@ -438,7 +439,7 @@ impl PdfView {
                 match answer {
                     Ok((Reply::Found { pages }, _)) => find.pages = pages,
                     Ok((Reply::Error { failure }, _)) => find.error = Some(failure.text()),
-                    _ => find.error = Some("Could not search this PDF.".into()),
+                    _ => find.error = Some(t("Could not search this PDF.").into()),
                 }
                 if let Some(first) = find.pages.first().copied() {
                     this.show_page(first, cx);
@@ -655,7 +656,7 @@ impl PdfView {
         let (scale, _) = self.sizes();
         let noun = if count == 1 { "page" } else { "pages" };
         let label = match self.zoom {
-            None => "Fit width".to_owned(),
+            None => t("Fit width").to_owned(),
             Some(_) => format!("{}%", (scale * 100.).round()),
         };
         let (back, next) = (page > 0, page + 1 < count);
@@ -680,17 +681,17 @@ impl PdfView {
                     .child(format!("{} / {count} {noun}", page + 1)),
             )
             .child(
-                tool("pdf-back", "chevron-up", "Previous page", back, theme).when(back, |b| {
+                tool("pdf-back", "chevron-up", t("Previous page"), back, theme).when(back, |b| {
                     b.on_click(cx.listener(|this, _, window, cx| this.step_page(-1, window, cx)))
                 }),
             )
             .child(
-                tool("pdf-next", "chevron-down", "Next page", next, theme).when(next, |b| {
+                tool("pdf-next", "chevron-down", t("Next page"), next, theme).when(next, |b| {
                     b.on_click(cx.listener(|this, _, window, cx| this.step_page(1, window, cx)))
                 }),
             )
             .child(
-                tool("pdf-smaller", "minus", "Zoom out", smaller, theme).when(smaller, |b| {
+                tool("pdf-smaller", "minus", t("Zoom out"), smaller, theme).when(smaller, |b| {
                     b.on_click(cx.listener(|this, _, window, cx| this.step_zoom(-1., window, cx)))
                 }),
             )
@@ -699,12 +700,12 @@ impl PdfView {
                     .on_click(cx.listener(|this, _, _, cx| this.set_zoom(None, None, cx))),
             )
             .child(
-                tool("pdf-larger", "plus", "Zoom in", larger, theme).when(larger, |b| {
+                tool("pdf-larger", "plus", t("Zoom in"), larger, theme).when(larger, |b| {
                     b.on_click(cx.listener(|this, _, window, cx| this.step_zoom(1., window, cx)))
                 }),
             )
             .children(self.save.clone().map(|save| {
-                tool("pdf-save", "download", "Save file", true, theme)
+                tool("pdf-save", "download", t("Save file"), true, theme)
                     .on_click(move |_, _, cx| save(cx))
             }))
             .into_any_element()
@@ -712,7 +713,7 @@ impl PdfView {
 
     fn find_box(&self, find: &Find, theme: &Theme, cx: &Context<Self>) -> AnyElement {
         let count = if find.searching {
-            "Searching…".to_owned()
+            t("Searching…").to_owned()
         } else {
             let at = if find.pages.is_empty() {
                 0

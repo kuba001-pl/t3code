@@ -19,6 +19,7 @@ use t3_client::t3_protocol::thread::Run;
 use super::items::Visibility;
 use super::rows::{self, action, heading};
 use super::{Menu, Request, ThreadDetails};
+use crate::i18n::t;
 use crate::menu;
 use crate::session::{Selection, request};
 use crate::settings::widgets::nested_scroll;
@@ -78,13 +79,13 @@ fn status_of(shell: &ThreadShell) -> String {
 /// `threadRelationshipStatusLabel`.
 fn label(status: &str) -> &'static str {
     match status {
-        "" => "Unknown",
-        "preparing" | "starting" => "Starting",
-        "rolled_back" => "Reverted",
-        "resolved_native" => "Resolved (native)",
-        "resolved_portable" => "Resolved (portable)",
-        "consumed" => "Consumed",
-        "superseded" => "Superseded",
+        "" => t("Unknown"),
+        "preparing" | "starting" => t("Starting"),
+        "rolled_back" => t("Reverted"),
+        "resolved_native" => t("Resolved (native)"),
+        "resolved_portable" => t("Resolved (portable)"),
+        "consumed" => t("Consumed"),
+        "superseded" => t("Superseded"),
         status => logic::status_label(normalize(status)),
     }
 }
@@ -341,7 +342,7 @@ impl ThreadDetails {
             // A lone "Previous agents" row still carries the button that opens the panel.
             let actions = self.lineage_actions(subagents, detach, theme, cx);
             let name = match running {
-                0 => "Lineage".to_owned(),
+                0 => t("Lineage").to_owned(),
                 running => format!("Lineage \u{b7} {running} running"),
             };
             block = block.child(heading(name, actions, theme));
@@ -378,9 +379,9 @@ impl ThreadDetails {
                 let ink = theme.muted_foreground;
                 let toggle = rows::row("lineage-previous", theme)
                     .child(icon("bot", px(16.), ink))
-                    .child(rows::label("Previous agents"))
+                    .child(rows::label(t("Previous agents")))
                     .children(
-                        (failed > 0).then(|| section_status(format!("{failed} failed"), theme)),
+                        (failed > 0).then(|| section_status(tr!("{failed} failed", failed), theme)),
                     )
                     .when(!open, |row| {
                         row.child(
@@ -423,7 +424,7 @@ impl ThreadDetails {
                 .filter(|(relation, _)| normalize(&relation.status) == "running")
                 .count();
             let name = match running {
-                0 => "Side chats".to_owned(),
+                0 => t("Side chats").to_owned(),
                 running => format!("Side chats \u{b7} {running} running"),
             };
             let rows: Vec<AnyElement> = side_chats
@@ -478,7 +479,7 @@ impl ThreadDetails {
                 .text_sm()
                 .text_color(ink)
                 .child(icon("plus", px(16.), ink))
-                .child(format!("Show {} more", hidden.min(PAGE)))
+                .child(tr!("Show {} more", _ = hidden.min(PAGE)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(held) = &mut this.relations {
                         held.shown.insert(name, shown + PAGE);
@@ -504,7 +505,7 @@ impl ThreadDetails {
                 true,
                 theme,
             )
-            .tip_left(4., "Open subagents in panel", Vec::new())
+            .tip_left(4., t("Open subagents in panel"), Vec::new())
             .on_click(cx.listener(|_, _, _, cx| cx.emit(Request::Subagents)))
         });
         let idle = self
@@ -523,7 +524,7 @@ impl ThreadDetails {
             div().relative().child(button).when(open, |anchor| {
                 let detach = menu::row("lineage-detach", theme)
                     .child(icon("unplug", px(14.), theme.muted_foreground))
-                    .child(menu::Name("Disconnect agent session".into()))
+                    .child(menu::Name(t("Disconnect agent session").into()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.close_menu(cx);
                         this.detach(cx);
@@ -570,11 +571,13 @@ impl ThreadDetails {
     ) -> AnyElement {
         let ink = theme.muted_foreground;
         let (glyph, hint) = match relation.kind {
-            Kind::Parent if relation.agent => ("corner-left-up", "Open parent agent in this chat"),
-            Kind::Parent => ("corner-left-up", "Open parent thread in this chat"),
-            Kind::Fork => ("git-fork", "Open fork in this chat"),
-            Kind::SideChat => ("messages-square", "Open side chat"),
-            Kind::Transfer => ("git-fork", "Open context transfer in this chat"),
+            Kind::Parent if relation.agent => {
+                ("corner-left-up", t("Open parent agent in this chat"))
+            }
+            Kind::Parent => ("corner-left-up", t("Open parent thread in this chat")),
+            Kind::Fork => ("git-fork", t("Open fork in this chat")),
+            Kind::SideChat => ("messages-square", t("Open side chat")),
+            Kind::Transfer => ("git-fork", t("Open context transfer in this chat")),
         };
         let status = normalize(&relation.status);
         let glyph = icon(glyph, px(16.), ink).into_any_element();
@@ -610,9 +613,12 @@ impl ThreadDetails {
         let working = self.relations.as_ref().and_then(|held| held.working);
         let enabled = run.is_some() && working.is_none();
         let hint = if run.is_none() {
-            "Complete a run in this fork before merging it back".to_owned()
+            t("Complete a run in this fork before merging it back").to_owned()
         } else {
-            format!("Merge this conversation back into {name}")
+            tr!(
+                "Merge this conversation back into {parentTitle}",
+                parentTitle = name
+            )
         };
         let target = relation.thread.clone();
         let run = run.clone();
@@ -670,11 +676,14 @@ impl ThreadDetails {
         let known = machine.map(|machine| machine.environment_label().to_owned());
         let label = known.clone().or(fallback);
         let hint = match (&known, &label) {
-            (Some(label), _) => format!("Open parent agent on {label}"),
+            (Some(label), _) => tr!("Open parent agent on {label}", label),
             (None, Some(label)) => {
-                format!("Delegated from {label}. Connect to it to open the parent thread.")
+                tr!(
+                    "Delegated from {label}. Connect to it to open the parent thread.",
+                    label
+                )
             }
-            _ => "Delegated from a linked environment. Connect to it to open the parent thread."
+            _ => t("Delegated from a linked environment. Connect to it to open the parent thread.")
                 .to_owned(),
         };
         let glyph = icon("corner-left-up", px(16.), theme.muted_foreground);
@@ -683,7 +692,7 @@ impl ThreadDetails {
             .child(mark(glyph.into_any_element(), "idle", theme))
             .child(title(name.clone(), theme))
             .children(label.map(|label| {
-                trailing(format!("on {label}"), false, theme)
+                trailing(tr!("on {}", _ = label), false, theme)
                     .max_w(gpui_kit::relative(0.5))
                     .truncate()
             }))
@@ -718,11 +727,11 @@ impl ThreadDetails {
                 use crate::toast::{Kind, Toast};
                 match answer {
                     Err(_) => crate::toast::show(
-                        Toast::new(Kind::Error, "Could not open the parent thread"),
+                        Toast::new(Kind::Error, t("Could not open the parent thread")),
                         cx,
                     ),
                     Ok(titles) if titles[thread.as_str()].is_null() => crate::toast::show(
-                        Toast::new(Kind::Info, "The parent thread was deleted"),
+                        Toast::new(Kind::Info, t("The parent thread was deleted")),
                         cx,
                     ),
                     Ok(_) => cx.emit(Request::OpenThread(thread, Intent::Main)),
@@ -797,7 +806,7 @@ impl ThreadDetails {
         self.relate(
             "merge",
             vec![command],
-            "Could not merge back",
+            t("Could not merge back"),
             cx,
             |_, cx| {
                 cx.emit(Request::OpenThread(target, Intent::Main));
@@ -825,7 +834,7 @@ impl ThreadDetails {
                 })
             })
             .collect();
-        let failed = "Could not disconnect agent session";
+        let failed = t("Could not disconnect agent session");
         self.relate("detach", commands, failed, cx, |_, _| {});
     }
 

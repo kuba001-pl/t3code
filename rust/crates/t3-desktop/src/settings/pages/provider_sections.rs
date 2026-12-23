@@ -9,6 +9,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
+use crate::i18n::t;
 use crate::settings::SettingsView;
 use crate::settings::widgets::{self, Row};
 use crate::theme::Theme;
@@ -128,7 +129,7 @@ fn usage_providers(
         .flex()
         .gap_2()
         .child(
-            widgets::outline_button("usage-add-hub", Some("plus"), "Add hub", true, theme)
+            widgets::outline_button("usage-add-hub", Some("plus"), t("Add hub"), true, theme)
                 .on_click(cx.listener(|this, _, _, cx| {
                     super::wizard::open(this, "usage-source:cliproxy", cx);
                 })),
@@ -137,7 +138,7 @@ fn usage_providers(
             widgets::outline_button(
                 "usage-add-http",
                 Some("plus"),
-                "Add HTTP source",
+                t("Add HTTP source"),
                 true,
                 theme,
             )
@@ -146,7 +147,7 @@ fn usage_providers(
             ),
         );
     let rows: Vec<AnyElement> = if entries.is_empty() {
-        vec![Row::new("No usage sources configured.").render(theme)]
+        vec![Row::new(t("No usage sources configured.")).render(theme)]
     } else {
         entries
             .into_iter()
@@ -159,12 +160,12 @@ fn usage_providers(
                     .map(str::to_owned)
                     .unwrap_or_else(|| url.clone());
                 let kind = if source["kind"].as_str() == Some("http") {
-                    "HTTP quota source"
+                    t("HTTP quota source")
                 } else {
                     CLI_PROXY_NAME
                 };
                 let mut description = if source["enabled"].as_bool() == Some(false) {
-                    format!("{kind} · Disabled")
+                    tr!("{name} · Disabled", name = kind)
                 } else {
                     kind.to_owned()
                 };
@@ -178,15 +179,15 @@ fn usage_providers(
                         widgets::ghost_button(
                             SharedString::from(format!("usage-remove-{id}")),
                             None,
-                            Some("Remove".into()),
+                            Some(t("Remove").into()),
                             24.,
                             theme,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let id = id.clone();
                             this.confirm(
-                                format!("Remove {remove_label}?"),
-                                "The saved connection and its credentials are removed from this environment.",
+                                tr!("Remove {}?", _ = remove_label),
+                                t("The saved connection and its credentials are removed from this environment."),
                                 move |this, cx| {
                                     this.update_server(
                                         json!({ "usageLimitSources": { id.clone(): null } }),
@@ -204,7 +205,7 @@ fn usage_providers(
     let _ = view;
     widgets::section(
         "usage-providers",
-        "Usage providers",
+        t("Usage providers"),
         Some(actions.into_any_element()),
         None,
         widgets::group(rows, theme),
@@ -276,8 +277,8 @@ fn text_generators(
     let mut rows: Vec<AnyElement> = Vec::new();
     if generators.is_empty() {
         rows.push(
-            Row::new("No text generators yet")
-                .description("Add a model API to write thread titles, commit messages, and other short text without starting a coding agent.")
+            Row::new(t("No text generators yet"))
+                .description(t("Add a model API to write thread titles, commit messages, and other short text without starting a coding agent."))
                 .render(theme),
         );
     }
@@ -346,7 +347,7 @@ fn text_generators(
                 .flex()
                 .flex_col()
                 .min_w(px(128.))
-                .child(item("edit", "Edit", false, false).on_click(cx.listener(
+                .child(item("edit", t("Edit"), false, false).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.open_menu = None;
                         this.scratch
@@ -355,7 +356,7 @@ fn text_generators(
                     },
                 )))
                 .child(
-                    item("models", "Show models", false, !enabled).when(enabled, |item| {
+                    item("models", t("Show models"), false, !enabled).when(enabled, |item| {
                         item.on_click(cx.listener(move |this, _, _, cx| {
                             this.open_menu = None;
                             this.scratch
@@ -364,15 +365,13 @@ fn text_generators(
                         }))
                     }),
                 )
-                .child(item("remove", "Remove", true, false).on_click(cx.listener(
+                .child(item("remove", t("Remove"), true, false).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.open_menu = None;
                         let id = remove_id.clone();
                         this.confirm(
-                            format!("Remove {remove_name}?"),
-                            format!(
-                                "This deletes the API key stored on {environment}. Anything set to use this generator falls back to the text generation model."
-                            ),
+                            tr!("Remove {}?", _ = remove_name),
+                            tr!("This deletes the API key stored on {}. Anything set to use this generator falls back to the text generation model.", _ = environment),
                             move |this, cx| {
                                 this.update_server(
                                     json!({ "textGenerators": { id.clone(): null } }),
@@ -430,7 +429,7 @@ fn text_generators(
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .child(format!("{}{url}", if enabled { "" } else { "Off · " })),
+                        .child(format!("{}{url}", if enabled { "" } else { t("Off · ") })),
                 )
                 .control(
                     div()
@@ -445,12 +444,12 @@ fn text_generators(
     }
     widgets::section(
         "text-generators",
-        "Text generators",
+        t("Text generators"),
         Some(
             widgets::outline_button(
                 "text-generator-add",
                 Some("plus"),
-                "Add generator",
+                t("Add generator"),
                 true,
                 theme,
             )
@@ -483,7 +482,7 @@ fn advanced(
     let reset = (seconds != default).then(|| {
         let activity = activity.clone();
         widgets::reset_button("provider-health-reset", theme)
-            .tip("Reset to default")
+            .tip(t("Reset to default"))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.update_server(
                     override_patch(&activity, "providerHealthRefreshInterval", None),
@@ -513,7 +512,7 @@ fn advanced(
         .size(px(16.))
         .child(icon("info", px(14.), theme.muted_foreground))
         .tip(
-            "This interval is configured here, then the shared Background activity policy decides whether provider probes may run when the timer fires. Custom intervals appear as Advanced in Maintenance settings.",
+            t("This interval is configured here, then the shared Background activity policy decides whether provider probes may run when the timer fires. Custom intervals appear as Advanced in Maintenance settings."),
         );
     let health = Row::new(crate::settings::title("provider-health-check-interval"))
         .title_element(
@@ -524,9 +523,9 @@ fn advanced(
                 .child(crate::settings::title("provider-health-check-interval"))
                 .child(info),
         )
-        .description(
+        .description(t(
             "Refresh provider status, versions, and models in the background. Set to 0 to disable.",
-        )
+        ))
         .reset(reset)
         .control(
             div().flex().items_center().gap_2().child(stepper).child(
@@ -550,22 +549,22 @@ fn advanced(
         });
     let compact_reset = (mode != "onReturn").then(|| {
         widgets::reset_button("compact-idle-reset", theme)
-            .tip("Reset to default")
+            .tip(t("Reset to default"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.update_server(json!({ "idleCompaction": "onReturn" }), cx);
             }))
             .into_any_element()
     });
     let compact = Row::new(crate::settings::title("compact-idle-threads"))
-        .description("When to compact an idle Claude thread over 200,000 tokens: after you return, just before its prompt cache expires, or never. Each Claude provider can override this.")
+        .description(t("When to compact an idle Claude thread over 200,000 tokens: after you return, just before its prompt cache expires, or never. Each Claude provider can override this."))
         .reset(compact_reset)
         .control(view.select(
             "compact-idle-threads",
             &Value::from(mode),
             super::choices(&[
-                ("onReturn", "When you return"),
-                ("beforeCacheExpires", "Before the cache expires (beta)"),
-                ("off", "Never"),
+                ("onReturn", t("When you return")),
+                ("beforeCacheExpires", t("Before the cache expires (beta)")),
+                ("off", t("Never")),
             ]),
             224.,
             theme,
@@ -575,7 +574,7 @@ fn advanced(
         .render(theme);
     crate::settings::page_section(
         "providers-advanced",
-        "Advanced",
+        t("Advanced"),
         vec![health, compact],
         theme,
     )

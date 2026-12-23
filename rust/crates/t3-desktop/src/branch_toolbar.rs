@@ -24,6 +24,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 
 use crate::bridge::{self, Pump};
 use crate::composer::Composer;
+use crate::i18n::t;
 use crate::permissions::{Closed, PermissionsMenu};
 use crate::session::picks::Workspace;
 use crate::session::{Selection, Session};
@@ -102,12 +103,12 @@ fn branch_trigger_label(
     is_remote: Option<bool>,
 ) -> String {
     match branch {
-        None => "Select ref".into(),
+        None => t("Select ref").into(),
         Some(branch) if new_worktree => {
             if start_from_origin && is_remote == Some(false) {
-                format!("From {branch} (remote)")
+                tr!("From {branch} (remote)", branch)
             } else {
-                format!("From {branch}")
+                tr!("From {branch}", branch)
             }
         }
         Some(branch) => branch.to_owned(),
@@ -275,7 +276,7 @@ impl BranchToolbar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search refs..."));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search refs...")));
         let permissions = cx.new(|cx| PermissionsMenu::new(session.clone(), cx));
         let subscriptions = vec![
             cx.observe(&permissions, |_, _, cx| cx.notify()),
@@ -806,11 +807,11 @@ impl BranchToolbar {
     /// The workspace's glyph and name (`resolveCurrentWorkspaceLabel`).
     pub fn workspace(&self) -> (&'static str, &'static str) {
         if self.new_worktree {
-            ("folder-git-2", "New worktree")
+            ("folder-git-2", t("New worktree"))
         } else if self.worktree_path.is_some() {
-            ("folder-git", "Current worktree")
+            ("folder-git", t("Current worktree"))
         } else {
-            ("folder", "Current checkout")
+            ("folder", t("Current checkout"))
         }
     }
 
@@ -1012,7 +1013,7 @@ impl BranchToolbar {
         let request =
             bridge::spawn(async move { client.call::<Value>("vcs.switchRef", input).await });
         let worktree = target.worktree;
-        self.finish_switch(request, worktree, "Failed to switch ref.", cx);
+        self.finish_switch(request, worktree, t("Failed to switch ref."), cx);
     }
 
     /// Shows the branch Git landed on until the status stream reports it, then records it.
@@ -1060,7 +1061,7 @@ impl BranchToolbar {
         let request =
             bridge::spawn(async move { client.call::<Value>("vcs.createRef", input).await });
         let worktree = self.worktree_path.clone();
-        self.finish_switch(request, worktree, "Failed to create and switch ref.", cx);
+        self.finish_switch(request, worktree, t("Failed to create and switch ref."), cx);
     }
 
     /// An error toast, as `BranchToolbarBranchSelector` raises (`stackedThreadToast`).
@@ -1471,10 +1472,10 @@ impl BranchToolbar {
                     .line_height(px(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
-                    .child("Workspace"),
+                    .child(t("Workspace")),
             )
-            .child(option(0, "folder", "Current checkout"))
-            .child(option(1, "folder-git-2", "New worktree"))
+            .child(option(0, "folder", t("Current checkout")))
+            .child(option(1, "folder-git-2", t("New worktree")))
             .into_any_element()
     }
 
@@ -1522,7 +1523,7 @@ impl BranchToolbar {
                     Item::Create(raw) => (
                         div()
                             .truncate()
-                            .child(format!("Create new ref \"{}\"", sanitize_new_ref_name(raw))),
+                            .child(tr!("Create new ref \"{}\"", _ = sanitize_new_ref_name(raw))),
                         None,
                         false,
                     ),
@@ -1581,15 +1582,15 @@ impl BranchToolbar {
                 .child(text)
         };
         let status_text: Option<SharedString> = if self.refs.loading && !self.refs.loaded {
-            Some("Loading refs...".into())
+            Some(t("Loading refs...").into())
         } else if self.refs.loading_more {
-            Some("Loading more refs...".into())
+            Some(t("Loading more refs...").into())
         } else if self.refs.cursor.is_some() {
             Some(
-                format!(
-                    "Showing {} of {} refs",
-                    self.refs.refs.len(),
-                    self.refs.total
+                tr!(
+                    "Showing {shown} of {total} refs",
+                    shown = self.refs.refs.len(),
+                    total = self.refs.total
                 )
                 .into(),
             )
@@ -1645,7 +1646,7 @@ impl BranchToolbar {
                         .text_center()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child("No refs found."),
+                        .child(t("No refs found.")),
                 )
             })
             .when(!items.is_empty(), |popup| {
@@ -1654,7 +1655,9 @@ impl BranchToolbar {
             .when(self.new_worktree, |popup| {
                 popup.child(self.origin_control(theme, cx))
             })
-            .children(notice.then(|| status("Stop the current turn to switch worktrees.".into())))
+            .children(
+                notice.then(|| status(t("Stop the current turn to switch worktrees.").into())),
+            )
             .children(status_text.map(status))
             .into_any_element()
     }
@@ -1724,7 +1727,7 @@ impl BranchToolbar {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
                     .child(icon("refresh-cw", px(12.), theme.muted_foreground))
-                    .child("Start from remote"),
+                    .child(t("Start from remote")),
             )
             .child(
                 div()
@@ -1799,7 +1802,7 @@ fn more_in_list(
     theme: &Theme,
     cx: &mut Context<BranchToolbar>,
 ) -> Option<gpui_kit::Stateful<gpui_kit::Div>> {
-    let label = format!("+{hidden} more in Linked items");
+    let label = tr!("+{} more in Linked items", _ = hidden);
     (hidden > 0).then(|| {
         crate::settings::widgets::ghost_button("badge-more", None, Some(label.into()), 24., theme)
             .mt_1()
@@ -1842,7 +1845,7 @@ impl Render for BranchToolbar {
         let locked_label = match folder {
             Some(folder) => folder.to_owned(),
             None if self.new_worktree => workspace_label.to_owned(),
-            None => "Local checkout".to_owned(),
+            None => t("Local checkout").to_owned(),
         };
         // `ComposerContextLabel` caps it at 240px; `MiddleTruncate` keeps the last segment.
         let branch_label = crate::ui::fit_middle(&self.trigger_label(), px(240.), px(12.), window);

@@ -25,6 +25,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use crate::bridge;
+use crate::i18n::t;
 use crate::session::{Selection, Session, ThreadModel};
 use crate::ui::theme;
 use patch::{Change, FileDiff, Row};
@@ -334,7 +335,7 @@ fn change_of(change_type: Option<&str>, prev: Option<&str>) -> Change {
 impl DiffPanel {
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = session.read(cx).thread.clone();
-        let ref_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search refs..."));
+        let ref_query = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search refs...")));
         let subscriptions = vec![
             cx.observe(&model, |this, _, cx| this.on_thread_changed(cx)),
             cx.observe(&session, |this, _, cx| {
@@ -716,7 +717,7 @@ impl DiffPanel {
             return;
         }
         let Some(client) = self.session.read(cx).client().cloned() else {
-            self.fail(generation, "Not connected.".into(), cx);
+            self.fail(generation, t("Not connected yet.").into(), cx);
             return;
         };
         let (method, payload) = match &resolved {
@@ -780,7 +781,7 @@ impl DiffPanel {
                 .await
                 .map_err(|error| error_text(&error))?;
             if answer["item"].is_null() {
-                return Err("Output is no longer available.".into());
+                return Err(t("Output is no longer available.").into());
             }
             tokio::task::spawn_blocking(move || tool_call::read(&answer["item"], &root, whitespace))
                 .await
@@ -829,7 +830,7 @@ impl DiffPanel {
         let session = self.session.read(cx);
         let project = reference["projectId"].as_str().unwrap_or_default();
         let Some((base, token)) = session.machine_of_project(project).media().cloned() else {
-            self.fail(generation, "Not connected.".into(), cx);
+            self.fail(generation, t("Not connected yet.").into(), cx);
             return;
         };
         let request = bridge::spawn(async move {
@@ -1788,7 +1789,7 @@ fn recorded_content<'a>(
 ) -> impl IntoElement {
     let blocks = content.map(|(label, text)| {
         let text = if text.is_empty() {
-            "Empty content.".to_owned()
+            t("Empty content.").to_owned()
         } else {
             text.clone()
         };
@@ -1827,7 +1828,7 @@ fn recorded_content<'a>(
         .child(
             div()
                 .text_color(theme.muted_foreground)
-                .child("The provider recorded file content without a diff."),
+                .child(t("The provider recorded file content without a diff.")),
         )
         .children(blocks)
 }
@@ -1921,31 +1922,33 @@ impl DiffPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.thread_key(cx).is_none() {
-            return Self::message("Select a thread to inspect turn diffs.", theme);
+            return Self::message(t("Select a thread to inspect turn diffs."), theme);
         }
         let resolved = self.resolved(cx);
         if self.pull_request.is_none()
             && matches!(self.choice(cx), Choice::Turn(_))
             && self.turns.is_empty()
         {
-            return Self::message("No completed turns yet.", theme);
+            return Self::message(t("No completed turns yet."), theme);
         }
         let Some(loaded) = self.loaded.as_ref() else {
-            return Self::message("No patch available for this selection.", theme);
+            return Self::message(t("No patch available for this selection."), theme);
         };
         let loading_label = match &resolved {
-            Resolved::Turn { .. } if self.pull_request.is_some() => "Loading pull request diff...",
-            Resolved::Turn { .. } => "Loading checkpoint diff...",
-            Resolved::ToolCall(_) => "Loading tool call diff...",
+            Resolved::Turn { .. } if self.pull_request.is_some() => {
+                t("Loading pull request diff...")
+            }
+            Resolved::Turn { .. } => t("Loading checkpoint diff..."),
+            Resolved::ToolCall(_) => t("Loading tool call diff..."),
             Resolved::Git {
                 kind: GitKind::Unstaged,
                 ..
-            } => "Loading uncommitted changes...",
+            } => t("Loading uncommitted changes..."),
             Resolved::Git {
                 kind: GitKind::Commit,
                 ..
-            } => "Loading commit...",
-            Resolved::Git { .. } => "Loading changes...",
+            } => t("Loading commit..."),
+            Resolved::Git { .. } => t("Loading changes..."),
         };
         let mut column = div()
             .flex()
@@ -1971,9 +1974,9 @@ impl DiffPanel {
         if loaded.truncated && !loaded.lazy {
             column = column.child(notice(SharedString::from(
                 if matches!(resolved, Resolved::Git { .. }) && loaded.source.is_some() {
-                    "This preview exceeds the size limit. Changes shown are incomplete. Totals include all changes."
+                    t("This preview exceeds the size limit. Changes shown are incomplete. Totals include all changes.")
                 } else {
-                    "This preview exceeds the size limit. Changes shown are incomplete."
+                    t("This preview exceeds the size limit. Changes shown are incomplete.")
                 },
             )));
         }
@@ -1981,10 +1984,7 @@ impl DiffPanel {
             let (recorded, shown) = (loaded.recorded, loaded.entries.len());
             if shown > 0 && recorded > shown {
                 column = column.child(notice(
-                    format!(
-                        "This tool call changed {recorded} files. The recorded patch omits {} of them.",
-                        recorded - shown
-                    )
+                    tr!("This tool call changed {recorded} files. The recorded patch omits {omitted} of them.", recorded, omitted = recorded - shown)
                     .into(),
                 ));
             }
@@ -2010,7 +2010,7 @@ impl DiffPanel {
                     ),
                 )
                 .child(Self::message(
-                    "No patch available for this selection.",
+                    t("No patch available for this selection."),
                     theme,
                 ))
                 .into_any_element();
@@ -2024,9 +2024,9 @@ impl DiffPanel {
             return column
                 .child(Self::message(
                     if loaded.empty {
-                        "No net changes in this selection."
+                        t("No net changes in this selection.")
                     } else {
-                        "No patch available for this selection."
+                        t("No patch available for this selection.")
                     },
                     theme,
                 ))
@@ -2035,11 +2035,7 @@ impl DiffPanel {
         let shown = self.shown_entries(cx);
         if shown.is_empty() {
             let count = self.test_file_count();
-            let label = if count == 1 {
-                "1 test file hidden".to_owned()
-            } else {
-                format!("{count} test files hidden")
-            };
+            let label = tr!("{count} test files hidden", count);
             return column
                 .child(
                     div()
@@ -2061,7 +2057,7 @@ impl DiffPanel {
                                 .text_color(theme.foreground)
                                 .font_weight(FontWeight::MEDIUM)
                                 .hover(Styled::underline)
-                                .child("Show test files")
+                                .child(t("Show test files"))
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.set_hide_tests(false, cx)),
                                 ),

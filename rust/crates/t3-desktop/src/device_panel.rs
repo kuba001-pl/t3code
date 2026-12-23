@@ -25,6 +25,7 @@ use t3_client::{CallError, StreamEvent};
 use crate::bridge::{self, Pump};
 use crate::device_phone;
 use crate::device_stream::{self, DeviceStream, Phase, Status};
+use crate::i18n::t;
 use crate::session::Session;
 use crate::theme::{RADIUS, RADIUS_XL, Theme};
 use crate::ui::{ButtonKind, Tipped, button, icon, theme};
@@ -409,7 +410,7 @@ impl DevicePanel {
         self.state
             .as_ref()
             .and_then(|s| s.hosts.iter().find(|h| h.id == device.host_id))
-            .map_or("Device host".to_owned(), |h| h.label.clone())
+            .map_or(t("Device host").to_owned(), |h| h.label.clone())
     }
 
     /// The shown thread and the device its panel shows.
@@ -426,7 +427,7 @@ impl DevicePanel {
 
     fn subscribe(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.session.read(cx).client().cloned() else {
-            self.load_error = Some("Not connected to a server.".into());
+            self.load_error = Some(t("You're not connected to a server yet.").into());
             return;
         };
         let subscription = match client.stream::<DeviceState>("subscribeDeviceState", json!({})) {
@@ -664,7 +665,7 @@ impl DevicePanel {
     /// Opens (booting if needed) a device for this thread and shows it.
     pub fn open_device(&mut self, device_id: &str, cx: &mut Context<Self>) {
         let Some(thread) = self.thread_id(cx) else {
-            self.error = Some("Devices are only available from a thread.".into());
+            self.error = Some(t("Devices are only available from a thread.").into());
             cx.notify();
             return;
         };
@@ -891,7 +892,7 @@ impl DevicePanel {
                         eprintln!("device: screenshot of {captured} failed: {error}");
                         if this.active_device(cx).is_some_and(|d| d.id == captured) {
                             this.screenshot_error =
-                                Some("Screenshot capture failed. Try again.".into());
+                                Some(t("Screenshot capture failed. Try again.").into());
                         }
                         None
                     }
@@ -923,7 +924,7 @@ impl DevicePanel {
         crate::settings::widgets::outline_button(
             "device-reconnect",
             None,
-            "Reconnect",
+            t("Reconnect"),
             false,
             theme,
         )
@@ -1124,8 +1125,8 @@ pub fn auto_floats(cx: &mut App) -> bool {
 
 pub fn input_notice(detail: Option<&SharedString>) -> String {
     match detail {
-        Some(detail) => format!("Input disconnected ({detail}), reconnecting…"),
-        None => "Input disconnected, reconnecting…".into(),
+        Some(detail) => tr!("Input disconnected ({detail}), reconnecting…", detail),
+        None => t("Input disconnected, reconnecting…").into(),
     }
 }
 
@@ -1213,10 +1214,10 @@ fn download_stem(name: &str) -> String {
 
 fn group_title(platform: &str, physical: bool) -> &'static str {
     match (platform, physical) {
-        ("ios", true) => "iOS Devices",
-        ("ios", false) => "iOS Simulators",
-        (_, true) => "Android Devices",
-        _ => "Android Emulators",
+        ("ios", true) => t("iOS Devices"),
+        ("ios", false) => t("iOS Simulators"),
+        (_, true) => t("Android Devices"),
+        _ => t("Android Emulators"),
     }
 }
 
@@ -1374,7 +1375,7 @@ impl DevicePanel {
                 .hosts
                 .iter()
                 .find(|h| h.id == id)
-                .map_or("Device host".to_owned(), |h| h.label.clone())
+                .map_or(t("Device host").to_owned(), |h| h.label.clone())
         };
         let mut groups: Vec<(&str, Vec<&Device>)> = Vec::new();
         for platform in ["ios", "android"] {
@@ -1412,9 +1413,9 @@ impl DevicePanel {
                         state
                             .host_status_detail
                             .clone()
-                            .unwrap_or("The device hub failed to start.".into())
+                            .unwrap_or(t("The device hub failed to start.").into())
                     } else {
-                        "No simulators or emulators were found on this environment.".into()
+                        t("No simulators or emulators were found on this environment.").into()
                     },
                 ));
         }
@@ -1435,7 +1436,11 @@ impl DevicePanel {
                     host_label(&device.host_id),
                     device.version,
                     if device.physical { "· Physical " } else { "" },
-                    if device.booted { "Running" } else { "Stopped" }
+                    if device.booted {
+                        t("Running")
+                    } else {
+                        t("Stopped")
+                    }
                 );
                 let open_id = device.id.clone();
                 let stop_id = device.id.clone();
@@ -1507,7 +1512,7 @@ impl DevicePanel {
                     .child(
                         button(
                             SharedString::from(format!("open-{}", device.id)),
-                            if device.booted { "Open" } else { "Start" },
+                            if device.booted { t("Open") } else { t("Start") },
                             ButtonKind::Outline,
                             theme,
                         )
@@ -1570,7 +1575,7 @@ impl DevicePanel {
             && !state.devices.iter().any(|d| d.platform == "android")
         {
             column = column.child(div().max_w(px(384.)).text_xs().child(
-                "No Android virtual devices found. Create one in Android Studio's Device Manager, then refresh.",
+                t("No Android virtual devices found. Create one in Android Studio's Device Manager, then refresh."),
             ));
         }
         let stoppable: Vec<String> = state
@@ -1588,7 +1593,7 @@ impl DevicePanel {
                 .child(
                     button(
                         "refresh-devices",
-                        "Refresh devices",
+                        t("Refresh devices"),
                         ButtonKind::Outline,
                         theme,
                     )
@@ -1596,12 +1601,17 @@ impl DevicePanel {
                 )
                 .when(!stoppable.is_empty(), |d| {
                     d.child(
-                        button("stop-all", "Stop all devices", ButtonKind::Outline, theme)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                for id in &stoppable {
-                                    this.stop_device(id, cx);
-                                }
-                            })),
+                        button(
+                            "stop-all",
+                            t("Stop all devices"),
+                            ButtonKind::Outline,
+                            theme,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            for id in &stoppable {
+                                this.stop_device(id, cx);
+                            }
+                        })),
                     )
                 }),
         );
@@ -1744,7 +1754,7 @@ impl DevicePanel {
             .shadow_sm()
             .map(crate::ui::css_blur)
             .child(
-                rail_button("rail-home", "house", "Home", input)
+                rail_button("rail-home", "house", t("Home"), input)
                     .on_click(cx.listener(|this, _, _, cx| this.press("home", cx))),
             );
         let keyboard_attached = self
@@ -1755,7 +1765,7 @@ impl DevicePanel {
             let rotate = (open == Some(RailMenu::Rotate)).then(|| {
                 popup()
                     .child(
-                        item("rotate-portrait".into(), None, "Portrait", false).on_click(
+                        item("rotate-portrait".into(), None, t("Portrait"), false).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.act(
                                     json!({"type": "setOrientation", "value": "portrait"}),
@@ -1765,7 +1775,7 @@ impl DevicePanel {
                         ),
                     )
                     .child(
-                        item("rotate-landscape".into(), None, "Landscape", false).on_click(
+                        item("rotate-landscape".into(), None, t("Landscape"), false).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.act(
                                     json!({"type": "setOrientation", "value": "landscape_left"}),
@@ -1777,11 +1787,11 @@ impl DevicePanel {
             });
             pill = pill
                 .child(
-                    rail_button("rail-back", "chevron-left", "Back", input)
+                    rail_button("rail-back", "chevron-left", t("Back"), input)
                         .on_click(cx.listener(|this, _, _, cx| this.press("back", cx))),
                 )
                 .child(
-                    rail_button("rail-recents", "square", "Recents", input)
+                    rail_button("rail-recents", "square", t("Recents"), input)
                         .on_click(cx.listener(|this, _, _, cx| this.press("app_switcher", cx))),
                 )
                 .child(
@@ -1790,7 +1800,7 @@ impl DevicePanel {
                         .child(menu_trigger(
                             "rail-rotate",
                             "rotate-ccw",
-                            "Rotate device",
+                            t("Rotate device"),
                             RailMenu::Rotate,
                             !controls_disabled,
                         ))
@@ -1800,7 +1810,7 @@ impl DevicePanel {
             // `handle.rotate()`: the next of serve-sim's four orientations.
             let enabled = input && !keyboard_attached;
             pill = pill.child(
-                rail_button("rail-rotate", "rotate-ccw", "Rotate device", enabled)
+                rail_button("rail-rotate", "rotate-ccw", t("Rotate device"), enabled)
                     .when(enabled, |b| {
                         b.on_click(cx.listener(|this, _, _, cx| this.rotate_ios(cx)))
                     }),
@@ -1812,7 +1822,7 @@ impl DevicePanel {
             for (value, label) in TEXT_SIZES {
                 let checked = text_size.as_deref() == Some(value);
                 menu = menu.child(
-                    item(format!("text-size-{value}").into(), None, label, false)
+                    item(format!("text-size-{value}").into(), None, t(label), false)
                         .justify_between()
                         .when(checked, |row| {
                             row.child(icon("check", px(14.), theme.foreground))
@@ -1830,19 +1840,29 @@ impl DevicePanel {
                     item(
                         "menu-float".into(),
                         Some("picture-in-picture-2"),
-                        "Float device over chat",
+                        t("Float device over chat"),
                         false,
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.float_active(cx))),
                 )
                 .child(
-                    item("menu-close".into(), Some("x"), "Close device panel", false)
-                        .on_click(cx.listener(|this, _, _, cx| this.close_device(false, cx))),
+                    item(
+                        "menu-close".into(),
+                        Some("x"),
+                        t("Close device panel"),
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.close_device(false, cx))),
                 )
                 .child(div().my_1().mx_2().h(px(1.)).bg(theme.border))
                 .child(
-                    item("menu-power".into(), Some("power"), "Power off device", true)
-                        .on_click(cx.listener(|this, _, _, cx| this.close_device(true, cx))),
+                    item(
+                        "menu-power".into(),
+                        Some("power"),
+                        t("Power off device"),
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.close_device(true, cx))),
                 )
         });
         let appearance_enabled = !controls_disabled && appearance.is_some();
@@ -1857,9 +1877,9 @@ impl DevicePanel {
                         "moon"
                     },
                     if next_dark {
-                        "Switch device to dark mode"
+                        t("Switch device to dark mode")
                     } else {
-                        "Switch device to light mode"
+                        t("Switch device to light mode")
                     },
                     appearance_enabled,
                 )
@@ -1876,7 +1896,7 @@ impl DevicePanel {
                     .child(menu_trigger(
                         "rail-text-size",
                         "type",
-                        "Device text size",
+                        t("Device text size"),
                         RailMenu::TextSize,
                         !controls_disabled && text_size.is_some(),
                     ))
@@ -1886,7 +1906,7 @@ impl DevicePanel {
                 rail_toggle(
                     "rail-tools",
                     "sliders-horizontal",
-                    "Device tools",
+                    t("Device tools"),
                     true,
                     self.tools_open,
                 )
@@ -1901,9 +1921,9 @@ impl DevicePanel {
                     "rail-screenshot",
                     "camera",
                     if self.capturing {
-                        "Capturing screenshot"
+                        t("Capturing screenshot")
                     } else {
-                        "Save screenshot"
+                        t("Save screenshot")
                     },
                     streaming && !self.capturing,
                 )
@@ -1915,7 +1935,7 @@ impl DevicePanel {
                     .child(menu_trigger(
                         "rail-more",
                         "ellipsis",
-                        "More device actions",
+                        t("More device actions"),
                         RailMenu::More,
                         true,
                     ))
@@ -1934,7 +1954,7 @@ impl DevicePanel {
                 rail_toggle(
                     "rail-3d",
                     "box",
-                    reason.as_deref().unwrap_or("3D view"),
+                    reason.as_deref().unwrap_or(t("3D view")),
                     three_d,
                     phone,
                 )
@@ -1948,7 +1968,7 @@ impl DevicePanel {
                 }),
             )
             .child(
-                rail_toggle("rail-flat", "smartphone", "Flat view", streaming, !phone).when(
+                rail_toggle("rail-flat", "smartphone", t("Flat view"), streaming, !phone).when(
                     streaming,
                     |b| {
                         b.on_click(cx.listener(|this, _, _, cx| {
@@ -1966,9 +1986,9 @@ impl DevicePanel {
                         "rail-keyboard",
                         "keyboard",
                         if keyboard_attached {
-                            "Detach Magic Keyboard"
+                            t("Detach Magic Keyboard")
                         } else {
-                            "Attach Magic Keyboard"
+                            t("Attach Magic Keyboard")
                         },
                         true,
                         keyboard_attached,
@@ -1978,7 +1998,7 @@ impl DevicePanel {
             })
             .when(phone, |pill| {
                 pill.child(
-                    rail_button("rail-restore-3d", "maximize", "Restore 3D view", true)
+                    rail_button("rail-restore-3d", "maximize", t("Restore 3D view"), true)
                         .on_click(cx.listener(|this, _, _, cx| this.reset_view(cx))),
                 )
             });
@@ -2399,7 +2419,7 @@ impl DevicePanel {
             .state
             .as_ref()
             .and_then(|s| s.hosts.iter().find(|h| h.id == device.host_id))
-            .map_or("Device host".to_owned(), |h| h.label.clone());
+            .map_or(t("Device host").to_owned(), |h| h.label.clone());
         let description = if device.version.is_empty() {
             host
         } else {
@@ -2410,7 +2430,7 @@ impl DevicePanel {
                 &device.name,
                 &description,
                 true,
-                "Connecting video…",
+                t("Connecting video…"),
                 false,
                 None,
                 theme,
@@ -2634,7 +2654,7 @@ impl DevicePanel {
             .when(status != Status::Streaming, |d| {
                 let (message, error) = match &status {
                     Status::Failed(message) => (message.to_string(), true),
-                    _ => ("Connecting video…".to_owned(), false),
+                    _ => (t("Connecting video…").to_owned(), false),
                 };
                 d.child(
                     div()
@@ -2789,9 +2809,9 @@ impl Render for DevicePanel {
                     .py(px(8.))
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(format!(
+                    .child(tr!(
                         "Starting {}… This can take a minute.",
-                        booting.join(", ")
+                        _ = booting.join(", ")
                     )),
             );
         }
@@ -2800,10 +2820,10 @@ impl Render for DevicePanel {
         }
         let body = if thread.is_none() {
             loading_view(
-                "Devices",
+                t("Devices"),
                 "",
                 false,
-                "Devices are only available from a thread.",
+                t("Devices are only available from a thread."),
                 true,
                 None,
                 &theme,
@@ -2816,7 +2836,7 @@ impl Render for DevicePanel {
                 .state
                 .as_ref()
                 .and_then(|s| s.hosts.iter().find(|h| h.id == pending.host_id))
-                .map_or("Device host".to_owned(), |h| h.label.clone());
+                .map_or(t("Device host").to_owned(), |h| h.label.clone());
             let progress = self.state.as_ref().and_then(|s| {
                 s.booting_devices
                     .iter()
@@ -2835,9 +2855,9 @@ impl Render for DevicePanel {
                 },
                 false,
                 progress.as_deref().unwrap_or(if pending.booted {
-                    "Opening device…"
+                    t("Opening device…")
                 } else {
-                    "Starting device…"
+                    t("Starting device…")
                 }),
                 false,
                 None,
@@ -2849,9 +2869,9 @@ impl Render for DevicePanel {
         } else {
             let (message, error) = match &self.load_error {
                 Some(error) => (error.to_string(), true),
-                None => ("Finding devices…".to_owned(), false),
+                None => (t("Finding devices…").to_owned(), false),
             };
-            loading_view("Devices", "", false, &message, error, None, &theme).into_any_element()
+            loading_view(t("Devices"), "", false, &message, error, None, &theme).into_any_element()
         };
         // Absolute fill: a definite size for the body, whatever the frame or list measures.
         root.child(

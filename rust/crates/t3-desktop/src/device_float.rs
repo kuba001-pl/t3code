@@ -20,6 +20,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 
 use crate::device_panel::{self, Device};
 use crate::device_stream::{DeviceStream, Phase, Status};
+use crate::i18n::t;
 use crate::right_panel::{RightPanel, RightPanelEvent};
 use crate::session::{Page, Session};
 use crate::theme::RADIUS;
@@ -879,7 +880,7 @@ impl DeviceFloat {
             .when(status != Status::Streaming, |d| {
                 let (message, error) = match &status {
                     Status::Failed(message) => (message.to_string(), true),
-                    _ => ("Connecting video…".to_owned(), false),
+                    _ => (t("Connecting video…").to_owned(), false),
                 };
                 d.child(
                     div()
@@ -898,7 +899,7 @@ impl DeviceFloat {
                                     crate::settings::widgets::outline_button(
                                         "device-float-reconnect",
                                         None,
-                                        "Reconnect",
+                                        t("Reconnect"),
                                         false,
                                         &theme,
                                     )
@@ -972,11 +973,11 @@ impl DeviceFloat {
                         .shadow_lg()
                         .map(crate::ui::css_blur)
                         .child(
-                            action("device-float-dock", "panel-right", "Open in right panel")
+                            action("device-float-dock", "panel-right", t("Open in right panel"))
                                 .on_click(cx.listener(|this, _, _, cx| this.open_in_panel(cx))),
                         )
                         .child(
-                            action("device-float-close", "x", "Close floating preview")
+                            action("device-float-close", "x", t("Close floating preview"))
                                 .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                         )
                 } else {

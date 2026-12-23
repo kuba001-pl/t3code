@@ -19,6 +19,7 @@ use crate::branch_toolbar::VcsStatus;
 use crate::bridge::{self, Pump};
 use crate::dialog::{self, Dismissed};
 use crate::diff::view::compact_count;
+use crate::i18n::t;
 use crate::session::Session;
 use crate::settings::pages::pairing_link::checkbox;
 use crate::settings::widgets;
@@ -273,7 +274,7 @@ impl CommitDialog {
                                 .child(path),
                         )
                         .child(if out {
-                            div().flex_none().text_color(muted).child("Excluded")
+                            div().flex_none().text_color(muted).child(t("Excluded"))
                         } else {
                             div()
                                 .flex()
@@ -385,9 +386,13 @@ impl Render for CommitDialog {
                                 })),
                         )
                     })
-                    .child(div().text_color(muted).child("Files"))
+                    .child(div().text_color(muted).child(t("Files")))
                     .when(!all && !self.editing, |heading| {
-                        let of = format!("({picked} of {})", files.len());
+                        let of = tr!(
+                            "({selected} of {total})",
+                            selected = picked,
+                            total = files.len()
+                        );
                         heading.child(div().text_color(muted).child(of))
                     }),
             )
@@ -396,7 +401,7 @@ impl Render for CommitDialog {
                     widgets::ghost_button(
                         "commit-edit",
                         None,
-                        Some(if self.editing { "Done" } else { "Edit" }.into()),
+                        Some(if self.editing { t("Done") } else { t("Edit") }.into()),
                         24.,
                         &theme,
                     )
@@ -428,12 +433,11 @@ impl Render for CommitDialog {
                 .text_color(red)
                 .child(div().min_w_0().child(error.clone()))
                 .child(
-                    widgets::outline_button("commit-retry", None, "Retry", true, &theme).on_click(
-                        cx.listener(|this, _, _, cx| {
+                    widgets::outline_button("commit-retry", None, t("Retry"), true, &theme)
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.follow(cx);
                             cx.notify();
-                        }),
-                    ),
+                        })),
                 )
                 .into_any_element()
         } else if files.is_empty() {
@@ -462,7 +466,7 @@ impl Render for CommitDialog {
                     .flex_col()
                     .gap_1()
                     .child(
-                        div().flex().gap_2().child(label("Folder")).child(
+                        div().flex().gap_2().child(label(t("Folder"))).child(
                             div()
                                 .min_w_0()
                                 .truncate()
@@ -474,21 +478,21 @@ impl Render for CommitDialog {
                         div()
                             .flex()
                             .gap_2()
-                            .child(label("Branch"))
+                            .child(label(t("Branch")))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child(branch.unwrap_or("(detached HEAD)").to_owned()),
+                                    .child(branch.unwrap_or(t("(detached HEAD)")).to_owned()),
                             )
                             .when(default_ref, |row| {
                                 row.child(
                                     div()
                                         .flex_none()
                                         .text_color(theme.warning)
-                                        .child("Default branch"),
+                                        .child(t("Default branch")),
                                 )
                             }),
                     ),
@@ -501,7 +505,7 @@ impl Render for CommitDialog {
         let field = textarea_box(focused, &theme)
             .when(empty, |field| {
                 field.child(crate::ui::textarea_hint(
-                    "Leave empty to auto-generate",
+                    t("Leave empty to auto-generate"),
                     9.,
                     3.,
                     &theme,
@@ -532,7 +536,7 @@ impl Render for CommitDialog {
                         .line_height(px(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child("Commit message (optional)"),
+                        .child(t("Commit message (optional)")),
                 )
                 .child(field),
         );
@@ -545,7 +549,7 @@ impl Render for CommitDialog {
                 dialog::outline_button(
                     true,
                     "commit-new-branch",
-                    "Commit on new branch",
+                    t("Commit on new branch"),
                     &self.stops[1],
                     &theme,
                 )
@@ -555,7 +559,7 @@ impl Render for CommitDialog {
                 }),
             )
             .child(
-                dialog::submit_button(true, "Commit", none, &self.stops[2], &theme)
+                dialog::submit_button(true, t("Commit"), none, &self.stops[2], &theme)
                     .when(!none, |button| {
                         button.on_click(cx.listener(|this, _, _, cx| this.submit(false, cx)))
                     }),
@@ -564,9 +568,9 @@ impl Render for CommitDialog {
         dialog::Frame {
             id: "commit-dialog",
             width: 512.,
-            title: "Commit changes".into(),
+            title: t("Commit changes").into(),
             description: Some(
-                "Review and confirm your commit. Leave the message blank to auto-generate one."
+                t("Review and confirm your commit. Leave the message blank to auto-generate one.")
                     .into(),
             ),
             bare_footer: true,

@@ -10,6 +10,7 @@ use gpui_kit::{
 };
 use t3_client::t3_protocol::thread::{ItemStatus, TurnItem, TurnItemBody};
 
+use crate::i18n::t;
 use crate::prefs::mono_font;
 use crate::reply::ReplyRequested;
 use crate::session::Session;
@@ -149,7 +150,7 @@ pub fn user(
                         || (state.thread.read(cx).detail.as_ref())
                             .is_some_and(|detail| detail.activity_run().is_some());
                     let session = session.clone();
-                    let edit = action(id("edit"), "pencil", theme).tip("Edit from here");
+                    let edit = action(id("edit"), "pencil", theme).tip(t("Edit from here"));
                     if busy {
                         edit.opacity(0.64).cursor_default()
                     } else {
@@ -164,14 +165,14 @@ pub fn user(
                     actions.child(CopyAction {
                         id: id("copy"),
                         glyph: "copy",
-                        label: "Copy message",
+                        label: t("Copy message"),
                         text,
                     })
                 })
                 .children(link.map(|text| CopyAction {
                     id: id("copy-link"),
                     glyph: "link",
-                    label: "Copy prompt link",
+                    label: t("Copy prompt link"),
                     text,
                 })),
         )
@@ -204,7 +205,7 @@ pub fn assistant(
             row.child(CopyAction {
                 id: id("copy"),
                 glyph: "copy",
-                label: "Copy message",
+                label: t("Copy message"),
                 text: text.clone(),
             })
         })
@@ -212,7 +213,7 @@ pub fn assistant(
             let session = session.clone();
             let thread = item.base.thread_id.clone();
             action(id("fork"), "git-fork", theme)
-                .tip("Fork from this response")
+                .tip(t("Fork from this response"))
                 .on_click(move |_, _, cx| {
                     session.update(cx, |session, cx| {
                         session.fork_from_run(thread.clone(), run.clone(), cx);
@@ -225,7 +226,7 @@ pub fn assistant(
                 let (session, item) = (session.clone(), item.clone());
                 row.child(
                     action(id("reply"), "reply", theme)
-                        .tip("Reply to this response")
+                        .tip(t("Reply to this response"))
                         .on_click(move |_, _, cx| {
                             let record = crate::reply::record(&item, session.read(cx), cx);
                             if let Some(record) = record {

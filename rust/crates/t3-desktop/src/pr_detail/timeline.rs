@@ -12,6 +12,7 @@ use serde_json::Value;
 use super::PrDetail;
 use super::logic::{self, Event, Outcome, Row};
 use super::render::{Kind, emerald, meta_line, outcome_glyph, xs_button};
+use crate::i18n::t;
 use crate::issues::{avatar, markdown};
 use crate::prefs::mono_font;
 use crate::theme::Theme;
@@ -83,7 +84,7 @@ fn open_on_host(id: String, url: Option<String>, theme: &Theme) -> Option<AnyEle
             .rounded(px(8.))
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
-            .tip("Open activity on host")
+            .tip(t("Open activity on host"))
             .on_click(move |_, _, cx| cx.open_url(&url))
             .child(icon("external-link", px(12.), theme.muted_foreground))
             .into_any_element(),
@@ -167,9 +168,9 @@ impl PrDetail {
                     Some("arrow-down-up"),
                     Some(
                         if self.timeline_newest {
-                            "Newest first"
+                            t("Newest first")
                         } else {
-                            "Oldest first"
+                            t("Oldest first")
                         }
                         .into(),
                     ),
@@ -235,18 +236,18 @@ impl PrDetail {
                 Row::Event(Event::Opened { at, actor }) => lifecycle(
                     Some(actor),
                     "git-pull-request-arrow",
-                    "Pull request opened",
+                    t("Pull request opened"),
                     at,
                     theme,
                     now,
                 ),
                 Row::Event(Event::Merged { at }) => {
-                    lifecycle(None, "git-merge", "Pull request merged", at, theme, now)
+                    lifecycle(None, "git-merge", t("Pull request merged"), at, theme, now)
                 }
                 Row::Event(Event::Closed { at }) => lifecycle(
                     None,
                     "git-pull-request-closed",
-                    "Pull request closed",
+                    t("Pull request closed"),
                     at,
                     theme,
                     now,
@@ -615,7 +616,7 @@ impl PrDetail {
             None => div()
                 .min_w_0()
                 .truncate()
-                .child("Overview")
+                .child(t("Overview"))
                 .into_any_element(),
             Some(path) => div()
                 .flex()
@@ -643,7 +644,14 @@ impl PrDetail {
                 xs_button(
                     ElementId::Name(format!("pr-tl-resolve-{id}").into()),
                     None,
-                    Some(if resolved { "Unresolve" } else { "Resolve" }.into()),
+                    Some(
+                        if resolved {
+                            t("Unresolve")
+                        } else {
+                            t("Resolve")
+                        }
+                        .into(),
+                    ),
                     Kind::Ghost,
                     theme,
                 )
@@ -693,7 +701,7 @@ impl PrDetail {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(success)
                                 .child(icon("circle-check", px(12.), success))
-                                .child("Resolved"),
+                                .child(t("Resolved")),
                         )
                     })
                     .when(dismissed, |row| {
@@ -701,7 +709,7 @@ impl PrDetail {
                             div()
                                 .flex_none()
                                 .font_weight(FontWeight::MEDIUM)
-                                .child("Review dismissed"),
+                                .child(t("Review dismissed")),
                         )
                     })
                     .when(thread["isOutdated"] == true, |row| {
@@ -709,7 +717,7 @@ impl PrDetail {
                             div()
                                 .flex_none()
                                 .font_weight(FontWeight::MEDIUM)
-                                .child("Outdated"),
+                                .child(t("Outdated")),
                         )
                     })
                     .when(!expanded, |row| {
@@ -778,7 +786,7 @@ fn commit_row(commit: &Value, theme: &Theme, now: i64) -> AnyElement {
     let headline = commit["messageHeadline"]
         .as_str()
         .filter(|h| !h.is_empty())
-        .unwrap_or("Untitled commit")
+        .unwrap_or(t("Untitled commit"))
         .to_owned();
     row()
         .child(actor_marker(

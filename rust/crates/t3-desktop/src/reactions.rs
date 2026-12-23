@@ -10,6 +10,7 @@ use gpui_kit::{
 };
 use serde_json::Value;
 
+use crate::i18n::t;
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon};
 
@@ -34,7 +35,7 @@ fn name(content: &str) -> &'static str {
         "hooray" => "Hooray",
         "confused" => "Confused",
         "heart" => "Heart",
-        "rocket" => "Rocket",
+        "rocket" => t("Rocket"),
         _ => "Eyes",
     }
 }
@@ -171,7 +172,7 @@ pub fn bar<T: 'static>(
                         .text_color(muted)
                         .cursor_pointer()
                         .hover(move |style| style.border_color(hover_border))
-                        .tip("Add a reaction")
+                        .tip(t("Add a reaction"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             set_open(this, (!open).then(|| key.clone()), cx);
                         }))

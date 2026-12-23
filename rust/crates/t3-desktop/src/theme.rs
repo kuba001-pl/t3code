@@ -1,6 +1,7 @@
 //! Design tokens, ported from the web app's `apps/web/src/index.css` (`:root` and its dark
 //! variant, plus the `[data-app-sidebar]` overrides). The single place colors and sizes live.
 
+use crate::i18n::t;
 use gpui_kit::{Global, Hsla, Pixels, px, rgb};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,9 +143,9 @@ impl AppearanceMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::System => "System",
-            Self::Light => "Light",
-            Self::Dark => "Dark",
+            Self::System => t("System"),
+            Self::Light => t("Light"),
+            Self::Dark => t("Dark"),
         }
     }
 

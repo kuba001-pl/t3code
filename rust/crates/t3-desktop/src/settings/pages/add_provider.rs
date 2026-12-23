@@ -10,6 +10,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use super::wizard;
+use crate::i18n::t;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
@@ -123,22 +124,22 @@ fn instance_id(view: &SettingsView, cx: &Context<SettingsView>) -> String {
 /// `validateInstanceId`.
 fn instance_id_error(id: &str, existing: &[String]) -> Option<String> {
     if id.is_empty() {
-        return Some("Instance ID is required.".into());
+        return Some(t("Instance ID is required.").into());
     }
     if id.len() > 64 {
-        return Some("Instance ID must be 64 characters or fewer.".into());
+        return Some(t("Instance ID must be 64 characters or fewer.").into());
     }
     let mut chars = id.chars();
     let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     if !valid {
         return Some(
-            "Instance ID must start with a letter and use only letters, digits, '-', or '_'."
+            t("Instance ID must start with a letter and use only letters, digits, '-', or '_'.")
                 .into(),
         );
     }
     if existing.iter().any(|existing| existing == id) {
-        return Some(format!("An instance named '{id}' already exists."));
+        return Some(tr!("An instance named '{id}' already exists.", id));
     }
     None
 }
@@ -158,13 +159,21 @@ pub fn render(
     let attempted = get(view, "dialog-attempted").as_bool() == Some(true);
 
     let on_step: wizard::OnStep = std::rc::Rc::new(navigate);
-    let steps = wizard::steps("add-provider", &STEPS, step, Some(on_step), theme, cx);
+    let steps = wizard::steps(
+        "add-provider",
+        &STEPS.map(t),
+        step,
+        Some(on_step),
+        theme,
+        cx,
+    );
     let header = wizard::header(
         "Add provider",
         Some(
             div()
-                .child(format!(
-                    "Add an account or configure a provider on {environment}."
+                .child(tr!(
+                    "Add an account or configure a provider on {}.",
+                    _ = environment
                 ))
                 .into_any_element(),
         ),
@@ -188,11 +197,11 @@ pub fn render(
     let saving = view.scratch.contains_key("dialog-saving");
     let mut buttons: Vec<AnyElement> = Vec::new();
     buttons.push(if step == 0 {
-        wizard::muted_button("add-provider-cancel", "Cancel", theme)
+        wizard::muted_button("add-provider-cancel", t("Cancel"), theme)
             .on_click(cx.listener(|this, _, _, cx| wizard::close(this, cx)))
             .into_any_element()
     } else {
-        widgets::outline_button("add-provider-back", None, "Back", false, theme)
+        widgets::outline_button("add-provider-back", None, t("Back"), false, theme)
             .on_click(cx.listener(move |this, _, _, cx| {
                 set(this, "dialog-step", Value::from(step.saturating_sub(1)));
                 cx.notify();
@@ -204,7 +213,7 @@ pub fn render(
             widgets::outline_button(
                 "add-provider-manual",
                 None,
-                "Configure manually",
+                t("Configure manually"),
                 false,
                 theme,
             )
@@ -215,9 +224,9 @@ pub fn render(
             wizard::primary_button(
                 "add-provider-sign-in",
                 if saving {
-                    "Adding..."
+                    t("Adding...")
                 } else {
-                    "Sign in to Codex"
+                    t("Sign in to Codex")
                 },
                 saving,
                 theme,
@@ -227,7 +236,7 @@ pub fn render(
         );
     } else if step < 2 {
         buttons.push(
-            wizard::primary_button("add-provider-next", "Next", false, theme)
+            wizard::primary_button("add-provider-next", t("Next"), false, theme)
                 .on_click(cx.listener(move |this, _, _, cx| navigate(this, step + 1, cx)))
                 .into_any_element(),
         );
@@ -235,7 +244,11 @@ pub fn render(
         buttons.push(
             wizard::primary_button(
                 "add-provider-save",
-                if saving { "Adding..." } else { "Add instance" },
+                if saving {
+                    t("Adding...")
+                } else {
+                    t("Add instance")
+                },
                 saving,
                 theme,
             )
@@ -320,7 +333,7 @@ fn save(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
                         Err(error) => crate::toast::show(
                             crate::toast::Toast::new(
                                 crate::toast::Kind::Error,
-                                "Could not add provider instance",
+                                t("Could not add provider instance"),
                             )
                             .description(error),
                             cx,
@@ -330,10 +343,12 @@ fn save(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
                             crate::toast::show(
                                 crate::toast::Toast::new(
                                     crate::toast::Kind::Success,
-                                    "Provider instance added",
+                                    t("Provider instance added"),
                                 )
-                                .description(format!(
-                                    "{label_for_toast} instance '{id}' was added."
+                                .description(tr!(
+                                    "{provider} instance '{instanceId}' was added.",
+                                    provider = label_for_toast,
+                                    instanceId = id
                                 )),
                                 cx,
                             );
@@ -497,7 +512,7 @@ fn provider_step(
                 .line_height(px(20.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
-                .child("Provider"),
+                .child(t("Provider")),
         )
         .child(option_grid(view, &FEATURED, driver, theme, cx));
     if driver == "codex" {
@@ -505,7 +520,7 @@ fn provider_step(
             div().flex().child(
                 ghost(
                     "add-provider-chatgpt",
-                    "Connect a ChatGPT account instead",
+                    t("Connect a ChatGPT account instead"),
                     None,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -519,7 +534,7 @@ fn provider_step(
         div().flex().pt_2().child(
             ghost(
                 "add-provider-more",
-                if more { "Show less" } else { "Show more" },
+                if more { t("Show less") } else { t("Show more") },
                 Some(if more { "chevron-up" } else { "chevron-down" }),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -541,7 +556,7 @@ fn provider_step(
         let search = view.wide_text_field(
             "dialog-acp-search",
             "",
-            "Search agents...",
+            t("Search agents…"),
             false,
             false,
             window,
@@ -559,7 +574,7 @@ fn provider_step(
                 .text_sm()
                 .line_height(px(20.))
                 .text_color(theme.error_foreground)
-                .child("The environment request failed.")
+                .child(t("The environment request failed."))
                 .into_any_element(),
             Some(Load::Ready(value)) => {
                 let query = view
@@ -600,7 +615,7 @@ fn provider_step(
         let local = widgets::outline_button(
             "add-provider-local-acp",
             None,
-            "Local ACP command",
+            t("Local ACP command"),
             false,
             theme,
         );
@@ -624,7 +639,7 @@ fn provider_step(
                                 .h(px(1.))
                                 .bg(widgets::fade(theme.border, 0.7)),
                         )
-                        .child("Or choose from ACP Registry")
+                        .child(t("Or choose from ACP Registry"))
                         .child(
                             div()
                                 .flex_1()
@@ -640,7 +655,7 @@ fn provider_step(
                         .child(div().flex_1().min_w_0().child(search))
                         .child(wizard::muted_button(
                             "add-provider-manual-acp",
-                            "Enter manually",
+                            t("Enter manually"),
                             theme,
                         ))
                         .child(local),
@@ -665,7 +680,7 @@ fn identity_step(
     let label_field = view.wide_text_field(
         &format!("dialog-label-{driver}"),
         &label_now,
-        "e.g. Work",
+        t("e.g. Work"),
         false,
         false,
         window,
@@ -707,8 +722,8 @@ fn identity_step(
         window,
         cx,
     );
-    let mut id_row = Row::new("Instance ID")
-        .description("Letters, digits, '-', or '_'.")
+    let mut id_row = Row::new(t("Instance ID"))
+        .description(t("Letters, digits, '-', or '_'."))
         .control(div().w(px(224.)).child(id_field));
     if let Some(error) = error {
         id_row.status = Some(
@@ -723,15 +738,15 @@ fn identity_step(
         .flex_col()
         .mx(px(-16.))
         .child(
-            Row::new("Label")
-                .description("Shown in the provider list.")
+            Row::new(t("Label"))
+                .description(t("Shown in the provider list."))
                 .control(div().w(px(224.)).child(label_field))
                 .render(theme),
         )
         .child(id_row.render(theme))
         .child(
-            Row::new("Accent color")
-                .description("Optional marker shown in the picker.")
+            Row::new(t("Accent color"))
+                .description(t("Optional marker shown in the picker."))
                 .control(picker)
                 .render(theme),
         )
@@ -750,7 +765,9 @@ fn config_step(
         return div()
             .text_sm()
             .text_color(theme.muted_foreground)
-            .child("This driver has no required configuration. You can add the instance now.")
+            .child(t(
+                "This driver has no required configuration. You can add the instance now.",
+            ))
             .into_any_element();
     }
     let config_key = format!("dialog-config:{driver}");

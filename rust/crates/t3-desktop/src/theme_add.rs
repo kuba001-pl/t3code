@@ -21,6 +21,7 @@ use gpui_kit::{
 use serde_json::Value;
 
 use crate::bridge::{self, Pump};
+use crate::i18n::t;
 use crate::open_vsx::{self, Extension, Sort};
 use crate::prefs::mono_font;
 use crate::settings::widgets::{
@@ -50,7 +51,7 @@ fn oversized(bytes: u64) -> Option<String> {
     (bytes > MAX_FILE_BYTES).then(|| {
         let size = crate::settings::bytes_text(bytes as f64);
         let limit = crate::settings::bytes_text(MAX_FILE_BYTES as f64);
-        format!("That file is {size}. Theme files are only a few KB, so this one was not read (limit {limit}).")
+        tr!("That file is {size}. Theme files are only a few KB, so this one was not read (limit {limit}).", size, limit)
     })
 }
 
@@ -219,7 +220,7 @@ fn read_files(paths: &[PathBuf]) -> Vec<File> {
 }
 
 fn unreadable() -> String {
-    "Could not read that file. Paste the JSON below instead.".into()
+    t("Could not read that file. Paste the JSON below instead.").into()
 }
 
 fn picture(bytes: Vec<u8>) -> Option<Arc<Image>> {
@@ -264,7 +265,7 @@ fn copy_of(theme: &Value, preferred: Option<&str>, cx: &mut App) -> Result<Value
             return Ok(copy);
         }
     }
-    Err(format!("Too many copies of \"{}\".", label(theme)))
+    Err(tr!("Too many copies of \"{label}\".", label = label(theme)))
 }
 
 pub enum ThemeAddEvent {
@@ -316,7 +317,7 @@ fn stoppable<T: Send + 'static>(
 
 impl ThemeAdd {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search themes..."));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search themes...")));
         search.update(cx, |search, cx| search.focus(window, cx));
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -696,13 +697,14 @@ impl ThemeAdd {
         let light = crate::theme_half(Appearance::Light, cx);
         let dark = crate::theme_half(Appearance::Dark, cx);
         let (halves, note) = match palette::modes(&theme)[..] {
-            [Appearance::Light] => ((Some(id), dark), "It’s now your light theme."),
-            [Appearance::Dark] => ((light, Some(id)), "It’s now your dark theme."),
-            _ => ((Some(id.clone()), Some(id)), "It’s now active."),
+            [Appearance::Light] => ((Some(id), dark), t("It’s now your light theme.")),
+            [Appearance::Dark] => ((light, Some(id)), t("It’s now your dark theme.")),
+            _ => ((Some(id.clone()), Some(id)), t("It’s now active.")),
         };
         crate::settings::set_halves(halves.0, halves.1, cx);
         crate::toast::show(
-            Toast::new(Kind::Success, format!("{} added", label(&theme))).description(note),
+            Toast::new(Kind::Success, tr!("{label} added", label = label(&theme)))
+                .description(note),
             cx,
         );
         self.close(cx);
@@ -933,8 +935,8 @@ impl ThemeAdd {
             .gap_3()
             .child(
                 div()
-                    .child(strong("Search community themes", theme))
-                    .child(note("Find open-source themes from Open VSX.", theme).mt(px(2.))),
+                    .child(strong(t("Search community themes"), theme))
+                    .child(note(t("Find open-source themes from Open VSX."), theme).mt(px(2.))),
             )
             .child(
                 div()
@@ -958,7 +960,7 @@ impl ThemeAdd {
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
-                                .child(note("Popular", theme))
+                                .child(note(t("Popular"), theme))
                                 .children(SUGGESTIONS.map(|name| {
                                     ghost_button(name, None, Some(name.into()), 24., theme)
                                         .when(busy, |button| button.opacity(0.64))
@@ -991,7 +993,7 @@ impl ThemeAdd {
                         .line_height(px(20.))
                         .text_color(theme.muted_foreground)
                         .child(icon("loader-circle", px(24.), theme.muted_foreground))
-                        .child("Searching themes..."),
+                        .child(t("Searching themes...")),
                 )
             })
             .children(self.results.as_ref().map(|found| {
@@ -1006,8 +1008,8 @@ impl ThemeAdd {
                         .border_1()
                         .border_dashed()
                         .border_color(theme.border)
-                        .child(strong("No supported open-source themes found", theme))
-                        .child(note("Try a broader search.", theme).mt_1());
+                        .child(strong(t("No supported open-source themes found"), theme))
+                        .child(note(t("Try a broader search."), theme).mt_1());
                 }
                 let saved = palette::custom(cx);
                 let mut rows = div().flex().flex_col().gap_2();
@@ -1042,7 +1044,7 @@ impl ThemeAdd {
             .flex_none()
             .items_center()
             .gap_2()
-            .child(note("Sort", theme))
+            .child(note(t("Sort"), theme))
             .child(
                 div()
                     .relative()
@@ -1127,15 +1129,15 @@ impl ThemeAdd {
             .as_ref()
             .and_then(|url| self.icons.get(url).cloned().flatten());
         let about = if found.description.is_empty() {
-            "A community color theme for your editor.".to_owned()
+            t("A community color theme for your editor.").to_owned()
         } else {
             found.description.clone()
         };
         let (glyph, action) = match (this_one, installed) {
-            (true, true) => ("loader-circle", "Updating..."),
-            (true, false) => ("loader-circle", "Installing..."),
-            (false, true) => ("refresh-cw", "Update"),
-            (false, false) => ("package-plus", "Install"),
+            (true, true) => ("loader-circle", t("Updating...")),
+            (true, false) => ("loader-circle", t("Installing...")),
+            (false, true) => ("refresh-cw", t("Update")),
+            (false, false) => ("package-plus", t("Install")),
         };
         let extension = found.clone();
         let accent = theme.accent;
@@ -1298,7 +1300,7 @@ impl ThemeAdd {
         let under = self
             .file
             .clone()
-            .unwrap_or_else(|| "Drop T3 Code or VS Code .json files".into());
+            .unwrap_or_else(|| t("Drop T3 Code or VS Code .json files").into());
         div()
             .flex()
             .flex_col()
@@ -1325,7 +1327,7 @@ impl ThemeAdd {
                     .child(
                         div()
                             .min_w_0()
-                            .child(strong("Theme file", theme))
+                            .child(strong(t("Theme file"), theme))
                             .child(note(under, theme).truncate()),
                     )
                     .child(
@@ -1333,9 +1335,9 @@ impl ThemeAdd {
                             "theme-files",
                             Some("download"),
                             if self.reading {
-                                "Reading…"
+                                t("Reading…")
                             } else {
-                                "Choose files"
+                                t("Choose files")
                             },
                             false,
                             theme,
@@ -1353,7 +1355,7 @@ impl ThemeAdd {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(strong("Theme JSON", theme))
+                    .child(strong(t("Theme JSON"), theme))
                     .child(self.json_field(theme, window, cx)),
             )
             .child(
@@ -1362,14 +1364,14 @@ impl ThemeAdd {
                     .justify_end()
                     .gap_2()
                     .child(
-                        wide_button("theme-add-cancel", None, "Cancel", false, true, theme)
+                        wide_button("theme-add-cancel", None, t("Cancel"), false, true, theme)
                             .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                     )
                     .child(
                         wide_button(
                             "theme-add-submit",
                             Some("plus"),
-                            "Add theme",
+                            t("Add theme"),
                             true,
                             ready,
                             theme,
@@ -1406,7 +1408,7 @@ impl ThemeAdd {
                     .border_color(fade(theme.border, 0.7))
                     .bg(fade(theme.muted, 0.2))
                     .p_3()
-                    .child(strong("Already installed", theme))
+                    .child(strong(t("Already installed"), theme))
                     .child(note(names.join(", "), theme).mt_1()),
             )
             .child(
@@ -1417,24 +1419,24 @@ impl ThemeAdd {
                     .child(
                         button(
                             "theme-update",
-                            "Update existing",
+                            t("Update existing"),
                             ButtonKind::Primary,
                             theme,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.resolve(true, cx))),
                     )
                     .child(
-                        outline_button("theme-keep", None, "Keep both", false, theme)
+                        outline_button("theme-keep", None, t("Keep both"), false, theme)
                             .on_click(cx.listener(|this, _, _, cx| this.resolve(false, cx))),
                     )
-                    .child(
-                        quiet("theme-back", "Back").on_click(cx.listener(|this, _, _, cx| {
+                    .child(quiet("theme-back", t("Back")).on_click(cx.listener(
+                        |this, _, _, cx| {
                             this.conflicts = None;
                             cx.notify();
-                        })),
-                    )
+                        },
+                    )))
                     .child(
-                        quiet("theme-conflict-cancel", "Cancel")
+                        quiet("theme-conflict-cancel", t("Cancel"))
                             .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                     ),
             )
@@ -1460,13 +1462,13 @@ impl ThemeAdd {
                             .flex_col()
                             .gap_2()
                             .p_6()
-                            .child(title(format!("Update “{name}”?"), theme))
+                            .child(title(tr!("Update “{}”?", _ = name), theme))
                             .child(
                                 div()
                                     .text_sm()
                                     .line_height(px(20.))
                                     .text_color(theme.muted_foreground)
-                                    .child("This replaces its installed variants, including any local edits. Variants no longer in the extension will be removed."),
+                                    .child(t("This replaces its installed variants, including any local edits. Variants no longer in the extension will be removed.")),
                             ),
                     )
                     .child(
@@ -1481,7 +1483,7 @@ impl ThemeAdd {
                             .bg(fade(theme.muted, 0.72))
                             .rounded_b(RADIUS_2XL - px(1.))
                             .child(
-                                outline_button("theme-update-cancel", None, "Cancel", false, theme)
+                                outline_button("theme-update-cancel", None, t("Cancel"), false, theme)
                                     .h(px(32.))
                                     .px(px(11.))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1493,7 +1495,7 @@ impl ThemeAdd {
                                 wide_button(
                                     "theme-update-confirm",
                                     None,
-                                    "Update theme",
+                                    t("Update theme"),
                                     true,
                                     true,
                                     theme,
@@ -1545,7 +1547,7 @@ impl Render for ThemeAdd {
             }))
             .child(
                 card("theme-add-card", 768., &theme)
-                    .child(div().p_6().pb_3().child(title("Add a theme", &theme)))
+                    .child(div().p_6().pb_3().child(title(t("Add a theme"), &theme)))
                     .child(
                         div()
                             .relative()

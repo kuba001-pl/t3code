@@ -33,6 +33,7 @@ use t3_preview::protocol::{Failure, Kind, Reply, Request};
 use url::Url;
 
 use crate::attachments::size_label;
+use crate::i18n::t;
 use crate::menu;
 use crate::settings::widgets::{
     field, focus_ring, outline_button, select_item, select_row_fill, select_trigger,
@@ -290,17 +291,18 @@ impl DocumentPreview {
     fn unread(&mut self, error: &ReadError, cx: &mut Context<Self>) {
         let (message, too_large) = match (error, self.source.kind) {
             (ReadError::TooLarge(_), Kind::Font) => (Failure::FontTooLarge.text(), None),
-            (ReadError::TooLarge(size), _) => {
-                ("This file is too large to preview.".to_owned(), Some(*size))
-            }
+            (ReadError::TooLarge(size), _) => (
+                t("This file is too large to preview.").to_owned(),
+                Some(*size),
+            ),
             (ReadError::Unavailable, _) if let Some(message) = self.source.unavailable => {
                 (message.to_owned(), None)
             }
-            (ReadError::Unavailable, Kind::Image) => ("Unable to load image.".to_owned(), None),
+            (ReadError::Unavailable, Kind::Image) => (t("Unable to load image.").to_owned(), None),
             (ReadError::Unavailable, Kind::Font) => {
-                ("The font could not be loaded.".to_owned(), None)
+                (t("The font could not be loaded.").to_owned(), None)
             }
-            (ReadError::Unavailable, _) => ("This file is unavailable.".to_owned(), None),
+            (ReadError::Unavailable, _) => (t("This file is unavailable.").to_owned(), None),
         };
         self.state = State::Failed { message, too_large };
         self.worker = None;
@@ -396,7 +398,7 @@ impl DocumentPreview {
             "heic" | "heif" | "tif" | "tiff"
         );
         if self.source.kind == Kind::Image && !named && *failure != Failure::ImageTooLarge {
-            return "Unable to load image.".into();
+            return t("Unable to load image.").into();
         }
         failure.text()
     }
@@ -458,9 +460,9 @@ impl DocumentPreview {
             .gap_3()
             .p_4()
             .child(div().text_sm().line_height(px(20.)).child(if incorrect {
-                "Incorrect password. Try again."
+                t("Incorrect password. Try again.")
             } else {
-                "This file requires a password."
+                t("This file requires a password.")
             }))
             .child(
                 div()
@@ -472,7 +474,7 @@ impl DocumentPreview {
                     .child(
                         crate::ui::button(
                             "preview-unlock",
-                            "Unlock",
+                            t("Unlock"),
                             crate::ui::ButtonKind::Primary,
                             theme,
                         )
@@ -493,7 +495,7 @@ impl DocumentPreview {
         cx: &Context<Self>,
     ) -> AnyElement {
         if self.source.kind == Kind::Font {
-            let detail = format!("{message} Save it to open in another app.");
+            let detail = tr!("{error} Save it to open in another app.", error = message);
             return no_preview(detail, theme).into_any_element();
         }
         let is_document = matches!(
@@ -501,7 +503,10 @@ impl DocumentPreview {
             Kind::Document | Kind::Notebook | Kind::Epub
         );
         if is_document && too_large.is_none() {
-            let detail = format!("{message} Save it or open it in another app.");
+            let detail = tr!(
+                "{error} Save it or open it in another app.",
+                error = message
+            );
             return no_preview(detail, theme).into_any_element();
         }
         let size = too_large.flatten().filter(|size| *size > 0);
@@ -515,7 +520,11 @@ impl DocumentPreview {
                     .child(size_label(size))
             }))
             .when(anyway || retry, |view| {
-                let label = if anyway { "Load anyway" } else { "Try again" };
+                let label = if anyway {
+                    t("Load anyway")
+                } else {
+                    t("Try again")
+                };
                 view.child(
                     outline_button("preview-again", None, label, true, theme).on_click(
                         cx.listener(move |this, _, _, cx| {
@@ -564,17 +573,17 @@ impl Render for DocumentPreview {
 
 fn stopped_text(stopped: Stopped, kind: Kind) -> String {
     match (stopped, kind) {
-        (Stopped::Ended, Kind::Image) => "Unable to load image.",
-        (Stopped::Ended, Kind::Pdf) => "Unable to open PDF.",
-        (Stopped::Ended, Kind::Font) => "The font is damaged or unsupported.",
-        (Stopped::Ended, _) => "Could not preview this file.",
-        (Stopped::TooSlow, Kind::Image) => "This image took too long to decode.",
-        (Stopped::TooSlow, Kind::Pdf) => "This PDF took too long to load. Try again.",
-        (Stopped::TooSlow, Kind::Font) => "The font took too long to load.",
+        (Stopped::Ended, Kind::Image) => t("Unable to load image."),
+        (Stopped::Ended, Kind::Pdf) => t("Unable to open PDF."),
+        (Stopped::Ended, Kind::Font) => t("The font is damaged or unsupported."),
+        (Stopped::Ended, _) => t("Could not preview this file."),
+        (Stopped::TooSlow, Kind::Image) => t("This image took too long to decode."),
+        (Stopped::TooSlow, Kind::Pdf) => t("This PDF took too long to load. Try again."),
+        (Stopped::TooSlow, Kind::Font) => t("The font took too long to load."),
         (Stopped::TooSlow, Kind::Document | Kind::Notebook | Kind::Epub) => {
-            "This document took too long to preview. Open it in another app."
+            t("This document took too long to preview. Open it in another app.")
         }
-        (Stopped::TooSlow, _) => "This file took too long to preview. Close it and try again.",
+        (Stopped::TooSlow, _) => t("This file took too long to preview. Close it and try again."),
     }
     .into()
 }
@@ -633,7 +642,7 @@ fn no_preview(detail: String, theme: &Theme) -> Div {
                 .line_height(px(20.))
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(theme.foreground)
-                .child("No preview for this file"),
+                .child(t("No preview for this file")),
         )
         .child(
             div()
@@ -650,14 +659,14 @@ pub fn unsupported_view(name: &str, theme: &Theme) -> Div {
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let what = match name.rsplit_once('.') {
         Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
-            format!("{extension} files")
+            tr!(
+                "Save it to open in an app that supports {} files.",
+                _ = extension
+            )
         }
-        _ => "this format".to_owned(),
+        _ => t("Save it to open in an app that supports this format.").to_owned(),
     };
-    no_preview(
-        format!("Save it to open in an app that supports {what}."),
-        theme,
-    )
+    no_preview(what, theme)
 }
 
 /// `FileSurfaceNotice`.
@@ -868,7 +877,12 @@ fn border(theme: &Theme) -> gpui_kit::Hsla {
 
 fn plural(count: usize, one: &str, many: &str) -> String {
     let count_text = crate::locale::number(count);
-    format!("{count_text} {}", if count == 1 { one } else { many })
+    crate::i18n::counted_as(
+        count,
+        &count_text,
+        &format!("{{n}} {one}"),
+        &format!("{{n}} {many}"),
+    )
 }
 
 /// Straight BGRA pixels as a texture.

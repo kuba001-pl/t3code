@@ -20,6 +20,7 @@ use super::limits::{
 };
 use super::{PROVIDERS, UsageView, driver_of, heading, provider_color, tabular};
 use crate::dialog::{self, Confirm, ConfirmFocus};
+use crate::i18n::t;
 use crate::settings::pages::providers::{accent_foreground, driver_label, initials, parse_hex};
 use crate::settings::pages::source_control::redact;
 use crate::settings::store::client_value;
@@ -367,12 +368,12 @@ fn pace_icon(pace: Pace, id: String, theme: &Theme) -> impl IntoElement + use<> 
     let (glyph, label) = match pace {
         Pace::Ahead => (
             "trending-up",
-            "Ahead of pace: spending faster than the window elapses",
+            t("Ahead of pace: spending faster than the window elapses"),
         ),
-        Pace::On => ("gauge", "On pace with the window"),
+        Pace::On => ("gauge", t("On pace with the window")),
         Pace::Under => (
             "trending-down",
-            "Under pace: headroom left for the rest of the window",
+            t("Under pace: headroom left for the rest of the window"),
         ),
     };
     div()
@@ -409,7 +410,7 @@ fn manage(link: &Link, theme: &Theme) -> Stateful<Div> {
     let url = link.url.clone();
     let ring = dialog::focus_ring(theme);
     let id = gpui_kit::ElementId::Name(format!("usage-manage-{url}").into());
-    widgets::ghost_muted_button(id, None, Some("Manage usage".into()), 24., theme)
+    widgets::ghost_muted_button(id, None, Some(t("Manage usage").into()), 24., theme)
         .tab_index(0)
         .focus_visible(move |style| style.shadow(vec![ring]))
         .child(icon("external-link", px(14.), theme.muted_foreground))
@@ -539,7 +540,9 @@ impl UsageView {
                 .text_sm()
                 .line_height(px(20.))
                 .text_color(theme.muted_foreground)
-                .child("No provider on the selected environments reports subscription limits.")
+                .child(t(
+                    "No provider on the selected environments reports subscription limits.",
+                ))
         });
         let agents = data.agents.iter().map(|agent| {
             let links = (data.links.iter())
@@ -801,7 +804,7 @@ impl UsageView {
                 .get(&(id.to_owned(), account.key.clone()));
             let status = redeem.and_then(|redeem| {
                 if redeem.busy {
-                    Some("Using reset credit…".to_owned())
+                    Some(t("Using reset credit…").to_owned())
                 } else {
                     redeem.status.clone()
                 }
@@ -1055,9 +1058,9 @@ impl UsageView {
                     .hover(move |style| style.text_color(hover))
                     .child(text)
                     .tip(if open.revealed {
-                        "Click to hide email"
+                        t("Click to hide email")
                     } else {
-                        "Click to reveal email"
+                        t("Click to reveal email")
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(open) = &mut this.limits.popover {
@@ -1088,9 +1091,9 @@ impl UsageView {
             .map(|(_, label)| label.as_str())
             .collect();
         let place = if places.is_empty() {
-            (account.source.clone()).map(|source| detail("Via", source, theme))
+            (account.source.clone()).map(|source| detail(t("Via"), source, theme))
         } else {
-            Some(detail("Signed in", places.join(", "), theme))
+            Some(detail(t("Signed in"), places.join(", "), theme))
         };
         let resets = limit.resets.as_ref().map(|at| {
             let mut text = time::upcoming(at);
@@ -1098,15 +1101,20 @@ impl UsageView {
                 text.push_str(" · ");
                 text.push_str(&left);
             }
-            detail("Resets", text, theme)
+            detail(t("Resets"), text, theme)
         });
         let pace = limit.time_left(now).map(|left| {
             let word = if show_used { "used" } else { "left" };
             let text = format!("{}% {word} by now", displayed(left, show_used));
-            detail("Even pace", text, theme)
+            detail(t("Even pace"), text, theme)
         });
-        let restores = refill
-            .map(|refill| detail("Restores", format!("+{}% of pool", refill.restores), theme));
+        let restores = refill.map(|refill| {
+            detail(
+                t("Restores"),
+                tr!("+{percent}% of pool", percent = refill.restores),
+                theme,
+            )
+        });
         let share = format!("{}%", displayed(limit.left(), show_used));
         let key = (pool_id.clone(), account_key.clone());
         let credits =
@@ -1129,13 +1137,18 @@ impl UsageView {
                 .child(head)
                 .child(
                     part()
-                        .children(account.plan.clone().map(|plan| detail("Plan", plan, theme)))
+                        .children(
+                            account
+                                .plan
+                                .clone()
+                                .map(|plan| detail(t("Plan"), plan, theme)),
+                        )
                         .children(place),
                 )
                 .child(
                     part()
                         .child(detail(
-                            if show_used { "Used" } else { "Left" },
+                            if show_used { t("Used") } else { t("Left") },
                             share,
                             theme,
                         ))
@@ -1164,7 +1177,7 @@ impl UsageView {
             .read(cx)
             .machine(machine)
             .may("providers:manage");
-        let label = if busy { "Using…" } else { credit.action };
+        let label = if busy { t("Using…") } else { credit.action };
         let id = gpui_kit::ElementId::Name(format!("usage-credit-{}", credit.summary).into());
         let summary = credit.summary.clone();
         let button = (credit.count > 0).then(|| {
@@ -1201,10 +1214,10 @@ impl UsageView {
     ) -> Option<AnyElement> {
         let asked = self.limits.asked.as_ref()?;
         let confirm = Confirm {
-            title: "Use a reset credit?".into(),
+            title: t("Use a reset credit?").into(),
             description: Some(asked.credit.description.clone().into()),
             action: Some(dialog::Action {
-                label: "Use credit",
+                label: t("Use credit"),
                 destructive: false,
                 small: false,
             }),
@@ -1268,7 +1281,7 @@ impl UsageView {
                             None => outcome(value["outcome"].as_str().unwrap_or_default()).into(),
                         },
                         Err(error) if error.is_empty() => {
-                            "Could not use the reset credit.".to_owned()
+                            t("Could not use the reset credit.").to_owned()
                         }
                         Err(error) => error,
                     };
@@ -1291,10 +1304,10 @@ impl UsageView {
 /// `OUTCOME_TEXT`.
 fn outcome(outcome: &str) -> &'static str {
     match outcome {
-        "nothingToReset" => "Nothing to reset right now.",
-        "noCredit" => "No reset credit left.",
-        "alreadyRedeemed" => "That credit was already redeemed.",
-        _ => "Reset applied. Your windows have cleared.",
+        "nothingToReset" => t("Nothing to reset right now."),
+        "noCredit" => t("No reset credit left."),
+        "alreadyRedeemed" => t("That credit was already redeemed."),
+        _ => t("Reset applied. Your windows have cleared."),
     }
 }
 
@@ -1372,7 +1385,7 @@ fn no_window(account: &Account, capped: bool, look: &Look, theme: &Theme) -> Div
                     .line_height(px(14.))
             }
         })
-        .child("$0 cap")
+        .child(t("$0 cap"))
 }
 
 /// What a roomy segment says over its bar. An account alone repeats the headline, so it has

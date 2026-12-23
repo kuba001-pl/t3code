@@ -16,6 +16,7 @@ use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
 
 use crate::clone_url::{self, Protocol};
 use crate::dialog::{self, Dismissed};
+use crate::i18n::t;
 use crate::prefs::mono_font;
 use crate::project_groups;
 use crate::session::Session;
@@ -126,7 +127,8 @@ impl AddToMachineDialog {
         let remote = project_groups::remote(&project).unwrap_or_default();
         let remote = clone_url::without_credentials(remote);
         let path = cx.new(|cx| InputState::new(window, cx));
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search ignored files"));
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("Search ignored files")));
         let subscriptions = [
             cx.subscribe(&path, |this: &mut Self, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -278,7 +280,7 @@ impl AddToMachineDialog {
         };
         let destination = self.path.read(cx).value().trim().to_owned();
         if destination.is_empty() {
-            self.error = Some("Choose a folder on the other machine.".into());
+            self.error = Some(t("Choose a folder on the other machine.").into());
             cx.notify();
             return;
         }
@@ -349,9 +351,8 @@ impl AddToMachineDialog {
                 .child(path(folder))
         };
         let files = match self.picked.len() {
-            0 => "no files".to_owned(),
-            1 => "+ 1 file".to_owned(),
-            count => format!("+ {count} files"),
+            0 => t("no files").to_owned(),
+            count => tr!("+ {count} files", count),
         };
         let middle = div()
             .flex()
@@ -375,7 +376,9 @@ impl AddToMachineDialog {
             .child(files);
         let targets = self.targets(cx);
         let there = match target.map(|key| session.machine(key)) {
-            None => Self::place("server", "No machine available".into(), theme).into_any_element(),
+            None => {
+                Self::place("server", t("No machine available").into(), theme).into_any_element()
+            }
             Some(machine) if targets.len() < 2 => {
                 Self::place(machine.icon(), machine.saved.label.clone(), theme).into_any_element()
             }
@@ -512,7 +515,7 @@ impl AddToMachineDialog {
         let full = self.picked.len() >= COUNT_LIMIT;
         let size: u64 = self.picked.values().sum();
         let total = all.map_or(0, |all| all.files.len());
-        let mut count = format!("{} of {total}", self.picked.len());
+        let mut count = tr!("{selected} of {total}", selected = self.picked.len(), total);
         if size > 0 {
             count.push_str(&format!(" · {}", bytes_text(size as f64)));
         }
@@ -530,7 +533,7 @@ impl AddToMachineDialog {
             .text_color(theme.foreground)
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
-            .child(if whole { "None" } else { "All" })
+            .child(if whole { t("None") } else { t("All") })
             .on_click(cx.listener(move |this, _, _, cx| {
                 for (path, size) in &every {
                     if whole {
@@ -545,7 +548,7 @@ impl AddToMachineDialog {
             .flex()
             .items_center()
             .gap_2()
-            .child(label("Copy ignored files", theme).flex_1())
+            .child(label(t("Copy ignored files"), theme).flex_1())
             .when(copyable.clone().next().is_some(), |head| {
                 head.child(note(count)).child(toggle_all)
             });
@@ -558,9 +561,9 @@ impl AddToMachineDialog {
                 .into_any_element()
         } else if files.is_empty() {
             let text = match (shown.is_some(), typed) {
-                (false, _) => "Finding ignored files…",
-                (true, true) => "No ignored files match.",
-                (true, false) => "No ignored files to copy.",
+                (false, _) => t("Finding ignored files…"),
+                (true, true) => t("No ignored files match."),
+                (true, false) => t("No ignored files to copy."),
             };
             note(text.to_owned()).into_any_element()
         } else {
@@ -604,7 +607,7 @@ impl AddToMachineDialog {
                             .child(path.clone()),
                     )
                     .child(note(if large {
-                        "Over 1 MB".into()
+                        t("Over 1 MB").into()
                     } else {
                         bytes_text(*size as f64)
                     }))
@@ -638,7 +641,7 @@ impl AddToMachineDialog {
             .child(list)
             .children(cut)
             .child(note(
-                "Files are copied after the clone finishes. Folders git ignores whole, like node_modules, are left out.".into(),
+                t("Files are copied after the clone finishes. Folders git ignores whole, like node_modules, are left out.").into(),
             ))
     }
 }
@@ -681,8 +684,8 @@ impl Render for AddToMachineDialog {
         let target = self.target(cx);
         let there = target.map(|key| self.session.read(cx).machine(key).saved.label.clone());
         let folder = match &there {
-            Some(machine) => format!("Folder on {machine}"),
-            None => "Folder on the other machine".into(),
+            Some(machine) => tr!("Folder on {machine}", machine),
+            None => t("Folder on the other machine").into(),
         };
         let body = div()
             .track_focus(&self.start)
@@ -692,7 +695,7 @@ impl Render for AddToMachineDialog {
             .child(self.route(target, &theme, cx))
             .child(
                 stack()
-                    .child(label("Clone over", &theme))
+                    .child(label(t("Clone over"), &theme))
                     .children(self.protocols(&theme, cx))
                     .child(
                         div()
@@ -728,9 +731,9 @@ impl Render for AddToMachineDialog {
             }));
         let ready = self.ready(cx);
         let action = match there {
-            _ if self.busy => "Starting…".to_owned(),
-            Some(machine) => format!("Clone to {machine}"),
-            None => "Clone to machine".into(),
+            _ if self.busy => t("Starting…").to_owned(),
+            Some(machine) => tr!("Clone to {machine}", machine),
+            None => t("Clone to machine").into(),
         };
         let [cancel, submit] = &self.stops;
         let footer = dialog::footer(&theme)
@@ -755,9 +758,13 @@ impl Render for AddToMachineDialog {
         dialog::Frame {
             id: "add-to-machine-dialog",
             width: 576.,
-            title: "Add to another machine".into(),
+            title: t("Add to another machine").into(),
             description: Some(
-                format!("Clone {name} and bring the local files git does not track.").into(),
+                tr!(
+                    "Clone {} and bring the local files git does not track.",
+                    _ = name
+                )
+                .into(),
             ),
             stops,
             ..Default::default()

@@ -14,6 +14,7 @@ use super::environments_map::{
 };
 use super::fleet::{EdgeKind, Graph, Linking, NodeKind, Outgoing};
 use super::{environments, links};
+use crate::i18n::t;
 use crate::peer_links::{Health, PeerLink};
 use crate::settings::SettingsView;
 use crate::settings::widgets;
@@ -46,7 +47,7 @@ pub(super) fn render(
                 div()
                     .mb_3()
                     .text_color(theme.muted_foreground)
-                    .child("Two links, one each way.")
+                    .child(t("Two links, one each way."))
             });
             let links = [Some(edge), both].into_iter().flatten();
             let links: Vec<_> = links
@@ -95,12 +96,12 @@ fn summary(graph: &Graph, theme: &Theme) -> Div {
         .count();
     let machines = count(machines, "machine", "machines");
     let title = match links {
-        Some(0) => format!("{machines}, no links"),
+        Some(0) => format!("{machines}, {}", t("no links")),
         Some(links) => format!("{machines}, {}", count(links, "link", "links")),
         None => machines,
     };
     let detail = if loading {
-        Some("Loading links…".to_owned())
+        Some(t("Loading links…").to_owned())
     } else {
         (trouble > 0).then(|| count(trouble, "needs attention", "need attention"))
     };
@@ -122,8 +123,12 @@ fn node_details(
         NodeKind::Client => {
             let hosts = &view.host.read(cx).machines;
             let connected = hosts.iter().filter(|host| host.is_connected()).count();
-            let detail = format!("{connected} of {} connected", hosts.len());
-            let text = "Each line from here is a saved route to an environment.";
+            let detail = tr!(
+                "{connected} of {total} connected",
+                connected,
+                total = hosts.len()
+            );
+            let text = t("Each line from here is a saved route to an environment.");
             vec![
                 section()
                     .child(heading(label, Some(detail), theme))
@@ -136,7 +141,7 @@ fn node_details(
             let add = widgets::outline_button(
                 "environments-map-add",
                 Some("plus"),
-                "Add environment",
+                t("Add environment"),
                 true,
                 theme,
             )
@@ -160,13 +165,13 @@ fn node_details(
                             .gap_2()
                             .child(heading(
                                 label,
-                                Some("Known only through a link".into()),
+                                Some(t("Known only through a link").into()),
                                 theme,
                             ))
                             .child(add),
                     )
                     .child(div().flex().flex_col().gap_4().children(links))
-                    .child(note("Not connected, so its links are not shown.".into()).mt_3())
+                    .child(note(t("Not connected, so its links are not shown.").into()).mt_3())
                     .into_any_element(),
             ]
         }
@@ -185,25 +190,28 @@ fn node_details(
             let reconnect = listed.then(|| reconnect(view, key, theme, cx)).flatten();
             let why = match outgoing {
                 _ if *linking == Linking::Disconnected => {
-                    Some("Not connected, so its links are not shown.".to_owned())
+                    Some(t("Not connected, so its links are not shown.").to_owned())
                 }
-                Outgoing::Off => Some(format!(
-                    "To link from {label}, turn on Linked environments in its Labs settings."
+                Outgoing::Off => Some(tr!(
+                    "To link from {label}, turn on Linked environments in its Labs settings.",
+                    label
                 )),
                 Outgoing::Unknown => {
-                    Some(format!("This app may not read the links {label} holds."))
+                    Some(tr!("This app may not read the links {label} holds.", label))
                 }
-                Outgoing::Failed(error) => {
-                    Some(format!("Could not load the links {label} holds: {error}"))
-                }
-                Outgoing::Loading => Some("Loading linked environments…".to_owned()),
+                Outgoing::Failed(error) => Some(tr!(
+                    "Could not load the links {label} holds: {error}",
+                    label,
+                    error
+                )),
+                Outgoing::Loading => Some(t("Loading linked environments…").to_owned()),
                 Outgoing::Loaded(_) => None,
             };
             let out = link_rows(graph, theme, cx, |edge| edge.0 == node, |edge| edge.1);
             let incoming = link_rows(graph, theme, cx, |edge| edge.1 == node, |edge| edge.0);
             let title = matches!(outgoing, Outgoing::Loaded(_)).then(|| match out.len() {
                 0 => "Links to no one".to_owned(),
-                many => format!("Links to {}", count(many, "machine", "machines")),
+                many => crate::i18n::counted(many, "Links to {n} machine", "Links to {n} machines"),
             });
             let source = item.id.clone();
             let add = (*linking == Linking::Ready).then(|| {
@@ -213,7 +221,11 @@ fn node_details(
             });
             let from = match incoming.len() {
                 0 => "No known machine links here".to_owned(),
-                many => format!("Linked from {}", count(many, "machine", "machines")),
+                many => crate::i18n::counted(
+                    many,
+                    "Linked from {n} machine",
+                    "Linked from {n} machines",
+                ),
             };
             let list =
                 |title: Option<String>, action: Option<AnyElement>, rows: Vec<AnyElement>| {
@@ -280,7 +292,7 @@ fn reconnect(
                 widgets::outline_button(
                     "environments-map-reconnect",
                     None,
-                    "Reconnect",
+                    t("Reconnect"),
                     true,
                     theme,
                 )
@@ -315,7 +327,10 @@ fn link_rows(
             let state = if trouble {
                 health.label()
             } else {
-                format!("Expires {}", crate::time::date_time(&link.expires_at))
+                tr!(
+                    "Expires {date}",
+                    date = crate::time::date_time(&link.expires_at)
+                )
             };
             let ink = if trouble {
                 health_tone(health, theme)
@@ -420,7 +435,7 @@ fn link_details(
         widgets::outline_button(
             SharedString::from(format!("{}-back", item.id)),
             None,
-            "Link back…",
+            t("Link back…"),
             true,
             theme,
         )
@@ -502,10 +517,10 @@ fn facts(link: &PeerLink, health: &Health, theme: &Theme) -> Div {
         .flex()
         .flex_col()
         .gap(px(6.))
-        .child(fact("Access", access))
-        .child(fact("Status", status))
-        .child(fact("Expires", date(&link.expires_at)))
-        .child(fact("Addresses", addresses))
-        .child(fact("Linked", date(&link.linked_at)))
-        .children((link.last_reached_at.as_deref()).map(|at| fact("Last reached", date(at))))
+        .child(fact(t("Access"), access))
+        .child(fact(t("Status"), status))
+        .child(fact(t("Expires"), date(&link.expires_at)))
+        .child(fact(t("Addresses"), addresses))
+        .child(fact(t("Linked"), date(&link.linked_at)))
+        .children((link.last_reached_at.as_deref()).map(|at| fact(t("Last reached"), date(at))))
 }

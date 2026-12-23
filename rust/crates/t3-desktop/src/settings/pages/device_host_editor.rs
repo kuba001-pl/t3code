@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::dialogs::{button, input, put};
 use super::{devices, wizard};
+use crate::i18n::t;
 use crate::settings::SettingsView;
 use crate::settings::widgets::{self, fade};
 use crate::theme::{RADIUS, Theme};
@@ -266,9 +267,9 @@ fn availability(platforms: &[Value], theme: &Theme) -> AnyElement {
                     theme.muted_foreground,
                 ))
                 .child(if available {
-                    format!("{name} available")
+                    tr!("{available} available", available = name)
                 } else {
-                    format!("{name} unavailable")
+                    tr!("{platform} unavailable", platform = name)
                 })
         }))
         .into_any_element()
@@ -295,9 +296,9 @@ pub fn ssh(
         .map(|check| check["status"].as_str().unwrap_or_default().to_owned());
     let checking = status.as_deref() == Some("pending");
     let summary = match status.as_deref() {
-        Some("pending") => "Checking environments…",
-        Some(_) => "Connection checks passed",
-        None => "Check access before saving",
+        Some("pending") => t("Checking environments…"),
+        Some(_) => t("Connection checks passed"),
+        None => t("Check access before saving"),
     };
     // One target: a failure reads "1 of 1 failed".
     let summary = if status.as_deref() == Some("failed") {
@@ -325,7 +326,7 @@ pub fn ssh(
     let target = input(
         view,
         "dialog-target",
-        "user@host or SSH alias",
+        t("user@host or SSH alias"),
         false,
         false,
         theme,
@@ -337,7 +338,7 @@ pub fn ssh(
         let identity = input(
             view,
             "dialog-identity",
-            "SSH config default",
+            t("SSH config default"),
             false,
             false,
             theme,
@@ -347,7 +348,7 @@ pub fn ssh(
         let port = input(
             view,
             "dialog-port",
-            "Default",
+            t("Default"),
             false,
             false,
             theme,
@@ -362,35 +363,35 @@ pub fn ssh(
                     .mt_3()
                     .flex()
                     .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(field("Identity file", identity, theme)),
-                    )
+                    .child(div().flex_1().min_w_0().child(field(
+                        t("Identity file"),
+                        identity,
+                        theme,
+                    )))
                     .child(
                         div()
                             .w(px(112.))
                             .flex_none()
-                            .child(field("Port", port, theme)),
+                            .child(field(t("Port"), port, theme)),
                     ),
             )
             .child(div().mt_2().child(note(
-                "Optional. Resolved separately on each environment.",
+                t("Optional. Resolved separately on each environment."),
                 false,
                 theme,
             )))
     });
 
-    let test = widgets::outline_button("device-host-test", None, "Test connection", false, theme)
-        .when(checking, |button| {
-            button.child(icon("loader-circle", px(12.), theme.foreground))
-        })
-        .when(!valid || checking, |button| button.opacity(0.64))
-        .when(valid && !checking, |button| {
-            button.on_click(cx.listener(|this, _, _, cx| test_draft(this, cx)))
-        })
-        .into_any_element();
+    let test =
+        widgets::outline_button("device-host-test", None, t("Test connection"), false, theme)
+            .when(checking, |button| {
+                button.child(icon("loader-circle", px(12.), theme.foreground))
+            })
+            .when(!valid || checking, |button| button.opacity(0.64))
+            .when(valid && !checking, |button| {
+                button.on_click(cx.listener(|this, _, _, cx| test_draft(this, cx)))
+            })
+            .into_any_element();
     let error_open = view
         .scratch
         .get("dialog-error-open")
@@ -400,10 +401,10 @@ pub fn ssh(
         let status = check["status"].as_str().unwrap_or_default();
         let failed = status == "failed";
         let (glyph, label) = match status {
-            "pending" => ("loader-circle", "Checking…"),
-            "local" => ("monitor", "Already available locally"),
-            "failed" => ("x", "Failed"),
-            _ => ("check", "Connected"),
+            "pending" => ("loader-circle", t("Checking…")),
+            "local" => ("monitor", t("Already available locally")),
+            "failed" => ("x", t("Failed")),
+            _ => ("check", t("Connected")),
         };
         let color = if failed {
             theme.destructive
@@ -453,7 +454,7 @@ pub fn ssh(
                         .flex_col()
                         .child(disclosure(
                             "dialog-error-open",
-                            "Show error",
+                            t("Show error"),
                             error_open,
                             true,
                             theme,
@@ -474,9 +475,9 @@ pub fn ssh(
 
     let header = wizard::header(
         if is_new {
-            "Add device host"
+            t("Add device host")
         } else {
-            "Edit device host"
+            t("Edit device host")
         },
         Some(
             div()
@@ -495,15 +496,15 @@ pub fn ssh(
         .px_6()
         .pt_1()
         .pb_6()
-        .child(field("Name", name, theme))
-        .child(field("SSH target", target, theme))
+        .child(field(t("Name"), name, theme))
+        .child(field(t("SSH target"), target, theme))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .child(disclosure(
                     "dialog-ssh-options",
-                    "SSH options",
+                    t("SSH options"),
                     options_open,
                     false,
                     theme,
@@ -513,15 +514,15 @@ pub fn ssh(
         )
         .child(check_box(summary, test, results, theme))
         .when(removed, |panel| {
-            panel.child(note("This device host no longer exists.", true, theme))
+            panel.child(note(t("This device host no longer exists."), true, theme))
         })
         .into_any_element();
     let footer = wizard::bordered_footer(
         vec![
-            ghost("device-host-cancel", "Cancel", theme)
+            ghost("device-host-cancel", t("Cancel"), theme)
                 .on_click(cx.listener(|this, _, _, cx| wizard::close(this, cx)))
                 .into_any_element(),
-            button("device-host-save", "Save host", true, !can_save, theme)
+            button("device-host-save", t("Save host"), true, !can_save, theme)
                 .when(can_save, |button| {
                     button.on_click(cx.listener(|this, _, _, cx| save_draft(this, cx)))
                 })
@@ -592,9 +593,18 @@ fn save_draft(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
 fn signed_in(account: &Value) -> String {
     let name = account["signedInAs"].as_str().unwrap_or_default();
     match account["credentialSource"].as_str() {
-        Some("env") => format!("Signed in as {name} with EXPO_TOKEN on the server."),
-        Some("eas-login") => format!("Signed in as {name} with the server's eas login."),
-        _ => format!("Signed in as {name} with the access token saved here."),
+        Some("env") => tr!(
+            "Signed in as {account} with EXPO_TOKEN on the server.",
+            account = name
+        ),
+        Some("eas-login") => tr!(
+            "Signed in as {account} with the server's eas login.",
+            account = name
+        ),
+        _ => tr!(
+            "Signed in as {account} with the access token saved here.",
+            account = name
+        ),
     }
 }
 
@@ -709,9 +719,9 @@ pub fn eas(
         if session_minutes.is_some_and(|minutes| minutes > 0)
             && idle_minutes.is_some_and(|idle| Some(idle) >= session_minutes)
         {
-            "Idle minutes must be smaller than session minutes."
+            t("Idle minutes must be smaller than session minutes.")
         } else {
-            "Give the host a label and limits within the ranges shown."
+            t("Give the host a label and limits within the ranges shown.")
         }
     });
     let account = view
@@ -723,8 +733,8 @@ pub fn eas(
     let account_text = match account_status.as_str() {
         "signed-in" => signed_in(&account["account"]),
         "failed" => account["error"].as_str().unwrap_or_default().to_owned(),
-        "checking" => "Checking the Expo account…".to_owned(),
-        _ => "Check the Expo account before choosing a project.".to_owned(),
+        "checking" => t("Checking the Expo account…").to_owned(),
+        _ => t("Check the Expo account before choosing a project.").to_owned(),
     };
     let apps = account["account"]["apps"]
         .as_array()
@@ -742,7 +752,7 @@ pub fn eas(
     let token_field = view.bare_text_field(
         "dialog-token",
         "",
-        "Optional",
+        t("Optional"),
         window,
         cx,
         |this, next, cx| {
@@ -789,15 +799,15 @@ pub fn eas(
         let control = input(view, key, "", false, false, theme, window, cx);
         div().flex_1().min_w_0().child(field(label, control, theme))
     };
-    let sessions_field = limit(view, "dialog-sessions", "Sessions at once", window, cx);
+    let sessions_field = limit(view, "dialog-sessions", t("Sessions at once"), window, cx);
     let minutes_field = limit(
         view,
         "dialog-session-minutes",
-        "Session minutes",
+        t("Session minutes"),
         window,
         cx,
     );
-    let idle_field = limit(view, "dialog-idle-minutes", "Idle minutes", window, cx);
+    let idle_field = limit(view, "dialog-idle-minutes", t("Idle minutes"), window, cx);
 
     let app = view
         .scratch
@@ -805,7 +815,7 @@ pub fn eas(
         .and_then(Value::as_str)
         .map(str::to_owned);
     let app_label = match &app {
-        None => "From the thread's project".to_owned(),
+        None => t("From the thread's project").to_owned(),
         Some(id) => apps
             .iter()
             .find(|candidate| candidate["id"] == id.as_str())
@@ -817,7 +827,7 @@ pub fn eas(
     let menu_open = view.open_menu.as_ref() == Some(&menu_id);
     let mut options: Vec<(String, String)> = vec![(
         FROM_THREAD_PROJECT.to_owned(),
-        "From the thread's project".to_owned(),
+        t("From the thread's project").to_owned(),
     )];
     if let Some(id) = &app
         && !apps.iter().any(|candidate| candidate["id"] == id.as_str())
@@ -876,7 +886,7 @@ pub fn eas(
         .children(project_popup);
 
     let check_button =
-        widgets::outline_button("device-eas-check", None, "Check account", false, theme)
+        widgets::outline_button("device-eas-check", None, t("Check account"), false, theme)
             .when(account_status == "checking", |button| {
                 button
                     .opacity(0.64)
@@ -886,17 +896,20 @@ pub fn eas(
                 button.on_click(cx.listener(|this, _, _, cx| check_account(this, cx)))
             })
             .into_any_element();
-    let mut limits_note = "Expo Simulators needs a paid Expo account. A session runs for up to 115 minutes and stops early when it is idle for the idle minutes, so idle minutes must be less than session minutes.".to_owned();
+    let mut limits_note = t("Expo Simulators needs a paid Expo account. A session runs for up to 115 minutes and stops early when it is idle for the idle minutes, so idle minutes must be less than session minutes.").to_owned();
     if !is_new {
-        limits_note.push_str(" Saving restarts this host and stops its running sessions.");
+        limits_note.push(' ');
+        limits_note.push_str(t(
+            "Saving restarts this host and stops its running sessions.",
+        ));
     }
     let can_save = valid && !removed;
 
     let header = wizard::header(
-        if is_new { "Add Expo host" } else { "Edit Expo host" },
+        if is_new { t("Add Expo host") } else { t("Edit Expo host") },
         Some(
             div()
-                .child("The environment's server signs in to Expo and starts the sessions. Without a token here it uses EXPO_TOKEN, then its eas login.")
+                .child(t("The environment's server signs in to Expo and starts the sessions. Without a token here it uses EXPO_TOKEN, then its eas login."))
                 .into_any_element(),
         ),
         None,
@@ -909,9 +922,9 @@ pub fn eas(
         .px_6()
         .pt_1()
         .pb_6()
-        .child(field("Name", name, theme))
+        .child(field(t("Name"), name, theme))
         .child(field(
-            "Expo access token",
+            t("Expo access token"),
             div()
                 .flex()
                 .items_center()
@@ -927,10 +940,10 @@ pub fn eas(
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(div().text_sm().line_height(px(20.)).text_color(theme.foreground).child("Expo project"))
+                .child(div().text_sm().line_height(px(20.)).text_color(theme.foreground).child(t("Expo project")))
                 .child(project)
                 .child(note(
-                    "Sessions bill the project's Expo account. \"From the thread's project\" reads extra.eas.projectId from the project's app config.",
+                    t("Sessions bill the project's Expo account. \"From the thread's project\" reads extra.eas.projectId from the project's app config."),
                     false,
                     theme,
                 )),
@@ -946,15 +959,15 @@ pub fn eas(
         .child(note(limits_note, false, theme))
         .children(problem.map(|problem| note(problem, true, theme)))
         .when(removed, |panel| {
-            panel.child(note("This device host no longer exists.", true, theme))
+            panel.child(note(t("This device host no longer exists."), true, theme))
         })
         .into_any_element();
     let footer = wizard::bordered_footer(
         vec![
-            ghost("device-eas-cancel", "Cancel", theme)
+            ghost("device-eas-cancel", t("Cancel"), theme)
                 .on_click(cx.listener(|this, _, _, cx| wizard::close(this, cx)))
                 .into_any_element(),
-            button("device-eas-save", "Save host", true, !can_save, theme)
+            button("device-eas-save", t("Save host"), true, !can_save, theme)
                 .when(can_save, |button| {
                     button.on_click(cx.listener(|this, _, _, cx| save_eas(this, cx)))
                 })

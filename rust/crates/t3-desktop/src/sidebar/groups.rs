@@ -16,6 +16,7 @@ use t3_client::t3_protocol::shell::ThreadShell;
 use super::drag::Key;
 use super::{Pick, ROW_RADIUS, Section, Sidebar, draft_mark, is_open, snooze_label};
 use crate::context_menu::{Item, MenuState};
+use crate::i18n::t;
 use crate::project_icon::{ICON_SIZE, project_icon_with};
 use crate::session::Session;
 use crate::theme::Theme;
@@ -540,9 +541,9 @@ impl Sidebar {
             match projects.as_slice() {
                 [(project, _)] => Item::new(
                     act("new-thread".into(), new_thread(project)),
-                    "New thread in group",
+                    t("New thread in group"),
                 ),
-                projects => Item::new("new-thread", "New thread in group")
+                projects => Item::new("new-thread", t("New thread in group"))
                     .disabled(projects.is_empty())
                     .submenu(
                         projects
@@ -574,7 +575,7 @@ impl Sidebar {
                                 });
                             }),
                         ),
-                        "Unpin group",
+                        t("Unpin group"),
                     )
                     .icon("pin-off"),
                 );
@@ -594,7 +595,7 @@ impl Sidebar {
                                 });
                             }),
                         ),
-                        "Pin group",
+                        t("Pin group"),
                     )
                     .icon("pin"),
                 );
@@ -620,9 +621,9 @@ impl Sidebar {
                     }),
                 ),
                 if settled {
-                    "Reopen group"
+                    t("Reopen group")
                 } else {
-                    "Settle group"
+                    t("Settle group")
                 },
             )
             .icon(if settled { "undo-2" } else { "circle-check" }),
@@ -640,7 +641,7 @@ impl Sidebar {
                             });
                         }),
                     ),
-                    "Wake group",
+                    t("Wake group"),
                 )
                 .icon("alarm-clock-off"),
             );
@@ -660,7 +661,7 @@ impl Sidebar {
                 );
             });
             items.push(
-                Item::new("snooze", "Snooze group")
+                Item::new("snooze", t("Snooze group"))
                     .icon("clock")
                     .disabled(!members.iter().all(|thread| snooze::can_snooze(thread)))
                     .submenu(presets),
@@ -680,7 +681,7 @@ impl Sidebar {
         items.push(
             Item::new(
                 edit("rename", Request::Rename(outline.group.clone())),
-                "Rename group",
+                t("Rename group"),
             )
             .icon("pencil")
             .separated(),
@@ -688,7 +689,7 @@ impl Sidebar {
         items.push(
             Item::new(
                 edit("dissolve", Request::Dissolve(outline.group.clone())),
-                "Ungroup threads",
+                t("Ungroup threads"),
             )
             .icon("ungroup"),
         );

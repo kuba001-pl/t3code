@@ -17,6 +17,7 @@ use super::worker::{REQUEST_TIME, Worker};
 use super::{border, device_pixels, texture, tool};
 use crate::attachment_view::{Item, OpenAttachments};
 use crate::files::view::action;
+use crate::i18n::t;
 use crate::locale;
 use crate::ui::theme;
 
@@ -201,7 +202,7 @@ impl Render for PictureView {
             .items_center()
             .gap_1()
             .child(
-                tool("zoom-out", "minus", "Zoom out", scale > 0.05, &theme)
+                tool("zoom-out", "minus", t("Zoom out"), scale > 0.05, &theme)
                     .on_click(set(Some((scale / 1.25).max(0.05)))),
             )
             .child(
@@ -212,14 +213,14 @@ impl Render for PictureView {
                     .child(format!("{}%", (scale * 100.).round())),
             )
             .child(
-                tool("zoom-in", "plus", "Zoom in", scale < 8., &theme)
+                tool("zoom-in", "plus", t("Zoom in"), scale < 8., &theme)
                     .on_click(set(Some((scale * 1.25).min(8.)))),
             )
             .child(
                 action(
                     "zoom-fit",
                     "scan",
-                    "Fit image",
+                    t("Fit image"),
                     Some(self.zoom.is_none()),
                     &theme,
                 )
@@ -229,7 +230,7 @@ impl Render for PictureView {
                 action(
                     "zoom-actual",
                     "maximize",
-                    "Actual image size",
+                    t("Actual image size"),
                     Some(self.zoom == Some(1.)),
                     &theme,
                 )

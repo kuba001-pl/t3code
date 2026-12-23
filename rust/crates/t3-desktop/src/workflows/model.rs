@@ -8,6 +8,7 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::i18n::t;
 use crate::time::{format_duration, parse_iso_ms};
 
 #[derive(Clone, Debug, Deserialize)]
@@ -400,21 +401,21 @@ pub enum Tone {
 /// `workflowRunState`: a run's state as one word.
 pub fn run_state(node: &Node) -> (&'static str, Tone) {
     if !node.questions.is_empty() {
-        return ("Needs you", Tone::Input);
+        return (t("Needs you"), Tone::Input);
     }
     let detail = node.run.detail.as_deref().unwrap_or_default();
     match node.run.status.as_str() {
-        "paused" => ("Paused", Tone::Failed),
-        "completed" => ("Done", Tone::Done),
-        "stopped" => ("Stopped", Tone::Quiet),
-        "skipped" => ("Skipped", Tone::Quiet),
-        "cancelled" => ("Cancelled", Tone::Quiet),
-        _ if node.children.iter().any(Node::needs_person) => ("Needs you", Tone::Input),
-        "running" => ("Working", Tone::Working),
-        _ if detail.starts_with("agent ") => ("Working", Tone::Working),
-        _ if detail.starts_with("sleep ") => ("Sleeping", Tone::Quiet),
-        _ if detail.starts_with("queue ") => ("Queued", Tone::Quiet),
-        _ => ("Waiting", Tone::Quiet),
+        "paused" => (t("Paused"), Tone::Failed),
+        "completed" => (t("Done"), Tone::Done),
+        "stopped" => (t("Stopped"), Tone::Quiet),
+        "skipped" => (t("Skipped"), Tone::Quiet),
+        "cancelled" => (t("Cancelled"), Tone::Quiet),
+        _ if node.children.iter().any(Node::needs_person) => (t("Needs you"), Tone::Input),
+        "running" => (t("Working"), Tone::Working),
+        _ if detail.starts_with("agent ") => (t("Working"), Tone::Working),
+        _ if detail.starts_with("sleep ") => (t("Sleeping"), Tone::Quiet),
+        _ if detail.starts_with("queue ") => (t("Queued"), Tone::Quiet),
+        _ => (t("Waiting"), Tone::Quiet),
     }
 }
 
@@ -434,13 +435,13 @@ pub fn run_now(node: &Node) -> String {
     if let Some(asked) = node.questions.first() {
         let question = asked.view().title;
         return match node.questions.len() - 1 {
-            0 => format!("Asks: {question}"),
-            more => format!("Asks: {question} and {more} more"),
+            0 => tr!("Asks: {question}", question),
+            more => tr!("Asks: {question} and {more} more", question, more),
         };
     }
     let below = node.below();
     match run.status.as_str() {
-        "paused" if detail.is_empty() => "A step failed".into(),
+        "paused" if detail.is_empty() => t("A step failed").into(),
         "paused" => first_line(detail),
         "running" | "waiting" => {
             let holding = below
@@ -450,33 +451,33 @@ pub fn run_now(node: &Node) -> String {
                 return format!("{}: {}", holding.run.title, run_now(holding));
             }
             if run.status == "running" {
-                return "Running its own steps".into();
+                return t("Running its own steps").into();
             }
             if let Some(step) = detail.strip_prefix("agent ") {
-                return format!("{step} is working");
+                return tr!("{step} is working", step);
             }
             if let Some(step) = detail.strip_prefix("sleep ") {
-                return format!("Sleeping at {step}");
+                return tr!("Sleeping at {step}", step);
             }
             if let Some(pool) = detail.strip_prefix("queue ") {
-                return format!("Queued for {pool}");
+                return tr!("Queued for {pool}", pool);
             }
             let open: Vec<_> = below
                 .iter()
                 .filter(|child| child.run.ended_at.is_none())
                 .collect();
             match open.as_slice() {
-                [] if detail.is_empty() => "Waiting".into(),
-                [] => format!("Waiting for {detail}"),
-                [only] => format!("Runs {}", only.run.title),
-                many => format!("{} runs under way", many.len()),
+                [] if detail.is_empty() => t("Waiting").into(),
+                [] => tr!("Waiting for {step}", step = detail),
+                [only] => tr!("Runs {run}", run = only.run.title),
+                many => tr!("{count} runs under way", count = many.len()),
             }
         }
         "completed" => match result_lines(&run.result).first() {
-            None => "Finished".into(),
+            None => t("Finished").into(),
             Some(line) => first_line(&line.text()),
         },
-        _ if detail.is_empty() => "Ended early".into(),
+        _ if detail.is_empty() => t("Ended early").into(),
         _ => first_line(detail),
     }
 }

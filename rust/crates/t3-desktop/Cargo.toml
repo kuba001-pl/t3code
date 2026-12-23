@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+build = "build/main.rs"
 
 [features]
 # The FIFO automation driver and frame log in a release build, for release-mode measurements.
@@ -49,6 +50,10 @@ tokio = { workspace = true, features = ["fs", "io-util", "process"] }
 tokio-tungstenite.workspace = true
 url.workspace = true
 uuid.workspace = true
+
+[build-dependencies]
+flate2 = "1"
+serde_json.workspace = true
 
 [lints]
 workspace = true

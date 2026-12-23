@@ -14,6 +14,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 
 use super::Sidebar;
 use crate::force_stop::{force_stop, is_stopping};
+use crate::i18n::t;
 use crate::session::Machine;
 use crate::settings::pages::diagnostics::bytes;
 use crate::theme::Theme;
@@ -129,7 +130,7 @@ fn by_cpu(pressure: &Value) -> bool {
 fn usage(agent: &Value, by_cpu: bool) -> String {
     match agent["cpuCores"].as_f64().filter(|_| by_cpu) {
         Some(1.) => "1 core".into(),
-        Some(cores) => format!("{cores} cores"),
+        Some(cores) => tr!("{count} cores", count = cores),
         None => bytes(agent["memoryBytes"].as_f64().unwrap_or(0.)),
     }
 }
@@ -163,20 +164,22 @@ fn title_group(kind: &str) -> &str {
 
 fn title(kind: &str, name: Option<&str>) -> String {
     match (title_group(kind), name) {
-        ("memory", None) => "Low on memory".into(),
-        ("memory", Some(name)) => format!("{name} is low on memory"),
-        ("disk", None) => "Almost out of disk space".into(),
-        ("disk", Some(name)) => format!("{name} is almost out of disk space"),
-        (_, None) => "Machine overloaded".into(),
-        (_, Some(name)) => format!("{name} is overloaded"),
+        ("memory", None) => t("Low on memory").into(),
+        ("memory", Some(name)) => tr!("{name} is low on memory", name),
+        ("disk", None) => t("Almost out of disk space").into(),
+        ("disk", Some(name)) => tr!("{name} is almost out of disk space", name),
+        (_, None) => t("Machine overloaded").into(),
+        (_, Some(name)) => tr!("{name} is overloaded", name),
     }
 }
 
 fn explanation(kind: &str, pressure: Option<&Value>) -> String {
     match kind {
-        "memory" => "Agents keep waiting while the system frees up memory, so they may stop \
-                     responding. Stopping the largest agent helps the rest."
-            .into(),
+        "memory" => t(
+            "Agents keep waiting while the system frees up memory, so they may stop \
+                     responding. Stopping the largest agent helps the rest.",
+        )
+        .into(),
         "disk" => {
             let rest = "Remove worktrees you no longer need.";
             match pressure.and_then(|pressure| pressure["diskFreeBytes"].as_f64()) {
@@ -189,9 +192,11 @@ fn explanation(kind: &str, pressure: Option<&Value>) -> String {
             }
         }
         "cpu" => {
-            "Work waits for a free CPU most of the time, so agents and builds run slowly.".into()
+            t("Work waits for a free CPU most of the time, so agents and builds run slowly.").into()
         }
-        _ => "Work waits on disk reads and writes most of the time, so agents run slowly.".into(),
+        _ => {
+            t("Work waits on disk reads and writes most of the time, so agents run slowly.").into()
+        }
     }
 }
 
@@ -209,12 +214,12 @@ fn pill_title(strained: &[Strained]) -> String {
         .iter()
         .any(|entry| title_group(entry.kinds[0]) != group)
     {
-        return format!("{count} machines need attention");
+        return tr!("{count} machines need attention", count);
     }
     match group {
-        "memory" => format!("{count} machines are low on memory"),
-        "disk" => format!("{count} machines are almost out of disk space"),
-        _ => format!("{count} machines are overloaded"),
+        "memory" => tr!("{count} machines are low on memory", count),
+        "disk" => tr!("{count} machines are almost out of disk space", count),
+        _ => tr!("{count} machines are overloaded", count),
     }
 }
 
@@ -446,17 +451,17 @@ impl Sidebar {
             .child(
                 div()
                     .text_color(theme.muted_foreground)
-                    .child("Dismiss notice"),
+                    .child(t("Dismiss notice")),
             )
             .when(until_clear, |row| {
                 row.child(choice(
                     "pressure-clear",
-                    "Until it clears",
+                    t("Until it clears"),
                     Hide::UntilClear,
                 ))
             })
-            .child(choice("pressure-hour", "For 1 hour", Hide::Hour))
-            .child(choice("pressure-day", "Until tomorrow", Hide::Tomorrow));
+            .child(choice("pressure-hour", t("For 1 hour"), Hide::Hour))
+            .child(choice("pressure-day", t("Until tomorrow"), Hide::Tomorrow));
         popup(theme)
             .id("host-pressure-details")
             .key_context("Popover")
@@ -498,7 +503,7 @@ impl Sidebar {
                 .and_then(|thread| session.shell.threads.get(thread));
             let name = match (&shell, &thread) {
                 (Some(shell), _) => shell.title.clone(),
-                (None, None) => format!("{kind} (shared)"),
+                (None, None) => tr!("{agent} (shared)", agent = kind),
                 (None, Some(_)) => kind.to_owned(),
             };
             let label = match &thread {
@@ -523,9 +528,9 @@ impl Sidebar {
                 link(
                     format!("pressure-stop-{at}"),
                     if busy {
-                        "Force stopping..."
+                        t("Force stopping...")
                     } else {
-                        "Force stop"
+                        t("Force stop")
                     },
                     true,
                     theme,

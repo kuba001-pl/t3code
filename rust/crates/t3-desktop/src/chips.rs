@@ -16,6 +16,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 
+use crate::i18n::t;
 use crate::session::Session;
 use crate::theme::Theme;
 use crate::ui::Tipped as _;
@@ -498,11 +499,11 @@ pub fn title_seed(text: &str, attachments: &[crate::attachments::Attachment]) ->
     if normalized.is_empty() {
         match attachments.iter().filter(|file| file.image).count() {
             0 => match attachments.first() {
-                Some(file) => normalized = format!("File: {}", file.name),
-                None => return "New thread".into(),
+                Some(file) => normalized = tr!("File: {name}", name = file.name),
+                None => return t("New thread").into(),
             },
-            1 => return "Attached image".into(),
-            _ => return "Attached images".into(),
+            1 => return t("Attached image").into(),
+            _ => return t("Attached images").into(),
         }
     }
     let chars: Vec<char> = normalized.chars().collect();
@@ -683,7 +684,7 @@ impl MarkdownPlugin for ChipLinks {
                 .as_ref()
                 .is_some_and(|id| crate::sent_attachments::is_pasted_text(id, cx));
         let label = if pasted {
-            "Pasted text".into()
+            t("Pasted text").into()
         } else {
             link.label.clone()
         };

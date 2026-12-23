@@ -13,6 +13,7 @@ use t3_client::t3_protocol::thread::TurnItem;
 
 use super::logic::{card_detail, display_title, is_active, is_terminal, normalize, status_label};
 use super::{Intent, avatar, portrait};
+use crate::i18n::t;
 use crate::session::Session;
 use crate::theme::{INFO, Theme};
 use crate::time::{now_ms, parse_iso_ms};
@@ -92,7 +93,7 @@ impl Card {
             .filter(|remote| remote.is_object());
         Self {
             id: format!("subagent-{}", base.id).into(),
-            title: display_title(base.title.as_deref().unwrap_or("Subagent")),
+            title: display_title(base.title.as_deref().unwrap_or(t("Subagent"))),
             on: remote.and_then(|remote| remote["label"].as_str().map(str::to_owned)),
             driver,
             status,
@@ -161,7 +162,7 @@ impl Card {
                                 div()
                                     .flex_none()
                                     .text_color(theme.muted_foreground)
-                                    .child(format!("on {machine}"))
+                                    .child(tr!("on {}", _ = machine))
                             })),
                     )
                     .child(
@@ -235,7 +236,7 @@ impl Cards {
             }] += 1;
         }
         let said = WORDS.iter().zip(counts).filter(|(_, count)| *count > 0);
-        said.map(|(word, count)| format!("{count} {word}"))
+        said.map(|(word, count)| format!("{count} {}", t(word)))
             .collect::<Vec<_>>()
             .join(" · ")
     }
@@ -326,7 +327,7 @@ impl Cards {
                             .text_xs()
                             .line_height(px(16.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("{count} subagents")),
+                            .child(tr!("{count} subagents", count)),
                     )
                     .child(
                         div()

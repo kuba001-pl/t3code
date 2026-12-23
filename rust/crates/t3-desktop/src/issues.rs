@@ -28,6 +28,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use crate::bridge;
+use crate::i18n::t;
 use crate::list_states;
 use crate::menu;
 use crate::prefs::mono_font;
@@ -261,21 +262,21 @@ impl IssuesView {
     }
 
     fn unread(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search issues"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search issues")));
         let comment = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 9)
                 .submit_on_enter(true)
-                .placeholder("Leave a comment")
+                .placeholder(t("Leave a comment"))
         });
-        let facet_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let facet_query = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search")));
         let title_draft = cx.new(|cx| InputState::new(window, cx));
         let body_draft = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(6, 20)
-                .placeholder("Description")
+                .placeholder(t("Description"))
         });
-        let candidates_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let candidates_query = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search")));
         let subscriptions = vec![
             cx.subscribe_in(
                 &title_draft,
@@ -549,7 +550,7 @@ impl IssuesView {
                 match (result, this.answers.get_mut(&server)) {
                     (Ok(page), Some(answer)) => append_page(answer, page, &cursors),
                     (Err(error), _) => {
-                        let title = "The next page failed.";
+                        let title = t("The next page failed.");
                         failed(title, error.message, cx);
                     }
                     _ => {}
@@ -775,7 +776,7 @@ impl IssuesView {
                         this.older = older;
                         this.older_next = Some(page["nextCursor"].as_str().map(str::to_owned));
                     }
-                    _ => failed("Older comments could not be read", String::new(), cx),
+                    _ => failed(t("Older comments could not be read"), String::new(), cx),
                 }
                 cx.notify();
             });
@@ -833,7 +834,7 @@ impl IssuesView {
         }
         self.write(
             json!({ "title": next }),
-            "The issue could not be updated",
+            t("The issue could not be updated"),
             true,
             cx,
         );
@@ -843,7 +844,7 @@ impl IssuesView {
         let next = self.body_draft.read(cx).value().to_string();
         self.write(
             json!({ "body": next }),
-            "The issue could not be updated",
+            t("The issue could not be updated"),
             true,
             cx,
         );
@@ -881,7 +882,7 @@ impl IssuesView {
                         this.load(cx);
                     }
                     Some(Err(error)) => failed(failure, error.to_string(), cx),
-                    None => failed(failure, "The tracker refused it.".into(), cx),
+                    None => failed(failure, t("The tracker refused it.").into(), cx),
                 }
                 cx.notify();
             });
@@ -913,7 +914,7 @@ impl IssuesView {
             // `ReactionBar` reports a failure without the reason.
             let _ = this.update(cx, |this, cx| match result {
                 Some(Ok(_)) => this.load_detail(true, cx),
-                _ => failed("The reaction could not be saved", String::new(), cx),
+                _ => failed(t("The reaction could not be saved"), String::new(), cx),
             });
         }));
     }
@@ -936,9 +937,9 @@ impl IssuesView {
             input.set_value(String::new(), window, cx);
             input.set_placeholder(
                 if picker == Picker::Labels {
-                    "Search labels"
+                    t("Search labels")
                 } else {
-                    "Search people"
+                    t("Search people")
                 },
                 window,
                 cx,
@@ -1101,13 +1102,13 @@ impl IssuesView {
             match picker {
                 Picker::Labels => self.write(
                     json!({ "labels": next }),
-                    "Could not change labels",
+                    t("Could not change labels"),
                     false,
                     cx,
                 ),
                 Picker::Assignees => self.write(
                     json!({ "assignees": next }),
-                    "Could not change assignees",
+                    t("Could not change assignees"),
                     false,
                     cx,
                 ),
@@ -1341,8 +1342,10 @@ impl IssuesView {
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         this.load_detail(true, cx);
                     }
-                    Some(Err(error)) => failed("Could not post the comment", error.to_string(), cx),
-                    None => failed("Could not post the comment", String::new(), cx),
+                    Some(Err(error)) => {
+                        failed(t("Could not post the comment"), error.to_string(), cx)
+                    }
+                    None => failed(t("Could not post the comment"), String::new(), cx),
                 }
                 cx.notify();
             });
@@ -1352,8 +1355,8 @@ impl IssuesView {
     }
 
     fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search threads or projects..."));
+        let input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(t("Search threads or projects...")));
         let handle = input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
         cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
@@ -1423,7 +1426,7 @@ impl IssuesView {
                     cx.defer(move |cx| {
                         view.update(cx, |this, cx| match error {
                             None => this.load_detail(false, cx),
-                            Some(error) => failed("Could not unlink the issue", error, cx),
+                            Some(error) => failed(t("Could not unlink the issue"), error, cx),
                         });
                     });
                 },
@@ -1463,8 +1466,8 @@ impl IssuesView {
             let result = request.await;
             let _ = this.update(cx, |this, cx| match result {
                 Some(Ok(_)) => this.load_detail(false, cx),
-                Some(Err(error)) => failed("Could not link the issue", error.to_string(), cx),
-                None => failed("Could not link the issue", String::new(), cx),
+                Some(Err(error)) => failed(t("Could not link the issue"), error.to_string(), cx),
+                None => failed(t("Could not link the issue"), String::new(), cx),
             });
         })
         .detach();
@@ -1726,7 +1729,7 @@ impl IssuesView {
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
-                    .child("Issues"),
+                    .child(t("Issues")),
             )
             .when(list_only || open, |header| {
                 header.child(
@@ -1748,9 +1751,9 @@ impl IssuesView {
                                 }))
                         })
                         .tip(if available {
-                            "Toggle right panel"
+                            t("Toggle right panel")
                         } else {
-                            "Select an issue first"
+                            t("Select an issue first")
                         })
                         .child(icon(
                             "panel-right",
@@ -1839,11 +1842,11 @@ impl IssuesView {
                     .with_priority(1)
                 }))
         };
-        let host_label = self.host.clone().unwrap_or_else(|| "All".into());
+        let host_label = self.host.clone().unwrap_or_else(|| t("All").into());
         let has_hosts =
             self.host.is_some() || (!self.every_project_hidden(cx) && !self.trackers().is_empty());
         let refresh = page_button("issues-refresh", "refresh-cw", None, theme)
-            .tip("Refresh issues")
+            .tip(t("Refresh issues"))
             .on_click(cx.listener(|this, _, _, cx| this.load(cx)));
         let search = div()
             .flex()
@@ -1888,7 +1891,7 @@ impl IssuesView {
                 Menu::Sort,
                 "issues-sort",
                 "arrow-down-up",
-                "Sort".into(),
+                t("Sort").into(),
                 false,
                 cx,
             ))
@@ -1896,7 +1899,7 @@ impl IssuesView {
                 Menu::Filters,
                 "issues-filters",
                 "list-filter",
-                "Filters".into(),
+                t("Filters").into(),
                 false,
                 cx,
             ))
@@ -1962,7 +1965,7 @@ impl IssuesView {
                         unavailable: None,
                     }
                 });
-                let all = menu::PickRow::all("All", "plug-2");
+                let all = menu::PickRow::all(t("All"), "plug-2");
                 let options = std::iter::once(all).chain(trackers).collect();
                 let pick = |this: &mut Self, host, cx: &mut Context<Self>| {
                     this.host = host;
@@ -2046,14 +2049,14 @@ impl IssuesView {
                 .shadow(shadow_xs(theme))
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
-                .child("Show all projects")
+                .child(t("Show all projects"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.hidden.clear();
                     this.load(cx);
                 }));
             return list_states::empty(
                 mark,
-                "Every project is hidden",
+                t("Every project is hidden"),
                 None,
                 vec![show_all],
                 theme,
@@ -2064,26 +2067,27 @@ impl IssuesView {
         if self.answers.is_empty() {
             let known = !session.connected_machines().is_empty();
             if known && self.machines(session).is_empty() {
-                let text = "Update this environment's T3 Code server to browse issues.";
-                return list_states::unavailable("Issues unavailable", text, None, theme);
+                let text = t("Update this environment's T3 Code server to browse issues.");
+                return list_states::unavailable(t("Issues unavailable"), text, None, theme);
             }
             let Some(error) = &self.error else {
                 return list_states::ghost(7, None, theme);
             };
-            let mut retry = list_states::action("issues-retry", "refresh-cw", "Retry", busy, theme);
+            let mut retry =
+                list_states::action("issues-retry", "refresh-cw", t("Retry"), busy, theme);
             if !busy {
                 retry = retry.on_click(cx.listener(|this, _, _, cx| this.load(cx)));
             }
-            let title = "Could not load pull requests";
+            let title = t("Could not load pull requests");
             return list_states::unavailable(title, error.clone(), Some(retry), theme);
         }
         let trackers = self.trackers();
         let entries = self.entries();
         if trackers.is_empty() {
-            let text = "Add a project whose remote is on a supported tracker.";
+            let text = t("Add a project whose remote is on a supported tracker.");
             return list_states::empty(
                 mark,
-                "No trackers to read",
+                t("No trackers to read"),
                 Some(text.into()),
                 vec![],
                 theme,
@@ -2133,11 +2137,7 @@ impl IssuesView {
                             } else {
                                 String::new()
                             },
-                            if count == 1 {
-                                "1 project".to_owned()
-                            } else {
-                                format!("{count} projects")
-                            }
+                            tr!("{count} projects", count)
                         )),
                 );
             let configured = tracker["configured"].as_bool() != Some(false);
@@ -2161,7 +2161,11 @@ impl IssuesView {
                 .map(|&server| {
                     let host = host.to_owned();
                     let reading = self.loading_more == Some((server, host.clone()));
-                    let label = if reading { "Loading…" } else { "Load more" };
+                    let label = if reading {
+                        t("Loading…")
+                    } else {
+                        t("Load more")
+                    };
                     let id = SharedString::from(format!("issues-more-{server}-{host}"));
                     let button = ghost_muted_button(id, None, Some(label.into()), 28., theme);
                     let button = button.self_start();
@@ -2180,7 +2184,7 @@ impl IssuesView {
                 .child(header)
                 .when(!configured, |group| {
                     let detail = tracker["detail"].as_str();
-                    let detail = detail.unwrap_or("This tracker cannot be read right now.");
+                    let detail = detail.unwrap_or(t("This tracker cannot be read right now."));
                     group.child(
                         div()
                             .px_3()
@@ -2197,9 +2201,9 @@ impl IssuesView {
                             .text_sm()
                             .text_color(theme.muted_foreground)
                             .child(if self.query.is_empty() {
-                                "No issues under these filters."
+                                t("No issues under these filters.")
                             } else {
-                                "Nothing matches that."
+                                t("Nothing matches that.")
                             }),
                     )
                 })
@@ -2212,7 +2216,7 @@ impl IssuesView {
             .flex_col()
             .gap_6()
             .children(self.error.as_ref().map(|error| {
-                let text = format!("{error} Showing the issues that loaded.");
+                let text = tr!("{} Showing the issues that loaded.", _ = error);
                 let retry = |button: Stateful<Div>| {
                     button.on_click(cx.listener(|this, _, _, cx| this.load(cx)))
                 };
@@ -2647,9 +2651,9 @@ impl IssuesView {
                     .child({
                         let thread = self.beside_thread(cx);
                         let (glyph, label) = match &thread {
-                            None => ("link-2", "Link to thread"),
-                            Some((_, false)) => ("link-2", "Link to this thread"),
-                            Some((_, true)) => ("link-2-off", "Unlink from this thread"),
+                            None => ("link-2", t("Link to thread")),
+                            Some((_, false)) => ("link-2", t("Link to this thread")),
+                            Some((_, true)) => ("link-2-off", t("Unlink from this thread")),
                         };
                         icon_button("issue-link-thread", glyph, label, theme).on_click(cx.listener(
                             move |this, _, window, cx| match thread.clone() {
@@ -2660,7 +2664,7 @@ impl IssuesView {
                         ))
                     })
                     .child(
-                        icon_button("issue-refresh", "refresh-cw", "Refresh", theme)
+                        icon_button("issue-refresh", "refresh-cw", t("Refresh"), theme)
                             .on_click(cx.listener(|this, _, _, cx| this.load_detail(true, cx))),
                     ),
             )
@@ -2677,7 +2681,7 @@ impl IssuesView {
                     .text_color(theme.muted_foreground)
                     .child(actor(&author, theme))
                     .child(dot(theme))
-                    .child(format!("opened {opened}")),
+                    .child(tr!("opened {}", _ = opened)),
             )
             .child(self.runs_about.clone());
         let description = self.description(detail, theme, cx);
@@ -2723,14 +2727,14 @@ impl IssuesView {
             .gap_2()
             .child(field(
                 "tag",
-                "Labels",
+                t("Labels"),
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_1()
                     .when(labels.is_empty(), |row| {
-                        row.child(div().text_color(theme.muted_foreground).child("None"))
+                        row.child(div().text_color(theme.muted_foreground).child(t("None")))
                     })
                     .children(
                         labels
@@ -2744,14 +2748,14 @@ impl IssuesView {
             ))
             .child(field(
                 "users",
-                "Assignees",
+                t("Assignees"),
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.))
                     .when(assignees.is_empty(), |row| {
-                        row.child(div().text_color(theme.muted_foreground).child("None"))
+                        row.child(div().text_color(theme.muted_foreground).child(t("None")))
                     })
                     .children(assignees.iter().map(|login| actor(login, theme)))
                     .when(detail["capabilities"]["assignees"] == true, |row| {
@@ -2767,7 +2771,7 @@ impl IssuesView {
             div()
                 .child(self.section(
                     "issue-linked",
-                    "Linked pull requests".into(),
+                    t("Linked pull requests").into(),
                     self.linked_open,
                     theme,
                     |this| this.linked_open = !this.linked_open,
@@ -2815,7 +2819,7 @@ impl IssuesView {
                                         .line_height(px(16.))
                                         .text_color(theme.muted_foreground)
                                         .when(pr["closesIssue"].as_bool() == Some(true), |row| {
-                                            row.child("Closes this issue").child(dot(theme))
+                                            row.child(t("Closes this issue")).child(dot(theme))
                                         })
                                         .child(format!("#{}", pr["number"].as_u64().unwrap_or(0))),
                                 )
@@ -2922,7 +2926,7 @@ impl IssuesView {
         let activity_section = div()
             .child(self.section(
                 "issue-activity",
-                format!("Activity ({count})"),
+                tr!("Activity ({count})", count),
                 self.activity_open,
                 theme,
                 |this| this.activity_open = !this.activity_open,
@@ -2943,9 +2947,9 @@ impl IssuesView {
                                         "issue-older",
                                         None,
                                         if self.loading_older {
-                                            "Loading…"
+                                            t("Loading…")
                                         } else {
-                                            "Load older comments"
+                                            t("Load older comments")
                                         },
                                         false,
                                         theme,
@@ -3211,7 +3215,7 @@ pub(crate) fn link_picker<T: 'static>(
                                     .text_center()
                                     .text_sm()
                                     .text_color(theme.foreground)
-                                    .child("No active threads found."),
+                                    .child(t("No active threads found.")),
                             )
                         })
                         .children(rows),
@@ -3450,10 +3454,10 @@ impl menu::HasSubmenus for IssuesView {
 
     fn submenu_opened(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let placeholder = match key {
-            "labels" => "Search labels",
-            "assignee" => "Search people",
+            "labels" => t("Search labels"),
+            "assignee" => t("Search people"),
             "projects" if self.projects(self.session.read(cx)).len() > PROJECT_SEARCH_THRESHOLD => {
-                "Search projects"
+                t("Search projects")
             }
             _ => return,
         };
@@ -3689,7 +3693,7 @@ impl IssuesView {
                 .child(
                     crate::ui::button(
                         "issue-title-save",
-                        "Save",
+                        t("Save"),
                         crate::ui::ButtonKind::Primary,
                         theme,
                     )
@@ -3703,7 +3707,7 @@ impl IssuesView {
                 .child(
                     crate::ui::button(
                         "issue-title-cancel",
-                        "Cancel",
+                        t("Cancel"),
                         crate::ui::ButtonKind::Outline,
                         theme,
                     )
@@ -3732,9 +3736,10 @@ impl IssuesView {
             )
             .when(self.may(detail, "edit"), |row| {
                 row.child(
-                    edit_button("issue-edit-title", "Edit title", "issue-title", theme).on_click(
-                        cx.listener(|this, _, window, cx| this.start_edit(Edit::Title, window, cx)),
-                    ),
+                    edit_button("issue-edit-title", t("Edit title"), "issue-title", theme)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_edit(Edit::Title, window, cx)
+                        })),
                 )
             })
             .into_any_element()
@@ -3746,7 +3751,7 @@ impl IssuesView {
         let head = self
             .section(
                 "issue-description",
-                "Description".into(),
+                t("Description").into(),
                 self.description_open,
                 theme,
                 |this| this.description_open = !this.description_open,
@@ -3757,7 +3762,7 @@ impl IssuesView {
                 head.child(div().flex_1()).child(
                     edit_button(
                         "issue-edit-body",
-                        "Edit description",
+                        t("Edit description"),
                         "issue-description-head",
                         theme,
                     )
@@ -3772,7 +3777,7 @@ impl IssuesView {
         let content = if editing {
             self.body_editor(theme, cx)
         } else if body.trim().is_empty() {
-            markdown("issue-body", "_No description provided._", theme)
+            markdown("issue-body", t("_No description provided._"), theme)
         } else {
             markdown("issue-body", &body, theme)
         };
@@ -3851,7 +3856,7 @@ impl IssuesView {
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child("Nothing to preview.")
+                        .child(t("Nothing to preview."))
                         .into_any_element()
                 } else {
                     markdown("issue-body-preview", &draft, theme)
@@ -3902,12 +3907,17 @@ impl IssuesView {
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .when(self.saving, |button| button.opacity(0.64))
-                .child("Cancel")
+                .child(t("Cancel"))
         };
-        let save =
-            crate::settings::widgets::outline_button("issue-body-save", None, "Save", true, theme)
-                .px(px(7.))
-                .when(self.saving, |button| button.opacity(0.64));
+        let save = crate::settings::widgets::outline_button(
+            "issue-body-save",
+            None,
+            t("Save"),
+            true,
+            theme,
+        )
+        .px(px(7.))
+        .when(self.saving, |button| button.opacity(0.64));
         div()
             .flex()
             .flex_col()
@@ -3933,8 +3943,8 @@ impl IssuesView {
                     .p(px(2.))
                     .rounded(RADIUS)
                     .bg(crate::diff::header::segmented_track(theme))
-                    .child(toggle(false, "Write", cx))
-                    .child(toggle(true, "Preview", cx)),
+                    .child(toggle(false, t("Write"), cx))
+                    .child(toggle(true, t("Preview"), cx)),
             )
             .child(field)
             .child(
@@ -3989,8 +3999,8 @@ impl IssuesView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (glyph, label, capability) = match picker {
-            Picker::Labels => ("tag", "Change labels", "labels"),
-            Picker::Assignees => ("user-plus", "Change assignees", "assignees"),
+            Picker::Labels => ("tag", t("Change labels"), "labels"),
+            Picker::Assignees => ("user-plus", t("Change assignees"), "assignees"),
         };
         let allowed = self.may(detail, capability);
         let open = self.candidates_open == Some(picker);
@@ -4009,13 +4019,13 @@ impl IssuesView {
                 }))
         } else {
             let reason: &'static str = if self.write_denied {
-                "Writing to this tracker needs the source-control write scope."
+                t("Writing to this tracker needs the source-control write scope.")
             } else if detail["writable"] == false {
-                "This issue is outside every project's own scope, so it is read-only here."
+                t("This issue is outside every project's own scope, so it is read-only here.")
             } else if picker == Picker::Labels {
-                "Changing labels needs triage access on this tracker."
+                t("Changing labels needs triage access on this tracker.")
             } else {
-                "Changing assignees needs triage access on this tracker."
+                t("Changing assignees needs triage access on this tracker.")
             };
             icon_button(id, glyph, reason, theme).opacity(0.64)
         };
@@ -4045,16 +4055,16 @@ impl IssuesView {
         let rows = self.candidate_rows(cx);
         let (empty, no_match, error_label, truncated_label) = match picker {
             Picker::Labels => (
-                "This tracker has no labels.",
-                "No label matches that.",
-                "The labels could not be read.",
-                "More labels exist than are listed here.",
+                t("This tracker has no labels."),
+                t("No label matches that."),
+                t("The labels could not be read."),
+                t("More labels exist than are listed here."),
             ),
             Picker::Assignees => (
-                "Nobody can be assigned here.",
-                "Nobody matches that.",
-                "The people could not be read.",
-                "More people exist than are listed here.",
+                t("Nobody can be assigned here."),
+                t("Nobody matches that."),
+                t("The people could not be read."),
+                t("More people exist than are listed here."),
             ),
         };
         let searching = picker == Picker::Assignees
@@ -4072,7 +4082,7 @@ impl IssuesView {
         };
         let mut body: Vec<AnyElement> = Vec::new();
         match &self.issue_candidates {
-            None => body.push(note("Loading…".into())),
+            None => body.push(note(t("Loading…").into())),
             Some(Err(error)) => body.push(note(format!("{error_label} {error}"))),
             Some(Ok(_)) if rows.is_empty() && !searching => {
                 body.push(note(if query.is_empty() { empty } else { no_match }.into()));
@@ -4181,7 +4191,7 @@ impl IssuesView {
             menu::radio_sub(
                 "state",
                 &self.submenus,
-                "State",
+                t("State"),
                 &STATE_OPTIONS,
                 self.state,
                 theme,
@@ -4194,7 +4204,7 @@ impl IssuesView {
             menu::radio_sub(
                 "involvement",
                 &self.submenus,
-                "Involvement",
+                t("Involvement"),
                 &INVOLVEMENT_OPTIONS,
                 self.who,
                 theme,
@@ -4217,15 +4227,15 @@ impl IssuesView {
     /// `ProjectChoices`: every project shown unless unchecked.
     fn projects_submenu(&self, theme: &Theme, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let trailing = if self.hidden.is_empty() {
-            "All projects".to_owned()
+            t("All projects").to_owned()
         } else {
-            format!("{} hidden", self.hidden.len())
+            tr!("{hidden} hidden", hidden = self.hidden.len())
         };
         menu::sub(
             "projects",
             &self.submenus,
             menu::glyph("folder-git-2", theme.muted_foreground.opacity(0.8)),
-            menu::Name("Projects".into()),
+            menu::Name(t("Projects").into()),
             Some(menu::value(trailing, theme)),
             theme,
             cx,
@@ -4257,7 +4267,7 @@ impl IssuesView {
                             .gap_2()
                             .min_w_0()
                             .child(menu::glyph("layers", theme.foreground))
-                            .child(div().flex_1().min_w_0().truncate().child("Show all")),
+                            .child(div().flex_1().min_w_0().truncate().child(t("Show all"))),
                         theme,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -4275,7 +4285,7 @@ impl IssuesView {
                     .filter(|(_, title)| title.to_lowercase().contains(&needle))
                     .collect();
                 if visible.is_empty() {
-                    rows.push(menu::disabled_row("No matching projects.", theme));
+                    rows.push(menu::disabled_row(t("No matching projects."), theme));
                 }
                 for (project, title) in visible {
                     let id = project.id.clone();
@@ -4309,15 +4319,15 @@ impl IssuesView {
     /// `LabelChoices`.
     fn labels_submenu(&self, theme: &Theme, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let trailing = match self.labels.as_slice() {
-            [] => "Any".to_owned(),
+            [] => t("Any").to_owned(),
             [one] => one.clone(),
-            many => format!("{} labels", many.len()),
+            many => tr!("{count} labels", count = many.len()),
         };
         menu::sub(
             "labels",
             &self.submenus,
             menu::glyph("tag", theme.muted_foreground.opacity(0.8)),
-            menu::Name("Labels".into()),
+            menu::Name(t("Labels").into()),
             Some(menu::value(trailing, theme)),
             theme,
             cx,
@@ -4328,9 +4338,9 @@ impl IssuesView {
                 if visible.is_empty() && !self.candidates.pending {
                     rows.push(menu::disabled_row(
                         if self.candidates.failed {
-                            "The labels could not be read"
+                            t("The labels could not be read")
                         } else {
-                            "No labels found"
+                            t("No labels found")
                         },
                         theme,
                     ));
@@ -4364,7 +4374,7 @@ impl IssuesView {
                 }
                 if self.candidates.truncated {
                     rows.push(menu::disabled_row(
-                        "More labels exist than are listed here.",
+                        t("More labels exist than are listed here."),
                         theme,
                     ));
                 }
@@ -4375,12 +4385,12 @@ impl IssuesView {
 
     /// `AssigneeChoices`.
     fn assignee_submenu(&self, theme: &Theme, focused: bool, cx: &mut Context<Self>) -> AnyElement {
-        let trailing = self.assignee.clone().unwrap_or_else(|| "Anyone".into());
+        let trailing = self.assignee.clone().unwrap_or_else(|| t("Anyone").into());
         menu::sub(
             "assignee",
             &self.submenus,
             menu::glyph("user", theme.muted_foreground.opacity(0.8)),
-            menu::Name("Assignee".into()),
+            menu::Name(t("Assignee").into()),
             Some(menu::value(trailing, theme)),
             theme,
             cx,
@@ -4420,7 +4430,7 @@ impl IssuesView {
                             row.bg(theme.foreground.opacity(0.08))
                         })
                         .child(menu::glyph("layers", theme.foreground))
-                        .child(menu::Name("Anyone".into()))
+                        .child(menu::Name(t("Anyone").into()))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if this.assignee.take().is_some() {
                                 this.load(cx);
@@ -4465,11 +4475,11 @@ impl IssuesView {
                     );
                 }
                 if visible.is_empty() && !self.candidates.pending && !searching && failed {
-                    rows.push(menu::disabled_row("The people could not be read", theme));
+                    rows.push(menu::disabled_row(t("The people could not be read"), theme));
                 }
                 if self.candidates.truncated {
                     rows.push(menu::disabled_row(
-                        "More people exist than are listed here.",
+                        t("More people exist than are listed here."),
                         theme,
                     ));
                 }
@@ -4503,24 +4513,30 @@ fn append_page(answer: &mut Value, mut page: Value, asked: &serde_json::Map<Stri
 fn event_sentence(event: &Value) -> String {
     let detail = event["detail"].as_str().filter(|d| !d.is_empty());
     match (event["kind"].as_str().unwrap_or_default(), detail) {
-        ("closed", Some(reason)) => format!("closed this as {}", reason.replace('-', " ")),
-        ("closed", None) => "closed this".into(),
-        ("reopened", _) => "reopened this".into(),
-        ("labeled", Some(label)) => format!("added the {label} label"),
-        ("labeled", None) => "added a label".into(),
-        ("unlabeled", Some(label)) => format!("removed the {label} label"),
-        ("unlabeled", None) => "removed a label".into(),
-        ("assigned", Some(person)) => format!("assigned {person}"),
-        ("assigned", None) => "assigned someone".into(),
-        ("unassigned", Some(person)) => format!("unassigned {person}"),
-        ("unassigned", None) => "unassigned someone".into(),
-        ("renamed", Some(title)) => format!("renamed this to “{title}”"),
-        ("renamed", None) => "renamed this".into(),
-        ("referenced", Some(_)) if event["reference"].is_object() => "referenced this from".into(),
-        ("referenced", Some(source)) => format!("referenced this from {source}"),
-        ("referenced", None) => "referenced this".into(),
-        ("state-changed", Some(state)) => format!("moved this to {state}"),
-        _ => "changed the state".into(),
+        ("closed", Some(reason)) => {
+            tr!("closed this as {reason}", reason = reason.replace('-', " "))
+        }
+        ("closed", None) => t("closed this").into(),
+        ("reopened", _) => t("reopened this").into(),
+        ("labeled", Some(label)) => tr!("added the {label} label", label),
+        ("labeled", None) => t("added a label").into(),
+        ("unlabeled", Some(label)) => tr!("removed the {label} label", label),
+        ("unlabeled", None) => t("removed a label").into(),
+        ("assigned", Some(person)) => tr!("assigned {person}", person),
+        ("assigned", None) => t("assigned someone").into(),
+        ("unassigned", Some(person)) => tr!("unassigned {person}", person),
+        ("unassigned", None) => t("unassigned someone").into(),
+        ("renamed", Some(title)) => tr!("renamed this to “{title}”", title),
+        ("renamed", None) => t("renamed this").into(),
+        ("referenced", Some(_)) if event["reference"].is_object() => {
+            tr!("referenced this from {source}", source = "")
+                .trim_end()
+                .to_owned()
+        }
+        ("referenced", Some(source)) => tr!("referenced this from {source}", source),
+        ("referenced", None) => t("referenced this").into(),
+        ("state-changed", Some(state)) => tr!("moved this to {state}", state),
+        _ => t("changed the state").into(),
     }
 }
 

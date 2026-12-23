@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use super::source_control_hosts as hosts;
 use super::{Choice, choices};
+use crate::i18n::t;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView, page_section, title};
 use crate::theme::Theme;
@@ -46,10 +47,10 @@ fn status_line(item: &Value, is_vcs: bool, revealed: bool) -> String {
     let label = item["label"].as_str().unwrap_or_default();
     let install = item["installHint"].as_str().unwrap_or_default();
     if is_vcs && item["implemented"].as_bool() == Some(false) {
-        return format!("Support for {label} is coming soon.");
+        return tr!("Support for {} is coming soon.", _ = label);
     }
     if item["status"].as_str() != Some("available") {
-        return format!("Not available on this server: {install}");
+        return tr!("Not available on this server: {hint}", hint = install);
     }
     let auth = &item["auth"];
     if auth.is_object() {
@@ -64,8 +65,8 @@ fn status_line(item: &Value, is_vcs: bool, revealed: bool) -> String {
                     }
                 });
                 let base = account.map_or_else(
-                    || "Authenticated".to_owned(),
-                    |account| format!("Authenticated as {account}"),
+                    || t("Authenticated").to_owned(),
+                    |account| tr!("Authenticated as {account}", account),
                 );
                 match detail {
                     Some(detail) => format!("{base} · {detail}"),
@@ -73,16 +74,21 @@ fn status_line(item: &Value, is_vcs: bool, revealed: bool) -> String {
                 }
             }
             Some("unauthenticated") if item.get("executable").is_none() => {
-                format!("Available. {install}")
+                tr!("Available. {hint}", hint = install)
             }
-            Some("unauthenticated") => format!(
-                "{label} is not authenticated on this server. Sign in or configure credentials using the {} tool on the server host to enable change request features.",
-                item["executable"].as_str().unwrap_or_default()
+            Some("unauthenticated") => tr!(
+                "{} is not authenticated on this server. Sign in or configure credentials using the {} tool on the server host to enable change request features.",
+                _ = label,
+                _ = item["executable"].as_str().unwrap_or_default()
             ),
-            _ => format!("Could not verify {label}. {}", detail.unwrap_or(install)),
+            _ => tr!(
+                "Could not verify {provider}. {detail}",
+                provider = label,
+                detail = detail.unwrap_or(install)
+            ),
         };
     }
-    "Available".to_owned()
+    t("Available").to_owned()
 }
 
 /// `SourceControlItemMark`: the host's mark with a status dot on its top left corner, grey when
@@ -230,7 +236,7 @@ fn discovery_row(
                                     .line_height(px(16.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.warning_foreground)
-                                    .child("Coming Soon"),
+                                    .child(t("Coming Soon")),
                             )
                         })
                         .when(unauthenticated && !is_vcs, |title| {
@@ -244,7 +250,7 @@ fn discovery_row(
                                     .line_height(px(16.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
-                                    .child("Not authenticated"),
+                                    .child(t("Not authenticated")),
                             )
                         })
                         .children(version.filter(|_| available).map(|version| {
@@ -318,9 +324,9 @@ pub fn render(
         method => method,
     };
     let repositories = vec![
-        Row::new("Automatically pull")
+        Row::new(t("Automatically pull"))
             .description(
-                "Keeps the default branch current when the checkout has no local changes or commits. Projects can override it.",
+                t("Keeps the default branch current when the checkout has no local changes or commits. Projects can override it."),
             )
             .reset(view.reset_for("default-auto-pull", "defaultAutoPull", theme, cx))
             .control({
@@ -336,25 +342,25 @@ pub fn render(
             .render(theme),
         view.switch_row(
             "remove-agent-credits-on-merge",
-            "Remove recognized agent credit lines from merge and squash messages on hosts that support it, keeping human co-authors. Includes auto-merge. Excludes merge queues, stack merges, and existing commits.",
+            t("Remove recognized agent credit lines from merge and squash messages on hosts that support it, keeping human co-authors. Includes auto-merge. Excludes merge queues, stack merges, and existing commits."),
             "removeAgentCreditsOnMerge",
             theme,
             cx,
         ),
         Row::new(title("pull-request-merge-method"))
             .description(
-                "Pull requests start with this method. Last selected reuses whatever you chose most recently on this device.",
+                t("Pull requests start with this method. Last selected reuses whatever you chose most recently on this device."),
             )
             .reset(view.reset_for("default-merge-method", "pullRequestMergeMethod", theme, cx))
             .control(view.select(
                 "default-merge-method",
                 &method,
                 choices(&[
-                    ("last", "Last selected"),
-                    ("merge", "Merge"),
-                    ("squash", "Squash and merge"),
-                    ("rebase", "Rebase and merge"),
-                    ("fast-forward", "Fast-forward merge"),
+                    ("last", t("Last selected")),
+                    ("merge", t("Merge")),
+                    ("squash", t("Squash and merge")),
+                    ("rebase", t("Rebase and merge")),
+                    ("fast-forward", t("Fast-forward merge")),
                 ]),
                 160.,
                 theme,
@@ -398,7 +404,7 @@ pub fn render(
                 let notice = |error: &str| {
                     widgets::empty(
                         "git-pull-request-arrow",
-                        "Could not scan the server environment",
+                        t("Could not scan the server environment"),
                         Some(error.to_owned().into()),
                         None,
                         theme,
@@ -427,7 +433,7 @@ pub fn render(
         24.,
         theme,
     )
-    .tip("Rescan server environment")
+    .tip(t("Rescan server environment"))
     .on_click(cx.listener(|this, _, _, cx| {
         this.reload(
             "source-control",
@@ -447,14 +453,14 @@ pub fn render(
         .to_owned();
     let description = match mode.as_str() {
         "conventional_commits" => {
-            "Conventional Commit prefixes, with short pull request titles and descriptions."
+            t("Conventional Commit prefixes, with short pull request titles and descriptions.")
         }
         "custom" => {
-            "Your instructions shape commit messages and pull request titles and descriptions."
+            t("Your instructions shape commit messages and pull request titles and descriptions.")
         }
-        _ => {
-            "Commit messages and pull request titles and descriptions match each project's history."
-        }
+        _ => t(
+            "Commit messages and pull request titles and descriptions match each project's history.",
+        ),
     };
     let writing = vec![
         Row::new(title("source-control-writing-style"))
@@ -464,9 +470,9 @@ pub fn render(
                 "source-control-writing",
                 &Value::from(mode),
                 vec![
-                    Choice::new("repo_conventions", "Repository conventions"),
-                    Choice::new("conventional_commits", "Conventional Commits"),
-                    Choice::new("custom", "Custom instructions"),
+                    Choice::new("repo_conventions", t("Repository conventions")),
+                    Choice::new("conventional_commits", t("Conventional Commits")),
+                    Choice::new("custom", t("Custom instructions")),
                 ],
                 224.,
                 theme,
@@ -480,7 +486,7 @@ pub fn render(
             .render(theme),
         view.switch_row(
             "review-guides",
-            "Add a Guide tab to pull requests. An agent explains the changes and points out decisions that need review.",
+            t("Add a Guide tab to pull requests. An agent explains the changes and points out decisions that need review."),
             "reviewGuidesEnabled",
             theme,
             cx,
@@ -505,13 +511,13 @@ pub fn render(
     let mut sections = vec![
         page_section(
             "source-control-defaults",
-            "Repositories",
+            t("Repositories"),
             repositories,
             theme,
         ),
         widgets::section(
             "version-control",
-            "Version Control",
+            t("Version Control"),
             Some(rescan),
             None,
             widgets::group(vcs_rows, theme),
@@ -520,7 +526,7 @@ pub fn render(
         .into_any_element(),
         page_section(
             "source-control-providers",
-            "Source control providers",
+            t("Source control providers"),
             provider_rows,
             theme,
         ),
@@ -528,14 +534,14 @@ pub fn render(
     if !issue_trackers.is_empty() {
         sections.push(page_section(
             "issue-trackers",
-            "Issue trackers",
+            t("Issue trackers"),
             issue_trackers,
             theme,
         ));
     }
     sections.push(page_section(
         "source-control-writing",
-        "Commits & pull requests",
+        t("Commits & pull requests"),
         writing,
         theme,
     ));

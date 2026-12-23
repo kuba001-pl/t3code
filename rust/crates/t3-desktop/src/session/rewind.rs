@@ -14,6 +14,7 @@ use url::Url;
 use super::queue::Delivery;
 use super::{DraftRestored, Outgoing, Selection, Session};
 use crate::attachments::{self, Attachment, Source};
+use crate::i18n::t;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 const FAILED: &str = "Failed to revert thread state.";
@@ -165,7 +166,7 @@ async fn attachments_again(
             ChatAttachment::Image(fields) => (true, fields),
             ChatAttachment::File(fields) => (false, fields),
             ChatAttachment::Unknown(_) => {
-                return Err("This message has an attachment that cannot be restored.".into());
+                return Err(t("This message has an attachment that cannot be restored.").into());
             }
         };
         let missing = || format!("Could not load {}.", fields.name);
@@ -232,7 +233,7 @@ impl Session {
                 Some(files) => files.await,
                 None => None,
             };
-            files.unwrap_or_else(|| Err("The environment is not connected.".into()))
+            files.unwrap_or_else(|| Err(t("The environment is not connected.").into()))
         }
     }
 
@@ -256,14 +257,17 @@ impl Session {
             && !self.grants.deny("orchestration:operate");
         let refusal = if !supported {
             Some(
-                "This provider does not support reverting conversation history. Start a new thread instead."
+                t("This provider does not support reverting conversation history. Start a new thread instead.")
                     .into(),
             )
         } else if !self.can_send() {
             let label = self.environment_label().to_owned();
-            Some(format!("Reconnect {label} before reverting checkpoints."))
+            Some(tr!(
+                "Reconnect {environment} before reverting checkpoints.",
+                environment = label
+            ))
         } else if model.busy || detail.activity_run().is_some() {
-            Some("Interrupt the current turn before reverting checkpoints.".into())
+            Some(t("Interrupt the current turn before reverting checkpoints.").into())
         } else {
             None
         };
@@ -308,13 +312,13 @@ impl Session {
             .detail
             .as_ref()
             .filter(|detail| detail.thread.id == target.thread && self.rewinding.is_none())
-            .ok_or(CHANGED)?;
+            .ok_or(t(CHANGED))?;
         let item = detail
             .rows
             .iter()
             .map(|row| &row.item)
             .find(|item| item.base.id == target.item)
-            .ok_or(CHANGED)?;
+            .ok_or(t(CHANGED))?;
         let TurnItemBody::UserMessage {
             text,
             attachments,
@@ -322,7 +326,7 @@ impl Session {
             ..
         } = &item.body
         else {
-            return Err(CHANGED);
+            return Err(t(CHANGED));
         };
         let witness = detail
             .runs
@@ -338,10 +342,10 @@ impl Session {
                     )
             })
             .max_by_key(|run| run.ordinal)
-            .ok_or(CHANGED)?
+            .ok_or(t(CHANGED))?
             .id
             .clone();
-        let checkpoint = checkpoint(detail, target.turn_count).ok_or(CHANGED)?;
+        let checkpoint = checkpoint(detail, target.turn_count).ok_or(t(CHANGED))?;
         let fields = json!({
             "restoreFiles": restore_files,
             "scopeId": checkpoint["scopeId"],
@@ -351,7 +355,7 @@ impl Session {
             .client()
             .cloned()
             .zip(self.media().map(|(base, _)| base.clone()))
-            .ok_or("The environment is not connected.")?;
+            .ok_or(t("The environment is not connected."))?;
         let context = extra.get("context").cloned();
         let reply = crate::reply::split(text, context.as_ref())
             .map(|(record, rest)| (record.clone(), rest));
@@ -375,7 +379,7 @@ impl Session {
             cx.background_executor().timer(TIMEOUT).await;
             let _ = this.update(cx, |this, cx| {
                 this.end_rewind(
-                    Err("Timed out waiting for the thread to rewind.".into()),
+                    Err(t("Timed out waiting for the thread to rewind.").into()),
                     cx,
                 );
             });
@@ -398,7 +402,7 @@ impl Session {
         cx.spawn(async move |this, cx| {
             let restored = restored
                 .await
-                .unwrap_or_else(|| Err("The environment is not connected.".into()));
+                .unwrap_or_else(|| Err(t("The environment is not connected.").into()));
             let _ = this.update(cx, |this, cx| {
                 let Some(rewinding) = this
                     .rewinding
@@ -465,7 +469,7 @@ impl Session {
                 .filter(|outcome| outcome["requestId"] == rewinding.command.as_str())
         };
         if let Some(failure) = outcome("rollbackFailure") {
-            let message = failure["message"].as_str().unwrap_or(FAILED).to_owned();
+            let message = failure["message"].as_str().unwrap_or(t(FAILED)).to_owned();
             self.end_rewind(Err(message), cx);
             return;
         }
@@ -492,19 +496,15 @@ impl Session {
         match result {
             Ok(kept) => {
                 if !kept.is_empty() {
-                    let keeps = if kept.len() == 1 {
-                        "it keeps"
-                    } else {
-                        "they keep"
-                    };
                     crate::toast::show(
                         crate::toast::Toast::new(
                             crate::toast::Kind::Warning,
-                            "Some repositories were not rewound",
+                            t("Some repositories were not rewound"),
                         )
-                        .description(format!(
-                            "{} had no snapshot from before these turns, so {keeps} the changes. Check the uncommitted changes there.",
-                            kept.join(", "),
+                        .description(tr!(
+                            "{repositories} had no snapshot from before these turns, so they keep the changes. Check the uncommitted changes there.",
+                            count = kept.len(),
+                            repositories = kept.join(", ")
                         )),
                         cx,
                     );

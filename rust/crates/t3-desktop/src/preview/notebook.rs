@@ -19,6 +19,7 @@ use super::{border, contained, notice, plural, scroll_key};
 use crate::attachments::{decode, render_image, size_label};
 use crate::files::Text;
 use crate::files::view::source_preview;
+use crate::i18n::t;
 use crate::prefs::mono_font;
 use crate::settings::widgets::outline_button;
 use crate::theme::Theme;
@@ -370,11 +371,11 @@ impl Render for NotebookView {
                     div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child("This notebook is empty."),
+                        .child(t("This notebook is empty.")),
                 )
             })
             .when(left > 0, |view| {
-                let label = format!("Show more cells ({left} remaining)");
+                let label = tr!("Show more cells ({count} remaining)", count = left);
                 let more = outline_button("notebook-more", None, label, false, &theme).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.visible += STEP;
@@ -402,7 +403,7 @@ impl Render for NotebookView {
                     .child(status),
             )
             .child(notice(
-                "Saved outputs only. Code is never executed.",
+                t("Saved outputs only. Code is never executed."),
                 &theme,
             ))
             .child(

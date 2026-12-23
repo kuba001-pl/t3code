@@ -12,6 +12,7 @@ use t3_client::t3_protocol::thread::TurnItemBody;
 
 use crate::attachment_view::{Item, OpenAttachments};
 use crate::attachments::{self, Sent};
+use crate::i18n::t;
 use crate::session::{SessionHandle, ThreadModel};
 use crate::theme::{RADIUS, Theme};
 use crate::ui::{Tipped, icon};
@@ -320,9 +321,9 @@ impl SentAttachments {
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .child(if expanded {
-                    "Show less".to_owned()
+                    t("Show less").to_owned()
                 } else {
-                    format!("Show {} more", self.files.len() - shown)
+                    tr!("Show {} more", _ = self.files.len() - shown)
                 })
                 .on_click(move |_, _, cx| {
                     model.update(cx, |model, cx| model.toggle(key.clone(), cx));
@@ -556,7 +557,7 @@ fn video_tile(video: &Sent, corners: Corners) -> AnyElement {
 /// `UserFileCard`.
 fn card(file: &File, joined: bool, theme: &Theme) -> gpui_kit::Div {
     let label = if file.pasted_text {
-        "Pasted text".to_owned()
+        t("Pasted text").to_owned()
     } else {
         file.sent.name.clone()
     };
@@ -570,7 +571,7 @@ fn card(file: &File, joined: bool, theme: &Theme) -> gpui_kit::Div {
             (1..=8).contains(&extension.len())
                 && extension.chars().all(|c| c.is_ascii_alphanumeric())
         })
-        .map_or_else(|| "File".to_owned(), str::to_ascii_uppercase);
+        .map_or_else(|| t("File").to_owned(), str::to_ascii_uppercase);
     let detail = if file.pasted_text {
         size
     } else {
@@ -655,7 +656,7 @@ fn card(file: &File, joined: bool, theme: &Theme) -> gpui_kit::Div {
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .child(icon("download", px(14.), theme.muted_foreground))
-                .tip(format!("Download {label}"))
+                .tip(tr!("Download {label}", label))
                 .on_click(move |_, _, cx| crate::attachment_view::save(&item, cx)),
         )
 }

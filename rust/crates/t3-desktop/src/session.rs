@@ -50,6 +50,7 @@ pub mod triage;
 use crate::attachments::Attachment;
 use crate::bridge::{self, Batch, Pump};
 use crate::environments;
+use crate::i18n::t;
 use crate::thread_list::Group;
 use crate::timeline::{self, Row, Timeline};
 use crate::work_log::detail::Details;
@@ -436,7 +437,7 @@ impl Session {
         let fields = match environments::parse_link(&pairing) {
             Some((host, code)) if url.trim().is_empty() => Ok((host, code)),
             Some((_, code)) => Ok((url, code)),
-            None if pairing.trim().is_empty() => Err("Enter a pairing token to continue."),
+            None if pairing.trim().is_empty() => Err(t("Enter a pairing token to continue.")),
             None if url.trim().is_empty() => Err("Enter the server URL, or paste a pairing link."),
             None => Ok((url, pairing)),
         };
@@ -667,8 +668,11 @@ impl Session {
                     }
                 }
                 Err(error) => crate::toast::show(
-                    crate::toast::Toast::new(crate::toast::Kind::Error, "Could not switch machine")
-                        .description(error),
+                    crate::toast::Toast::new(
+                        crate::toast::Kind::Error,
+                        t("Could not switch machine"),
+                    )
+                    .description(error),
                     cx,
                 ),
             },
@@ -767,7 +771,7 @@ impl Session {
                     crate::toast::show(
                         crate::toast::Toast::new(
                             crate::toast::Kind::Error,
-                            "Some threads could not be updated",
+                            t("Some threads could not be updated"),
                         )
                         .id("thread-group-failed")
                         .description(error),
@@ -898,9 +902,11 @@ impl Session {
             crate::toast::show(
                 crate::toast::Toast::new(
                     crate::toast::Kind::Warning,
-                    "Not connected: message not sent",
+                    t("Not connected: message not sent"),
                 )
-                .description("Reconnecting to the environment. Try again once it is connected."),
+                .description(t(
+                    "Reconnecting to the environment. Try again once it is connected.",
+                )),
                 cx,
             );
             return false;
@@ -1326,22 +1332,22 @@ impl Session {
                     "thread.unsettle",
                     thread_id,
                     json!({"reason": "user", "restoreUnsettledAt": unsettled_at}),
-                    "Failed to undo settle",
+                    t("Failed to undo settle"),
                 ),
                 UndoAction::Snoozed { thread_id } => (
                     "thread.unsnooze",
                     thread_id,
                     json!({"reason": "user"}),
-                    "Failed to wake thread",
+                    t("Failed to wake thread"),
                 ),
                 UndoAction::Archived { thread_id } => (
                     "thread.unarchive",
                     thread_id,
                     json!({}),
-                    "Failed to undo archive",
+                    t("Failed to undo archive"),
                 ),
                 UndoAction::Unpinned { thread_id, key } => {
-                    self.pin_at(thread_id, key, "Failed to undo unpin", cx);
+                    self.pin_at(thread_id, key, t("Failed to undo unpin"), cx);
                     continue;
                 }
                 UndoAction::Discarded { thread_id, draft } => {
@@ -1349,9 +1355,9 @@ impl Session {
                         crate::toast::show(
                             crate::toast::Toast::new(
                                 crate::toast::Kind::Error,
-                                "Failed to restore draft",
+                                t("Failed to restore draft"),
                             )
-                            .description("The draft has new content."),
+                            .description(t("The draft has new content.")),
                             cx,
                         );
                     }
@@ -1434,7 +1440,7 @@ impl Session {
             "thread.settle",
             thread_id,
             json!({}),
-            "Failed to settle thread",
+            t("Failed to settle thread"),
             Some(undo),
             cx,
         );
@@ -1445,7 +1451,7 @@ impl Session {
             "thread.unsettle",
             thread_id,
             json!({"reason": "user"}),
-            "Failed to un-settle thread",
+            t("Failed to un-settle thread"),
             None,
             cx,
         );
@@ -1467,7 +1473,7 @@ impl Session {
             "thread.snooze",
             thread_id,
             json!({"snoozedUntil": until}),
-            "Failed to snooze thread",
+            t("Failed to snooze thread"),
             Some(undo),
             cx,
         );
@@ -1478,7 +1484,7 @@ impl Session {
             "thread.unsnooze",
             thread_id,
             json!({"reason": "user"}),
-            "Failed to wake thread",
+            t("Failed to wake thread"),
             None,
             cx,
         );
@@ -1493,7 +1499,7 @@ impl Session {
             "thread.archive",
             thread_id,
             json!({}),
-            "Failed to archive thread",
+            t("Failed to archive thread"),
             Some(undo),
             cx,
         );
@@ -1505,7 +1511,7 @@ impl Session {
             "thread.delete",
             thread_id,
             json!({}),
-            "Failed to delete thread",
+            t("Failed to delete thread"),
             None,
             cx,
         );
@@ -1594,7 +1600,7 @@ impl Session {
             .values()
             .filter(|thread| crate::thread_list::is_pinned(thread));
         let key = crate::thread_order::top_pin_key(pinned);
-        self.pin_at(thread_id, key, "Failed to pin thread", cx);
+        self.pin_at(thread_id, key, t("Failed to pin thread"), cx);
     }
 
     fn pin_at(
@@ -1622,7 +1628,7 @@ impl Session {
             "thread.unpin",
             thread_id,
             json!({}),
-            "Failed to unpin thread",
+            t("Failed to unpin thread"),
             Some(undo),
             cx,
         );
@@ -1694,7 +1700,7 @@ impl Session {
                 .unwrap_or(Err("The request was cancelled.".into()));
             let _ = this.update(cx, |this, cx| match outcome {
                 Err(error) => crate::toast::show(
-                    crate::toast::Toast::new(crate::toast::Kind::Error, "Unable to run command")
+                    crate::toast::Toast::new(crate::toast::Kind::Error, t("Unable to run command"))
                         .description(error),
                     cx,
                 ),
@@ -1702,11 +1708,11 @@ impl Session {
                     crate::toast::show(
                         crate::toast::Toast::new(
                             crate::toast::Kind::Success,
-                            "Agent session will restart",
+                            t("Agent session will restart"),
                         )
-                        .description(
+                        .description(t(
                             "Your next message restarts the agent. This conversation is kept.",
-                        ),
+                        )),
                         cx,
                     );
                     let Some(cwd) = cwd else {
@@ -1722,7 +1728,7 @@ impl Session {
                                 crate::toast::show(
                                     crate::toast::Toast::new(
                                         crate::toast::Kind::Error,
-                                        "Unable to run command",
+                                        t("Unable to run command"),
                                     )
                                     .description(error),
                                     cx,
@@ -1768,7 +1774,7 @@ impl Session {
             .or_else(|| payload["sourceThreadId"].as_str());
         let machine = thread.map_or(&**self, |id| self.machine_of_thread(id));
         let Some((client, epoch)) = machine.commands() else {
-            on_done(self, Some("Not connected.".into()), cx);
+            on_done(self, Some(t("Not connected yet.").into()), cx);
             return;
         };
         let request = bridge::spawn(resend_after_socket_loss(client, epoch, move |client| {
@@ -1830,7 +1836,7 @@ impl Session {
             .shell
             .threads
             .get(&source)
-            .map(|thread| format!("{} fork", thread.title));
+            .map(|thread| tr!("{title} fork", title = thread.title));
         let mut fields = json!({"sourcePoint": {"type": "run", "runId": run}});
         if let Some(title) = title {
             fields["title"] = title.into();
@@ -1840,7 +1846,7 @@ impl Session {
             Err(error) => crate::toast::show(
                 crate::toast::Toast::new(
                     crate::toast::Kind::Error,
-                    "Failed to fork this response.",
+                    t("Failed to fork this response."),
                 )
                 .description(error),
                 cx,
@@ -1890,7 +1896,7 @@ impl Session {
         });
         async move {
             let message = match request {
-                None => "Not connected.".to_owned(),
+                None => t("Not connected yet.").to_owned(),
                 Some(request) => match request.await {
                     Some(Ok(value)) => return Ok(value),
                     Some(Err(error)) => {
@@ -1959,15 +1965,15 @@ impl Session {
     pub fn open_in_editor(&mut self, target: String, cx: &mut Context<Self>) {
         let Some(editor) = self.host_editor(cx) else {
             crate::toast::show(
-                crate::toast::Toast::new(crate::toast::Kind::Error, "Unable to open path")
-                    .description("No available editors found."),
+                crate::toast::Toast::new(crate::toast::Kind::Error, t("Unable to open path"))
+                    .description(t("No installed editors found")),
                 cx,
             );
             return;
         };
         crate::settings::store::set_client(vec![("lastEditor".into(), Value::from(editor))], cx);
         let payload = serde_json::json!({ "cwd": target, "editor": editor });
-        self.open_on_host(payload, "Unable to open path", cx);
+        self.open_on_host(payload, t("Unable to open path"), cx);
     }
 
     /// The first item of a stream (a subscription's snapshot), then unsubscribes.
@@ -1979,7 +1985,7 @@ impl Session {
         on_done: impl FnOnce(&mut Self, Result<Value, String>, &mut Context<Self>) + 'static,
     ) {
         let Some(client) = self.client().cloned() else {
-            on_done(self, Err("Not connected.".into()), cx);
+            on_done(self, Err(t("Not connected yet.").into()), cx);
             return;
         };
         let request = bridge::spawn(async move {
@@ -2060,7 +2066,7 @@ impl Session {
             move |this, result, cx| match result {
                 Ok(_) => this.start_draft_on(server, project_id, cx),
                 Err(error) => crate::toast::show(
-                    crate::toast::Toast::new(crate::toast::Kind::Error, "Failed to add project")
+                    crate::toast::Toast::new(crate::toast::Kind::Error, t("Failed to add project"))
                         .description(error),
                     cx,
                 ),
@@ -2349,7 +2355,7 @@ impl Session {
                 Err(error) => crate::toast::show(
                     crate::toast::Toast::new(
                         crate::toast::Kind::Error,
-                        "Could not start without a project",
+                        t("Could not start without a project"),
                     )
                     .description(error),
                     cx,
@@ -2380,7 +2386,7 @@ impl Session {
                         crate::toast::show(
                             crate::toast::Toast::new(
                                 crate::toast::Kind::Error,
-                                "Could not create the project",
+                                t("Could not create the project"),
                             )
                             .description(error),
                             cx,
@@ -2396,14 +2402,18 @@ impl Session {
                 let toast = match value["commitError"].as_str() {
                     None => crate::toast::Toast::new(
                         crate::toast::Kind::Success,
-                        format!("Created {name}"),
+                        tr!("Created {name}", name),
                     )
                     .description(root),
                     Some(error) => crate::toast::Toast::new(
                         crate::toast::Kind::Warning,
-                        format!("Created {name} without a first commit"),
+                        tr!("Created {name} without a first commit", name),
                     )
-                    .description(format!("{error} The project is in {root}.")),
+                    .description(tr!(
+                        "{error} The project is in {path}.",
+                        error,
+                        path = root
+                    )),
                 };
                 crate::toast::show(toast, cx);
                 if let Some(project) = value["projectId"].as_str() {
@@ -2458,7 +2468,7 @@ impl Session {
                 this.config_version += 1;
                 cx.notify();
                 crate::toast::show(
-                    crate::toast::Toast::new(crate::toast::Kind::Error, "Favorites not saved")
+                    crate::toast::Toast::new(crate::toast::Kind::Error, t("Favorites not saved"))
                         .description("Could not save model preferences. Try again."),
                     cx,
                 );
@@ -2983,9 +2993,9 @@ pub enum UndoAction {
 impl UndoAction {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Settled { .. } => "Settled",
-            Self::Snoozed { .. } => "Snoozed",
-            Self::Archived { .. } => "Archived",
+            Self::Settled { .. } => t("Settled"),
+            Self::Snoozed { .. } => t("Snoozed"),
+            Self::Archived { .. } => t("Archived"),
             Self::Unpinned { .. } => "Unpinned",
             Self::Discarded { .. } => "Discarded",
         }

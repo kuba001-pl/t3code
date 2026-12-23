@@ -21,6 +21,7 @@ use t3_client::t3_protocol::thread::{
     ResponseCapability, RuntimeRequest, RuntimeRequestStatus, TurnItem, TurnItemBody,
 };
 
+use crate::i18n::t;
 use crate::menu;
 use crate::prefs::mono_font;
 use crate::session::{Selection, Session};
@@ -38,11 +39,11 @@ pub fn is_approval(kind: &str) -> bool {
 
 fn title(kind: &str) -> &'static str {
     match kind {
-        "command" => "Command approval",
-        "file-change" => "File change approval",
-        "file-read" => "File read approval",
-        "mcp-elicitation" => "App access approval",
-        _ => "App permission approval",
+        "command" => t("Command approval"),
+        "file-change" => t("File change approval"),
+        "file-read" => t("File read approval"),
+        "mcp-elicitation" => t("App access approval"),
+        _ => t("App permission approval"),
     }
 }
 
@@ -77,8 +78,8 @@ impl Approval {
     /// Why it asks although the thread runs with full access.
     fn override_reason(&self) -> Option<&'static str> {
         self.text("fullAccessOverride").map(|cause| match cause {
-            "ask_rule" => ASK_RULE,
-            _ => PROVIDER_CHECK,
+            "ask_rule" => t(ASK_RULE),
+            _ => t(PROVIDER_CHECK),
         })
     }
 
@@ -88,13 +89,13 @@ impl Approval {
         given.map_or_else(
             || {
                 [
-                    (ApprovalDecision::Cancel, "Cancel"),
-                    (ApprovalDecision::Decline, "Decline"),
+                    (ApprovalDecision::Cancel, t("Cancel")),
+                    (ApprovalDecision::Decline, t("Decline")),
                     (
                         ApprovalDecision::AcceptForSession,
-                        "Always allow this session",
+                        t("Always allow this session"),
                     ),
-                    (ApprovalDecision::Accept, "Approve"),
+                    (ApprovalDecision::Accept, t("Approve")),
                 ]
                 .map(|(decision, label)| Choice {
                     decision,
@@ -128,7 +129,7 @@ impl Approval {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(div().text_color(theme.foreground).child(PUSH_HOOKS))
+                .child(div().text_color(theme.foreground).child(t(PUSH_HOOKS)))
                 .child(push_hooks(hooks, theme));
         }
         let fallback = if sans { title(&self.kind) } else { &self.kind };
@@ -147,11 +148,11 @@ struct Choice {
 /// `PushHooksApprovalDetails`.
 fn push_hooks(hooks: &Value, theme: &Theme) -> Div {
     let list = |field: &str| hooks[field].as_array().cloned().unwrap_or_default();
-    let mut rows = vec![("Branch", None, hooks["branch"].clone())];
-    rows.extend((list("files").into_iter()).map(|file| ("Hook file", None, file)));
+    let mut rows = vec![(t("Branch"), None, hooks["branch"].clone())];
+    rows.extend((list("files").into_iter()).map(|file| (t("Hook file"), None, file)));
     rows.extend(list("commands").into_iter().map(|hook| {
         let name = hook["name"].as_str().map(str::to_owned);
-        ("Configured hook", name, hook["command"].clone())
+        (t("Configured hook"), name, hook["command"].clone())
     }));
     let column = || div().flex().flex_col().gap(px(2.));
     let label_width = if rows.len() > 1 { px(94.) } else { px(38.) };
@@ -203,24 +204,20 @@ fn approval_text(
     let column = div().flex().flex_col().gap_2().child(head);
     let Some((tail, hidden)) = &parts.tail else {
         return column.when(head_clipped, |column| {
-            column.child(note("Scroll to read all of it.".into()))
+            column.child(note(t("Scroll to read all of it.").into()))
         });
     };
     let count = crate::locale::number(hidden);
-    let left_out = if *hidden == 1 {
-        "character in the middle is"
-    } else {
-        "characters in the middle are"
-    };
     let end = format!("{id}/end");
     let (tail, tail_clipped) = text_box(&end, tail, (sans, true), theme, window, cx);
     column
-        .child(note(format!(
-            "… {count} {left_out} not shown. The text ends with:"
+        .child(note(tr!(
+            "… {hidden} characters in the middle are not shown. The text ends with:",
+            hidden = count
         )))
         .child(tail)
         .when(head_clipped || tail_clipped, |column| {
-            column.child(note("Scroll each part to read all of it.".into()))
+            column.child(note(t("Scroll each part to read all of it.").into()))
         })
 }
 
@@ -495,7 +492,7 @@ impl RenderOnce for Card {
         let approval = &self.approval;
         let hooks = approval.item["pushHooks"].is_object();
         let heading = if hooks {
-            "Push hooks approval"
+            t("Push hooks approval")
         } else {
             title(&approval.kind)
         };
@@ -556,7 +553,7 @@ impl RenderOnce for Card {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
                             .hover(move |style| style.text_color(foreground).underline())
-                            .child("Why am I being asked this?")
+                            .child(t("Why am I being asked this?"))
                             .tip(why)
                     })),
             )
@@ -573,11 +570,9 @@ impl RenderOnce for Card {
             )
             .children(reason.map(muted))
             .when(self.pending && !approval.live, |card| {
-                card.child(
-                    div().text_color(theme.warning).child(
-                        "Provider process is gone. Interrupt or restart the run to respond.",
-                    ),
-                )
+                card.child(div().text_color(theme.warning).child(t(
+                    "Provider process is gone. Interrupt or restart the run to respond.",
+                )))
             })
             .when(self.pending && approval.live, |card| {
                 card.child(div().flex().justify_end().child(Actions {
@@ -755,12 +750,12 @@ impl Render for ChildApprovals {
                         div()
                             .mb_2()
                             .font_weight(FontWeight::MEDIUM)
-                            .child(format!("Approval needed from {name}")),
+                            .child(tr!("Approval needed from {}", _ = name)),
                     )
                     .child(asked)
                     .children(app.map(|app| line(app, muted)))
                     .when(!approval.live, |card| {
-                        let gone = "Provider process is gone. Interrupt or restart the child thread to respond.";
+                        let gone = t("Provider process is gone. Interrupt or restart the child thread to respond.");
                         card.child(line(gone.into(), theme.warning))
                     })
                     .children(reason.map(|reason| line(reason, muted)))

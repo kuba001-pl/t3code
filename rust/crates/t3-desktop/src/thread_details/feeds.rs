@@ -13,6 +13,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 use super::rows::{self, action, heading};
 use super::{Request, ThreadDetails};
 use crate::bridge;
+use crate::i18n::t;
 use crate::session::Selection;
 use crate::settings::pages::scheduled_tasks::schedule_line;
 use crate::settings::widgets::{nested_scroll, switch};
@@ -167,9 +168,9 @@ impl ThreadDetails {
                 let row_key = format!("server:{port}");
                 let stopping = self.is_busy(&row_key);
                 let started = if server["terminal"].is_null() {
-                    "Agent"
+                    t("Agent")
                 } else {
-                    "Terminal"
+                    t("Terminal")
                 };
                 let about = match server["processName"]
                     .as_str()
@@ -219,11 +220,8 @@ impl ThreadDetails {
                         }
                         // This computer's browser would open its own port instead.
                         report(
-                            "Unable to open in browser",
-                            format!(
-                                "localhost:{port} runs on another machine, and port forwarding \
-                             isn't available for it right now."
-                            ),
+                            t("Unable to open in browser"),
+                            tr!("localhost:{port} runs on another machine, and port forwarding isn't available for it right now.", port),
                             cx,
                         );
                     }));
@@ -239,13 +237,13 @@ impl ThreadDetails {
                             .into_any_element()
                     };
                     let button = action(("details-server-stop", index), glyph, !stopping, theme)
-                        .tip_left(4., "Stop server", Vec::new())
+                        .tip_left(4., t("Stop server"), Vec::new())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.change(
                                 row_key.clone(),
                                 "preview.stopLocalServer",
                                 json!({ "pid": pid, "port": port }),
-                                "Could not stop server",
+                                t("Could not stop server"),
                                 cx,
                             );
                         }));
@@ -276,7 +274,7 @@ impl ThreadDetails {
         });
         Some(
             div()
-                .child(heading("Servers", None, theme))
+                .child(heading(t("Servers"), None, theme))
                 .children(list)
                 .children(more)
                 .into_any_element(),
@@ -309,7 +307,7 @@ impl ThreadDetails {
             true,
             theme,
         )
-        .tip("Manage scheduled tasks")
+        .tip(t("Manage scheduled tasks"))
         .on_click(cx.listener(|_, _, _, cx| cx.emit(Request::Automations(None))));
         let list = tasks.into_iter().enumerate().map(|(index, task)| {
             let id = task["id"].as_str().unwrap_or_default().to_owned();
@@ -332,14 +330,14 @@ impl ThreadDetails {
                     enabled,
                     theme,
                 )
-                .tip("Run now");
+                .tip(t("Run now"));
                 button.when(enabled, |button| {
                     button.on_click(cx.listener(move |this, _, _, cx| {
                         this.change(
                             id.clone(),
                             "scheduledTasks.runNow",
                             json!({ "id": id }),
-                            "Could not run automation",
+                            t("Could not run automation"),
                             cx,
                         );
                     }))
@@ -351,7 +349,7 @@ impl ThreadDetails {
                 true,
                 theme,
             )
-            .tip("Edit automation")
+            .tip(t("Edit automation"))
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.emit(Request::Automations(Some(task.clone())));
             }));
@@ -413,7 +411,7 @@ impl ThreadDetails {
                                     id.clone(),
                                     "scheduledTasks.setEnabled",
                                     json!({ "id": id, "enabled": !enabled }),
-                                    "Could not update automation",
+                                    t("Could not update automation"),
                                     cx,
                                 );
                             }))
@@ -433,7 +431,7 @@ impl ThreadDetails {
         Some(
             div()
                 .child(heading(
-                    "Automations",
+                    t("Automations"),
                     Some(manage.into_any_element()),
                     theme,
                 ))
@@ -445,7 +443,7 @@ impl ThreadDetails {
                         .text_size(px(11.))
                         .line_height(px(16.))
                         .text_color(theme.destructive)
-                        .child(format!("Could not load automations: {error}"))
+                        .child(tr!("Could not load automations: {}", _ = error))
                 }))
                 .into_any_element(),
         )

@@ -4,6 +4,7 @@
 use serde_json::Value;
 use t3_client::t3_protocol::shell::{ThreadShell, ThreadStatus};
 
+use crate::i18n::t;
 use crate::time;
 
 const DAY: i64 = 86_400;
@@ -119,15 +120,6 @@ const WEEKDAYS: [&str; 7] = [
     "friday",
     "saturday",
 ];
-const WEEKDAY_NAMES: [&str; 7] = [
-    "Sunday",
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-];
 
 /// `DEFAULT_SNOOZE_PRESETS`.
 fn defaults() -> Vec<Setting> {
@@ -162,11 +154,8 @@ fn parse_settings(value: Option<&Value>) -> Vec<Setting> {
 }
 
 fn plural(count: i64, unit: &str) -> String {
-    if count == 1 {
-        format!("In 1 {unit}")
-    } else {
-        format!("In {count} {unit}s")
-    }
+    let one = format!("In {{n}} {unit}");
+    crate::i18n::counted(count as usize, &one, &format!("{one}s"))
 }
 
 /// Seconds since the epoch, in local wall-clock time.
@@ -180,7 +169,7 @@ fn weekday(local_secs: i64) -> i64 {
 }
 
 fn short_weekday(local_secs: i64) -> &'static str {
-    &WEEKDAY_NAMES[weekday(local_secs) as usize][..3]
+    crate::i18n::short_weekday(weekday(local_secs) as usize)
 }
 
 /// `resolveSnoozePresets`: soonest first, one per wake minute, then Indefinitely.
@@ -220,13 +209,15 @@ pub fn presets(settings: Option<&Value>, now_ms: i64) -> Vec<Preset> {
                     continue;
                 }
                 let label = match (ahead, day) {
-                    (0, _) if hour < 12 => "This morning".to_owned(),
-                    (0, _) if hour < 17 => "This afternoon".to_owned(),
-                    (0, _) => "This evening".to_owned(),
-                    (1, _) => "Tomorrow".to_owned(),
-                    (_, Day::Weekday(1)) => "Next week".to_owned(),
-                    (7, Day::Weekday(index)) => format!("Next {}", WEEKDAY_NAMES[index as usize]),
-                    (_, Day::Weekday(index)) => WEEKDAY_NAMES[index as usize].to_owned(),
+                    (0, _) if hour < 12 => t("This morning").to_owned(),
+                    (0, _) if hour < 17 => t("This afternoon").to_owned(),
+                    (0, _) => t("This evening").to_owned(),
+                    (1, _) => t("Tomorrow").to_owned(),
+                    (_, Day::Weekday(1)) => t("Next week").to_owned(),
+                    (7, Day::Weekday(index)) => {
+                        format!("Next {}", crate::i18n::weekday(index as usize))
+                    }
+                    (_, Day::Weekday(index)) => crate::i18n::weekday(index as usize).to_owned(),
                     _ => String::new(),
                 };
                 let names_day = !(ahead > 1 && matches!(day, Day::Weekday(1)));
@@ -269,7 +260,7 @@ pub fn presets(settings: Option<&Value>, now_ms: i64) -> Vec<Preset> {
         .map(|(_, preset)| preset)
         .chain(std::iter::once(Preset {
             id: "indefinite".into(),
-            label: "Indefinitely".into(),
+            label: t("Indefinitely").into(),
             when: String::new(),
             until: INDEFINITE.into(),
         }))

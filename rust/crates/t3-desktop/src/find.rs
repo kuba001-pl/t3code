@@ -23,6 +23,7 @@ use paint::Spot;
 pub use paint::{Painting, Within, card_text, is_selected, message_text};
 use query::Query;
 
+use crate::i18n::t;
 use crate::palette::FindAt;
 use crate::session::{Session, ThreadModel};
 use crate::timeline::Row;
@@ -204,7 +205,7 @@ impl ThreadFind {
         if self.thread.as_ref() != Some(&thread) {
             self.close(cx);
             self.thread = Some(thread);
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in thread"));
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Find in thread")));
             let typed = cx.subscribe(&input, |this, input, event: &InputEvent, cx| match event {
                 InputEvent::Change => {
                     let query = input.read(cx).value().to_string();
@@ -591,9 +592,9 @@ impl ThreadFind {
 
     fn label(&self) -> &'static str {
         if self.failed {
-            "Search failed"
+            t("Search failed")
         } else if self.pending && self.found.is_none() {
-            "Searching…"
+            t("Searching…")
         } else {
             ""
         }
@@ -631,7 +632,7 @@ impl ThreadFind {
                     crate::settings::widgets::ghost_button(
                         "thread-find-retry",
                         None,
-                        Some("Retry".into()),
+                        Some(t("Retry").into()),
                         24.,
                         theme,
                     )
@@ -640,17 +641,17 @@ impl ThreadFind {
             })
             .child(
                 crate::preview::find_button("thread-find-previous", "chevron-up", total > 0, theme)
-                    .tip("Previous match")
+                    .tip(t("Previous match"))
                     .on_click(cx.listener(|this, _, _, cx| this.step(-1, cx))),
             )
             .child(
                 crate::preview::find_button("thread-find-next", "chevron-down", total > 0, theme)
-                    .tip("Next match")
+                    .tip(t("Next match"))
                     .on_click(cx.listener(|this, _, _, cx| this.step(1, cx))),
             )
             .child(
                 crate::preview::find_button("thread-find-close", "x", true, theme)
-                    .tip("Close find")
+                    .tip(t("Close find"))
                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
             )
             .into_any_element()

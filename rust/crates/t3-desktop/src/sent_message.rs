@@ -12,6 +12,7 @@ use t3_client::t3_protocol::common::{Actor, CreationSource, ThreadId};
 use t3_client::t3_protocol::thread::{ItemStatus, TurnItem, TurnItemBody};
 
 use crate::find::Within;
+use crate::i18n::t;
 use crate::session::{Session, ThreadModel};
 use crate::settings::widgets::ghost_muted_button;
 use crate::theme::{RADIUS_2XL, Theme};
@@ -118,16 +119,18 @@ pub fn steer_marker(item: &TurnItem, place: Place, theme: &Theme) -> Option<AnyE
     let unread = item.base.status == ItemStatus::Pending;
     let (label, tip) = if unread {
         (
-            "Steer · waiting to be read",
-            "Waiting for the agent to read this. It reads steers between steps, after a running \
+            t("Steer · waiting to be read"),
+            t(
+                "Waiting for the agent to read this. It reads steers between steps, after a running \
              command finishes.",
+            ),
         )
     } else if intent(item) == "steer" {
-        ("Steer", "Steered the active turn")
+        (t("Steer"), t("Steered the active turn"))
     } else {
         (
-            "Steer",
-            "Originally queued, then promoted to steer the active turn",
+            t("Steer"),
+            t("Originally queued, then promoted to steer the active turn"),
         )
     };
     let marker = div()
@@ -152,7 +155,7 @@ pub fn app_line(theme: &Theme) -> Div {
         .text_size(px(11.))
         .line_height(px(16.))
         .text_color(theme.muted_foreground.opacity(0.7))
-        .child("Sent by T3 Code")
+        .child(t("Sent by T3 Code"))
 }
 
 fn fold_key(item: &TurnItem) -> String {
@@ -193,9 +196,9 @@ pub fn folded(
     let (thread, title) = origin(item, session.read(cx));
     let automation = sender(item) == Sender::Automation;
     let (glyph, label, whole) = match title {
-        _ if automation => ("calendar-clock", "Automation".to_owned(), true),
+        _ if automation => ("calendar-clock", t("Automation").to_owned(), true),
         Some(title) => ("messages-square", title, false),
-        None => ("messages-square", "Agent".to_owned(), true),
+        None => ("messages-square", t("Agent").to_owned(), true),
     };
     let text = after_legacy_prefix(text).unwrap_or(text);
     let line = text.lines().find(|line| !line.trim().is_empty());
@@ -263,7 +266,7 @@ pub fn folded(
     let opens = thread.filter(|_| !automation).map(|thread| {
         let session = session.clone();
         let id = format!("open-sender-{}", item.base.id);
-        link(id, "Open thread", true, theme)
+        link(id, t("Open thread"), true, theme)
             .text_xs()
             .on_click(move |_, _, cx| {
                 session.update(cx, |session, cx| session.select_thread(thread.clone(), cx));
@@ -352,9 +355,9 @@ pub fn body(
             ))
     });
     let label = if open {
-        "Show less"
+        t("Show less")
     } else {
-        "Show full message"
+        t("Show full message")
     };
     let model = model.clone();
     let toggle = ghost_muted_button(

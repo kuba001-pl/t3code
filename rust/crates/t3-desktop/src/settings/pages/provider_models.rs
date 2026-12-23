@@ -9,6 +9,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 use t3_client::t3_protocol::config::{ServerProvider, ServerProviderModel};
 
+use crate::i18n::t;
 use crate::settings::SettingsView;
 use crate::settings::widgets::{self, Row};
 use crate::theme::Theme;
@@ -128,7 +129,7 @@ pub fn environment_row(
         widgets::outline_button(
             SharedString::from(format!("provider-{id}-add-variable")),
             Some("plus"),
-            "Add variable",
+            t("Add variable"),
             false,
             theme,
         )
@@ -139,9 +140,11 @@ pub fn environment_row(
             cx.notify();
         }))
     };
-    let mut row = Row::new("Variables")
+    let mut row = Row::new(t("Variables"))
         .stacked()
-        .description("API keys, base URLs, and other per-instance CLI settings.")
+        .description(t(
+            "API keys, base URLs, and other per-instance CLI settings.",
+        ))
         .control(add);
     if !rows.is_empty() {
         let redacted = rows
@@ -190,7 +193,7 @@ pub fn environment_row(
                 } else {
                     variable["value"].as_str().unwrap_or_default()
                 },
-                if value_redacted { "Saved" } else { "value" },
+                if value_redacted { t("Saved") } else { "value" },
                 sensitive,
                 true,
                 window,
@@ -229,9 +232,9 @@ pub fn environment_row(
                     theme,
                 )
                 .tip(if sensitive {
-                    "Sensitive, stored separately"
+                    t("Sensitive, stored separately")
                 } else {
-                    "Plain text"
+                    t("Plain text")
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     update(this, json!({ "sensitive": !sensitive }), cx);
@@ -270,9 +273,9 @@ pub fn environment_row(
                 .line_height(px(16.))
                 .text_color(theme.muted_foreground)
                 .child(if redacted {
-                    "Sensitive values are stored separately and never returned to the app. Enter a new value to rename a saved one or make it plain text."
+                    t("Sensitive values are stored separately and never returned to the app. Enter a new value to rename a saved one or make it plain text.")
                 } else {
-                    "Sensitive values are stored separately and never returned to the app."
+                    t("Sensitive values are stored separately and never returned to the app.")
                 }),
         );
         row = row.children(list);
@@ -409,7 +412,7 @@ pub fn models(
         .map(|model| {
             let mut labels = Vec::new();
             if fast_mode(model) {
-                labels.push("Fast mode");
+                labels.push(t("Fast mode"));
             }
             if flag_missing
                 && model.capabilities.is_some()
@@ -417,7 +420,7 @@ pub fn models(
                 && model.slug != "auto"
                 && !reasoning_control(model)
             {
-                labels.push("No reasoning");
+                labels.push(t("No reasoning"));
             }
             ModelItem {
                 slug: model.slug.clone(),
@@ -525,7 +528,8 @@ pub fn models(
         ));
     }
     if hidden_count > 0 {
-        counts.push_str(&format!(" · {hidden_count} hidden"));
+        counts.push_str(" · ");
+        counts.push_str(&tr!("{hidden} hidden", hidden = hidden_count));
     }
     let ghost = |id: String, lead: Option<&'static str>, label: &str| {
         let hover = theme.accent;
@@ -560,7 +564,7 @@ pub fn models(
         toolbar = toolbar.child(div().w(px(224.)).child(view.wide_text_field(
             &filter_key,
             "",
-            "Filter models",
+            t("Filter models"),
             false,
             false,
             window,
@@ -576,7 +580,7 @@ pub fn models(
             ghost(
                 format!("provider-{id}-models-bulk"),
                 None,
-                if all_hidden { "Enable all" } else { "Disable all" },
+                if all_hidden { t("Enable all") } else { t("Disable all") },
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 // `nextHiddenModelsForBulkToggle`: all built-ins flip together.
@@ -603,7 +607,7 @@ pub fn models(
                 ghost(
                     format!("provider-{id}-add-model"),
                     Some("plus"),
-                    "Add custom model",
+                    t("Add custom model"),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.scratch.insert(adding_key.clone(), Value::Bool(true));
@@ -623,9 +627,9 @@ pub fn models(
                 .line_height(px(16.))
                 .text_color(theme.muted_foreground)
                 .child(if filtering {
-                    "No models match."
+                    t("No models match.")
                 } else {
-                    "No models reported for this provider yet."
+                    t("No models reported for this provider yet.")
                 }),
         );
     }
@@ -635,9 +639,9 @@ pub fn models(
         let starts = index == 0 || group_of(&visible[index - 1]) != group;
         if starts {
             let label = match group {
-                0 if favorite_count > 0 => Some("Favorites"),
-                1 if favorite_count > 0 => Some("All"),
-                2 => Some("Hidden from picker"),
+                0 if favorite_count > 0 => Some(t("Favorites")),
+                1 if favorite_count > 0 => Some(t("All")),
+                2 => Some(t("Hidden from picker")),
                 _ => None,
             };
             if let Some(label) = label {
@@ -688,7 +692,7 @@ pub fn models(
             widgets::outline_button(
                 SharedString::from(format!("provider-{id}-custom-add")),
                 None,
-                "Add",
+                t("Add"),
                 false,
                 theme,
             )
@@ -706,7 +710,7 @@ pub fn models(
             widgets::ghost_button(
                 SharedString::from(format!("provider-{id}-custom-cancel")),
                 None,
-                Some("Cancel".into()),
+                Some(t("Cancel").into()),
                 28.,
                 theme,
             )
@@ -749,7 +753,7 @@ pub fn models(
                 .text_xs()
                 .line_height(px(16.))
                 .text_color(theme.muted_foreground)
-                .child("Model preferences and custom models are saved on the selected environment and shared across connected devices."),
+                .child(t("Model preferences and custom models are saved on the selected environment and shared across connected devices.")),
         )
         .child(body)
         .into_any_element()
@@ -777,7 +781,7 @@ fn update_prefs(view: &mut SettingsView, patch: Value, cx: &mut Context<Settings
             |_, result, cx| {
                 if let Err(error) = result {
                     crate::toast::show(
-                        crate::toast::Toast::new(crate::toast::Kind::Error, "Setting not saved")
+                        crate::toast::Toast::new(crate::toast::Kind::Error, t("Setting not saved"))
                             .description(error),
                         cx,
                     );
@@ -814,13 +818,16 @@ fn add_custom(
     let slug = text.trim().to_owned();
     let existing = custom_models(instance);
     let error = if slug.is_empty() {
-        Some("Enter a model slug.".to_owned())
+        Some(t("Enter a model slug.").to_owned())
     } else if built_in.contains(&slug) {
-        Some("That model is already built in.".to_owned())
+        Some(t("That model is already built in.").to_owned())
     } else if slug.chars().count() > 256 {
-        Some("Model slugs must be 256 characters or less.".to_owned())
+        Some(tr!(
+            "Model slugs must be {max} characters or less.",
+            max = 256
+        ))
     } else if existing.iter().any(|(existing, _, _)| *existing == slug) {
-        Some("That custom model is already saved.".to_owned())
+        Some(t("That custom model is already saved.").to_owned())
     } else {
         None
     };
@@ -875,9 +882,9 @@ fn model_row(
             theme,
         )
         .tip(if favorite {
-            "Remove from favorites"
+            t("Remove from favorites")
         } else {
-            "Add to favorites"
+            t("Add to favorites")
         })
         .on_click(cx.listener(move |this, _, _, cx| {
             update_prefs(
@@ -893,9 +900,9 @@ fn model_row(
         let order = order.to_vec();
         micro_button(format!("{row_id}-{name}"), name, theme.muted_foreground, theme)
             .tip(if direction < 0 {
-                "Move up"
+                t("Move up")
             } else {
-                "Move down"
+                t("Move down")
             })
             .when(!enabled, |button| button.opacity(0.64).cursor_default())
             .when(enabled, |button| {
@@ -938,7 +945,7 @@ fn model_row(
                 theme.muted_foreground,
                 theme,
             )
-            .tip("Remove custom model")
+            .tip(t("Remove custom model"))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let entries: Vec<Value> = instance["config"]["customModels"]
                     .as_array()
@@ -967,11 +974,11 @@ fn model_row(
             .child(
                 small_switch(format!("{row_id}-shown"), !hidden, is_custom, theme)
                     .tip(if is_custom {
-                        "Custom models are always shown in the picker"
+                        t("Custom models are always shown in the picker")
                     } else if hidden {
-                        "Hidden from picker"
+                        t("Hidden from picker")
                     } else {
-                        "Shown in picker"
+                        t("Shown in picker")
                     })
                     .when(!is_custom, |switch| {
                         switch.on_click(cx.listener(move |this, _, _, cx| {

@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use t3_client::store::ThreadDetail;
 use t3_client::t3_protocol::thread::{TurnItem, TurnItemBody};
 
+use crate::i18n::t;
 use crate::session::Session;
 use crate::theme::{RADIUS, Theme};
 
@@ -143,7 +144,7 @@ fn answered_subagents(detail: &ThreadDetail, item: &TurnItem, session: &Session)
                 let shell = session.shell.threads.get(thread)?;
                 Some(shell.title.as_str()).filter(|title| !title.trim().is_empty())
             })
-            .unwrap_or("Agent");
+            .unwrap_or(t("Agent"));
         found.push(json!({
             "threadId": thread,
             "title": crate::mentions::context_label(title, "response"),

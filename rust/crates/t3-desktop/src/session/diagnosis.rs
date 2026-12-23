@@ -6,6 +6,7 @@ use std::time::SystemTime;
 use t3_client::{ConnectError, ConnectionStatus, FailureCause, FailureReason};
 
 use super::Machine;
+use crate::i18n::t;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Hop {
@@ -46,24 +47,24 @@ impl Machine {
             facts.extend(value.map(|value| (label, value)));
         };
         let cause = (failure.cause).map_or(failure.reason.as_str(), FailureCause::as_str);
-        fact("Cause", Some(cause.into()));
-        fact("HTTP status", failure.http_status.map(|s| s.to_string()));
-        fact("Attempts", (attempt > 0).then(|| attempt.to_string()));
+        fact(t("Cause"), Some(cause.into()));
+        fact(t("HTTP status"), failure.http_status.map(|s| s.to_string()));
+        fact(t("Attempts"), (attempt > 0).then(|| attempt.to_string()));
         fact(
-            "Next retry",
+            t("Next retry"),
             retry_at.map(|at| crate::time::iso_from_ms(crate::time::unix_ms(at))),
         );
-        fact("Route", Some("Direct".into()));
-        fact("App version", Some(env!("CARGO_PKG_VERSION").into()));
-        fact("Host version", self.server_version().map(str::to_owned));
-        fact("Error", Some(failure.detail.clone()));
-        fact("Trace ID", failure.trace_id.clone());
+        fact(t("Route"), Some(t("Direct").into()));
+        fact(t("App version"), Some(env!("CARGO_PKG_VERSION").into()));
+        fact(t("Host version"), self.server_version().map(str::to_owned));
+        fact(t("Error"), Some(failure.detail.clone()));
+        fact(t("Trace ID"), failure.trace_id.clone());
         // This device's own part was not probed when the failure did not say where it was.
         Some(Diagnosis {
             headline: headline(host, failure),
             hops: vec![
-                ("This device".into(), Hop::Unchecked),
-                (format!("T3 Code on {host}"), Hop::Failed),
+                (t("This device").into(), Hop::Unchecked),
+                (tr!("T3 Code on {host}", host), Hop::Failed),
             ],
             steps: steps(host, failure),
             facts,
@@ -98,54 +99,69 @@ impl Diagnosis {
 fn headline(host: &str, failure: &ConnectError) -> String {
     match (failure.cause, failure.reason) {
         (Some(FailureCause::ApprovalPending), _) => {
-            format!("{host} is waiting for someone to approve this device")
+            tr!("{host} is waiting for someone to approve this device", host)
         }
         (Some(FailureCause::SessionExpired), _) => {
-            format!("This device's session on {host} expired")
+            tr!("This device's session on {host} expired", host)
         }
         (Some(FailureCause::SessionRevoked), _) => {
-            format!("This device's access to {host} was revoked")
+            tr!("This device's access to {host} was revoked", host)
         }
         (Some(FailureCause::MissingCredential), _) => {
-            format!("T3 Code on {host} did not receive this device's sign-in")
+            tr!(
+                "T3 Code on {host} did not receive this device's sign-in",
+                host
+            )
         }
         (None, FailureReason::Permission) => {
-            format!("This device does not have permission to access {host}")
+            tr!(
+                "This device does not have permission to access {host}",
+                host
+            )
         }
         (None, FailureReason::Authentication) => {
-            format!("T3 Code on {host} did not accept this device")
+            tr!("T3 Code on {host} did not accept this device", host)
         }
-        (None, _) => format!("T3 Code on {host} did not answer"),
+        (None, _) => tr!("T3 Code on {host} did not answer", host),
     }
 }
 
 fn steps(host: &str, failure: &ConnectError) -> Vec<String> {
-    let pair_again = "Pair it again with a new pairing link from";
     match (failure.cause, failure.reason) {
         (Some(FailureCause::ApprovalPending), _) => vec![
-            format!(
-                "On a device already connected to {host}, open Settings > Sharing & access and approve this device."
+            tr!(
+                "On a device already connected to {host}, open Settings > Sharing & access and approve this device.",
+                host
             ),
-            format!("Or run `t3 auth connect-device approve <code>` on {host}."),
+            tr!(
+                "Or run `t3 auth connect-device approve {code}` on {host}.",
+                code = "<code>",
+                host
+            ),
         ],
-        (Some(FailureCause::SessionExpired), _) => vec![format!(
-            "This device's session on {host} expired. {pair_again} {host}."
+        (Some(FailureCause::SessionExpired), _) => vec![tr!(
+            "This device's session on {host} expired. Pair it again with a new pairing link from {host}.",
+            host
         )],
-        (Some(FailureCause::SessionRevoked), _) => vec![format!(
-            "This device's access to {host} was revoked. {pair_again} {host}."
+        (Some(FailureCause::SessionRevoked), _) => vec![tr!(
+            "This device's access to {host} was revoked. Pair it again with a new pairing link from {host}.",
+            host
         )],
-        (Some(FailureCause::MissingCredential), _) => vec![format!(
-            "Check whether a reverse proxy in front of {host} is stripping the Authorization header, or pair this device again with a new pairing link from {host}."
+        (Some(FailureCause::MissingCredential), _) => vec![tr!(
+            "Check whether a reverse proxy in front of {host} is stripping the Authorization header, or pair this device again with a new pairing link from {host}.",
+            host
         )],
-        (None, FailureReason::Permission) => vec![format!(
-            "This device's sign-in to {host} does not grant the required access. Pair it again with a pairing link from {host} that grants the needed permissions."
+        (None, FailureReason::Permission) => vec![tr!(
+            "This device's sign-in to {host} does not grant the required access. Pair it again with a pairing link from {host} that grants the needed permissions.",
+            host
         )],
-        (None, FailureReason::Authentication) => vec![format!(
-            "This device's sign-in to {host} expired or was revoked. {pair_again} {host}."
+        (None, FailureReason::Authentication) => vec![tr!(
+            "This device's sign-in to {host} expired or was revoked. Pair it again with a new pairing link from {host}.",
+            host
         )],
         (None, _) => vec![
-            format!("Make sure T3 Code is running on {host}."),
-            "Retry. If it keeps failing, copy the diagnostics.".into(),
+            tr!("Make sure T3 Code is running on {host}.", host),
+            t("Retry. If it keeps failing, copy the diagnostics.").into(),
         ],
     }
 }

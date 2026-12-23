@@ -18,6 +18,7 @@ use gpui_kit::{
     px, rgb,
 };
 
+use crate::i18n::t;
 use crate::prefs::mono_font;
 use crate::theme::{RADIUS, Theme};
 use crate::ui::Tipped as _;
@@ -162,9 +163,9 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
     };
     let wrap_button = button("wrap-button", "wrap-text", is_wrapped, &theme)
         .tip(if is_wrapped {
-            "Disable line wrap"
+            t("Disable line wrap")
         } else {
-            "Wrap lines"
+            t("Wrap lines")
         })
         .on_click({
             let wrapped = wrapped.clone();
@@ -181,7 +182,11 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
         false,
         &theme,
     )
-    .tip(if is_copied { "Copied" } else { "Copy code" })
+    .tip(if is_copied {
+        t("Copied")
+    } else {
+        t("Copy code")
+    })
     .on_click({
         let code = data.code.to_string();
         move |_, _, cx| {
@@ -212,9 +217,9 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
     let shows_source = *source.read(cx);
     let view_button = drawable.then(|| {
         let (glyph, label) = if shows_source {
-            ("workflow", "Show diagram")
+            ("workflow", t("Show diagram"))
         } else {
-            ("code", "Show code")
+            ("code", t("Show code"))
         };
         button("view-button", glyph, false, &theme)
             .tip(label)

@@ -11,6 +11,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Task, div, point, px,
 };
 
+use crate::i18n::t;
 use crate::theme::{RADIUS, RADIUS_2XL, Theme};
 
 /// `PROJECT_PATH_SEARCH_DEBOUNCE_MS`.
@@ -796,15 +797,15 @@ impl Mentions {
     pub fn empty_text(&self, pull_requests_available: bool) -> &'static str {
         match self.kind() {
             Some(Kind::Path) if self.loading || self.answered.is_none() => {
-                "Searching workspace files..."
+                t("Searching workspace files...")
             }
-            Some(Kind::Path) => "No matching files or folders.",
-            Some(Kind::Skill) => "No skills found. Try / to browse provider commands.",
+            Some(Kind::Path) => t("No matching files or folders."),
+            Some(Kind::Skill) => t("No skills found. Try / to browse provider commands."),
             Some(Kind::PullRequest) if !pull_requests_available => {
-                "Pull requests are not available for this project."
+                t("Pull requests are not available for this project.")
             }
-            Some(Kind::PullRequest) => "No pull requests found in this repository.",
-            _ => "No matching command.",
+            Some(Kind::PullRequest) => t("No pull requests found in this repository."),
+            _ => t("No matching command."),
         }
     }
 }

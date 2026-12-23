@@ -22,6 +22,7 @@ use t3_client::t3_protocol::thread::{TurnItem, TurnItemBody};
 use crate::chat_header::ChatHeader;
 use crate::composer::Composer;
 use crate::find::{Painting, ThreadFind, Within};
+use crate::i18n::t;
 use crate::prefs::chat_width;
 use crate::prefs::mono_font;
 use crate::sent_message::Sender;
@@ -263,11 +264,11 @@ impl ThreadView {
                             "mod+shift+b",
                             cx,
                         ) {
-                            Some(spec) => format!(
-                                "Toggle thread details ({})",
-                                crate::keybindings::label(&spec)
+                            Some(spec) => tr!(
+                                "Toggle thread details ({shortcut})",
+                                shortcut = crate::keybindings::label(&spec)
                             ),
-                            None => "Toggle thread details".to_owned(),
+                            None => t("Toggle thread details").to_owned(),
                         };
                         let over = self.over_details_toggle.clone();
                         tool("square-menu")
@@ -286,12 +287,12 @@ impl ThreadView {
                             // `Toggle variant="ghost" size="sm"`: pressed while the drawer is open.
                             let available = self.terminal_available;
                             let label = if available {
-                                format!(
-                                    "Toggle terminal drawer ({})",
-                                    crate::terminal::drawer::shortcut_label("Mod+J")
+                                tr!(
+                                    "Toggle terminal drawer ({shortcut})",
+                                    shortcut = crate::terminal::drawer::shortcut_label("Mod+J")
                                 )
                             } else {
-                                "Terminal drawer is unavailable".to_owned()
+                                t("Terminal drawer is unavailable").to_owned()
                             };
                             div()
                                 .id("toggle-terminal")
@@ -368,14 +369,14 @@ impl ThreadView {
                     .text_base()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.foreground)
-                    .child("No messages yet"),
+                    .child(t("No messages yet")),
             )
             .child(
                 div()
                     .mt_1()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("Send a message to start the conversation."),
+                    .child(t("Send a message to start the conversation.")),
             )
             .into_any_element()
     }
@@ -402,7 +403,7 @@ impl ThreadView {
                             .child(version)
                     }))
                     .tip(
-                        "The agent reads T3 Code's logs and source here, and asks before it applies a fix or posts anything.",
+                        t("The agent reads T3 Code's logs and source here, and asks before it applies a fix or posts anything."),
                     ),
             )
             .child(div().text_color(theme.muted_foreground).child("·"))
@@ -415,12 +416,12 @@ impl ThreadView {
                     .cursor_pointer()
                     .text_color(theme.muted_foreground)
                     .hover(move |style| style.text_color(foreground).underline())
-                    .tip("Copy command, for a terminal")
+                    .tip(t("Copy command, for a terminal"))
                     .map(|button| {
                         if copied.get() {
-                            return button.child("Copied");
+                            return button.child(t("Copied"));
                         }
-                        button.child("or run").child(
+                        button.child(tr!("or run{}", _ = "")).child(
                             div()
                                 .font_family(mono_font())
                                 .text_xs()
@@ -475,7 +476,7 @@ impl ThreadView {
         let lane = (column - GUTTER * 2.).min(chat_width());
         let heading_width = name.as_ref().map(|name| {
             f32::from(crate::ui::text_width(
-                &format!("What should we build in {name}?"),
+                &tr!("What should we build in {project}?", project = name),
                 px(30.),
                 window,
             ))
@@ -498,9 +499,9 @@ impl ThreadView {
             .text_color(theme.foreground);
         let triage = is_scratch && self.seen.triage;
         let headline = if triage {
-            headline.child("What went wrong?")
+            headline.child(t("What went wrong?"))
         } else if is_scratch {
-            headline.child("What should we work on?")
+            headline.child(t("What should we work on?"))
         } else if !inline {
             headline
                 .flex_col()
@@ -512,7 +513,7 @@ impl ThreadView {
                         .w_full()
                         .text_center()
                         .whitespace_nowrap()
-                        .child("What should we build?"),
+                        .child(t("What should we build?")),
                 )
                 .children(name.map(|name| {
                     div()
@@ -549,7 +550,7 @@ impl ThreadView {
                 return self.triage_line(row, theme, cx);
             }
             if is_scratch {
-                return row.text_color(theme.foreground).child("No project");
+                return row.text_color(theme.foreground).child(t("No project"));
             }
             let session = self.session.clone();
             let foreground = theme.foreground;
@@ -559,7 +560,7 @@ impl ThreadView {
                     .text_color(theme.muted_foreground)
                     .cursor_pointer()
                     .hover(move |style| style.text_color(foreground).underline())
-                    .child("or start without a project")
+                    .child(t("or start without a project"))
                     .on_click(move |_, _, cx| {
                         session.update(cx, Session::start_scratch);
                     }),
@@ -585,7 +586,7 @@ impl ThreadView {
                         div()
                             .min_w_0()
                             .truncate()
-                            .child(format!("In group {}", group.name)),
+                            .child(tr!("In group {name}", name = group.name)),
                     )
             });
         let measured = self.hero_width.clone();
@@ -700,7 +701,7 @@ impl ThreadView {
                             .shadow_lg()
                             .map(crate::ui::css_blur)
                             .child(icon("paperclip", px(16.), theme.primary))
-                            .child("Drop files to attach"),
+                            .child(t("Drop files to attach")),
                     ),
             )
     }
@@ -825,7 +826,7 @@ fn no_projects_hero(session: &Entity<Session>, scratch: bool, theme: &Theme) -> 
                         .line_height(px(36.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child("What should we work on?"),
+                        .child(t("What should we work on?")),
                 )
                 .child(
                     div()
@@ -834,9 +835,9 @@ fn no_projects_hero(session: &Entity<Session>, scratch: bool, theme: &Theme) -> 
                         .line_height(px(20.))
                         .text_color(theme.muted_foreground)
                         .child(if scratch {
-                            "Add a project, or start without one."
+                            t("Add a project, or start without one.")
                         } else {
-                            "Add a project to start your first thread."
+                            t("Add a project to start your first thread.")
                         }),
                 )
                 .child(
@@ -863,7 +864,7 @@ fn no_projects_hero(session: &Entity<Session>, scratch: bool, theme: &Theme) -> 
                                 .cursor_pointer()
                                 .hover(move |style| style.bg(hover))
                                 .child(icon("plus", px(16.), theme.primary_foreground))
-                                .child("Add project")
+                                .child(t("Add project"))
                                 .on_click(move |_, _, cx| {
                                     add_session.update(cx, |_, cx| {
                                         cx.emit(crate::session::OpenAddProject);
@@ -875,7 +876,7 @@ fn no_projects_hero(session: &Entity<Session>, scratch: bool, theme: &Theme) -> 
                                 crate::settings::widgets::outline_button(
                                     "hero-start-scratch",
                                     Some("message-square-dashed"),
-                                    "Start without a project",
+                                    t("Start without a project"),
                                     false,
                                     theme,
                                 )
@@ -1113,8 +1114,8 @@ fn render_row(
                 .and_then(time::parse_iso_ms)
                 .map(|started| time::now_ms() - started);
             let label = match elapsed {
-                Some(elapsed) => format!("Working for {}", time::format_timer(elapsed)),
-                None => "Working...".to_owned(),
+                Some(elapsed) => tr!("Working for {}", _ = time::format_timer(elapsed)),
+                None => t("Working...").to_owned(),
             };
             (
                 div()
@@ -1193,7 +1194,7 @@ fn render_row(
             (
                 work_line(
                     "circle-stop",
-                    "Run interrupted".into(),
+                    t("Run interrupted").into(),
                     reason,
                     theme.foreground.opacity(0.8),
                     &theme,
@@ -1289,15 +1290,14 @@ fn origin_divider(
             })
             .and_then(|shell| shell.lineage.parent_thread_id.clone());
         if let Some(parent) = parent {
-            let title = session
-                .shell
-                .threads
-                .get(&parent)
-                .map_or_else(|| "Parent thread".to_owned(), |parent| parent.title.clone());
+            let title = session.shell.threads.get(&parent).map_or_else(
+                || t("Parent thread").to_owned(),
+                |parent| parent.title.clone(),
+            );
             let (label, glyph) = if side_chat {
-                ("Context from", "messages-square")
+                (t("Context from"), "messages-square")
             } else {
-                ("Subagent of", "bot")
+                (t("Subagent of"), "bot")
             };
             // In a side chat's pane the parent is the view around it.
             let open = (!(side_chat && session.is_hosted())).then(|| {
@@ -1305,7 +1305,7 @@ fn origin_divider(
                     session.select_thread(parent.clone(), cx);
                 }) as OpenOrigin
             });
-            (label, glyph, title, "Open parent thread", open)
+            (label, glyph, title, t("Open parent thread"), open)
         } else {
             let run = thread.extra.get("workflowRun")?;
             let run_id = run["runId"].as_str()?.to_owned();
@@ -1313,10 +1313,10 @@ fn origin_divider(
             let open: OpenOrigin =
                 Box::new(move |session, cx| session.show_workflow_run(run_id.clone(), cx));
             (
-                "Step of the workflow run",
+                t("Step of the workflow run"),
                 "bot",
                 detail,
-                "Open run",
+                t("Open run"),
                 Some(open),
             )
         }
@@ -1419,14 +1419,14 @@ fn event_divider(
         let from_run = source["type"] == "run";
         let (label, action, thread) = if from_run {
             (
-                "Forked from conversation",
-                "Open source conversation",
+                t("Forked from conversation"),
+                t("Open source conversation"),
                 source["threadId"].as_str()?,
             )
         } else {
             (
-                "Conversation fork",
-                "Open fork",
+                t("Conversation fork"),
+                t("Open fork"),
                 fields.get("targetThreadId")?.as_str()?,
             )
         };
@@ -1513,7 +1513,7 @@ fn event_divider(
         .children(from)
         .children(arrow)
         .child(to);
-    let label = "Context handoff".into();
+    let label = t("Context handoff").into();
     let pill = divider_pill(id, Some("arrow-right-left"), label, None, theme).child(detail);
     let failed = item.base.status == t3_client::t3_protocol::thread::ItemStatus::Failed;
     Some(system_divider(pill, theme).when(failed, |row| row.text_color(theme.destructive)))
@@ -1557,9 +1557,9 @@ fn moved_divider(
             )
     };
     let label = if from.is_some() && !arrives {
-        "Thread moved from"
+        t("Thread moved from")
     } else {
-        "Thread moved"
+        t("Thread moved")
     };
     let detail = div()
         .flex()
@@ -1567,7 +1567,7 @@ fn moved_divider(
         .items_center()
         .gap(px(6.))
         .opacity(0.7)
-        .child(from.map_or_else(|| div().child("from another machine"), endpoint))
+        .child(from.map_or_else(|| div().child(t("from another machine")), endpoint))
         .when(arrives, |line| {
             line.child(icon("arrow-right", px(12.), theme.muted_foreground))
                 .child(endpoint(to))
@@ -1588,10 +1588,10 @@ fn compaction_divider(item: &TurnItem, theme: &Theme) -> gpui_kit::Div {
         Some(crate::usage::format_tokens(count))
     };
     let label = match item.base.status {
-        ItemStatus::Failed => "Context compaction failed",
-        ItemStatus::Cancelled | ItemStatus::Interrupted => "Context compaction stopped",
-        ItemStatus::Pending | ItemStatus::Running | ItemStatus::Waiting => "Compacting context",
-        ItemStatus::Completed | ItemStatus::Idle => "Context compacted",
+        ItemStatus::Failed => t("Context compaction failed"),
+        ItemStatus::Cancelled | ItemStatus::Interrupted => t("Context compaction stopped"),
+        ItemStatus::Pending | ItemStatus::Running | ItemStatus::Waiting => t("Compacting context"),
+        ItemStatus::Completed | ItemStatus::Idle => t("Context compacted"),
     };
     let counts = (item.base.status != ItemStatus::Running)
         .then(|| count("beforeTokenCount").zip(count("afterTokenCount")))
@@ -1634,7 +1634,7 @@ fn compaction_divider(item: &TurnItem, theme: &Theme) -> gpui_kit::Div {
                 }))
                 .when_some(counts.filter(|_| !failed), |line, (_, after)| {
                     line.child(icon("arrow-right", px(12.), ink))
-                        .child(format!("{after} tokens"))
+                        .child(tr!("{used} tokens", used = after))
                 })
                 .children(
                     work_log::text(item, "summary")
@@ -1676,7 +1676,7 @@ fn context_change(
     Some(
         div()
             .when(fresh, |rows| {
-                rows.child(divider(Some("eraser"), "New session".into()))
+                rows.child(divider(Some("eraser"), t("New session").into()))
             })
             .children(switch.map(|change| divider(None, change))),
     )
@@ -1695,18 +1695,18 @@ fn status_line(
     let (glyph, label, action) = if snoozed {
         let until = crate::snooze::snoozed_until(thread)?;
         let label = if until == crate::snooze::INDEFINITE {
-            "Snoozed".to_owned()
+            t("Snoozed").to_owned()
         } else {
             let left = crate::snooze::wake_label(until, now);
-            format!("Snoozed, {left} left")
+            tr!("Snoozed, {remaining} left", remaining = left)
         };
-        ("alarm-clock", label, "Wake now")
+        ("alarm-clock", label, t("Wake now"))
     } else if crate::thread_list::is_settled(thread) {
         let label = match &thread.settled_at {
-            Some(at) => format!("Settled {}", time::relative_ago(at, now / 1000)),
-            None => "Settled".to_owned(),
+            Some(at) => tr!("Settled {time}", time = time::relative_ago(at, now / 1000)),
+            None => t("Settled").to_owned(),
         };
-        ("circle-check", label, "Un-settle")
+        ("circle-check", label, t("Un-settle"))
     } else {
         return None;
     };
@@ -1906,7 +1906,7 @@ fn user_message(
             column.child(crate::sent_message::app_line(theme))
         })
         .children(guest.map(|guest| {
-            crate::guest_share::message_name(guest["name"].as_str().unwrap_or("Guest"), theme)
+            crate::guest_share::message_name(guest["name"].as_str().unwrap_or(t("Guest")), theme)
         }))
         .children(marker)
         .when(above && attached.has_media(), |column| {

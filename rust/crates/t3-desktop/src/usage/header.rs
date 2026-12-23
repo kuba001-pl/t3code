@@ -14,6 +14,7 @@ use super::{
     Filter, METRICS, Metric, PROVIDERS, Phase, Report, UsageEvent, UsageView, WINDOWS, provider,
     provider_mark,
 };
+use crate::i18n::t;
 use crate::keybindings;
 use crate::menu;
 use crate::settings::widgets::{fade, shadow_xs};
@@ -143,9 +144,9 @@ impl UsageView {
             "refresh-cw",
             14.,
             if limits {
-                "Refresh limits"
+                t("Refresh limits")
             } else {
-                "Refresh usage"
+                t("Refresh usage")
             },
             theme,
         )
@@ -197,7 +198,7 @@ impl UsageView {
                                     .flex_none()
                                     .text_color(muted)
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child("Usage"),
+                                    .child(t("Usage")),
                             )
                             .child(slash())
                             .child(machines)
@@ -207,7 +208,7 @@ impl UsageView {
                     .child(controls.child(refresh)),
             )
             .child(
-                icon_button("usage-close", "x", 16., "Close (Esc)", theme)
+                icon_button("usage-close", "x", 16., t("Close (Esc)"), theme)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(UsageEvent::Close))),
             )
     }
@@ -219,6 +220,7 @@ impl UsageView {
 
     fn periods(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let items = WINDOWS.map(|(days, label, command, keys)| {
+            let label = t(label);
             (
                 command.into(),
                 label,
@@ -232,6 +234,7 @@ impl UsageView {
 
     fn metrics(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let items = METRICS.map(|(metric, name, label, keys)| {
+            let label = t(label);
             let command = format!("usage.{name}");
             let title = titled(label, &command, keys, cx);
             (
@@ -257,15 +260,15 @@ impl UsageView {
         let current = if period {
             (WINDOWS.iter())
                 .find(|(days, ..)| *days == self.days)
-                .map(|(_, label, ..)| *label)
+                .map(|(_, label, ..)| t(label))
         } else {
             (METRICS.iter())
                 .find(|(metric, ..)| *metric == self.metric)
-                .map(|(_, _, label, _)| *label)
+                .map(|(_, _, label, _)| t(label))
         };
         let rows = (self.filter == Some(filter)).then(|| {
             let choose = |label: &'static str, checked, theme: &Theme| {
-                menu::checkbox((id, label.len()), checked, label, theme)
+                menu::checkbox((id, label.len()), checked, t(label), theme)
             };
             let mut rows: Vec<AnyElement> = Vec::new();
             if period {
@@ -413,12 +416,12 @@ impl UsageView {
             && (machines.iter().filter(|report| self.counts(report.key)))
                 .any(|report| report.error.is_some() || report.newer.is_some());
         let label = match (&self.picked, &counted[..]) {
-            (None, _) => "All environments".to_owned(),
+            (None, _) => t("All environments").to_owned(),
             (_, [only]) => (machines.iter())
                 .find(|report| report.key == *only)
                 .map(|report| report.label.clone())
                 .unwrap_or_default(),
-            (_, several) => format!("{} environments", several.len()),
+            (_, several) => tr!("{count} environments", count = several.len()),
         };
         let rows = (self.filter == Some(Filter::Machines))
             .then(|| self.machine_rows(&machines, &counted, theme, cx));
@@ -441,7 +444,7 @@ impl UsageView {
     ) -> Vec<AnyElement> {
         let all = self.picked.is_none();
         let mut rows = vec![
-            menu::checkbox("usage-all-machines", all, "All environments", theme)
+            menu::checkbox("usage-all-machines", all, t("All environments"), theme)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_machines(all.then(HashSet::new), cx);
                 }))
@@ -509,7 +512,7 @@ impl UsageView {
         rows.push(
             menu::row("usage-prices", theme)
                 .child(menu::glyph("sliders-horizontal", theme.muted_foreground))
-                .child(menu::Name("Model prices".into()))
+                .child(menu::Name(t("Model prices").into()))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.filter = None;
                     this.open_prices(None, window, cx);
@@ -524,15 +527,15 @@ impl UsageView {
             .filter(|kind| !self.hidden.contains(*kind))
             .collect();
         let label = match shown[..] {
-            [] => "No providers".to_owned(),
+            [] => t("No providers").to_owned(),
             [only] => provider(only).0.to_owned(),
-            _ if self.hidden.is_empty() => "All providers".to_owned(),
-            _ => format!("{} providers", shown.len()),
+            _ if self.hidden.is_empty() => t("All providers").to_owned(),
+            _ => tr!("{count} providers", count = shown.len()),
         };
         let rows = (self.filter == Some(Filter::Providers)).then(|| {
             let all = self.hidden.is_empty();
             let mut rows = vec![
-                menu::checkbox("usage-all-providers", all, "All providers", theme)
+                menu::checkbox("usage-all-providers", all, t("All providers"), theme)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let hidden = if all { &PROVIDERS[..] } else { &[] };
                         let hidden = hidden.iter().map(|kind| (*kind).to_owned()).collect();
@@ -579,16 +582,16 @@ impl UsageView {
             .collect();
         lines.extend(counted().filter_map(|Report { label, newer, .. }| {
             Some(if (*newer)? {
-                format!("This client is older than the server on {label}; its usage is excluded from totals.")
+                tr!("This client is older than the server on {environment}; its usage is excluded from totals.", environment = label)
             } else {
-                format!("{label} runs an older server version and is excluded from totals.")
+                tr!("{environment} runs an older server version and is excluded from totals.", environment = label)
             })
         }));
         let duplicates = (self.shown.as_ref()).map_or(&[][..], |shown| &shown.usage.duplicates[..]);
         if !duplicates.is_empty() {
-            lines.push(format!(
-                "Counted once across environments sharing a transcript directory: {}",
-                duplicates.join(", ")
+            lines.push(tr!(
+                "Counted once across environments sharing a transcript directory: {sources}",
+                sources = duplicates.join(", ")
             ));
         }
         let note = || {
@@ -604,7 +607,7 @@ impl UsageView {
         let partial = answered && counted().any(|report| matches!(report.phase, Phase::Loading));
         let partial = partial.then(|| {
             note()
-                .child("Totals are partial while selected environments scan.")
+                .child(t("Totals are partial while selected environments scan."))
                 .into_any_element()
         });
         let missing = (!lines.is_empty()).then(|| {

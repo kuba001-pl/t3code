@@ -10,6 +10,7 @@ use gpui_kit::{
 };
 use serde_json::Value;
 
+use crate::i18n::t;
 use crate::menu;
 use crate::right_panel::encode_component;
 use crate::session::Session;
@@ -46,7 +47,7 @@ const EDITORS: [(&str, &str); 22] = [
 
 pub fn label(id: &str) -> &'static str {
     let known = EDITORS.iter().find(|(editor, _)| *editor == id);
-    known.map_or("Editor", |(_, label)| label)
+    known.map_or(t("Editor"), |(_, label)| t(label))
 }
 
 /// The editor's logo in its own colours; the file manager keeps the muted glyph.
@@ -203,8 +204,8 @@ impl Choice {
 
     pub fn label(&self) -> String {
         match self.preferred {
-            Some(editor) => format!("Open in {}", label(editor)),
-            None => "Open in editor".into(),
+            Some(editor) => tr!("Open in {editor}", editor = label(editor)),
+            None => t("Open in editor").into(),
         }
     }
 }
@@ -290,7 +291,7 @@ impl Session {
                 if editor == "file-manager" && is_file {
                     payload["reveal"] = true.into();
                 }
-                let failure = format!("Could not open in {}", label(editor));
+                let failure = tr!("Could not open in {editor}", editor = label(editor));
                 self.open_on_host(payload, failure, cx);
             }
             OpensBy::Ssh(host) => {
@@ -329,16 +330,19 @@ pub fn rows<T: 'static>(
 ) -> Div {
     let machine = &choice.machine;
     if choice.by == OpensBy::Nothing {
-        let reason = format!("No SSH route to {machine}");
+        let reason = tr!("No SSH route to {environment}", environment = machine);
         return div().child(menu::disabled_row(reason, theme));
     }
     if choice.available.is_empty() {
-        return div().child(menu::disabled_row("No installed editors found", theme));
+        return div().child(menu::disabled_row(t("No installed editors found"), theme));
     }
     let new_to_ssh =
         matches!(choice.by, OpensBy::Ssh(_)) && store::client_value("sshOpenHintSeen", cx) != true;
     let hint = new_to_ssh.then(|| {
-        let hint = format!("Opens over SSH. Needs your key on {machine}");
+        let hint = tr!(
+            "Opens over SSH. Needs your key on {environment}",
+            environment = machine
+        );
         menu::disabled_row(hint, theme)
     });
     let chord = crate::keybindings::shortcut("editor.openFavorite", "mod+o", cx)

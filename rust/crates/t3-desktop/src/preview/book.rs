@@ -21,6 +21,7 @@ use super::notebook::html_style;
 use super::worker::{REQUEST_TIME, Worker};
 use super::{border, loading, no_preview, picker, scroll_list, stopped_text, tool};
 use crate::attachments::size_label;
+use crate::i18n::t;
 use crate::theme::Theme;
 use crate::ui::theme;
 
@@ -68,7 +69,7 @@ impl BookView {
                 places.push(BookPlace {
                     index,
                     anchor: None,
-                    title: format!("Chapter {}", index + 1),
+                    title: tr!("Chapter {number}", number = index + 1),
                 });
             }
         }
@@ -252,11 +253,16 @@ impl BookView {
             .child(turn(
                 "chapter-back",
                 back,
-                "Previous chapter",
+                t("Previous chapter"),
                 self.beside(false),
             ))
             .child(div().flex_1().min_w_0().flex().child(select))
-            .child(turn("chapter-next", on, "Next chapter", self.beside(true)))
+            .child(turn(
+                "chapter-next",
+                on,
+                t("Next chapter"),
+                self.beside(true),
+            ))
             .into_any_element()
     }
 

@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 use super::dialogs::{self, put, text};
 use super::source_control::status_mark;
 use super::source_control_hosts::{Piece, flow};
+use crate::i18n::t;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
@@ -79,7 +80,7 @@ fn summary(tracker: &Value, bindings: &Map<String, Value>) -> String {
     let Some(account) = tracker["account"].as_str() else {
         return tracker["detail"]
             .as_str()
-            .unwrap_or("The saved credential was rejected.")
+            .unwrap_or(t("The saved credential was rejected."))
             .to_owned();
     };
     match bindings.values().filter(|b| is_for(b, tracker)).count() {
@@ -88,8 +89,11 @@ fn summary(tracker: &Value, bindings: &Map<String, Value>) -> String {
             str_of(tracker, "displayName"),
             str_of(tracker, "scopeNoun"),
         ),
-        1 => format!("Connected as {account} · 1 project linked"),
-        count => format!("Connected as {account} · {count} projects linked"),
+        count => tr!(
+            "Connected as {account} · {count} projects linked",
+            account,
+            count
+        ),
     }
 }
 
@@ -104,11 +108,17 @@ pub fn rows(
         Some(Load::Ready(list)) => list.clone(),
         Some(Load::Failed(error)) => {
             return vec![
-                Row::new("Could not load issue trackers")
+                Row::new(t("Could not load issue trackers"))
                     .description(error.clone())
                     .control(
-                        widgets::outline_button("issue-trackers-retry", None, "Retry", true, theme)
-                            .on_click(cx.listener(|view, _, _, cx| reload(view, cx))),
+                        widgets::outline_button(
+                            "issue-trackers-retry",
+                            None,
+                            t("Retry"),
+                            true,
+                            theme,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| reload(view, cx))),
                     )
                     .render(theme),
             ];
@@ -222,7 +232,7 @@ fn row(
                         .when(connected && !usable, |title| {
                             title.child(
                                 widgets::badge(
-                                    "Credential rejected",
+                                    t("Credential rejected"),
                                     theme.error_foreground,
                                     theme.destructive.opacity(if theme.is_dark() {
                                         0.16
@@ -291,7 +301,7 @@ fn details(
     let credential = &tracker["credential"];
     let mut help = vec![Piece::Text("Stored on the server. ".into())];
     if let Some(url) = credential["helpUrl"].as_str() {
-        help.push(Piece::Link("Create one", url.to_owned()));
+        help.push(Piece::Link(t("Create one"), url.to_owned()));
     }
     let disconnect = connected.then(|| {
         let destructive = theme.destructive;
@@ -306,7 +316,10 @@ fn details(
             .rounded(crate::theme::RADIUS)
             .cursor_pointer()
             .hover(move |style| style.bg(widgets::fade(destructive, 0.1)))
-            .tip(format!("Disconnect {}", str_of(&tracker, "displayName")))
+            .tip(tr!(
+                "Disconnect {tracker}",
+                tracker = str_of(&tracker, "displayName")
+            ))
             .child(icon("x", px(14.), destructive))
             .on_click(
                 cx.listener(move |view, _, _, cx| submit(view, &id, &tracker, None, false, cx)),
@@ -365,9 +378,9 @@ fn secret_field(
         &format!("{id}-secret"),
         "",
         if configured {
-            "Stored secret, enter a new value to replace"
+            t("Stored secret, enter a new value to replace")
         } else {
-            "Not set"
+            t("Not set")
         },
         true,
         false,
@@ -446,7 +459,11 @@ fn submit(
             let value = text(view, &field_key(id, field)).trim().to_owned();
             if value.is_empty() {
                 let label = str_of(field, "label").to_lowercase();
-                put(view, &error_key, format!("Enter the {label} first."));
+                put(
+                    view,
+                    &error_key,
+                    tr!("Enter the {field} first.", field = label),
+                );
                 cx.notify();
                 return;
             }
@@ -505,13 +522,16 @@ fn add_account(
     let fold = format!("{form}-open");
     if !view.unfolded.contains(&fold) {
         return vec![
-            Row::new("Another account")
-                .description(format!("Connect a second {name} workspace or user."))
+            Row::new(t("Another account"))
+                .description(tr!(
+                    "Connect a second {tracker} workspace or user.",
+                    tracker = name
+                ))
                 .control(
                     widgets::outline_button(
                         SharedString::from(form),
                         Some("plus"),
-                        "Add account",
+                        t("Add account"),
                         true,
                         theme,
                     )
@@ -525,7 +545,7 @@ fn add_account(
     rows.push(
         Row::new(str_of(&tracker["credential"], "label").to_owned())
             .description_element(failed_line(
-                div().child(format!("For the new {name} account.")),
+                div().child(tr!("For the new {tracker} account.", tracker = name)),
                 &text(view, &format!("{form}-error")),
                 theme,
             ))
@@ -558,12 +578,8 @@ fn projects(
         return Vec::new();
     }
     let mut rows = vec![
-        Row::new("Projects")
-            .description(format!(
-                "Pick one or more {} {}s for each project. Their issues list beside the repository's own, and agents file new issues in the first one unless asked for another.",
-                str_of(tracker, "displayName"),
-                str_of(tracker, "scopeNoun"),
-            ))
+        Row::new(t("Projects"))
+            .description(tr!("Pick one or more {tracker} {scope}s for each project. Their issues list beside the repository's own, and agents file new issues in the first one unless asked for another.", tracker = str_of(tracker, "displayName"), scope = str_of(tracker, "scopeNoun")))
             .render(theme),
     ];
     for (project, title) in projects {
@@ -612,7 +628,7 @@ fn scope_picker(
         }
     }
     let label = if picked.is_empty() {
-        "Not bound".to_owned()
+        t("Not bound").to_owned()
     } else {
         let names: Vec<&str> = picked
             .iter()
@@ -736,7 +752,7 @@ fn bind(
                     }
                 }
                 Err(error) => crate::toast::show(
-                    crate::toast::Toast::new(crate::toast::Kind::Error, "Setting not saved")
+                    crate::toast::Toast::new(crate::toast::Kind::Error, t("Setting not saved"))
                         .description(error),
                     cx,
                 ),

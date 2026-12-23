@@ -9,6 +9,7 @@ use gpui_kit::{
 use serde_json::Value;
 
 use super::{choices, font_previews};
+use crate::i18n::t;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{ConfirmAction, SettingsEvent, SettingsView, page_section, store, title};
 use crate::theme::{Appearance, AppearanceMode, Theme};
@@ -22,7 +23,7 @@ fn details_items(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
     let id = SharedString::from("thread-details-items-menu");
     let open = view.open_menu.as_ref() == Some(&id);
     let shown = items::visible_count(cx);
-    let count = format!("{shown} of {} on", items::ITEMS.len());
+    let count = tr!("{} of {} on", _ = shown, _ = items::ITEMS.len());
     let popup = open.then(|| {
         let rows = items::menu_rows(theme, cx, |this: &mut SettingsView, reset, cx| {
             if reset {
@@ -461,10 +462,10 @@ pub(super) fn card_actions(
     let duplicate = Session {
         editing: None,
         seed: card.id.clone(),
-        name: Some(format!("{} copy", card.label)),
+        name: Some(tr!("{label} copy", label = card.label)),
     };
     let mut actions = div().flex().flex_none().items_center().gap_1().child(
-        action("copy", "copy", "Duplicate theme", theme.muted_foreground).on_click(cx.listener(
+        action("copy", "copy", t("Duplicate theme"), theme.muted_foreground).on_click(cx.listener(
             move |_, _, _, cx| {
                 cx.stop_propagation();
                 cx.emit(SettingsEvent::EditTheme(duplicate.clone()));
@@ -476,10 +477,10 @@ pub(super) fn card_actions(
             editing: Some(id.clone()),
             ..Session::default()
         };
-        let title = format!("Remove “{}”?", card.label);
+        let title = tr!("Remove “{}”?", _ = card.label);
         actions = actions
             .child(
-                action("edit", "pen-line", "Edit theme", theme.muted_foreground).on_click(
+                action("edit", "pen-line", t("Edit theme"), theme.muted_foreground).on_click(
                     cx.listener(move |_, _, _, cx| {
                         cx.stop_propagation();
                         cx.emit(SettingsEvent::EditTheme(edit.clone()));
@@ -490,7 +491,7 @@ pub(super) fn card_actions(
                 action(
                     "export",
                     "upload",
-                    "Export theme file",
+                    t("Export theme file"),
                     theme.muted_foreground,
                 )
                 .on_click(cx.listener(move |_, _, _, cx| {
@@ -503,9 +504,9 @@ pub(super) fn card_actions(
                     "remove",
                     "trash-2",
                     if collection.is_some() {
-                        "Remove themes"
+                        t("Remove themes")
                     } else {
-                        "Remove theme"
+                        t("Remove theme")
                     },
                     theme.muted_foreground,
                 )
@@ -518,7 +519,7 @@ pub(super) fn card_actions(
                     let id = id.clone();
                     cx.emit(SettingsEvent::Confirm {
                         title: title.clone().into(),
-                        description: "You can bring it back anytime by importing its JSON file."
+                        description: t("You can bring it back anytime by importing its JSON file.")
                             .into(),
                         action: ConfirmAction::Run(std::rc::Rc::new(move |_, cx| {
                             remove(&id, cx);
@@ -562,9 +563,9 @@ fn theme_card(
                 .flex_none()
                 .cursor_pointer()
                 .tip(if dark {
-                    "Use for dark mode only"
+                    t("Use for dark mode only")
                 } else {
-                    "Use for light mode only"
+                    t("Use for light mode only")
                 })
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();
@@ -897,7 +898,7 @@ pub fn render(
         .flex()
         .flex_col()
         .gap_3()
-        .child(heading("Color scheme").min_h(px(28.)).px_4())
+        .child(heading(t("Color scheme")).min_h(px(28.)).px_4())
         .child(modes)
         .child(
             div()
@@ -906,7 +907,7 @@ pub fn render(
                 .items_center()
                 .justify_between()
                 .px_4()
-                .child(heading("Themes"))
+                .child(heading(t("Themes")))
                 .child(
                     div()
                         .flex()
@@ -915,7 +916,7 @@ pub fn render(
                             widgets::outline_button(
                                 "theme-create",
                                 Some("paintbrush"),
-                                "Create theme",
+                                t("Create theme"),
                                 true,
                                 theme,
                             )
@@ -932,7 +933,7 @@ pub fn render(
                             widgets::outline_button(
                                 "theme-add",
                                 Some("plus"),
-                                "Add theme",
+                                t("Add theme"),
                                 true,
                                 theme,
                             )
@@ -1026,7 +1027,7 @@ pub fn render(
     );
     let advanced = vec![
         Row::new(title("panel-animations"))
-            .description("Set how fast panels open and close.")
+            .description(t("Set how fast panels open and close."))
             .reset(view.reset_for("panel-animations", "panelAnimationDurationMs", theme, cx))
             .control(
                 div()
@@ -1042,23 +1043,23 @@ pub fn render(
         view.select_row(
             "environment-identification",
             if cfg!(debug_assertions) {
-                "Choose how Dev and Nightly environments are identified."
+                t("Choose how Dev and Nightly environments are identified.")
             } else {
-                "Show Dev or Nightly artwork in the sidebar header."
+                t("Show Dev or Nightly artwork in the sidebar header.")
             },
             "environmentIdentificationMode",
             if cfg!(debug_assertions) {
                 choices(&[
-                    ("artwork", "Dev artwork"),
-                    ("nightly-artwork", "Nightly artwork"),
-                    ("pill", "Version pill"),
-                    ("none", "None"),
+                    ("artwork", t("Dev artwork")),
+                    ("nightly-artwork", t("Nightly artwork")),
+                    ("pill", t("Version pill")),
+                    ("none", t("None")),
                 ])
             } else {
                 choices(&[
-                    ("artwork", "None"),
-                    ("nightly-artwork", "Nightly artwork"),
-                    ("dev-artwork", "Dev artwork"),
+                    ("artwork", t("None")),
+                    ("nightly-artwork", t("Nightly artwork")),
+                    ("dev-artwork", t("Dev artwork")),
                 ])
             },
             160.,
@@ -1067,7 +1068,7 @@ pub fn render(
         ),
         view.switch_row(
             "composer-context",
-            "Keep branch and worktree controls below the composer after a thread starts.",
+            t("Keep branch and worktree controls below the composer after a thread starts."),
             "persistComposerContextStrip",
             theme,
             cx,
@@ -1075,40 +1076,40 @@ pub fn render(
     ];
     let interface = vec![
         Row::new(title("setting-appearance-contrast"))
-            .description("Adjust the contrast of colors and borders across the interface.")
+            .description(t("Adjust the contrast of colors and borders across the interface."))
             .reset(view.reset_for("appearance-contrast", "appearanceContrast", theme, cx))
             .control(contrast)
             .render(theme),
         Row::new(title("setting-glass-opacity"))
-            .description("Higher values make menus, dialogs, and the composer more solid.")
+            .description(t("Higher values make menus, dialogs, and the composer more solid."))
             .reset(view.reset_for("glass-opacity", "glassOpacity", theme, cx))
             .control(glass)
             .render(theme),
         view.select_row(
             "chat-width",
-            "Set how wide messages and the composer can grow on large screens.",
+            t("Set how wide messages and the composer can grow on large screens."),
             "chatWidth",
-            choices(&[("comfortable", "Comfortable"), ("wide", "Wide"), ("full", "Full")]),
+            choices(&[("comfortable", t("Comfortable")), ("wide", t("Wide")), ("full", t("Full"))]),
             160.,
             theme,
             cx,
         ),
         view.select_row(
             "html-preview-width",
-            "Let HTML previews in a chat grow wider than its messages, which stay centered.",
+            t("Let HTML previews in a chat grow wider than its messages, which stay centered."),
             "htmlPreviewWidth",
-            choices(&[("chat", "Match chat"), ("wide", "Wide"), ("full", "Full")]),
+            choices(&[("chat", t("Match chat")), ("wide", t("Wide")), ("full", t("Full"))]),
             160.,
             theme,
             cx,
         ),
         Row::new(title("thread-details-items"))
             .description(
-                "Choose what the thread details card shows. On the card, right-click for this list or drag an item to move it.",
+                t("Choose what the thread details card shows. On the card, right-click for this list or drag an item to move it."),
             )
             .reset(items::customized(cx).then(|| {
                 widgets::reset_button("thread-details-items-reset", theme)
-                    .tip("Reset to default")
+                    .tip(t("Reset to default"))
                     .on_click(cx.listener(|_, _, _, cx| {
                         items::reset(cx);
                         cx.notify();
@@ -1118,25 +1119,25 @@ pub fn render(
             .control(details_items(view, theme, cx))
             .render(theme),
         Row::new(title("sidebar-row-layout"))
-            .description("Choose what sidebar thread cards show, and where.")
+            .description(t("Choose what sidebar thread cards show, and where."))
             .control(
-                widgets::outline_button("sidebar-row-layout", None, "Customize", false, theme)
+                widgets::outline_button("sidebar-row-layout", None, t("Customize"), false, theme)
                     .w(px(160.))
                     .opacity(0.64),
             )
             .render(theme),
         view.select_row(
             "effort-display",
-            "Show reasoning effort in the composer as its name, such as High, or as bars.",
+            t("Show reasoning effort in the composer as its name, such as High, or as bars."),
             "effortDisplay",
-            choices(&[("label", "Word"), ("bars", "Bars")]),
+            choices(&[("label", t("Word")), ("bars", t("Bars"))]),
             160.,
             theme,
             cx,
         ),
         view.switch_row(
             "math-rendering",
-            "Typeset LaTeX math, such as $x^2$ or \\[x^2\\], in messages and Markdown previews. The composer keeps TeX source editable.",
+            t("Typeset LaTeX math, such as $x^2$ or \\[x^2\\], in messages and Markdown previews. The composer keeps TeX source editable."),
             "mathRenderingEnabled",
             theme,
             cx,
@@ -1227,7 +1228,7 @@ pub fn render(
             "fontFamilySans",
             "fontSizeInterface",
             "Inter Variable",
-            "Everything outside code blocks and the terminal.",
+            t("Everything outside code blocks and the terminal."),
             sizes(&(12..=20).collect::<Vec<_>>()),
             None,
             window,
@@ -1241,7 +1242,7 @@ pub fn render(
             "fontFamilyComposer",
             "fontSizePrompt",
             &interface_family,
-            "Only the box you write prompts in. Mono works well here.",
+            t("Only the box you write prompts in. Mono works well here."),
             sizes(&(12..=20).collect::<Vec<_>>()),
             Some(preview),
             window,
@@ -1255,7 +1256,7 @@ pub fn render(
             "fontFamilyCode",
             "fontSizeCode",
             "Liberation Mono",
-            "Code blocks, diffs, and file previews.",
+            t("Code blocks, diffs, and file previews."),
             sizes(&(10..=18).collect::<Vec<_>>()),
             Some(preview),
             window,
@@ -1269,7 +1270,7 @@ pub fn render(
             "fontFamilyTerminal",
             "fontSizeTerminal",
             "Liberation Mono",
-            "Terminal output, independent from code blocks and diffs.",
+            t("Terminal output, independent from code blocks and diffs."),
             sizes(&(8..=20).collect::<Vec<_>>()),
             Some(preview),
             window,
@@ -1284,7 +1285,7 @@ pub fn render(
             "fontFamilySans",
             "fontSizeInterface",
             "Inter Variable",
-            "Everything outside code blocks and the terminal.",
+            t("Everything outside code blocks and the terminal."),
             sizes(&(12..=20).collect::<Vec<_>>()),
             Some(preview),
             window,
@@ -1297,11 +1298,11 @@ pub fn render(
         typography.push(font_row(
             view,
             "code-font",
-            Some("Monospace font"),
+            Some(t("Monospace font")),
             "fontFamilyCode",
             "fontSizeCode",
             "Liberation Mono",
-            "Code blocks, diffs, file previews, and the terminal.",
+            t("Code blocks, diffs, file previews, and the terminal."),
             sizes(&(10..=18).collect::<Vec<_>>()),
             Some(preview),
             window,
@@ -1310,16 +1311,16 @@ pub fn render(
     }
     typography.push(view.switch_row(
         "word-wrap",
-        "Wrap long lines in code blocks, diffs, and file previews by default.",
+        t("Wrap long lines in code blocks, diffs, and file previews by default."),
         "wordWrap",
         theme,
         cx,
     ));
     // `FontSmoothingRow` is macOS-only.
     let separate = Row::new(title("separate-fonts"))
-        .description(
+        .description(t(
             "Set the prompt, code, and terminal fonts separately instead of one monospace font.",
-        )
+        ))
         .control(view.switch(
             "separate-fonts",
             advanced_fonts,
@@ -1337,7 +1338,7 @@ pub fn render(
 
     vec![
         appearance,
-        page_section("appearance-interface", "Interface", interface, theme),
-        page_section("typography", "Typography", typography, theme),
+        page_section("appearance-interface", t("Interface"), interface, theme),
+        page_section("typography", t("Typography"), typography, theme),
     ]
 }

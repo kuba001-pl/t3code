@@ -7,6 +7,7 @@ use t3_client::t3_protocol::common::{ModelSelection, RunStatus, ThreadId};
 use t3_client::t3_protocol::thread::Run;
 
 use super::{DraftRestored, Outgoing, Selection, Session};
+use crate::i18n::t;
 
 /// A side chat to show in its parent's right panel.
 pub struct OpenSideChat {
@@ -84,17 +85,19 @@ impl Session {
     /// `sideChatDisabledReason`.
     pub fn side_chat_blocked(&self, cx: &App) -> Option<&'static str> {
         let Selection::Thread(id) = &self.selection else {
-            return Some("Side chats start after the first message.");
+            return Some(t("Side chats start after the first message."));
         };
         let thread = self.shell.threads.get(id)?;
         if thread.is_side_chat() {
-            return Some("Side chats cannot start side chats.");
+            return Some(t("Side chats cannot start side chats."));
         }
         if thread.lineage.relationship_to_parent.as_deref() == Some("subagent") {
-            return Some("Subagent threads cannot start side chats.");
+            return Some(t("Subagent threads cannot start side chats."));
         }
         if !self.supports("sideChats") {
-            return Some("Update this environment's T3 Code server to use side chats.");
+            return Some(t(
+                "Update this environment's T3 Code server to use side chats.",
+            ));
         }
         let model = self.thread.read(cx);
         let pending = thread.worktree_path.is_none()
@@ -102,7 +105,7 @@ impl Session {
                 .detail
                 .as_ref()
                 .is_some_and(|detail| worktree_pending(&detail.runs));
-        pending.then_some("Available once the thread's worktree is set up.")
+        pending.then_some(t("Available once the thread's worktree is set up."))
     }
 
     /// Forks the open thread into a side chat and shows it, after sending it `message`.
@@ -140,7 +143,7 @@ impl Session {
             }
             Err(error) => {
                 if let Some(starting) = this.side_chat.take() {
-                    this.side_chat_failed(starting, "Could not start a side chat.", error, cx);
+                    this.side_chat_failed(starting, t("Could not start a side chat."), error, cx);
                 }
             }
         });
@@ -181,7 +184,12 @@ impl Session {
             None => cx.emit(OpenSideChat { parent, chat }),
             Some(error) => {
                 this.discard_side_chat(&chat, cx);
-                this.side_chat_failed(starting, "Could not send the side chat message.", error, cx);
+                this.side_chat_failed(
+                    starting,
+                    t("Could not send the side chat message."),
+                    error,
+                    cx,
+                );
             }
         });
     }
@@ -235,7 +243,7 @@ impl Session {
             crate::toast::show(
                 crate::toast::Toast::new(
                     crate::toast::Kind::Error,
-                    "Could not delete the side chat",
+                    t("Could not delete the side chat"),
                 )
                 .description(error),
                 cx,

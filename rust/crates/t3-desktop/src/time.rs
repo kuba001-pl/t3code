@@ -1,5 +1,6 @@
 //! Relative timestamps for sidebar rows ("5m", "2h", "3d"), from the server's ISO-8601 UTC times.
 
+use crate::i18n::t;
 use crate::locale;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -113,7 +114,7 @@ pub fn until_next(every: i64) -> std::time::Duration {
 /// `formatDuration` (`packages/shared/src/orchestrationTimingCopy.ts`).
 pub fn format_duration(seconds: f64) -> String {
     if seconds < 1. {
-        return format!("{}ms", ((seconds * 1000.).round() as i64).max(1));
+        return tr!("{ms}ms", ms = ((seconds * 1000.).round() as i64).max(1));
     }
     if seconds < 10. {
         let tenths = (seconds * 10.).round() / 10.;
@@ -224,7 +225,7 @@ fn locale_uses_12_hour(locale: &str) -> bool {
     }
 }
 
-pub const MONTHS: [&str; 12] = [
+const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
@@ -235,8 +236,11 @@ pub fn date_time(iso: &str) -> String {
         return String::new();
     };
     let (year, month, day) = civil_from_days((at + local_offset()).div_euclid(86_400));
-    let month = MONTHS[(month - 1) as usize];
     let time = clock(iso);
+    if let Some(date) = crate::i18n::system_medium_date(&locale::system(), (year, month, day)) {
+        return date + &time;
+    }
+    let month = MONTHS[(month - 1) as usize];
     if locale_hour12() {
         format!("{month} {day}, {year}, {time}")
     } else {
@@ -273,7 +277,7 @@ pub fn day_clock(iso: &str) -> String {
     let today = (now() + local_offset()).div_euclid(86_400);
     match today - day {
         ..=0 => clock,
-        1 => format!("yesterday at {clock}"),
+        1 => tr!("yesterday at {time}", time = clock),
         _ => dated([day, today], &clock),
     }
 }
@@ -285,7 +289,7 @@ pub fn upcoming(iso: &str) -> String {
     };
     let days = [at, now()].map(|at| (at + local_offset()).div_euclid(86_400));
     match days[0] - days[1] {
-        1 => format!("tomorrow at {}", clock(iso)),
+        1 => tr!("tomorrow at {time}", time = clock(iso)),
         2.. => dated(days, &clock(iso)),
         _ => day_clock(iso),
     }
@@ -333,10 +337,10 @@ pub fn relative_ago(iso: &str, now: i64) -> String {
     };
     let seconds = (now - at).max(0);
     match seconds {
-        0..60 => "just now".into(),
-        60..3_600 => format!("{}m ago", seconds / 60),
-        3_600..86_400 => format!("{}h ago", seconds / 3_600),
-        _ => format!("{}d ago", seconds / 86_400),
+        0..60 => t("just now").into(),
+        60..3_600 => tr!("{count}m ago", count = seconds / 60),
+        3_600..86_400 => tr!("{count}h ago", count = seconds / 3_600),
+        _ => tr!("{count}d ago", count = seconds / 86_400),
     }
 }
 

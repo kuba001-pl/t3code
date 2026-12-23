@@ -1,8 +1,10 @@
 //! Embeds every file under `assets/icons` and `assets/images` so the asset source needs no
-//! hand-kept list.
+//! hand-kept list, and packs the translations.
 
 use std::fmt::Write as _;
 use std::path::Path;
+
+mod catalogs;
 
 fn main() {
     // `cfg(automation)`: the FIFO driver and frame log, in debug builds and in release builds
@@ -37,6 +39,8 @@ fn main() {
         }
     }
     code.push_str("];\n");
-    let out = Path::new(&std::env::var("OUT_DIR").expect("OUT_DIR")).join("embedded.rs");
-    std::fs::write(out, code).expect("write embedded.rs");
+    let out = std::env::var("OUT_DIR").expect("OUT_DIR");
+    let out = Path::new(&out);
+    std::fs::write(out.join("embedded.rs"), code).expect("write embedded.rs");
+    catalogs::write(out);
 }

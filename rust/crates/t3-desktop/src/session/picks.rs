@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use t3_client::t3_protocol::common::{ModelSelection, ProjectId, RuntimeMode, ThreadId};
 
 use super::{Selection, Session};
+use crate::i18n::t;
 use crate::settings::store;
 use crate::toast::{self, Kind, Toast};
 
@@ -112,8 +113,8 @@ impl Session {
         let kind = "thread.model-selection.set";
         self.thread_command(kind, &id.clone(), fields, cx, move |_, error, cx| {
             if let Some(error) = error {
-                let detail = format!("This model pick was not saved. {error}");
-                let title = "Could not apply model selection";
+                let detail = tr!("This model pick was not saved. {detail}", detail = error);
+                let title = t("Could not apply model selection");
                 toast::show(Toast::new(Kind::Error, title).description(detail), cx);
                 return;
             }

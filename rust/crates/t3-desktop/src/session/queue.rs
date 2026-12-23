@@ -11,6 +11,7 @@ use t3_client::t3_protocol::thread::{
 };
 
 use super::{Outgoing, Session};
+use crate::i18n::t;
 
 /// How a message reaches a thread that may be at work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -72,7 +73,7 @@ impl Queued<'_> {
         let guest = self.guest().and_then(|guest| guest["text"].as_str());
         guest
             .or_else(|| self.message.map(|message| message.text.as_str()))
-            .unwrap_or("Queued message")
+            .unwrap_or(t("Queued message"))
     }
 
     pub fn moves_first(&self) -> bool {
@@ -499,7 +500,7 @@ impl Session {
         let Some((thread, kind, fields)) = command else {
             return done(cx);
         };
-        let failure = Some("Could not send queued message");
+        let failure = Some(t("Could not send queued message"));
         self.queue_command(kind, &thread, fields, failure, cx, done);
     }
 
@@ -703,7 +704,7 @@ impl Session {
             fields,
             cx,
             move |this, error, cx| {
-                let failure = "Could not save the edited queued message.";
+                let failure = t("Could not save the edited queued message.");
                 done(this, error.map(|_| failure.into()), cx);
             },
         );

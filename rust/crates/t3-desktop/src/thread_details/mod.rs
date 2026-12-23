@@ -35,6 +35,7 @@ use t3_client::t3_protocol::common::ThreadId;
 
 use crate::branch_toolbar::BranchToolbar;
 use crate::device_float::CardSpan;
+use crate::i18n::t;
 use crate::menu;
 use crate::pr_detail::PrRef;
 use crate::session::{Page, Selection, Session};
@@ -513,7 +514,7 @@ impl ThreadDetails {
                 div().p_2().child(
                     rows::row("details-choose", theme)
                         .child(icon("sliders-horizontal", px(16.), theme.muted_foreground))
-                        .child(rows::label("Choose what to show"))
+                        .child(rows::label(t("Choose what to show")))
                         .on_click(
                             cx.listener(|this, event: &gpui_kit::ClickEvent, window, cx| {
                                 this.toggle_menu(Menu::Items(event.position()), window, cx);
@@ -827,7 +828,7 @@ impl ThreadDetails {
                         const KEY: &str = "add-to-machine";
                         let faint = if self.submenus.is_open(KEY) { 1. } else { 0.55 };
                         let label =
-                            content("plus", 0., "Add to another machine".into()).opacity(faint);
+                            content("plus", 0., t("Add to another machine").into()).opacity(faint);
                         let rows = |cx: &mut Context<Self>| {
                             let targets = targets.into_iter().map(|target| {
                                 let machine = self.session.read(cx).machine(target);
@@ -851,15 +852,15 @@ impl ThreadDetails {
                         menu::sub(KEY, &self.submenus, None, label, None, theme, cx, rows)
                     });
                     div()
-                        .child(menu::group_label("Run on", theme))
+                        .child(menu::group_label(t("Run on"), theme))
                         .children(rows)
                         .children(add)
                 });
                 let workspaces = offers_workspaces.then(|| {
                     div()
-                        .child(menu::group_label("Workspace", theme))
-                        .child(option(0, "folder", "Current checkout", cx))
-                        .child(option(1, "folder-git-2", "New worktree", cx))
+                        .child(menu::group_label(t("Workspace"), theme))
+                        .child(option(0, "folder", t("Current checkout"), cx))
+                        .child(option(1, "folder-git-2", t("New worktree"), cx))
                 });
                 let both = run_on.is_some() && workspaces.is_some();
                 let body = div()
@@ -893,7 +894,7 @@ impl ThreadDetails {
                     }
                 }))
             });
-        let split = self.split(primary, Menu::Editors, "Choose editor", true, theme, cx);
+        let split = self.split(primary, Menu::Editors, t("Choose editor"), true, theme, cx);
         split
             .when(open, |anchor| {
                 let body = crate::editors::rows(&choice, theme, cx, Self::close_menu);

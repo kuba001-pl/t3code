@@ -10,6 +10,7 @@ use t3_client::t3_protocol::common::{RunStatus, ThreadId};
 use t3_client::t3_protocol::shell::ThreadShell;
 use t3_client::t3_protocol::thread::Run;
 
+use crate::i18n::t;
 use crate::time::{iso_from_ms, parse_iso_ms};
 
 /// A workflow step's agent (`RuntimeSubagent` of kind `workflow_agent`).
@@ -136,13 +137,13 @@ pub fn is_terminal(status: &str) -> bool {
 /// `threadRelationshipStatusLabel`.
 pub fn status_label(status: &str) -> &'static str {
     match status {
-        "running" => "Running",
-        "pending" => "Queued",
-        "waiting" => "Waiting",
-        "completed" => "Done",
-        "failed" => "Failed",
-        "cancelled" | "interrupted" => "Stopped",
-        _ => "Idle",
+        "running" => t("Running"),
+        "pending" => t("Queued"),
+        "waiting" => t("Waiting"),
+        "completed" => t("Done"),
+        "failed" => t("Failed"),
+        "cancelled" | "interrupted" => t("Stopped"),
+        _ => t("Idle"),
     }
 }
 
@@ -453,7 +454,7 @@ fn workflow(agent: &Value) -> Option<Workflow> {
                 None => {
                     titles
                         .entry(index)
-                        .or_insert_with(|| format!("Phase {}", index + 1));
+                        .or_insert_with(|| tr!("Phase {number}", number = index + 1));
                 }
             }
         }

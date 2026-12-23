@@ -3,6 +3,7 @@
 //! pose, size or screen changes, with touches projected onto its screen and drags or two-finger
 //! scrolls turning it. Nothing runs while it is still.
 
+use crate::i18n::t;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -183,9 +184,12 @@ pub fn wheel_orbit(dx: f32, dy: f32, width: f32, height: f32) -> Option<(f32, f3
 pub fn unavailable(model: Option<ModelId>, ax_overlay: bool) -> Option<String> {
     if model == Some(ModelId::IphoneDuo) {
         // Hinge control needs serve-sim's `supportsHingeAngle`, which this server never reports.
-        Some("iPhone Duo 3D requires Device Hub 0.11.0 or newer".into())
+        Some(tr!(
+            "iPhone Duo 3D requires Device Hub {version} or newer",
+            version = "0.11.0"
+        ))
     } else if ax_overlay {
-        Some("Turn off accessibility frames to use 3D".into())
+        Some(t("Turn off accessibility frames to use 3D").into())
     } else {
         None
     }

@@ -10,6 +10,7 @@ use gpui_kit::{
 use serde_json::{Map, Value, json};
 
 use super::ThreadDetails;
+use crate::i18n::t;
 use crate::menu;
 use crate::settings::store;
 use crate::theme::{RADIUS, Theme};
@@ -92,19 +93,19 @@ impl Block {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Environment => "Environment and worktree",
-            Self::OpenIn => "Open in editor",
-            Self::Scripts => "Project scripts",
-            Self::Branch => "Branch and pull request",
-            Self::Git => "Git actions",
-            Self::Repositories => "Repositories",
-            Self::Servers => "Servers",
-            Self::Automations => "Automations",
-            Self::Relationships => "Lineage and side chats",
-            Self::Tasks => "Agent tasks",
-            Self::Usage => "Usage limits",
-            Self::Context => "Context window",
-            Self::MachineLoad => "Machine load",
+            Self::Environment => t("Environment and worktree"),
+            Self::OpenIn => t("Open in editor"),
+            Self::Scripts => t("Project scripts"),
+            Self::Branch => t("Branch and pull request"),
+            Self::Git => t("Git actions"),
+            Self::Repositories => t("Repositories"),
+            Self::Servers => t("Servers"),
+            Self::Automations => t("Automations"),
+            Self::Relationships => t("Lineage and side chats"),
+            Self::Tasks => t("Agent tasks"),
+            Self::Usage => t("Usage limits"),
+            Self::Context => t("Context window"),
+            Self::MachineLoad => t("Machine load"),
         }
     }
 
@@ -257,18 +258,18 @@ pub fn menu_rows<T: 'static>(
     let checks = ITEMS.map(|(id, label)| {
         let shown = visible.has(id);
         let changed = changed.clone();
-        menu::checkbox(id, shown, label, theme).on_click(cx.listener(move |this, _, _, cx| {
+        menu::checkbox(id, shown, t(label), theme).on_click(cx.listener(move |this, _, _, cx| {
             set_item(id, !shown, cx);
             changed(this, false, cx);
         }))
     });
     div()
-        .child(menu::group_label("Show in thread details", theme))
+        .child(menu::group_label(t("Show in thread details"), theme))
         .children(checks)
         .child(menu::separator(theme))
         .child(
             menu::row("details-items-reset", theme)
-                .child(menu::Name("Reset to default".into()))
+                .child(menu::Name(t("Reset to default").into()))
                 .when(!customized, |row| row.opacity(0.64).cursor_default())
                 .when(customized, |row| {
                     row.on_click(cx.listener(move |this, _, _, cx| {
@@ -413,7 +414,7 @@ impl ThreadDetails {
     ) -> AnyElement {
         let row = menu::row("details-copy-path", theme)
             .child(menu::glyph("copy", theme.muted_foreground))
-            .child(menu::Name("Copy full path".into()))
+            .child(menu::Name(t("Copy full path").into()))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.close_menu(cx);
                 if let Some(path) = this.session.read(cx).workspace_folder() {

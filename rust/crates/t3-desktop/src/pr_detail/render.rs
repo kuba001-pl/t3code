@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use super::logic::{self, Outcome, Primary};
 use super::{ComposerMode, Menu, PrDetail, PrDetailEvent, Tab};
+use crate::i18n::t;
 use crate::issues::{actor, avatar, label_chip, markdown};
 use crate::menu;
 use crate::prefs::{mono_font, ui_font};
@@ -252,16 +253,16 @@ impl PrDetail {
                         "maximize-2"
                     },
                     if self.maximized {
-                        "Restore panel"
+                        t("Restore panel size")
                     } else {
-                        "Maximize panel"
+                        t("Maximize panel")
                     },
                     false,
                 )
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(PrDetailEvent::ToggleMaximized))),
             )
             .child(
-                control("pr-close", "panel-right", "Toggle right panel", true)
+                control("pr-close", "panel-right", t("Toggle right panel"), true)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(PrDetailEvent::Close))),
             )
     }
@@ -297,7 +298,7 @@ impl PrDetail {
             .font_weight(FontWeight::MEDIUM)
             .text_color(ink)
             .hover(Styled::underline)
-            .tip("Open on GitHub")
+            .tip(tr!("Open on {provider}", provider = "GitHub"))
             .on_click(move |_, _, cx| cx.open_url(&url))
             .child(format!("#{}", self.reference.number))
             .child(icon("external-link", px(10.), ink))
@@ -426,16 +427,16 @@ impl PrDetail {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(tone)
                     .child(icon("check", px(14.), tone))
-                    .child("Approved")
+                    .child(t("Approved"))
                     .into_any_element()
             } else {
                 let armed = self.armed == Some("approve");
                 let label = if pending == Some("approve") {
-                    "Approving..."
+                    t("Approving...")
                 } else if armed {
-                    "Confirm approve?"
+                    t("Confirm approve?")
                 } else {
-                    "Approve"
+                    t("Approve")
                 };
                 xs_button(
                     "pr-approve",
@@ -464,9 +465,9 @@ impl PrDetail {
             Primary::Merge => {
                 let armed = self.armed == Some("merge");
                 let label = if pending == Some("merge") {
-                    "Merging...".to_owned()
+                    t("Merging...").to_owned()
                 } else if armed {
-                    "Confirm merge?".to_owned()
+                    t("Confirm merge?").to_owned()
                 } else {
                     logic::merge_method_label(&method).to_owned()
                 };
@@ -483,9 +484,9 @@ impl PrDetail {
             Primary::EnableAutoMerge => {
                 let armed = self.armed == Some("enable-auto-merge");
                 let label = if pending == Some("enable-auto-merge") {
-                    "Enabling...".to_owned()
+                    t("Enabling...").to_owned()
                 } else if armed {
-                    "Confirm auto-merge?".to_owned()
+                    t("Confirm auto-merge?").to_owned()
                 } else {
                     logic::auto_merge_label(&method).to_owned()
                 };
@@ -504,7 +505,7 @@ impl PrDetail {
             Primary::Ready => xs_button(
                 "pr-ready",
                 Some("git-pull-request-arrow"),
-                Some("Ready for review".into()),
+                Some(t("Ready for review").into()),
                 Kind::Primary,
                 theme,
             )
@@ -528,12 +529,12 @@ impl PrDetail {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.info_foreground)
                 .child(icon("git-merge", px(14.), theme.info_foreground))
-                .child("Auto-merge")
+                .child(t("Auto-merge"))
                 .into_any_element(),
             Primary::Resolve => xs_button(
                 "pr-resolve-conflicts",
                 Some("triangle-alert"),
-                Some("Resolve conflicts".into()),
+                Some(t("Resolve conflicts").into()),
                 Kind::DestructiveOutline,
                 theme,
             )
@@ -556,9 +557,9 @@ impl PrDetail {
                     .text_color(ink)
                     .child(icon(glyph, px(14.), ink))
                     .child(if primary == Primary::Merged {
-                        "Merged"
+                        t("Merged")
                     } else {
-                        "Closed"
+                        t("Closed")
                     })
                     .into_any_element()
             }
@@ -572,13 +573,13 @@ impl PrDetail {
                 xs_button(
                     "pr-checkout",
                     Some("git-branch"),
-                    Some("Check out".into()),
+                    Some(t("Check out").into()),
                     Kind::Outline,
                     theme,
                 )
                 .when(checkout_open, |b| b.bg(theme.accent))
                 .child(icon("chevron-down", px(14.), theme.muted_foreground).mx(px(-2.)))
-                .tip("Check out this pull request")
+                .tip(t("Check out this pull request"))
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     this.over_trigger = *hovered;
                     cx.notify();
@@ -612,7 +613,7 @@ impl PrDetail {
                         let hover = theme.accent;
                         move |style| style.bg(hover)
                     })
-                    .tip("More pull request actions")
+                    .tip(t("More pull request actions"))
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                         this.over_trigger = *hovered;
                         cx.notify();
@@ -700,13 +701,13 @@ impl PrDetail {
         self.menu_surface("pr-checkout-menu", cx, theme)
             .child(row(
                 "git-branch",
-                "In a separate worktree",
-                "Its own folder and thread. Nothing you have open moves.",
+                t("In a separate worktree"),
+                t("Its own folder and thread. Nothing you have open moves."),
             ))
             .child(row(
                 "folder-git-2",
-                "In this repository",
-                "Switches the branch you are working in.",
+                t("In this repository"),
+                t("Switches the branch you are working in."),
             ))
             .into_any_element()
     }
@@ -754,10 +755,10 @@ impl PrDetail {
                 .child(keys)
         };
         let mut rows: Vec<AnyElement> = vec![
-            item("pr-menu-link", "link-2", "Link to thread".into(), None)
+            item("pr-menu-link", "link-2", t("Link to thread").into(), None)
                 .on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx)))
                 .into_any_element(),
-            item("pr-menu-refresh", "refresh-cw", "Refresh".into(), None)
+            item("pr-menu-refresh", "refresh-cw", t("Refresh").into(), None)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.menu = None;
                     this.load(true, cx);
@@ -771,9 +772,9 @@ impl PrDetail {
                     "pr-menu-guide",
                     "scroll-text",
                     if written {
-                        "Rewrite guide"
+                        t("Rewrite guide")
                     } else {
-                        "Write guide"
+                        t("Write guide")
                     }
                     .into(),
                     None,
@@ -789,9 +790,9 @@ impl PrDetail {
                     "pr-menu-watch",
                     if watching { "eye-off" } else { "eye" },
                     if watching {
-                        "Stop watching"
+                        t("Stop watching")
                     } else {
-                        "Watch for changes"
+                        t("Watch for changes")
                     }
                     .into(),
                     None,
@@ -816,9 +817,9 @@ impl PrDetail {
                         "git-pull-request-draft"
                     },
                     if draft {
-                        "Ready for review"
+                        t("Ready for review")
                     } else {
-                        "Convert to draft"
+                        t("Convert to draft")
                     }
                     .into(),
                     None,
@@ -871,28 +872,33 @@ impl PrDetail {
             item(
                 "pr-menu-open",
                 "arrow-up-right",
-                "Open on GitHub".into(),
+                tr!("Open on {provider}", provider = "GitHub").into(),
                 None,
             )
             .on_click(cx.listener(move |this, _, _, cx| this.open_url(&open_url, cx)))
             .into_any_element(),
         );
         rows.push(
-            item("pr-menu-copy-link", "link-2", "Copy link".into(), None)
+            item("pr-menu-copy-link", "link-2", t("Copy link").into(), None)
                 .child(shortcut("Ctrl+Shift+C"))
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.copy(url.clone(), "Link copied", cx)),
-                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.copy(url.clone(), t("PR link copied"), cx)
+                }))
                 .into_any_element(),
         );
         let number = format!("#{}", self.reference.number);
         rows.push(
-            item("pr-menu-copy-number", "copy", "Copy PR number".into(), None)
-                .child(shortcut("Ctrl+Shift+K"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.copy(number.clone(), "PR number copied", cx);
-                }))
-                .into_any_element(),
+            item(
+                "pr-menu-copy-number",
+                "copy",
+                t("Copy PR number").into(),
+                None,
+            )
+            .child(shortcut("Ctrl+Shift+K"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.copy(number.clone(), "PR number copied", cx);
+            }))
+            .into_any_element(),
         );
         let state = detail["state"].as_str().unwrap_or("open");
         if state == "open" && self.can("close") {
@@ -903,9 +909,9 @@ impl PrDetail {
                     "pr-menu-close",
                     "git-pull-request-closed",
                     if armed {
-                        "Confirm close?"
+                        t("Confirm close?")
                     } else {
-                        "Close pull request"
+                        t("Close pull request")
                     }
                     .into(),
                     Some(theme.error_foreground),
@@ -919,7 +925,7 @@ impl PrDetail {
                 item(
                     "pr-menu-reopen",
                     "git-pull-request-arrow",
-                    "Reopen pull request".into(),
+                    t("Reopen pull request").into(),
                     None,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.perform("reopen", cx)))
@@ -1066,7 +1072,7 @@ impl PrDetail {
                             actor(&author, theme).into_any_element(),
                             div()
                                 .flex_none()
-                                .child(format!("updated {updated}"))
+                                .child(tr!("updated {}", _ = updated))
                                 .into_any_element(),
                         ],
                         theme,
@@ -1082,11 +1088,11 @@ impl PrDetail {
                             .font_family(mono_font())
                             .cursor_pointer()
                             .hover(move |style| style.bg(hover))
-                            .tip("Copy checkout command")
+                            .tip(t("Copy checkout command"))
                             .on_click(cx.listener({
                                 let checkout = checkout.clone();
                                 move |this, _, _, cx| {
-                                    this.copy(checkout.clone(), "Checkout command copied", cx);
+                                    this.copy(checkout.clone(), t("Checkout command copied"), cx);
                                 }
                             }))
                             .child(checkout),
@@ -1132,11 +1138,11 @@ impl PrDetail {
                                     .truncate()
                                     .cursor_pointer()
                                     .hover(move |style| style.bg(hover))
-                                    .tip("Copy pull request branch")
+                                    .tip(t("Copy pull request branch"))
                                     .on_click(cx.listener({
                                         let head = head.clone();
                                         move |this, _, _, cx| {
-                                            this.copy(head.clone(), "Branch name copied", cx);
+                                            this.copy(head.clone(), t("Branch name copied"), cx);
                                         }
                                     }))
                                     .child(head),
@@ -1450,14 +1456,14 @@ impl PrDetail {
             .gap_2()
             .child(meta_row(
                 "users",
-                "Reviewers",
+                t("Reviewers"),
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.))
                     .when(reviewers.is_empty(), |row| {
-                        row.child(div().text_color(theme.muted_foreground).child("None"))
+                        row.child(div().text_color(theme.muted_foreground).child(t("None")))
                     })
                     .when(!reviewers.is_empty(), |row| row.child(reviewer_avatars))
                     .child(
@@ -1475,14 +1481,14 @@ impl PrDetail {
                 |meta| {
                     meta.child(meta_row(
                         "tag",
-                        "Labels",
+                        t("Labels"),
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
                             .gap_1()
                             .when(labels.is_empty(), |row| {
-                                row.child(div().text_color(theme.muted_foreground).child("None"))
+                                row.child(div().text_color(theme.muted_foreground).child(t("None")))
                             })
                             .children(
                                 labels
@@ -1505,7 +1511,7 @@ impl PrDetail {
         let description = div()
             .child(self.section_heading(
                 "pr-description",
-                "Description".into(),
+                t("Description").into(),
                 self.description_open,
                 theme,
                 |this| this.description_open = !this.description_open,
@@ -1529,7 +1535,7 @@ impl PrDetail {
             div()
                 .child(self.section_heading(
                     "pr-checks",
-                    "Checks".into(),
+                    t("Checks").into(),
                     self.checks_open,
                     theme,
                     |this| this.checks_open = !this.checks_open,
@@ -1543,7 +1549,7 @@ impl PrDetail {
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child("No checks reported."),
+                                    .child(t("No checks reported.")),
                             );
                         }
                         list.children(checks.iter().enumerate().map(|(index, check)| {
@@ -1631,9 +1637,9 @@ impl PrDetail {
                     "pr-comment-filter",
                     Some("list-filter"),
                     Some(if hidden > 0 {
-                        format!("{hidden} hidden").into()
+                        tr!("{hidden} hidden", hidden).into()
                     } else {
-                        "Filter".into()
+                        t("Filter").into()
                     }),
                     Kind::GhostMuted,
                     theme,
@@ -1673,12 +1679,17 @@ impl PrDetail {
                             .child(label);
                         menu::reachable(row, label, hover)
                     };
-                let bots = check_row("pr-filter-bots", "Bot comments", self.show_bots, |this| {
-                    this.show_bots = !this.show_bots;
-                });
+                let bots = check_row(
+                    "pr-filter-bots",
+                    t("Bot comments"),
+                    self.show_bots,
+                    |this| {
+                        this.show_bots = !this.show_bots;
+                    },
+                );
                 let resolved = check_row(
                     "pr-filter-resolved",
-                    "Resolved or dismissed",
+                    t("Resolved or dismissed"),
                     self.show_resolved,
                     |this| this.show_resolved = !this.show_resolved,
                 );
@@ -1693,7 +1704,7 @@ impl PrDetail {
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.muted_foreground)
-                                    .child("Show"),
+                                    .child(t("Show")),
                             )
                             .child(bots)
                             .child(resolved),
@@ -1706,9 +1717,9 @@ impl PrDetail {
             Some("arrow-down-up"),
             Some(
                 if self.newest_first {
-                    "Newest first"
+                    t("Newest first")
                 } else {
-                    "Oldest first"
+                    t("Oldest first")
                 }
                 .into(),
             ),
@@ -1751,7 +1762,7 @@ impl PrDetail {
                 .py_2()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("No comments yet.")
+                .child(t("No comments yet."))
                 .into_any_element()
         } else if ordered.is_empty() {
             div()
@@ -1759,9 +1770,12 @@ impl PrDetail {
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child(if hidden == 1 {
-                    "The only comment is hidden by the filter.".to_owned()
+                    t("The only comment is hidden by the filter.").to_owned()
                 } else {
-                    format!("All {hidden} comments are hidden by the filter.")
+                    tr!(
+                        "All {count} comments are hidden by the filter.",
+                        count = hidden
+                    )
                 })
                 .into_any_element()
         } else {
@@ -1779,7 +1793,7 @@ impl PrDetail {
         div()
             .child(self.section_heading(
                 "pr-comments",
-                format!("Comments ({count})"),
+                tr!("Comments ({count})", count),
                 self.comments_open,
                 theme,
                 |this| this.comments_open = !this.comments_open,
@@ -1819,7 +1833,7 @@ impl PrDetail {
                     .when_some(url, |time, url| {
                         time.cursor_pointer()
                             .hover(move |style| style.text_color(hover).underline())
-                            .tip("Open comment on host")
+                            .tip(t("Open comment on host"))
                             .on_click(move |_, _, cx| cx.open_url(&url))
                     })
                     .child(crate::time::relative_ago(at, now)),
@@ -1884,7 +1898,14 @@ impl PrDetail {
                 xs_button(
                     ElementId::Name(format!("pr-resolve-{id}").into()),
                     None,
-                    Some(if resolved { "Unresolve" } else { "Resolve" }.into()),
+                    Some(
+                        if resolved {
+                            t("Unresolve")
+                        } else {
+                            t("Resolve")
+                        }
+                        .into(),
+                    ),
                     Kind::Ghost,
                     theme,
                 )
@@ -1914,7 +1935,7 @@ impl PrDetail {
                             .child(path),
                     )
                     .when(outdated, |row| {
-                        row.child(div().flex_none().child("Outdated"))
+                        row.child(div().flex_none().child(t("Outdated")))
                     }),
             )
         });
@@ -1923,9 +1944,9 @@ impl PrDetail {
             let open = self.expanded.contains(&key);
             let reply_count = item.replies.len();
             let label = if thread.is_some_and(|t| t["isResolved"] == true) {
-                "Resolved"
+                t("Resolved")
             } else {
-                "Review dismissed"
+                t("Review dismissed")
             };
             let hover = theme.muted;
             let toggle_key = key.clone();
@@ -2153,21 +2174,21 @@ impl PrDetail {
         });
         let (title, hint) = if self.guide_running {
             (
-                "Writing a review guide",
-                "An agent is reading the change. A large one takes a few minutes. You can leave; you will be told when it is ready.".to_owned(),
+                t("Writing a review guide"),
+                t("An agent is reading the change. A large one takes a few minutes. You can leave; you will be told when it is ready.").to_owned(),
             )
         } else if let Some(failure) = &failure {
-            ("Could not write a review guide", failure.clone())
+            (t("Could not write a review guide"), failure.clone())
         } else if written {
             (
-                "Review guide",
+                t("Review guide"),
                 "This guide was written elsewhere; open it in the web app to take the tour."
                     .to_owned(),
             )
         } else {
             (
-                "No review guide yet",
-                "A guide is a tour of the change: stops through the code in reading order, with the calls only a maintainer can make.".to_owned(),
+                t("No review guide yet"),
+                t("A guide is a tour of the change: stops through the code in reading order, with the calls only a maintainer can make.").to_owned(),
             )
         };
         div()
@@ -2205,11 +2226,11 @@ impl PrDetail {
                         "pr-guide-write",
                         Some("scroll-text"),
                         if self.guide_running {
-                            "Reading the change..."
+                            t("Reading the change...")
                         } else if failure.is_some() {
-                            "Try again"
+                            t("Try again")
                         } else {
-                            "Write guide"
+                            t("Write guide")
                         },
                         false,
                         theme,
@@ -2263,7 +2284,7 @@ impl PrDetail {
                 let border = theme.border;
                 move |style| style.border_color(border)
             })
-            .tip("Comment on pull request")
+            .tip(t("Comment on pull request"))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.composer_open = !this.composer_open;
                 if this.composer_open {
@@ -2324,10 +2345,14 @@ impl PrDetail {
                 .bg(crate::diff::header::segmented_track(theme))
                 .child(toggle(
                     "pr-composer-comment",
-                    "Comment",
+                    t("Comment"),
                     ComposerMode::Comment,
                 ))
-                .child(toggle("pr-composer-review", "Review", ComposerMode::Review))
+                .child(toggle(
+                    "pr-composer-review",
+                    t("Review"),
+                    ComposerMode::Review,
+                ))
         });
         let state = detail["state"].as_str().unwrap_or("open");
         let follow_up = (!review)
@@ -2418,9 +2443,9 @@ impl PrDetail {
                         None,
                         Some(
                             if sending {
-                                "Submitting..."
+                                t("Submitting...")
                             } else {
-                                "Submit review"
+                                t("Submit review")
                             }
                             .into(),
                         ),
@@ -2444,12 +2469,12 @@ impl PrDetail {
                     let armed = self.armed == Some("close-with-comment");
                     let label = if close {
                         if armed {
-                            "Confirm close?"
+                            t("Confirm close?")
                         } else {
-                            "Close with comment"
+                            t("Close with comment")
                         }
                     } else {
-                        "Reopen with comment"
+                        t("Reopen with comment")
                     };
                     xs_button(
                         "pr-comment-close",
@@ -2483,7 +2508,14 @@ impl PrDetail {
                     xs_button(
                         "pr-comment-send",
                         Some("send"),
-                        Some(if sending { "Posting..." } else { "Comment" }.into()),
+                        Some(
+                            if sending {
+                                t("Posting...")
+                            } else {
+                                t("Comment")
+                            }
+                            .into(),
+                        ),
                         Kind::Outline,
                         theme,
                     )
@@ -2548,7 +2580,7 @@ impl PrDetail {
                             .when(field.read(cx).value().is_empty(), |parent| {
                                 parent.child(crate::ui::textarea_hint(
                                     if *field == self.comment {
-                                        "Leave a comment"
+                                        t("Leave a comment")
                                     } else {
                                         "Leave a review summary"
                                     },
@@ -2603,9 +2635,9 @@ impl PrDetail {
 
 fn verdict_presentation(verdict: &str) -> (&'static str, &'static str) {
     match verdict {
-        "approve" => ("check", "Approve"),
-        "request-changes" => ("circle-x", "Request changes"),
-        _ => ("message-square", "Comment"),
+        "approve" => ("check", t("Approve")),
+        "request-changes" => ("circle-x", t("Request changes")),
+        _ => ("message-square", t("Comment")),
     }
 }
 
@@ -2642,7 +2674,7 @@ impl Render for PrDetail {
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child("Pull requests unavailable"),
+                        .child(t("Pull requests unavailable")),
                 )
                 .child(
                     div()
@@ -2655,7 +2687,7 @@ impl Render for PrDetail {
                     crate::settings::widgets::outline_button(
                         "pr-retry",
                         Some("refresh-cw"),
-                        "Try again",
+                        t("Try again"),
                         true,
                         &theme,
                     )
@@ -2666,7 +2698,7 @@ impl Render for PrDetail {
                 .p_4()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("Loading…")
+                .child(t("Loading…"))
                 .into_any_element(),
             (Some(detail), _) => match self.tab {
                 Tab::Summary => div()

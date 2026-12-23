@@ -11,6 +11,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 
 use super::search::{self, Query};
 use super::{Act, Detail, Item, Palette, View, location};
+use crate::i18n::t;
 use crate::session::Session;
 
 /// `THREAD_SEARCH_DEBOUNCE_MS`, `THREAD_SEARCH_MULTI_ENV_DEBOUNCE_MS`.
@@ -222,7 +223,7 @@ impl Palette {
             let mut item = items.swap_remove(place);
             if let Detail::Thread { hint, .. } = &mut item.detail {
                 *hint = Some(search::Hint {
-                    label: if hit.user { "You" } else { "Agent" },
+                    label: if hit.user { t("You") } else { t("Agent") },
                     message: Some(hit.user),
                     ranges: search::snippet_ranges(&hit.snippet, &messages.query),
                     text: hit.snippet.clone(),

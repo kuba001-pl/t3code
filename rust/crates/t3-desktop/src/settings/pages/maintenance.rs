@@ -6,6 +6,7 @@ use gpui_kit::{
 };
 use serde_json::Value;
 
+use crate::i18n::t;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Page, SettingsView, page_section, title};
 use crate::theme::Theme;
@@ -29,7 +30,7 @@ pub fn cleanup_unavailable(id: &str, heading: &str, theme: &Theme) -> AnyElement
                     .text_sm()
                     .line_height(px(20.))
                     .text_color(theme.muted_foreground)
-                    .child(CLEANUP_UNSUPPORTED),
+                    .child(t(CLEANUP_UNSUPPORTED)),
             )
             .child(widgets::group(Vec::new(), theme).h(px(2.))),
         theme,
@@ -54,9 +55,12 @@ pub fn worktree_cleanup_rows(
         }
     };
     let rows = [
-        ("worktreeOnDelete", "Delete worktrees with deleted threads"),
-        ("worktreeOnMerge", "Delete merged worktrees"),
-        ("worktreeUnchanged", "Delete unchanged worktrees"),
+        (
+            "worktreeOnDelete",
+            t("Delete worktrees with deleted threads"),
+        ),
+        ("worktreeOnMerge", t("Delete merged worktrees")),
+        ("worktreeUnchanged", t("Delete unchanged worktrees")),
     ];
     div()
         .flex()
@@ -79,14 +83,14 @@ pub fn render(
     let updates = vec![
         view.switch_row(
             "provider-update-checks",
-            "Check installed provider CLIs for newer available versions and fetch model catalog updates. When off, new models may not appear.",
+            t("Check installed provider CLIs for newer available versions and fetch model catalog updates. When off, new models may not appear."),
             "enableProviderUpdateChecks",
             theme,
             cx,
         ),
         view.switch_row(
             "continue-threads-after-server-update",
-            "Automatically resume interrupted threads after an update, crash, or machine restart on the selected environments.",
+            t("Automatically resume interrupted threads after an update, crash, or machine restart on the selected environments."),
             "continueThreadsAfterServerUpdate",
             theme,
             cx,
@@ -95,10 +99,12 @@ pub fn render(
     let profile = view.str("backgroundActivityProfile", cx);
     let description = match profile.as_str() {
         "performance" => {
-            "Allows scoped background probes while any subscribed client remains connected."
+            t("Allows scoped background probes while any subscribed client remains connected.")
         }
-        "battery-saver" => "Also pauses background probes when the host or client is on battery.",
-        _ => "Pauses probes for idle clients, locked hosts, or low power mode.",
+        "battery-saver" => {
+            t("Also pauses background probes when the host or client is on battery.")
+        }
+        _ => t("Pauses probes for idle clients, locked hosts, or low power mode."),
     };
     let info = div()
         .id("background-policy-info")
@@ -109,7 +115,7 @@ pub fn render(
         .rounded(px(4.))
         .child(crate::ui::icon("info", px(14.), theme.muted_foreground))
         .tip(
-            "This shared policy gates background work such as Git refreshes and provider health probes after their individual intervals elapse.",
+            t("This shared policy gates background work such as Git refreshes and provider health probes after their individual intervals elapse."),
         );
     let background = vec![
         Row::new(title("background-activity"))
@@ -119,9 +125,9 @@ pub fn render(
                 "background-activity",
                 &Value::from(profile.clone()),
                 super::choices(&[
-                    ("balanced", "Balanced"),
-                    ("performance", "Performance"),
-                    ("battery-saver", "Battery saver"),
+                    ("balanced", t("Balanced")),
+                    ("performance", t("Performance")),
+                    ("battery-saver", t("Battery saver")),
                 ]),
                 160.,
                 theme,
@@ -131,7 +137,7 @@ pub fn render(
             .render(theme),
         view.switch_row(
             "keep-awake-while-agents-work",
-            "Stop the computer from going to sleep while agents are working, and let it sleep once they finish. Closing a laptop lid still puts it to sleep.",
+            t("Stop the computer from going to sleep while agents are working, and let it sleep once they finish. Closing a laptop lid still puts it to sleep."),
             "keepAwakeWhileAgentsWork",
             theme,
             cx,
@@ -140,26 +146,34 @@ pub fn render(
     let artifacts = if view.capability("storageCleanup", cx) {
         page_section(
             "storage-artifacts",
-            "Artifacts and logs",
+            t("Artifacts and logs"),
             vec![worktree_cleanup_rows(view, theme, cx)],
             theme,
         )
     } else {
-        cleanup_unavailable("storage-artifacts", "Artifacts and logs", theme)
+        cleanup_unavailable("storage-artifacts", t("Artifacts and logs"), theme)
     };
     let diagnostics = vec![
         Row::new(title("diagnostics"))
-            .description("Inspect processes, resource use, and logs on this environment.")
+            .description(t(
+                "Inspect processes, resource use, and logs on this environment.",
+            ))
             .control(
-                widgets::outline_button("view-diagnostics", None, "View diagnostics", false, theme)
-                    .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Diagnostics, cx))),
+                widgets::outline_button(
+                    "view-diagnostics",
+                    None,
+                    t("View diagnostics"),
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Diagnostics, cx))),
             )
             .render(theme),
     ];
     vec![
-        page_section("updates", "Updates", updates, theme),
-        page_section("background", "Background activity", background, theme),
+        page_section("updates", t("Updates"), updates, theme),
+        page_section("background", t("Background activity"), background, theme),
         artifacts,
-        page_section("diagnostics-section", "Diagnostics", diagnostics, theme),
+        page_section("diagnostics-section", t("Diagnostics"), diagnostics, theme),
     ]
 }

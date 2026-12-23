@@ -13,6 +13,7 @@ use t3_preview::protocol::{Kind, Reply, Request, Table};
 use super::worker::{Answered, REQUEST_TIME, Worker};
 use super::{border, failure_text, loading, notice, plural, scroll_key, stopped_text, tool};
 use crate::attachments::size_label;
+use crate::i18n::t;
 use crate::locale;
 use crate::settings::widgets::{menu_item, select_row_fill, select_step, select_trigger};
 use crate::theme::Theme;
@@ -190,13 +191,13 @@ impl SqliteView {
             .with_priority(1)
         });
         let range = if table.count == 0 {
-            "0 rows".to_owned()
+            t("0 rows").to_owned()
         } else {
-            format!(
-                "{}–{} of {}",
-                locale::number(self.page * PAGE + 1),
-                locale::number(table.count.min((self.page + 1) * PAGE)),
-                locale::number(table.count)
+            tr!(
+                "{start}–{end} of {total}",
+                start = locale::number(self.page * PAGE + 1),
+                end = locale::number(table.count.min((self.page + 1) * PAGE)),
+                total = locale::number(table.count)
             )
         };
         let (back, next) = (
@@ -224,18 +225,22 @@ impl SqliteView {
                     .children(popup),
             )
             .child(
-                tool("sqlite-back", "chevron-left", "Previous rows", back, theme).when(
+                tool(
+                    "sqlite-back",
+                    "chevron-left",
+                    t("Previous rows"),
                     back,
-                    |button| {
-                        button.on_click(cx.listener(move |this, _, _, cx| {
-                            this.load(at, page - 1, cx);
-                        }))
-                    },
-                ),
+                    theme,
+                )
+                .when(back, |button| {
+                    button.on_click(cx.listener(move |this, _, _, cx| {
+                        this.load(at, page - 1, cx);
+                    }))
+                }),
             )
             .child(div().flex_none().child(range))
             .child(
-                tool("sqlite-next", "chevron-right", "Next rows", next, theme).when(
+                tool("sqlite-next", "chevron-right", t("Next rows"), next, theme).when(
                     next,
                     |button| {
                         button.on_click(cx.listener(move |this, _, _, cx| {
@@ -328,7 +333,7 @@ impl SqliteView {
                             div()
                                 .p_6()
                                 .text_color(theme.muted_foreground)
-                                .child("This table is empty."),
+                                .child(t("This table is empty.")),
                         )
                     }),
             )
@@ -359,7 +364,7 @@ fn shown(answer: Answered) -> Rows {
             rows,
         },
         Ok((Reply::Error { failure }, _)) => Rows::Failed(failure.text()),
-        Ok(_) => Rows::Failed("Could not preview this file.".into()),
+        Ok(_) => Rows::Failed(t("Could not preview this file.").into()),
         Err(stopped) => Rows::Failed(stopped_text(stopped, Kind::Sqlite)),
     }
 }
@@ -374,12 +379,12 @@ impl Render for SqliteView {
                     .p_6()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("This database has no readable tables."),
+                    .child(t("This database has no readable tables.")),
             );
         };
         let columns = match &self.rows {
             Rows::Shown { columns, .. } => plural(columns.len(), "column", "columns"),
-            _ => "… columns".into(),
+            _ => t("… columns").into(),
         };
         let status = format!(
             "{} · {columns} · {}",
@@ -395,8 +400,9 @@ impl Render for SqliteView {
                 widths,
             } => self.table(columns, rows, widths, &theme, cx),
         };
-        let limits =
-            "Read-only. Up to 50 columns and 1,024 characters per cell. Blob contents are omitted.";
+        let limits = t(
+            "Read-only. Up to 50 columns and 1,024 characters per cell. Blob contents are omitted.",
+        );
         frame
             .child(self.toolbar(table, &theme, cx))
             .child(

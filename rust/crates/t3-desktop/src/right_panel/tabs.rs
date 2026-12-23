@@ -15,6 +15,7 @@ use gpui_kit::{
 
 use super::{PanelState, RightPanel, Surface};
 use crate::context_menu::{self, Item, KeyOutcome, MenuState};
+use crate::i18n::t;
 use crate::settings::widgets::ghost_button;
 use crate::subagents::logic;
 use crate::theme::{INFO, Theme};
@@ -103,7 +104,7 @@ impl RightPanel {
                     .tab_title(cx)
                     .map(|title| title.to_string())
             })
-            .unwrap_or_else(|| "Device".to_owned());
+            .unwrap_or_else(|| t("Device").to_owned());
         let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
         input.update(cx, |input, cx| {
             input.focus(window, cx);
@@ -171,25 +172,25 @@ impl RightPanel {
         let count = state.surfaces.len();
         let mut items = Vec::new();
         match &surface {
-            Surface::Thread(_) => items.push(Item::new("main", "Open in main view")),
-            Surface::Device => items.push(Item::new("rename", "Rename")),
+            Surface::Thread(_) => items.push(Item::new("main", t("Open in main view"))),
+            Surface::Device => items.push(Item::new("rename", t("Rename"))),
             Surface::File(_) => {
                 if state.preview.as_ref() == Some(&surface) {
-                    items.push(Item::new("keep", "Keep open"));
+                    items.push(Item::new("keep", t("Keep open")));
                 }
-                items.push(Item::new("copy", "Copy path"));
+                items.push(Item::new("copy", t("Copy path")));
             }
             _ => {}
         }
         items.push(if self.selected(state).contains(&surface) {
-            Item::new("selected", "Close selected tabs")
+            Item::new("selected", t("Close selected tabs"))
         } else {
-            Item::new("close", "Close")
+            Item::new("close", t("Close"))
         });
         items.extend([
-            Item::new("others", "Close others").disabled(count <= 1),
-            Item::new("right", "Close to the right").disabled(index + 1 >= count),
-            Item::new("all", "Close all"),
+            Item::new("others", t("Close others")).disabled(count <= 1),
+            Item::new("right", t("Close to the right")).disabled(index + 1 >= count),
+            Item::new("all", t("Close all")),
         ]);
         self.menu = Some((MenuState::new(items, position), surface));
         window.focus(&self.menu_focus, cx);
@@ -356,14 +357,14 @@ impl RightPanel {
                 .child(arrow(
                     "tabs-left",
                     "chevron-left",
-                    "Scroll tabs left",
+                    t("Scroll tabs left"),
                     overflow.left,
                     -1.,
                 ))
                 .child(arrow(
                     "tabs-right",
                     "chevron-right",
-                    "Scroll tabs right",
+                    t("Scroll tabs right"),
                     overflow.right,
                     1.,
                 ))
@@ -408,12 +409,12 @@ impl RightPanel {
         let mut tint = None;
         let mut dot = None;
         let (glyph, title): (&str, SharedString) = match &surface {
-            Surface::Diff => ("file-diff", "Diff".into()),
-            Surface::Files => ("files", "Files".into()),
-            Surface::LinkedItems => ("link-2", "Linked items".into()),
+            Surface::Diff => ("file-diff", t("Diff").into()),
+            Surface::Files => ("files", t("Files").into()),
+            Surface::LinkedItems => ("link-2", t("Linked items").into()),
             Surface::Subagents => {
                 dot = self.subagents_dot(theme, cx);
-                ("bot", "Subagents".into())
+                ("bot", t("Subagents").into())
             }
             Surface::File(_) => {
                 let path = surface.file_path().unwrap_or_default();
@@ -446,7 +447,7 @@ impl RightPanel {
                         ("bot", logic::display_title(&chat.title).into())
                     }
                     Some(chat) => ("messages-square", chat.title.clone().into()),
-                    None => ("messages-square", "Thread".into()),
+                    None => ("messages-square", t("Thread").into()),
                 }
             }
             Surface::Device => (
@@ -455,7 +456,7 @@ impl RightPanel {
                     .and_then(|state| state.device_title.clone())
                     .map(SharedString::from)
                     .or_else(|| self.device.read(cx).tab_title(cx))
-                    .unwrap_or_else(|| "Device".into()),
+                    .unwrap_or_else(|| t("Device").into()),
             ),
             Surface::Terminal(id) => (
                 "square-terminal",
@@ -507,7 +508,7 @@ impl RightPanel {
         let renamed = surface == Surface::Device && self.renaming.is_some();
         let hover = theme.accent.opacity(0.6);
         let foreground = theme.foreground;
-        let close_label: SharedString = format!("Close {title}").into();
+        let close_label: SharedString = tr!("Close {title}", title).into();
         div()
             .id(SharedString::from(format!("tab-{surface:?}")))
             .group(group.clone())

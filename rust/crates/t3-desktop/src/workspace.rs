@@ -13,6 +13,7 @@ use crate::attachment_view::{
 };
 use crate::composer::{Composer, ConfirmRemoveImage};
 use crate::device_float::{DeviceFloat, InsetsChanged};
+use crate::i18n::t;
 use crate::palette::{Palette, PaletteEvent};
 use crate::prefs::ui_font;
 use crate::right_panel::RightPanel;
@@ -166,7 +167,7 @@ impl Workspace {
         let stack = window.context_stack();
         let within = |name: &str| stack.iter().any(|context| context.contains(name));
         let chat = self.session.read(cx).page == crate::session::Page::Chat;
-        if self.is_covered() || within("Terminal") || !chat {
+        if self.is_covered() || within(t("Terminal")) || !chat {
             return;
         }
         let keys = &event.keystroke;
@@ -180,7 +181,7 @@ impl Workspace {
                 open
             });
             let stops = !found
-                && (!within("Input")
+                && (!within(t("Input"))
                     || self
                         .composer
                         .update(cx, |composer, cx| composer.is_empty_and_focused(window, cx)))
@@ -327,7 +328,7 @@ impl Workspace {
         let server_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:3773"));
         let pairing_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Paste a one-time token or pairing secret")
+            InputState::new(window, cx).placeholder(t("Paste a one-time token or pairing secret"))
         });
         cx.subscribe_in(
             &terminal,
@@ -691,18 +692,18 @@ impl Workspace {
                 this.ask(
                     PendingConfirmArgs {
                         dialog: crate::dialog::Confirm {
-                            title: "Edit from here?".into(),
+                            title: t("Edit from here?").into(),
                             description: Some(
-                                "Rewind chat to before this message. Your prompt and attachments return to the composer. “Revert files too” also undoes your own edits."
+                                t("Rewind chat to before this message. Your prompt and attachments return to the composer. “Revert files too” also undoes your own edits.")
                                     .into(),
                             ),
                             action: Some(crate::dialog::Action {
-                                label: "Revert and keep changes",
+                                label: t("Revert and keep changes"),
                                 destructive: false,
                                 small: false,
                             }),
                             other: Some(crate::dialog::Other {
-                                label: "Revert files too",
+                                label: t("Revert files too"),
                                 disabled: !event.files,
                                 run: std::rc::Rc::new(rewind(true)),
                             }),
@@ -1077,7 +1078,7 @@ impl Workspace {
                         format!("This merges #{} using {method}.", merge.reference.number).into(),
                     ),
                     action: Some(crate::dialog::Action {
-                        label: "Merge",
+                        label: t("Merge"),
                         destructive: false,
                         small: true,
                     }),
@@ -1141,10 +1142,10 @@ impl Workspace {
                 let (editor, project, id) =
                     (editor.clone(), event.project.clone(), event.id.clone());
                 let dialog = crate::dialog::Confirm {
-                    title: format!("Delete action \"{}\"?", event.name).into(),
-                    description: Some("This action cannot be undone.".into()),
+                    title: tr!("Delete action \"{}\"?", _ = event.name).into(),
+                    description: Some(t("This action cannot be undone.").into()),
                     action: Some(crate::dialog::Action {
-                        label: "Delete action",
+                        label: t("Delete action"),
                         destructive: true,
                         small: false,
                     }),
@@ -1206,21 +1207,25 @@ impl Workspace {
         let name = name.unwrap_or_else(|| "this thread".to_owned());
         let (title, description) = match (exit, &event.group) {
             (ThreadExit::Unpin, Some(_)) => (
-                format!("Unpin group \"{name}\"?"),
-                Some("This will move the group's threads out of your pinned section."),
+                tr!("Unpin group \"{name}\"?", name),
+                Some(t(
+                    "This will move the group's threads out of your pinned section.",
+                )),
             ),
             (ThreadExit::Unpin, None) => (
-                format!("Unpin thread \"{name}\"?"),
-                Some("This will move the thread out of your pinned section."),
+                tr!("Unpin thread \"{title}\"?", title = name),
+                Some(t("This will move the thread out of your pinned section.")),
             ),
-            (ThreadExit::Archive, _) => (format!("Archive thread \"{name}\"?"), None),
+            (ThreadExit::Archive, _) => (tr!("Archive thread \"{title}\"?", title = name), None),
             (ThreadExit::Delete, _) if side_chat => (
-                format!("Delete side chat \"{name}\"?"),
-                Some("This permanently clears its conversation history."),
+                tr!("Delete side chat \"{title}\"?", title = name),
+                Some(t("This permanently clears its conversation history.")),
             ),
             (ThreadExit::Delete, _) => (
-                format!("Delete thread \"{name}\"?"),
-                Some("This permanently clears conversation history for this thread."),
+                tr!("Delete thread \"{title}\"?", title = name),
+                Some(t(
+                    "This permanently clears conversation history for this thread.",
+                )),
             ),
         };
         if self.palette.is_some() {
@@ -1525,7 +1530,7 @@ impl Workspace {
                     .group_hover("sidebar-rail", move |style| style.bg(line)),
             )
             .when(self.sidebar_drag.is_none(), |rail| {
-                rail.tip("Drag to resize sidebar")
+                rail.tip(t("Drag to resize sidebar"))
             })
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,
@@ -1991,7 +1996,7 @@ impl Workspace {
             vec![
                 standalone::header(
                     "Pair with this environment",
-                    "Enter a pairing token to start a session with this environment.",
+                    t("Enter a pairing token to start a session with this environment."),
                     &theme,
                 )
                 .into_any_element(),
@@ -2001,12 +2006,12 @@ impl Workspace {
                     .flex_col()
                     .gap_4()
                     .child(standalone::labelled(
-                        "Server URL",
+                        t("Server URL"),
                         input(&self.server_input),
                         &theme,
                     ))
                     .child(standalone::labelled(
-                        "Pairing token",
+                        t("Pairing token"),
                         input(&self.pairing_input),
                         &theme,
                     ))
@@ -2018,7 +2023,7 @@ impl Workspace {
                             .child(
                                 button(
                                     "pair",
-                                    if busy { "Pairing..." } else { "Continue" },
+                                    if busy { t("Pairing...") } else { t("Continue") },
                                     ButtonKind::Primary,
                                     &theme,
                                 )
@@ -2029,7 +2034,7 @@ impl Workspace {
                                 crate::settings::widgets::outline_button(
                                     "reload",
                                     None,
-                                    "Reload app",
+                                    t("Reload app"),
                                     false,
                                     &theme,
                                 )
@@ -2096,7 +2101,7 @@ impl Workspace {
                         ),
                     )
                     .child(
-                        button("retry", "Retry", ButtonKind::Primary, &theme).on_click(
+                        button("retry", t("Retry"), ButtonKind::Primary, &theme).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.session.update(cx, |session, cx| {
                                     session.retry(session.current, cx);
@@ -2379,7 +2384,7 @@ impl Render for Workspace {
                     .justify_center()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("Connecting…"),
+                    .child(t("Connecting…")),
             ),
             _ => {
                 root.child(
@@ -2548,8 +2553,8 @@ const SIDEBAR_COLLAPSE_DRAG_RATIO: f32 = 0.75;
 fn terminal_close_dialog(labels: &[String]) -> crate::dialog::Confirm {
     if let [label] = labels {
         return crate::dialog::Confirm {
-            title: format!("Close terminal \"{label}\"?").into(),
-            description: Some("This stops the running process and clears its history.".into()),
+            title: tr!("Close terminal \"{label}\"?", label).into(),
+            description: Some(t("This stops the running process and clears its history.").into()),
             ..Default::default()
         };
     }
@@ -2559,10 +2564,13 @@ fn terminal_close_dialog(labels: &[String]) -> crate::dialog::Confirm {
         .collect::<Vec<_>>()
         .join(", ");
     crate::dialog::Confirm {
-        title: format!("Close {} terminals?", labels.len()).into(),
+        title: tr!("Close {count} terminals?", count = labels.len()).into(),
         description: Some(
-            format!("This stops their running processes and clears their histories: {names}.")
-                .into(),
+            tr!(
+                "This stops their running processes and clears their histories: {labels}.",
+                labels = names
+            )
+            .into(),
         ),
         ..Default::default()
     }

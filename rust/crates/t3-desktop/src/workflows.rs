@@ -23,6 +23,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 use t3_client::{ConnectionStatus, StreamEvent};
 
 use crate::bridge::{self, Pump};
+use crate::i18n::t;
 use crate::prefs::{mono_font, ui_font};
 use crate::session::Session;
 use crate::session::machine::Machine;
@@ -594,7 +595,12 @@ impl WorkflowsView {
         match action {
             Pending::Leave(place) => self.enter(place, window, cx),
             Pending::Cancel(run_id) => {
-                self.act_on_run("workflows.cancel", run_id, "Could not cancel the run", cx);
+                self.act_on_run(
+                    "workflows.cancel",
+                    run_id,
+                    t("Could not cancel the run"),
+                    cx,
+                );
             }
             Pending::Delete(name) => {
                 let target = name.clone();
@@ -697,7 +703,7 @@ impl WorkflowsView {
             .items_center()
             .gap_3()
             .child(
-                crumb("Workflows".into(), !editing, "workflows-crumb").when(editing, |crumb| {
+                crumb(t("Workflows").into(), !editing, "workflows-crumb").when(editing, |crumb| {
                     crumb.on_click(
                         cx.listener(|this, _, window, cx| this.go(Place::Runs, window, cx)),
                     )
@@ -706,7 +712,7 @@ impl WorkflowsView {
         if editing {
             let list = self.place == Place::Definitions;
             crumbs = crumbs.child(slash()).child(
-                crumb("Definitions".into(), list, "definitions-crumb").when(!list, |crumb| {
+                crumb(t("Definitions").into(), list, "definitions-crumb").when(!list, |crumb| {
                     crumb.on_click(
                         cx.listener(|this, _, window, cx| this.go(Place::Definitions, window, cx)),
                     )
@@ -757,15 +763,15 @@ impl WorkflowsView {
                 .file(&draft.name)
                 .is_some_and(|file| !strings(&file["problems"]).is_empty());
             let status = if draft.saving {
-                Some("Checking…")
+                Some(t("Checking…"))
             } else if dirty {
-                Some("Unsaved changes")
+                Some(t("Unsaved changes"))
             } else if draft.saved_once
                 && draft.problems.is_empty()
                 && !on_disk
                 && draft.failure.is_none()
             {
-                Some("Saved and running")
+                Some(t("Saved and running"))
             } else {
                 None
             };
@@ -795,7 +801,7 @@ impl WorkflowsView {
                             ghost_button(
                                 "workflow-delete",
                                 None,
-                                Some("Delete".into()),
+                                Some(t("Delete").into()),
                                 28.,
                                 theme,
                             )
@@ -816,9 +822,10 @@ impl WorkflowsView {
                         )
                     })
                     .child(
-                        button("workflow-save", "Save", save_kind, theme).when(can_save, |save| {
-                            save.on_click(cx.listener(|this, _, _, cx| this.save(cx)))
-                        }),
+                        button("workflow-save", t("Save"), save_kind, theme)
+                            .when(can_save, |save| {
+                                save.on_click(cx.listener(|this, _, _, cx| this.save(cx)))
+                            }),
                     ),
             );
         }
@@ -871,22 +878,26 @@ impl WorkflowsView {
                         .p(px(2.))
                         .rounded(RADIUS)
                         .bg(fade(theme.input, 0.4))
-                        .child(toggle("workflows-queue", "Needs you", self.queue).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.show_queue(true, cx);
-                            }),
-                        ))
-                        .child(toggle("workflows-all", "All runs", !self.queue).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.show_queue(false, cx);
-                            }),
-                        )),
+                        .child(
+                            toggle("workflows-queue", t("Needs you"), self.queue).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_queue(true, cx);
+                                }),
+                            ),
+                        )
+                        .child(
+                            toggle("workflows-all", t("All runs"), !self.queue).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_queue(false, cx);
+                                }),
+                            ),
+                        ),
                 )
                 .child(
                     outline_button(
                         "workflows-definitions",
                         Some("file-code-2"),
-                        "Definitions",
+                        t("Definitions"),
                         false,
                         theme,
                     )
@@ -924,13 +935,13 @@ impl WorkflowsView {
     ) -> AnyElement {
         if let Some(error) = &self.list_error {
             return empty(
-                "Could not load workflow runs",
+                t("Could not load workflow runs"),
                 div().child(error.clone()).into_any_element(),
                 theme,
             );
         }
         let Some(list) = &self.runs.snapshot else {
-            return loading("Loading workflow runs…", theme);
+            return loading(t("Loading workflow runs…"), theme);
         };
         let nothing = list.runs.is_empty() && list.workflows.is_empty();
         let problem = !list.definition["problem"].is_null();
@@ -963,7 +974,7 @@ impl WorkflowsView {
                         .child("The last version that did keeps running."),
                 )
                 .child(
-                    outline_button("workflows-open-file", None, "Open the file", true, theme)
+                    outline_button("workflows-open-file", None, t("Open the file"), true, theme)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.go(Place::Definitions, window, cx);
                         })),
@@ -983,25 +994,37 @@ impl WorkflowsView {
                 .child(label)
         };
         // Laid out as words so the two links sit in the running text.
-        let words = |text: &'static str| {
+        let words = |text: &str| {
             text.split_inclusive(' ')
-                .map(|word| div().whitespace_nowrap().child(word).into_any_element())
+                .map(|word| {
+                    div()
+                        .whitespace_nowrap()
+                        .child(word.to_owned())
+                        .into_any_element()
+                })
                 .collect::<Vec<_>>()
         };
+        let intro = tr_pieces!(
+            "A workflow ties agents, code, schedules and questions to you into one run that survives restarts. Write one under Definitions, or ask an agent to. Read the guide"
+        );
+        let part = |mark: Option<u8>, nth: usize| {
+            let mut parts = intro.iter().filter(|piece| piece.mark == mark);
+            parts
+                .nth(nth)
+                .map_or(String::new(), |piece| piece.text.clone())
+        };
+        let (before, between) = (part(None, 0), part(None, 1));
+        let guide = crate::i18n::once(part(Some(2), 0));
         let description = div()
             .flex()
             .flex_wrap()
             .justify_center()
-            .children(words(
-                "A workflow ties agents, code, schedules and questions to you into one run that survives restarts. Write one under ",
+            .children(words(&before))
+            .child(link("workflows-write", t("Definitions")).on_click(
+                cx.listener(|this, _, window, cx| this.go(Place::Definitions, window, cx)),
             ))
-            .child(link("workflows-write", "Definitions").on_click(cx.listener(
-                |this, _, window, cx| this.go(Place::Definitions, window, cx),
-            )))
-            .children(words(", or ask an agent to. "))
-            .child(
-                link("workflows-guide", "Read the guide").on_click(|_, _, cx| cx.open_url(GUIDE_URL)),
-            )
+            .children(words(&between))
+            .child(link("workflows-guide", guide).on_click(|_, _, cx| cx.open_url(GUIDE_URL)))
             .into_any_element();
         div()
             .flex()
@@ -1009,7 +1032,7 @@ impl WorkflowsView {
             .flex_1()
             .min_h_0()
             .children(notice)
-            .child(empty("No workflow runs yet", description, theme))
+            .child(empty(t("No workflow runs yet"), description, theme))
             .into_any_element()
     }
 
@@ -1018,7 +1041,7 @@ impl WorkflowsView {
         let mut notices = Vec::new();
         if let Some(error) = &self.definitions_error {
             notices.push(problem_list(
-                "Could not read the workflow files",
+                t("Could not read the workflow files"),
                 &[json!({"message": error})],
                 theme,
             ));
@@ -1036,16 +1059,16 @@ impl WorkflowsView {
         if let Some(refusal) = refused {
             notices.push(problem_list(
                 if refusal.deleted {
-                    "Deleted, but what runs has not caught up yet."
+                    t("Deleted, but what runs has not caught up yet.")
                 } else {
-                    "Not deleted. Nothing changed on the server."
+                    t("Not deleted. Nothing changed on the server.")
                 },
                 &refusal.problems,
                 theme,
             ));
         } else if !problems.is_empty() {
             notices.push(problem_list(
-                "These files do not fit together. What ran before keeps running.",
+                t("These files do not fit together. What ran before keeps running."),
                 &problems,
                 theme,
             ));
@@ -1106,14 +1129,14 @@ impl WorkflowsView {
                             ),
                     )
                     .child(
-                        outline_button("workflow-create", None, "Create", false, theme)
+                        outline_button("workflow-create", None, t("Create"), false, theme)
                             .on_click(cx.listener(|this, _, window, cx| this.begin(window, cx))),
                     )
                     .into_any_element(),
             )
         } else {
             Some(
-                outline_button("workflow-new", Some("plus"), "New file", false, theme)
+                outline_button("workflow-new", Some("plus"), t("New file"), false, theme)
                     .on_click(cx.listener(|this, _, window, cx| {
                         let naming =
                             cx.new(|cx| InputState::new(window, cx).placeholder("release.ts"));
@@ -1148,7 +1171,7 @@ impl WorkflowsView {
                 .text_sm()
 .line_height(px(20.))
                 .text_color(theme.muted_foreground)
-                .child("No workflows yet. Make the first file here, or ask an agent to write one in that folder.")
+                .child(t("No workflows yet. Make the first file here, or ask an agent to write one in that folder."))
                 .into_any_element()
         } else {
             div()
@@ -1210,7 +1233,7 @@ impl WorkflowsView {
                                         .line_height(px(16.))
                                         .text_color(theme.muted_foreground)
                                         .child(if workflows.is_empty() {
-                                            "Defines no workflows".to_owned()
+                                            t("Defines no workflows").to_owned()
                                         } else {
                                             workflows.join(", ")
                                         }),
@@ -1224,7 +1247,7 @@ impl WorkflowsView {
                                     .line_height(px(16.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.error_foreground)
-                                    .child("Does not load"),
+                                    .child(t("Does not load")),
                             )
                         })
                 }))
@@ -1309,7 +1332,7 @@ impl WorkflowsView {
             .children(self.between(theme))
             .when(!on_disk.is_empty() && draft.problems.is_empty(), |page| {
                 page.child(problem_list(
-                    "The file on disk does not load. The last version that did keeps running.",
+                    t("The file on disk does not load. The last version that did keeps running."),
                     &on_disk,
                     theme,
                 ))
@@ -1317,16 +1340,16 @@ impl WorkflowsView {
             .when(!draft.problems.is_empty(), |page| {
                 page.child(problem_list(
                     if draft.written {
-                        "Saved, but it does not run yet."
+                        t("Saved, but it does not run yet.")
                     } else {
-                        "Not saved. Nothing changed on the server."
+                        t("Not saved. Nothing changed on the server.")
                     },
                     &draft.problems,
                     theme,
                 ))
             })
             .children(draft.failure.as_ref().map(|failure| {
-                problem_list("Could not save", &[json!({"message": failure})], theme)
+                problem_list(t("Could not save"), &[json!({"message": failure})], theme)
             }))
             .child(
                 div()
@@ -1445,7 +1468,7 @@ fn problem_list(title: &'static str, problems: &[Value], theme: &Theme) -> AnyEl
                                 .flex_none()
                                 .font_family(mono_font())
                                 .text_color(theme.foreground)
-                                .child(format!("Line {line}:"))
+                                .child(tr!("Line {}:", _ = line))
                         }))
                         .child(div().min_w_0().child(message))
                 })),
@@ -1496,37 +1519,40 @@ impl Render for WorkflowsView {
         let body = if self.place == Place::Runs {
             match &self.standing {
                 Standing::On(_) => self.runs_view(&theme, window, cx),
-                Standing::Starting => loading("Loading workflow runs…", &theme),
+                Standing::Starting => loading(t("Loading workflow runs…"), &theme),
                 Standing::Away(name) => empty(
-                    format!("{name} is not connected"),
-                    text(
+                    tr!("{name} is not connected", name),
+                    text(t(
                         "Its workflows show again when it reconnects. Pick another environment to see its runs.",
-                    ),
+                    )),
                     &theme,
                 ),
                 Standing::Off => {
+                    let [before, place, after] = crate::i18n::around(tr_pieces!(
+                        "Turn them on for this server in Settings → Labs."
+                    ));
                     let settings = div()
                         .flex()
                         .flex_wrap()
                         .justify_center()
-                        .child("Turn them on for this server in\u{a0}")
+                        .child(before.replace(' ', "\u{a0}"))
                         .child(
                             div()
                                 .id("workflows-labs")
                                 .underline()
                                 .cursor_pointer()
-                                .child("Settings → Labs")
+                                .child(place)
                                 .on_click(cx.listener(|_, _, _, cx| {
                                     cx.emit(WorkflowsEvent::OpenSettings("/settings/labs"));
                                 })),
                         )
-                        .child(".")
+                        .child(after)
                         .into_any_element();
-                    empty("Workflows are off", settings, &theme)
+                    empty(t("Workflows are off"), settings, &theme)
                 }
                 Standing::None => empty(
-                    "No environment connected",
-                    text("Connect an environment to see its workflow runs."),
+                    t("No environment connected"),
+                    text(t("Connect an environment to see its workflow runs.")),
                     &theme,
                 ),
             }
@@ -1537,12 +1563,12 @@ impl Render for WorkflowsView {
             }
         } else if let Some(error) = &self.definitions_error {
             empty(
-                "Could not read the workflow files",
+                t("Could not read the workflow files"),
                 div().child(error.clone()).into_any_element(),
                 &theme,
             )
         } else {
-            loading("Loading the workflow files…", &theme)
+            loading(t("Loading the workflow files…"), &theme)
         };
         div()
             .flex()

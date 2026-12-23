@@ -19,6 +19,7 @@ use t3_client::t3_protocol::shell::ThreadShell;
 use super::drop::{Item, Marker, Plan, Sections, Target, block_len, target};
 use super::groups::{Rows, fold_key};
 use super::{ROW_RADIUS, Section, Sidebar};
+use crate::i18n::t;
 use crate::session::{DropStep, Session};
 use crate::theme::Theme;
 use crate::thread_list::{self, Group, group, is_pinned};
@@ -492,11 +493,11 @@ impl Drag {
             return None;
         }
         Some(match (from, to) {
-            (_, Section::Pinned) => ("pin", "Pin"),
-            (_, Section::Settled) => ("circle-check", "Settle"),
-            (Section::Pinned, _) => ("pin-off", "Unpin"),
-            (Section::Settled, _) => ("undo-2", "Un-settle"),
-            _ => ("alarm-clock-off", "Wake"),
+            (_, Section::Pinned) => ("pin", t("Pin")),
+            (_, Section::Settled) => ("circle-check", t("Settle")),
+            (Section::Pinned, _) => ("pin-off", t("Unpin")),
+            (Section::Settled, _) => ("undo-2", t("Un-settle")),
+            _ => ("alarm-clock-off", t("Wake")),
         })
     }
 }
@@ -940,18 +941,18 @@ impl Sidebar {
             };
             let pin = |thread: &ThreadId, key: Option<String>| {
                 let fields = key.map_or_else(|| json!({}), |key| json!({ "orderKey": key }));
-                step("thread.pin", thread, fields, "Failed to pin thread")
+                step("thread.pin", thread, fields, t("Failed to pin thread"))
             };
             let place = |session: &Session, (thread, key): (ThreadId, String)| {
                 let threads = &session.shell.threads;
                 // An unpinned member of a pinned group has no key to move; the key pins it.
                 if threads.get(&thread).is_some_and(is_pinned) {
                     let fields = json!({ "orderKey": key });
-                    let failure = "Failed to reorder pinned threads";
+                    let failure = t("Failed to reorder pinned threads");
                     step("thread.pin.reorder", &thread, fields, failure)
                 } else {
                     let mut pin = pin(&thread, Some(key));
-                    pin.failure = "Failed to reorder pinned threads";
+                    pin.failure = t("Failed to reorder pinned threads");
                     pin
                 }
             };
@@ -980,14 +981,24 @@ impl Sidebar {
                     if let Key::Thread(id) = key {
                         let user = json!({"reason": "user"});
                         for (wanted, kind, fields, failure) in [
-                            (unpin, "thread.unpin", json!({}), "Failed to unpin thread"),
+                            (
+                                unpin,
+                                "thread.unpin",
+                                json!({}),
+                                t("Failed to unpin thread"),
+                            ),
                             (
                                 unsettle,
                                 "thread.unsettle",
                                 user.clone(),
-                                "Failed to un-settle thread",
+                                t("Failed to un-settle thread"),
                             ),
-                            (unsnooze, "thread.unsnooze", user, "Failed to wake thread"),
+                            (
+                                unsnooze,
+                                "thread.unsnooze",
+                                user,
+                                t("Failed to wake thread"),
+                            ),
                         ] {
                             if wanted {
                                 steps.push(step(kind, id, fields, failure));
@@ -996,7 +1007,7 @@ impl Sidebar {
                     }
                     steps.extend(keys.into_iter().map(|(thread, key)| {
                         let fields = json!({ "orderKey": key });
-                        let failure = "Failed to reorder active threads";
+                        let failure = t("Failed to reorder active threads");
                         step("thread.active.reorder", &thread, fields, failure)
                     }));
                 }
@@ -1019,7 +1030,7 @@ impl Sidebar {
                         "group": wire(to.flatten().as_ref()),
                         "expectedGroup": wire(expected.as_ref()),
                     });
-                    let failure = "Failed to update the thread group";
+                    let failure = t("Failed to update the thread group");
                     steps.push(step("thread.group.set", id, fields, failure));
                 }
             }
@@ -1100,14 +1111,14 @@ impl Sidebar {
                 Shown::Gap => div().flex_none().h(px(height)).into_any_element(),
                 Shown::Item(Item::Marker(marker)) => match marker {
                     Marker::PinnedLabel if labels => {
-                        boundary("Pinned", to == Section::Pinned, theme)
+                        boundary(t("Pinned"), to == Section::Pinned, theme)
                     }
                     Marker::ActiveLabel if labels => {
-                        boundary("Active", to == Section::Active, theme)
+                        boundary(t("Active"), to == Section::Active, theme)
                     }
-                    Marker::ActiveHint if height > 0. => hint("Active", false, theme),
+                    Marker::ActiveHint if height > 0. => hint(t("Active"), false, theme),
                     Marker::SettledHint if height > 0. => {
-                        hint("Settled", to == Section::Settled && from != to, theme)
+                        hint(t("Settled"), to == Section::Settled && from != to, theme)
                     }
                     Marker::Shelf(section) => {
                         let lit = labels && *section == Section::Settled;

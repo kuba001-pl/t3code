@@ -13,6 +13,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
+use crate::i18n::t;
 use crate::menu;
 use crate::settings::lock::area;
 use crate::settings::widgets::{self, Row};
@@ -83,9 +84,10 @@ pub fn default_whens() -> impl Iterator<Item = &'static str> {
 /// `commandLabel`: the exported label, or the command itself (`script.*` names its script).
 fn command_label(command: &str) -> String {
     META.labels.get(command).cloned().unwrap_or_else(|| {
-        command
-            .strip_prefix("script.")
-            .map_or_else(|| command.to_owned(), |name| format!("Run script: {name}"))
+        command.strip_prefix("script.").map_or_else(
+            || command.to_owned(),
+            |name| tr!("Run Script: {name}", name),
+        )
     })
 }
 
@@ -144,11 +146,11 @@ fn rows(resolved: &[Value]) -> Vec<KbRow> {
             .iter()
             .any(|entry| entry.command == command && entry.key == key && entry.when == when);
         let source = if command.starts_with("script.") {
-            "Project"
+            t("Project")
         } else if is_default {
             "Default"
         } else {
-            "Custom"
+            t("Custom")
         };
         let default = META
             .defaults
@@ -337,9 +339,12 @@ fn conflict_warning(id: &str, labels: &[String], theme: &Theme) -> Option<AnyEle
         return None;
     }
     let description = match labels.len() {
-        1 => format!("Conflicts with {}.", labels[0]),
-        2 | 3 => format!("Conflicts with {}.", labels.join(", ")),
-        _ => format!("Conflicts with {}, and more.", labels[..3].join(", ")),
+        1 => tr!("Conflicts with {command}.", command = labels[0]),
+        2 | 3 => tr!("Conflicts with {command}.", command = labels.join(", ")),
+        _ => tr!(
+            "Conflicts with {commands}, and more.",
+            commands = labels[..3].join(", ")
+        ),
     };
     Some(
         div()
@@ -370,9 +375,9 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let failure = if method == "server.removeKeybinding" {
-            "Unable to remove keybinding"
+            t("Unable to remove keybinding")
         } else {
-            "Unable to save keybinding"
+            t("Unable to save keybinding")
         };
         self.scratch.insert("kb-saving".into(), Value::Bool(true));
         let view = cx.entity().downgrade();
@@ -451,7 +456,7 @@ fn save_button(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     super::wizard::primary_button(
         id,
-        if saving { "Saving" } else { "Save" },
+        if saving { t("Saving") } else { t("Save") },
         !enabled || saving,
         theme,
     )
@@ -479,11 +484,15 @@ fn key_field(
                     field.border_color(theme.primary).child(
                         div()
                             .text_color(theme.muted_foreground)
-                            .child("Press shortcut"),
+                            .child(t("Press shortcut")),
                     )
                 })
                 .when(!recording && key.is_empty(), |field| {
-                    field.child(div().text_color(theme.muted_foreground).child("Unassigned"))
+                    field.child(
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .child(t("Unassigned")),
+                    )
                 })
                 .when(!recording && !key.is_empty(), |field| {
                     field.child(key.to_owned())
@@ -519,7 +528,7 @@ pub fn render(
     let search = view.bare_text_field(
         "keybindings-search",
         "",
-        "Search keybindings",
+        t("Search keybindings"),
         window,
         cx,
         |_, _, cx| cx.notify(),
@@ -554,7 +563,7 @@ pub fn render(
             widgets::outline_button(
                 "keybindings-add",
                 Some("plus"),
-                "Add keybinding",
+                t("Add keybinding"),
                 false,
                 theme,
             )
@@ -581,7 +590,7 @@ pub fn render(
             .w(px(32.))
             .h(px(32.))
             .px_0()
-            .tip("Open keybindings.json")
+            .tip(t("Open keybindings.json"))
             .when(!opens, |button| button.opacity(0.64))
             .when(opens, |button| {
                 button.on_click(move |_, _, cx| {
@@ -598,12 +607,14 @@ pub fn render(
         .justify_center()
         .size(px(20.))
         .child(icon("triangle-alert", px(14.), theme.warning))
-        .tip("The browser may claim some shortcuts first. The desktop app receives them all.")
+        .tip(t(
+            "The browser may claim some shortcuts first. The desktop app receives them all.",
+        ))
         .into_any_element();
     let mut sections = vec![
         widgets::section(
             "keybindings",
-            "Keybindings",
+            t("Keybindings"),
             Some(warning),
             None,
             widgets::group(vec![toolbar.into_any_element()], theme),
@@ -617,7 +628,9 @@ pub fn render(
                 .text_xs()
                 .line_height(px(16.))
                 .text_color(theme.muted_foreground)
-                .child("This connection can view keybindings but cannot change them.")
+                .child(t(
+                    "This connection can view keybindings but cannot change them.",
+                ))
                 .into_any_element(),
         );
     }
@@ -630,8 +643,8 @@ pub fn render(
     }
     let mut titles = META.titles.clone();
     titles.retain(|(id, _)| id != "other");
-    titles.push(("scripts".into(), "Project scripts".into()));
-    titles.push(("other".into(), "Other".into()));
+    titles.push(("scripts".into(), t("Project scripts").into()));
+    titles.push(("other".into(), t("Other").into()));
     let mut any = false;
     for (group, heading) in titles {
         let group_rows: Vec<KbRow> = all
@@ -671,7 +684,7 @@ pub fn render(
                         .justify_center()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child("No keybindings match your search.")
+                        .child(t("No keybindings match your search."))
                         .into_any_element(),
                 ],
                 theme,
@@ -739,7 +752,7 @@ fn new_row(
         "kb-new-command-trigger",
         None,
         if command.is_empty() {
-            "Command".to_owned()
+            t("Command").to_owned()
         } else {
             command_label(&command)
         },
@@ -754,7 +767,7 @@ fn new_row(
         let search = view.bare_text_field(
             "kb-new-command-search",
             "",
-            "Search",
+            t("Search"),
             window,
             cx,
             |_, _, cx| cx.notify(),
@@ -873,7 +886,7 @@ fn new_row(
                                         .py_2()
                                         .text_sm()
                                         .text_color(theme.muted_foreground)
-                                        .child("No results found."),
+                                        .child(t("No results found.")),
                                 )
                             })
                             .children(options),
@@ -910,7 +923,7 @@ fn new_row(
     );
     let cancel = widgets::ghost_button("kb-new-cancel", None, None, 28., theme)
         .child(icon("x", px(14.), theme.muted_foreground))
-        .tip("Cancel")
+        .tip(t("Cancel"))
         .on_click(cx.listener(|this, _, _, cx| {
             this.scratch.remove(&draft_key("new"));
             if this
@@ -926,7 +939,7 @@ fn new_row(
     div()
         .bg(widgets::fade(theme.muted, 0.15))
         .child(
-            Row::new("New keybinding")
+            Row::new(t("New keybinding"))
                 .description_element(
                     div()
                         .flex()
@@ -938,7 +951,7 @@ fn new_row(
                                 .text_xs()
                                 .line_height(px(12.))
                                 .text_color(widgets::fade(theme.muted_foreground, 0.7))
-                                .child("When"),
+                                .child(t("When")),
                         )
                         .child(when_control),
                 )
@@ -1002,15 +1015,17 @@ fn keybinding_row(
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .child(if row.source == "Project" {
-                        "Project"
+                        t("Project")
                     } else {
-                        "Custom"
+                        t("Custom")
                     }),
             )
         });
     let description: AnyElement = if row.unassigned && !dirty {
         div()
-            .child("No keyboard shortcut assigned. Click Unassigned to set one.")
+            .child(t(
+                "No keyboard shortcut assigned. Click Unassigned to set one.",
+            ))
             .into_any_element()
     } else {
         let seed = row.clone();
@@ -1033,7 +1048,7 @@ fn keybinding_row(
                     .text_xs()
                     .line_height(px(12.))
                     .text_color(widgets::fade(theme.muted_foreground, 0.7))
-                    .child("When"),
+                    .child(t("When")),
             )
             .child(control)
             .into_any_element()
@@ -1064,7 +1079,7 @@ fn keybinding_row(
             actions.push(menu_action(
                 &id,
                 "reset",
-                "Reset to default",
+                t("Reset to default"),
                 false,
                 theme,
                 cx,
@@ -1087,7 +1102,7 @@ fn keybinding_row(
             actions.push(menu_action(
                 &id,
                 "unassign",
-                "Unassign",
+                t("Unassign"),
                 true,
                 theme,
                 cx,
@@ -1107,7 +1122,7 @@ fn keybinding_row(
             actions.push(menu_action(
                 &id,
                 "remove",
-                "Remove",
+                t("Remove"),
                 true,
                 theme,
                 cx,
@@ -1202,7 +1217,7 @@ fn keybinding_row(
             .when(row.unassigned, |pill| {
                 pill.text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("Unassigned")
+                    .child(t("Unassigned"))
             })
             .when(!row.unassigned, |pill| {
                 pill.children(

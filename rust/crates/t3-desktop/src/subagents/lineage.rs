@@ -13,6 +13,7 @@ use t3_client::t3_protocol::common::ThreadId;
 
 use super::logic::{self, Row, Stop, Timing, Workflow, is_terminal};
 use super::{Card, Intent, OpenSubagent, Subagents, dot_ink};
+use crate::i18n::t;
 use crate::session::Session;
 use crate::theme::Theme;
 use crate::thread_details::rows;
@@ -208,9 +209,9 @@ impl Subagents {
         let key = row.key.clone();
         let idle = self.stopping.is_none();
         let label = if matches!(stop, Stop::Workflow { .. }) {
-            "Stop entire workflow"
+            t("Stop entire workflow")
         } else {
-            "Stop subagent"
+            t("Stop subagent")
         };
         let ink = theme.destructive;
         let glyph = if self.stopping.as_ref() == Some(&key) {
@@ -267,7 +268,7 @@ impl Subagents {
             title: who.title.clone(),
             status: row.status,
             trailing: match remote {
-                Some(remote) => format!("on {remote} \u{b7} {status}"),
+                Some(remote) => tr!("on {environment} · {status}", environment = remote, status),
                 None => status,
             },
             card: self.card_of(row, &who, cx),
@@ -346,7 +347,7 @@ impl Subagents {
                 .gap_2()
                 .when(!phase.running, |head| head.text_color(ink))
                 .child(rows::label(phase.title.clone()))
-                .children(failed.then(|| section_status("Failed", theme)))
+                .children(failed.then(|| section_status(t("Failed"), theme)))
                 .child(trailing(
                     format!("{}/{} {agents}", phase.settled, phase.members.len()),
                     false,

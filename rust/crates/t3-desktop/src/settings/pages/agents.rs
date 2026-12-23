@@ -7,6 +7,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
+use crate::i18n::t;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView, page_section};
 use crate::theme::Theme;
@@ -60,7 +61,7 @@ pub fn projects(
                 .line_height(px(20.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
-                .child("Choose a project"),
+                .child(t("Choose a project")),
         )
         .child(
             div()
@@ -68,14 +69,16 @@ pub fn projects(
                 .text_sm()
                 .line_height(px(20.))
                 .text_color(theme.muted_foreground)
-                .child("Choose a project to manage its name, icon, checkouts and actions."),
+                .child(t(
+                    "Choose a project to manage its name, icon, checkouts and actions.",
+                )),
         )
         .child(
             div().mt(px(28.)).child(
                 widgets::outline_button(
                     "projects-add",
                     Some("folder-plus"),
-                    "Add project",
+                    t("Add project"),
                     false,
                     theme,
                 )
@@ -88,10 +91,10 @@ pub fn projects(
         .into_any_element();
     let import = widgets::group(
         vec![
-            Row::new("Import projects and their threads")
+            Row::new(t("Import projects and their threads"))
                 .description(environment)
                 .control(
-                    widgets::outline_button("projects-import", None, "Open", false, theme)
+                    widgets::outline_button("projects-import", None, t("Open"), false, theme)
                         .opacity(0.64),
                 )
                 .render(theme),
@@ -160,11 +163,11 @@ pub fn projects(
                 .text_sm()
                 .line_height(px(20.))
                 .text_color(theme.muted_foreground)
-                .child("No actions configured.")
+                .child(t("No actions configured."))
                 .into_any_element(),
             add_action_row(
                 "projects-add-action",
-                "Runs in each project's checkout or worktree, with an optional shortcut.",
+                t("Runs in each project's checkout or worktree, with an optional shortcut."),
                 theme,
             ),
         ],
@@ -173,12 +176,12 @@ pub fn projects(
     vec![
         choose,
         import,
-        page_section("projects-list", "Your projects", rows, theme),
+        page_section("projects-list", t("Your projects"), rows, theme),
         widgets::section(
             "project-actions",
-            "Default actions",
+            t("Default actions"),
             None,
-            Some("Inherited by every project on this environment unless overridden.".into()),
+            Some(t("Inherited by every project on this environment unless overridden.").into()),
             actions,
             theme,
         )
@@ -235,7 +238,7 @@ fn project_page(
                 crate::toast::show(
                     crate::toast::Toast::new(
                         crate::toast::Kind::Warning,
-                        "Project title cannot be empty",
+                        t("Project title cannot be empty"),
                     ),
                     cx,
                 );
@@ -257,7 +260,7 @@ fn project_page(
                         crate::toast::show(
                             crate::toast::Toast::new(
                                 crate::toast::Kind::Error,
-                                "Failed to rename project",
+                                t("Failed to rename project"),
                             )
                             .description(error),
                             cx,
@@ -269,14 +272,14 @@ fn project_page(
     );
     let overview = widgets::group(
         vec![
-            Row::new("Name")
-                .description(
+            Row::new(t("Name"))
+                .description(t(
                     "The shared name for this project group in the sidebar and thread lists.",
-                )
+                ))
                 .control(name)
                 .render(theme),
-            Row::new("Project icon")
-                .description("Automatic")
+            Row::new(t("Project icon"))
+                .description(t("Automatic"))
                 .control(
                     div()
                         .flex()
@@ -288,8 +291,8 @@ fn project_page(
                             px(24.),
                             theme,
                         ))
-                        .child(inert("project-icon-choose", None, "Choose icon", theme))
-                        .child(inert("project-icon-file", None, "Choose file", theme)),
+                        .child(inert("project-icon-choose", None, t("Choose icon"), theme))
+                        .child(inert("project-icon-file", None, t("Choose file"), theme)),
                 )
                 .render(theme),
         ],
@@ -297,17 +300,17 @@ fn project_page(
     )
     .into_any_element();
     let defaults: Vec<AnyElement> = vec![
-        Row::new("Model")
-            .description("Model for new threads in this project.")
-            .control(inert("project-model", None, "Default model", theme))
+        Row::new(t("Model"))
+            .description(t("Model for new threads in this project."))
+            .control(inert("project-model", None, t("Default model"), theme))
             .render(theme),
-        Row::new("Workspace")
-            .description("Where new threads in this project start.")
+        Row::new(t("Workspace"))
+            .description(t("Where new threads in this project start."))
             .control(
                 widgets::outline_button(
                     "project-workspace",
                     None,
-                    "Current checkout",
+                    t("Current checkout"),
                     false,
                     theme,
                 )
@@ -325,18 +328,18 @@ fn project_page(
             .text_sm()
             .line_height(px(20.))
             .text_color(theme.muted_foreground)
-            .child("No actions configured.")
+            .child(t("No actions configured."))
             .into_any_element(),
         add_action_row(
             "project-add-action",
-            "Runs in this checkout or its worktree, with an optional shortcut.",
+            t("Runs in this checkout or its worktree, with an optional shortcut."),
             theme,
         ),
     ];
     let repositories: Vec<AnyElement> = vec![
             Row::new(environment.clone())
                 .description(root.clone())
-                .control(inert("project-add-folder", Some("plus"), "Add folder", theme))
+                .control(inert("project-add-folder", Some("plus"), t("Add folder"), theme))
                 .render(theme),
             div()
                 .px_4()
@@ -345,7 +348,7 @@ fn project_page(
                 .line_height(px(20.))
                 .text_color(theme.muted_foreground)
                 .child(
-                    "Repositories inside this folder are part of the project as soon as they are there. Add a folder to bring in one from somewhere else.",
+                    t("Repositories inside this folder are part of the project as soon as they are there. Add a folder to bring in one from somewhere else."),
                 )
                 .into_any_element(),
     ];
@@ -357,7 +360,7 @@ fn project_page(
                 .line_height(px(16.))
                 .text_color(theme.muted_foreground)
                 .child(
-                    "Grouping rule decides how each checkout joins project groups in the sidebar. Changing it can move a checkout to a different project.",
+                    t("Grouping rule decides how each checkout joins project groups in the sidebar. Changing it can move a checkout to a different project."),
                 )
                 .into_any_element(),
             Row::new(environment.clone())
@@ -383,7 +386,7 @@ fn project_page(
     let remove = widgets::outline_button(
         "project-remove",
         Some("trash-2"),
-        "Remove project",
+        t("Remove project"),
         false,
         theme,
     )
@@ -391,18 +394,17 @@ fn project_page(
     .on_click(cx.listener(move |this, _, _, cx| {
         // `planProjectRemoval` for one project with no other checkouts.
         let heading = match thread_count {
-            0 => format!("Remove project \"{remove_title}\"?"),
-            1 => format!("Remove project \"{remove_title}\" and delete its 1 thread?"),
-            n => format!("Remove project \"{remove_title}\" and delete its {n} threads?"),
+            0 => tr!("Remove project \"{label}\"?", label = remove_title),
+            n => tr!("Remove project \"{label}\" and delete its {count} threads?", label = remove_title, count = n),
         };
-        let mut lines = vec![format!("Path: {remove_root}")];
+        let mut lines = vec![tr!("Path: {path}", path = remove_root)];
         if !remove_environment.is_empty() {
-            lines.push(format!("Environment: {remove_environment}"));
+            lines.push(tr!("Environment: {environment}", environment = remove_environment));
         }
         lines.push(if thread_count > 0 {
-            "Those threads and any archived threads are deleted from T3 Code. Provider sessions are kept.".into()
+            t("Those threads and any archived threads are deleted from T3 Code. Provider sessions are kept.").into()
         } else {
-            "Any archived threads are deleted from T3 Code. Provider sessions are kept.".into()
+            t("Any archived threads are deleted from T3 Code. Provider sessions are kept.").into()
         });
         let project_id = remove_id.clone();
         this.confirm(heading, lines.join("\n"), move |this, cx| {
@@ -418,7 +420,7 @@ fn project_page(
                 session.rpc("projects.mutate", payload, cx, |_, result, cx| {
                     if let Err(error) = result {
                         crate::toast::show(
-                            crate::toast::Toast::new(crate::toast::Kind::Error, "Failed to remove project")
+                            crate::toast::Toast::new(crate::toast::Kind::Error, t("Failed to remove project"))
                                 .description(error),
                             cx,
                         );
@@ -429,36 +431,41 @@ fn project_page(
         }, cx);
     }));
     let danger: Vec<AnyElement> = vec![
-        Row::new("Remove project")
-            .description(
+        Row::new(t("Remove project"))
+            .description(t(
                 "Deletes the project entry and its threads. Files on disk are not touched.",
-            )
+            ))
             .control(remove)
             .render(theme),
     ];
     vec![
         overview,
-        page_section("project-defaults", "New threads", defaults, theme),
-        page_section("project-actions", "Actions", actions, theme),
-        page_section("project-repositories", "Repositories", repositories, theme),
-        page_section("project-checkouts", "Checkouts", checkouts, theme),
-        page_section("project-danger", "Danger", danger, theme),
+        page_section("project-defaults", t("New threads"), defaults, theme),
+        page_section("project-actions", t("Actions"), actions, theme),
+        page_section(
+            "project-repositories",
+            t("Repositories"),
+            repositories,
+            theme,
+        ),
+        page_section("project-checkouts", t("Checkouts"), checkouts, theme),
+        page_section("project-danger", t("Danger"), danger, theme),
     ]
 }
 
 /// The "+ Add action" row (`ProjectActionsList`'s add row).
 fn add_action_row(id: &'static str, description: &str, theme: &Theme) -> AnyElement {
-    Row::new("Add action")
+    Row::new(t("Add action"))
         .title_element(
             div()
                 .flex()
                 .items_center()
                 .gap(px(8.))
                 .child(icon("plus", px(14.), theme.muted_foreground))
-                .child("Add action"),
+                .child(t("Add action")),
         )
         .description(description.to_owned())
-        .control(inert(id, Some("plus"), "Add", theme))
+        .control(inert(id, Some("plus"), t("Add"), theme))
         .render(theme)
 }
 
@@ -469,10 +476,10 @@ pub fn tools(
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     let gateway = match view.loaded("mcp-gateway") {
-        Some(Load::Failed(_)) => Row::new("Couldn't check your MCP servers")
-            .description(REQUEST_FAILED)
+        Some(Load::Failed(_)) => Row::new(t("Couldn't check your MCP servers"))
+            .description(t(REQUEST_FAILED))
             .control(
-                widgets::outline_button("mcp-retry", None, "Try again", false, theme).on_click(
+                widgets::outline_button("mcp-retry", None, t("Try again"), false, theme).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.reload("mcp-gateway", "mcpGateway.servers", json!({}), cx);
                     }),
@@ -496,9 +503,15 @@ pub fn tools(
         }
         _ => div().h(px(66.)).into_any_element(),
     };
-    let add = widgets::outline_button("mcp-add-server", Some("plus"), "Add server", false, theme)
-        .opacity(0.64)
-        .into_any_element();
+    let add = widgets::outline_button(
+        "mcp-add-server",
+        Some("plus"),
+        t("Add server"),
+        false,
+        theme,
+    )
+    .opacity(0.64)
+    .into_any_element();
     let found: Vec<AnyElement> = match view.loaded("agent-mcp") {
         Some(Load::Ready(value)) => {
             let servers = value["servers"].as_array().cloned().unwrap_or_default();
@@ -510,9 +523,9 @@ pub fn tools(
                     .px_4()
                     .text_xs()
                     .text_color(widgets::fade(theme.muted_foreground, 0.75))
-                    .child(div().w(px(200.)).child("Server"))
-                    .child(div().w(px(352.)).child("Address or command"))
-                    .child(div().child("From"))
+                    .child(div().w(px(200.)).child(t("Server")))
+                    .child(div().w(px(352.)).child(t("Address or command")))
+                    .child(div().child(t("From")))
                     .into_any_element(),
             ];
             rows.extend(servers.iter().map(|server| {
@@ -589,7 +602,7 @@ pub fn tools(
                                 server["name"].as_str().unwrap_or_default()
                             )),
                             None,
-                            "Add",
+                            t("Add"),
                             false,
                             theme,
                         )
@@ -600,7 +613,7 @@ pub fn tools(
             rows
         }
         Some(Load::Failed(error)) => vec![
-            Row::new("Found in your agents")
+            Row::new(t("Found in your agents"))
                 .description(error.clone())
                 .render(theme),
         ],
@@ -609,7 +622,7 @@ pub fn tools(
     let source = view.select(
         "agent-mcp-source",
         &Value::from("all"),
-        super::choices(&[("all", "All agents")]),
+        super::choices(&[("all", t("All agents"))]),
         160.,
         theme,
         cx,
@@ -618,7 +631,7 @@ pub fn tools(
     vec![
         widgets::section(
             "mcp-servers",
-            "MCP servers",
+            t("MCP servers"),
             Some(add),
             None,
             widgets::group(vec![gateway], theme),
@@ -627,9 +640,9 @@ pub fn tools(
         .into_any_element(),
         widgets::section(
             "agent-mcp-servers",
-            "Found in your agents",
+            t("Found in your agents"),
             Some(source),
-            Some("Servers from your agents' own configs. Adding one copies it to T3 Code without changing their files.".into()),
+            Some(t("Servers from your agents' own configs. Adding one copies it to T3 Code without changing their files.").into()),
             widgets::group(found, theme),
             theme,
         )

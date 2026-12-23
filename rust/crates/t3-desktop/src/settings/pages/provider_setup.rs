@@ -10,6 +10,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 use t3_client::t3_protocol::config::ServerProvider;
 
+use crate::i18n::t;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
@@ -109,9 +110,9 @@ pub fn rows(
     }
     if driver == "cursor" && setup_info["canAuthenticate"].as_bool() == Some(false) {
         return vec![
-            Row::new("Grok Build account")
+            Row::new(t("Grok Build account"))
                 .description(
-                    "Using CURSOR_API_KEY. Remove it from this provider's environment to use browser sign-in.",
+                    t("Using CURSOR_API_KEY. Remove it from this provider's environment to use browser sign-in."),
                 )
                 .render(theme),
         ];
@@ -141,7 +142,7 @@ fn setup_section(
         widgets::outline_button(
             SharedString::from(format!("provider-{id}-enable")),
             None,
-            format!("Enable {name}"),
+            tr!("Enable {name}", name),
             false,
             theme,
         )
@@ -152,9 +153,9 @@ fn setup_section(
         }))
     });
     let mut rows = vec![
-        Row::new("Environment")
+        Row::new(t("Environment"))
             .stacked()
-            .description("Device that runs this provider.")
+            .description(t("Device that runs this provider."))
             .control(
                 div()
                     .flex()
@@ -174,8 +175,8 @@ fn setup_section(
     ];
     let Some(live) = live.filter(|live| live.extra.contains_key("setup")) else {
         rows.push(
-            Row::new("Update required")
-                .description(format!("Update this environment to manage {name}."))
+            Row::new(t("Update required"))
+                .description(tr!("Update this environment to manage {name}.", name))
                 .render(theme),
         );
         return rows;
@@ -217,24 +218,28 @@ fn setup_section(
         .and_then(|state| state["downloadedBytes"].as_f64())
         .unwrap_or(0.);
     let message = match installation.as_ref() {
-        None => format!("Checking {name}."),
+        None => tr!("Checking {name}.", name),
         Some(_) if phase == "downloading" => match total {
-            None => format!("Downloading {} MB.", mb(downloaded)),
-            Some(total) => format!("Downloading {} MB of {} MB.", mb(downloaded), mb(total)),
+            None => tr!("Downloading {downloaded} MB.", downloaded = mb(downloaded)),
+            Some(total) => tr!(
+                "Downloading {downloaded} MB of {total} MB.",
+                downloaded = mb(downloaded),
+                total = mb(total)
+            ),
         },
-        Some(_) if phase == "extracting" => format!("Extracting {name}."),
-        Some(_) if phase == "verifying" => format!("Checking {name}."),
-        Some(_) if installed => "Installed.".into(),
+        Some(_) if phase == "extracting" => tr!("Extracting {name}.", name),
+        Some(_) if phase == "verifying" => tr!("Checking {name}.", name),
+        Some(_) if installed => t("Installed.").into(),
         Some(_) if custom_binary => {
             if enabled {
-                format!("The configured {name} binary is unavailable.")
+                tr!("The configured {name} binary is unavailable.", name)
             } else {
-                format!("The configured {name} binary has not been checked.")
+                tr!("The configured {name} binary has not been checked.", name)
             }
         }
         Some(_) => match total.filter(|total| *total > 0.) {
-            Some(total) => format!("{} MB download.", (total / 1_000_000.).ceil()),
-            None => "Not installed.".into(),
+            Some(total) => tr!("{size} MB download.", size = (total / 1_000_000.).ceil()),
+            None => t("Not installed.").into(),
         },
     };
     let can_install = setup(Some(live))["canInstall"].as_bool() == Some(true);
@@ -247,16 +252,16 @@ fn setup_section(
             .as_ref()
             .and_then(|state| state["version"].as_str());
         if latest.is_some_and(|latest| latest != version) {
-            format!("Update {name}")
+            tr!("Update {name}", name)
         } else {
-            format!("Reinstall {name}")
+            tr!("Reinstall {name}", name)
         }
     } else if phase == "failed" || phase == "cancelled" {
-        "Retry installation".into()
+        t("Retry installation").into()
     } else if installed {
-        "Install managed runtime".into()
+        t("Install managed runtime").into()
     } else {
-        format!("Install {name}")
+        tr!("Install {name}", name)
     };
     let show_install = !install_active
         && can_install
@@ -274,7 +279,7 @@ fn setup_section(
         Some(
             wide_button(
                 format!("provider-{id}-cancel-install"),
-                "Cancel installation",
+                t("Cancel installation"),
                 disabled,
                 theme,
             )
@@ -316,12 +321,14 @@ fn setup_section(
     };
     let mut status = div().flex().flex_col().gap_2();
     if custom_binary {
-        status = status.child("Uses the custom binary path below. Installation keeps that path.");
+        status = status.child(t(
+            "Uses the custom binary path below. Installation keeps that path.",
+        ));
     }
     if !installed && !can_install && !custom_binary {
-        status = status.child(
+        status = status.child(t(
             "Automatic installation unavailable. Set a binary path or use another environment.",
-        );
+        ));
     }
     let detail_message = installation
         .as_ref()
@@ -343,9 +350,9 @@ fn setup_section(
                     .bg(theme.primary),
             )
     });
-    let runtime = Row::new("Runtime")
+    let runtime = Row::new(t("Runtime"))
         .stacked()
-        .description(format!("Install and manage {name}."))
+        .description(tr!("Install and manage {name}.", name))
         // Always present, so an empty status still adds its 6px like the web's.
         .status(status)
         .control(
@@ -376,7 +383,7 @@ fn setup_section(
         .get(&format!("provider-{id}-setup-error"))
         .and_then(Value::as_str)
         .map(str::to_owned)
-        .or_else(|| query_error.then(|| REQUEST_FAILED.to_owned()));
+        .or_else(|| query_error.then(|| t(REQUEST_FAILED).to_owned()));
     if let Some(error) = error {
         let id = id.to_owned();
         rows.push(
@@ -395,7 +402,7 @@ fn setup_section(
                             widgets::outline_button(
                                 SharedString::from(format!("provider-{id}-retry-setup")),
                                 None,
-                                "Retry setup status",
+                                t("Retry setup status"),
                                 false,
                                 theme,
                             )
@@ -488,17 +495,17 @@ fn authentication(
                 .map(str::to_owned)
                 .unwrap_or_else(|| {
                     if credentials {
-                        "Connecting…".into()
+                        t("Connecting…").into()
                     } else {
-                        "Starting sign-in…".into()
+                        t("Starting sign-in…").into()
                     }
                 }),
-            "verifying" if credentials => "Checking credentials and loading models…".into(),
-            "verifying" => "Checking your account…".into(),
+            "verifying" if credentials => t("Checking credentials and loading models…").into(),
+            "verifying" => t("Checking your account…").into(),
             _ => match interaction {
-                Some("terminal") => "Complete sign-in in the terminal below.".into(),
-                Some("credentials") => "Enter your credentials below.".into(),
-                _ => "Finish signing in in your browser.".into(),
+                Some("terminal") => t("Complete sign-in in the terminal below.").into(),
+                Some("credentials") => t("Enter your credentials below.").into(),
+                _ => t("Finish signing in in your browser.").into(),
             },
         }
     } else if signed_in {
@@ -510,17 +517,17 @@ fn authentication(
             .map(str::trim)
             .filter(|email| !email.is_empty())
         {
-            Some(email) => format!("Signed in as {email}"),
-            None => "Signed in.".into(),
+            Some(email) => tr!("Signed in as {}", _ = email),
+            None => t("Signed in.").into(),
         }
     } else if discovering {
-        "Discovering sign-in methods…".into()
+        t("Discovering sign-in methods…").into()
     } else if needs_external {
-        "No in-app sign-in advertised. Follow the provider's docs to finish setup.".into()
+        t("No in-app sign-in advertised. Follow the provider's docs to finish setup.").into()
     } else if credentials {
-        format!("Connect on {environment} to load models.")
+        tr!("Connect on {environment} to load models.", environment)
     } else {
-        format!("Sign in on {environment}.")
+        tr!("Sign in on {environment}.", environment)
     };
     let pending = view
         .scratch
@@ -536,7 +543,7 @@ fn authentication(
             widgets::outline_button(
                 SharedString::from(format!("provider-{id}-open-browser")),
                 None,
-                "Open browser",
+                t("Open browser"),
                 false,
                 theme,
             )
@@ -550,7 +557,7 @@ fn authentication(
             widgets::outline_button(
                 SharedString::from(format!("provider-{id}-docs")),
                 None,
-                "Open docs",
+                t("Open docs"),
                 false,
                 theme,
             )
@@ -562,7 +569,7 @@ fn authentication(
             widgets::ghost_button(
                 SharedString::from(format!("provider-{id}-auth-cancel")),
                 None,
-                Some("Cancel".into()),
+                Some(t("Cancel").into()),
                 28.,
                 theme,
             )
@@ -580,17 +587,17 @@ fn authentication(
         );
     } else if !active && !needs_external && setup_info["canAuthenticate"].as_bool() != Some(false) {
         let label = if signed_in {
-            "Change account"
+            t("Change account")
         } else if phase == "failed" || phase == "cancelled" {
             if credentials {
-                "Retry connection"
+                t("Retry connection")
             } else {
-                "Retry sign-in"
+                t("Retry sign-in")
             }
         } else if credentials {
-            "Connect"
+            t("Connect")
         } else {
-            "Sign in"
+            t("Sign in")
         };
         let blocked = disabled || !live.enabled || !live.installed || auth.is_null();
         let id = id.to_owned();
@@ -634,16 +641,17 @@ fn authentication(
             widgets::ghost_button(
                 SharedString::from(format!("provider-{id}-sign-out")),
                 None,
-                Some("Sign out".into()),
+                Some(t("Sign out").into()),
                 28.,
                 theme,
             )
             .text_sm()
             .on_click(cx.listener(move |this, _, _, cx| {
                 let id = id_owned.clone();
+                let (title, text) = crate::i18n::question(&tr!("Sign out of {provider} on {environment}? This stops running threads that share this sign-in. Thread history is kept.", provider = name, environment));
                 this.confirm(
-                    format!("Sign out of {name} on {environment}?"),
-                    "This stops running threads that share this sign-in. Thread history is kept.",
+                    title,
+                    text,
                     move |this, cx| {
                         run_auth(
                             this,
@@ -663,8 +671,8 @@ fn authentication(
         .get(&format!("provider-{id}-auth-error"))
         .and_then(Value::as_str)
         .map(str::to_owned)
-        .or_else(|| query_error.then(|| REQUEST_FAILED.to_owned()));
-    let mut row = Row::new("Account")
+        .or_else(|| query_error.then(|| t(REQUEST_FAILED).to_owned()));
+    let mut row = Row::new(t("Account"))
         .stacked()
         .description(description)
         .control(controls);
@@ -692,7 +700,7 @@ fn authentication(
                         .py_2()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child(format!("Enter code {code} in your browser."))
+                        .child(tr!("Enter code {} in your browser.", _ = code))
                 }))
                 .children(error.map(|error| {
                     div()

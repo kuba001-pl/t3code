@@ -1,5 +1,7 @@
 //! T3 Code native desktop client.
 
+#[macro_use]
+mod i18n;
 mod activity;
 mod add_project;
 mod add_to_machine;
@@ -100,6 +102,7 @@ mod work_log;
 mod workflows;
 mod workspace;
 
+use crate::i18n::t;
 use gpui_kit::{
     App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowAppearance, WindowBounds,
     WindowOptions, actions, px, size,
@@ -206,7 +209,7 @@ pub fn set_appearance_mode(mode: AppearanceMode, cx: &mut App) {
 pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static str>)> {
     let mac = cfg!(target_os = "macos");
     let pick = |mac_key: &'static str, other: &'static str| if mac { mac_key } else { other };
-    let terminal = Some("Terminal");
+    let terminal = Some(t("Terminal"));
     let not_terminal = Some("!Terminal");
     let usage = Some(usage::CONTEXT);
     vec![

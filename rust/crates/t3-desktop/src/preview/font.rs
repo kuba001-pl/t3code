@@ -13,6 +13,7 @@ use t3_preview::protocol::{Reply, Request};
 
 use super::worker::{REQUEST_TIME, Worker};
 use super::{hex, loading, no_preview, scroll_key, texture};
+use crate::i18n::t;
 use crate::ui::theme;
 
 /// What a sample was drawn for: its width in device pixels and its colour.
@@ -74,7 +75,7 @@ impl FontView {
                         }
                     }
                     Ok((Reply::Error { failure }, _)) => this.failed = Some(failure.text()),
-                    _ => this.failed = Some("The font is damaged or unsupported.".into()),
+                    _ => this.failed = Some(t("The font is damaged or unsupported.").into()),
                 }
                 cx.notify();
             });
@@ -86,7 +87,7 @@ impl Render for FontView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         if let Some(message) = &self.failed {
-            let detail = format!("{message} Save it to open in another app.");
+            let detail = tr!("{error} Save it to open in another app.", error = message);
             return no_preview(detail, &theme).into_any_element();
         }
         self.draw(hex(theme.foreground, theme.background), window, cx);

@@ -7,6 +7,7 @@ use gpui_kit::{
 };
 use t3_client::t3_protocol::common::ThreadId;
 
+use crate::i18n::t;
 use crate::session::{RequestThreadExit, Session, ThreadExit};
 use crate::settings::widgets::ghost_button;
 use crate::subagents::logic::display_title;
@@ -66,7 +67,7 @@ impl SideChatPane {
         cx: &mut Context<Self>,
     ) -> Div {
         let thread = self.session.read(cx).shell.threads.get(&self.thread);
-        let title = thread.map_or_else(|| "Subagent".to_owned(), |t| display_title(&t.title));
+        let title = thread.map_or_else(|| t("Subagent").to_owned(), |t| display_title(&t.title));
         let listed = thread.is_some();
         let Header { glyph, line, stop } =
             subagents.update(cx, |list, cx| list.header(&self.thread, theme, cx));
@@ -83,7 +84,7 @@ impl SideChatPane {
             .border_color(theme.border.opacity(0.6))
             .child(
                 button("subagent-back", "arrow-left")
-                    .tip("Back to subagents")
+                    .tip(t("Back to subagents"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SideChatEvent::BackToSubagents))),
             )
             .child(glyph)
@@ -101,7 +102,7 @@ impl SideChatPane {
             .when(listed, |header| {
                 header.child(
                     button("subagent-main", "arrow-up-right")
-                        .tip("Open in main view")
+                        .tip(t("Open in main view"))
                         .on_click(
                             cx.listener(|_, _, _, cx| cx.emit(SideChatEvent::OpenInMainView)),
                         ),
@@ -116,7 +117,7 @@ impl SideChatPane {
     fn side_chat_header(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let thread = self.session.read(cx).shell.threads.get(&self.thread);
         let listed = thread.is_some();
-        let title = thread.map_or_else(|| "Side chat".to_owned(), |thread| thread.title.clone());
+        let title = thread.map_or_else(|| t("Side chat").to_owned(), |thread| thread.title.clone());
         // Closing an unused side chat deletes it, which would leave the link unreadable.
         let used = thread.is_some_and(|thread| {
             thread
@@ -149,15 +150,15 @@ impl SideChatPane {
                 ghost_button(
                     "side-chat-add",
                     None,
-                    Some("Add to chat".into()),
+                    Some(t("Add to chat").into()),
                     24.,
                     theme,
                 )
                 .when(!used, |button| button.opacity(0.64))
                 .tip(if used {
-                    "Adds this side chat to the main thread's next message."
+                    t("Adds this side chat to the main thread's next message.")
                 } else {
-                    "Available after the first message."
+                    t("Available after the first message.")
                 })
                 .when(used, |button| {
                     button.on_click(cx.listener(move |_, _, _, cx| {
@@ -191,9 +192,9 @@ impl Render for SideChatPane {
         let listed = session.shell.threads.contains_key(&self.thread);
         let synchronized = !session.is_loading();
         let missing = if self.subagents.is_some() {
-            "This thread is no longer available."
+            t("This thread is no longer available.")
         } else {
-            "This side chat was deleted."
+            t("This side chat was deleted.")
         };
         let header = match &self.subagents {
             Some(subagents) => self.subagent_header(subagents, &theme, cx),

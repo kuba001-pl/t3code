@@ -23,6 +23,7 @@ use serde_json::{Map, Value};
 use t3_client::t3_protocol::thread::{ItemStatus, TurnItem, TurnItemBody};
 use tables::Tool;
 
+use crate::i18n::t;
 use crate::timeline::display_path;
 
 /// `WorkLogToolLifecycleStatus`.
@@ -80,7 +81,7 @@ impl Action {
                 "Used device controls {n} times",
             ),
             Self::Search => ("Searched the web 1 time", "Searched the web {n} times"),
-            Self::FileSearch => ("Searched files", "Searched files"),
+            Self::FileSearch => (t("Searched files"), t("Searched files")),
             Self::CodeSearch => ("Searched code 1 time", "Searched code {n} times"),
             Self::Other => ("Used 1 tool", "Used {n} tools"),
             Self::Update => ("Received 1 update", "Received {n} updates"),
@@ -90,11 +91,7 @@ impl Action {
 }
 
 fn counted(count: usize, one: &str, many: &str) -> String {
-    if count == 1 {
-        one.to_owned()
-    } else {
-        many.replace("{n}", &count.to_string())
-    }
+    crate::i18n::counted_as(count, &count.to_string(), one, many)
 }
 
 pub fn kind(item: &TurnItem) -> &str {
@@ -342,7 +339,7 @@ fn t3_label(tool: &Tool, item: &TurnItem, phase: Phase) -> String {
         Phase::Completed => tool.completed.to_owned(),
         Phase::Failed => format!("Failed to {}", tool.action.to_lowercase()),
         Phase::Declined => format!("Declined to {}", tool.action.to_lowercase()),
-        Phase::Stopped => format!("Stopped {}", tool.running.to_lowercase()),
+        Phase::Stopped => tr!("Stopped {program}", program = tool.running.to_lowercase()),
         Phase::Running | Phase::Idle => tool.running.to_owned(),
     };
     let number = matches!(
@@ -395,7 +392,8 @@ pub fn action(item: &TurnItem) -> Action {
         "command_execution" => Action::Command,
         "file_change" => Action::Edit,
         "file_search" => {
-            let glob = text(item, "pattern").map(|pattern| format!("Searched files {pattern}"));
+            let glob =
+                text(item, "pattern").map(|pattern| tr!("Searched files {glob}", glob = pattern));
             match (title(item), glob) {
                 (Some(title), Some(glob))
                     if title == glob || title.starts_with(&format!("{glob} in ")) =>
@@ -534,11 +532,11 @@ fn search_label(record: &Value) -> Option<String> {
             .find(|part| !part.is_empty() && *part != ".")
     });
     Some(match (query, glob, target) {
-        (Some(query), _, Some(target)) => format!("Searched {query} in {target}"),
-        (_, Some(glob), Some(target)) => format!("Searched files {glob} in {target}"),
-        (_, Some(glob), None) => format!("Searched files {glob}"),
-        (Some(query), None, None) => format!("Searched {query}"),
-        (None, None, Some(target)) => format!("Searched in {target}"),
+        (Some(query), _, Some(target)) => tr!("Searched {query} in {target}", query, target),
+        (_, Some(glob), Some(target)) => tr!("Searched files {glob} in {target}", glob, target),
+        (_, Some(glob), None) => tr!("Searched files {glob}", glob),
+        (Some(query), None, None) => tr!("Searched {query}", query),
+        (None, None, Some(target)) => tr!("Searched in {target}", target),
         (None, None, None) => return None,
     })
 }
@@ -565,11 +563,11 @@ fn dynamic_title(item: &TurnItem) -> Option<String> {
             .filter(|title| !title.eq_ignore_ascii_case("js") && !title.eq_ignore_ascii_case(name));
         return Some(match input.get("title").and_then(trimmed).or(own) {
             Some(title) => title.to_owned(),
-            None if drives_computer(item) => "Computer use".into(),
-            None => "Run JavaScript".into(),
+            None if drives_computer(item) => t("Computer use").into(),
+            None => t("Run JavaScript").into(),
         });
     }
-    skill(item).map(|(name, _)| format!("Skill: {name}"))
+    skill(item).map(|(name, _)| tr!("Skill: {name}", name))
 }
 
 /// `claudeSkillInvocation`: a skill's name and arguments.
@@ -650,9 +648,9 @@ fn error_label(item: &TurnItem) -> String {
     let limit = failure.is_some_and(|failure| failure["class"] == "usage_limit");
     let Some(retry) = fields(item).get("retry").filter(|retry| retry.is_object()) else {
         return if limit {
-            "Usage limit reached".into()
+            t("Usage limit reached").into()
         } else {
-            title(item).unwrap_or("Provider error").to_owned()
+            title(item).unwrap_or(t("Provider error")).to_owned()
         };
     };
     let attempt = retry["attempt"].as_u64().unwrap_or(0);
@@ -661,11 +659,11 @@ fn error_label(item: &TurnItem) -> String {
         None => attempt.to_string(),
     };
     match (item.base.status, limit) {
-        (ItemStatus::Running, _) => format!("Retrying provider ({progress})"),
+        (ItemStatus::Running, _) => tr!("Retrying provider ({progress})", progress),
         (ItemStatus::Completed, _) => format!("Provider recovered ({progress} retries)"),
         (ItemStatus::Failed, true) => format!("Usage limit reached after {progress} retries"),
         (ItemStatus::Failed, false) => format!("Provider error after {progress} retries"),
-        _ => format!("Provider retry stopped ({progress})"),
+        _ => tr!("Provider retry stopped ({progress})", progress),
     }
 }
 
@@ -680,8 +678,8 @@ fn tasks_label(item: &TurnItem) -> String {
         .and_then(|step| step["text"].as_str());
     let (done, total) = (with("completed").count(), steps.len());
     match current {
-        Some(current) => format!("Tasks {done}/{total} · {current}"),
-        None => format!("Tasks {done}/{total}"),
+        Some(current) => tr!("Tasks {done}/{total} · {current}", done, total, current),
+        None => tr!("Tasks {done}/{total}", done, total),
     }
 }
 
@@ -708,11 +706,11 @@ fn heading(text: &str) -> String {
 /// `genericCommandStatusLabel` and the live row's "Running {program}".
 fn command_status(phase: Phase, what: &str) -> String {
     let verb = match phase {
-        Phase::Running => "Running",
-        Phase::Failed => "Failed",
-        Phase::Declined => "Declined",
-        Phase::Stopped => "Stopped",
-        Phase::Completed | Phase::Idle => "Ran",
+        Phase::Running => t("Running"),
+        Phase::Failed => t("Failed"),
+        Phase::Declined => t("Declined"),
+        Phase::Stopped => t("Stopped"),
+        Phase::Completed | Phase::Idle => t("Ran"),
     };
     format!("{verb} {what}")
 }
@@ -728,7 +726,7 @@ pub fn label(item: &TurnItem, root: &str) -> String {
         TurnItemBody::Reasoning { text, .. } => {
             let line = thought_preview(text);
             if line.is_empty() {
-                title(item).unwrap_or("Thinking").to_owned()
+                title(item).unwrap_or(t("Thinking")).to_owned()
             } else {
                 line
             }
@@ -752,8 +750,8 @@ pub fn label(item: &TurnItem, root: &str) -> String {
         }
         TurnItemBody::UserInputRequest { .. } => match answered_heading(item) {
             Some(heading) => heading,
-            None if fields(item).contains_key("questionAnswer") => titled("Answered questions"),
-            None => titled("Input requested"),
+            None if fields(item).contains_key("questionAnswer") => titled(t("Answered questions")),
+            None => titled(t("Input requested")),
         },
         TurnItemBody::Other(extra) => match kind(item) {
             "file_change" => {
@@ -761,22 +759,26 @@ pub fn label(item: &TurnItem, root: &str) -> String {
                 match files.split_first() {
                     Some((first, [])) => display_path(first, root),
                     Some((first, more)) => {
-                        format!("{} +{} more", display_path(first, root), more.len())
+                        tr!(
+                            "{path} +{count} more",
+                            path = display_path(first, root),
+                            count = more.len()
+                        )
                     }
-                    None => titled("File change"),
+                    None => titled(t("File change")),
                 }
             }
             "file_search" => title(item)
                 .map(str::to_owned)
                 .or_else(|| search_label(&Value::Object(extra.clone())))
-                .unwrap_or_else(|| "Searched files".into()),
+                .unwrap_or_else(|| t("Searched files").into()),
             "web_search" => match extra.get("patterns").and_then(Value::as_array) {
                 Some(patterns) if !patterns.is_empty() => patterns
                     .iter()
                     .filter_map(Value::as_str)
                     .collect::<Vec<_>>()
                     .join(", "),
-                _ => titled("Web search"),
+                _ => titled(t("Web search")),
             },
             "dynamic_tool" => {
                 let input = extra.get("input").unwrap_or(&Value::Null);
@@ -785,23 +787,29 @@ pub fn label(item: &TurnItem, root: &str) -> String {
                     Action::Read => {
                         let paths = read_paths(item);
                         Some(match paths.split_first() {
-                            Some((first, [])) => format!("Read {}", display_path(first, root)),
-                            Some((first, more)) => {
-                                format!("Read {} +{} more", display_path(first, root), more.len())
+                            Some((first, [])) => {
+                                tr!("Read {path}", path = display_path(first, root))
                             }
-                            None => "Read file".into(),
+                            Some((first, more)) => {
+                                tr!(
+                                    "Read {path} +{count} more",
+                                    path = display_path(first, root),
+                                    count = more.len()
+                                )
+                            }
+                            None => t("Read file").into(),
                         })
                     }
                     _ => None,
                 };
                 named
                     .or_else(|| dynamic_title(item))
-                    .unwrap_or_else(|| titled(text(item, "toolName").unwrap_or("Tool")))
+                    .unwrap_or_else(|| titled(text(item, "toolName").unwrap_or(t("Tool"))))
             }
             "system_notice" => text(item, "message").unwrap_or("").to_owned(),
             "error" => error_label(item),
             "todo_list" => tasks_label(item),
-            "thread_created" => "Created thread".into(),
+            "thread_created" => t("Created thread").into(),
             other => titled(&other.replace('_', " ")),
         },
         _ => titled(&kind(item).replace('_', " ")),
@@ -812,7 +820,7 @@ pub fn label(item: &TurnItem, root: &str) -> String {
 pub fn lone_label(item: &TurnItem, root: &str) -> String {
     if is_reasoning(item) || t3_tool(item).is_some() {
         return match (label(item, root), is_reasoning(item)) {
-            (line, true) if line == "Thinking" => "Thought".into(),
+            (line, true) if line == t("Thinking") => t("Thought").into(),
             (line, _) => line,
         };
     }
@@ -823,7 +831,7 @@ pub fn lone_label(item: &TurnItem, root: &str) -> String {
         return title;
     }
     if kind(item) == "web_search" {
-        return title(item).unwrap_or("Web search").to_owned();
+        return title(item).unwrap_or(t("Web search")).to_owned();
     }
     label(item, root)
 }
@@ -842,8 +850,8 @@ pub fn live_label(item: &TurnItem, root: &str, active: bool) -> String {
             let line = thought_preview(text);
             match (line.is_empty(), phase) {
                 (false, _) => line,
-                (true, Phase::Running) => "Thinking".into(),
-                (true, _) => "Thought".into(),
+                (true, Phase::Running) => t("Thinking").into(),
+                (true, _) => t("Thought").into(),
             }
         }
         TurnItemBody::CommandExecution { input, .. } => {
@@ -1032,8 +1040,8 @@ pub fn summarize(items: &[&TurnItem]) -> String {
     let steps = steps(items);
     if steps.is_empty() {
         return match items.len() {
-            0 | 1 => "Thought".into(),
-            count => format!("Thought (×{count})"),
+            0 | 1 => t("Thought").into(),
+            count => tr!("Thought (×{count})", count),
         };
     }
     let mut groups: Vec<(Counted, Vec<&TurnItem>)> = Vec::new();
@@ -1074,7 +1082,7 @@ pub fn summarize(items: &[&TurnItem]) -> String {
             let s = if count == 1 { "" } else { "s" };
             format!("Used {names} integration{s}")
         } else {
-            format!("Used {names}")
+            tr!("Used {names}", names)
         });
     }
     let mut shown = sourced;
@@ -1104,8 +1112,8 @@ fn join(items: &[String]) -> String {
     match items {
         [] => String::new(),
         [one] => one.clone(),
-        [one, two] => format!("{one} and {two}"),
-        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+        [one, two] => tr!("{first} and {second}", first = one, second = two),
+        [rest @ .., last] => tr!("{first}, and {last}", first = rest.join(", "), last),
     }
 }
 

@@ -10,6 +10,7 @@
 use gpui_kit::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, Unbind};
 use serde_json::Value;
 
+use crate::i18n::t;
 use crate::terminal::drawer::{
     CloseTerminal, NewTerminal, NextTerminal, PreviousTerminal, SplitTerminal,
     SplitTerminalVertical, ToggleTerminal,
@@ -228,9 +229,9 @@ fn when(node: &Value) -> Result<When, ()> {
     }
     Ok(match node["type"].as_str() {
         Some("identifier") => match node["name"].as_str() {
-            Some("terminalFocus") => When::Context("Terminal".to_owned()),
+            Some("terminalFocus") => When::Context(t("Terminal").to_owned()),
             // Text fields (gpui-kit's inputs and the composer) carry the `Input` context.
-            Some("editableFocus") => When::Context("Input".to_owned()),
+            Some("editableFocus") => When::Context(t("Input").to_owned()),
             Some("usagePageOpen") => When::Context(crate::usage::CONTEXT.to_owned()),
             // There is no browser panel to focus here.
             Some("previewFocus") => When::Never,

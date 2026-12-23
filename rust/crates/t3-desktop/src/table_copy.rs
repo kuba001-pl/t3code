@@ -12,6 +12,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
 
+use crate::i18n::t;
 use crate::ui::Tipped as _;
 use crate::ui::{icon, theme};
 
@@ -69,7 +70,11 @@ pub fn actions(data: &TableData, window: &mut Window, cx: &mut App) -> AnyElemen
             },
         ))
         .when(!is_open, |button| {
-            button.tip(if is_copied { "Copied" } else { "Copy table" })
+            button.tip(if is_copied {
+                t("Copied")
+            } else {
+                t("Copy table")
+            })
         })
         .on_click({
             let open = open.clone();
@@ -97,7 +102,7 @@ pub fn actions(data: &TableData, window: &mut Window, cx: &mut App) -> AnyElemen
             let data = data.clone();
             let copied = copied.clone();
             let close = close.clone();
-            crate::menu::item(("table-copy-item", index), *label, &theme).on_click(
+            crate::menu::item(("table-copy-item", index), t(label), &theme).on_click(
                 move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(serialize(&data, format)));
                     close(cx);

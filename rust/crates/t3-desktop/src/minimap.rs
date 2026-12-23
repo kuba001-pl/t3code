@@ -13,6 +13,7 @@ use gpui_kit::{
 };
 use t3_client::t3_protocol::thread::TurnItemBody;
 
+use crate::i18n::t;
 use crate::session::ThreadModel;
 use crate::theme::{RADIUS_XL, Theme};
 use crate::timeline::Row;
@@ -79,7 +80,7 @@ pub fn scroll_to_end(model: &Entity<ThreadModel>, theme: &Theme, cx: &App) -> Op
                         window.refresh();
                     })
                     .child(icon("chevron-down", px(14.), theme.muted_foreground))
-                    .child("Scroll to end")
+                    .child(t("Scroll to end"))
                     .when(queued > 0, |pill| {
                         pill.child(
                             div()
@@ -206,7 +207,7 @@ impl Minimap {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .child(if prompt.is_empty() {
-                            "User message".to_owned()
+                            t("User message").to_owned()
                         } else {
                             prompt
                         }),
@@ -231,9 +232,9 @@ impl Minimap {
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let hover = theme.accent;
         let (id, label, glyph) = if previous {
-            ("previous-turn", "Previous turn", "chevron-up")
+            ("previous-turn", t("Previous turn"), "chevron-up")
         } else {
-            ("next-turn", "Next turn", "chevron-down")
+            ("next-turn", t("Next turn"), "chevron-down")
         };
         div()
             .id(id)

@@ -434,9 +434,7 @@ pub fn source_messages(readings: &[Reading], hidden: &HashSet<String>) -> Vec<St
         1 => messages.push(
             "1 malformed or inconsistent usage record was skipped; usage may be incomplete.".into(),
         ),
-        many => messages.push(format!(
-            "{many} malformed or inconsistent usage records were skipped; usage may be incomplete."
-        )),
+        many => messages.push(tr!("{count} malformed or inconsistent usage records were skipped; usage may be incomplete.", count = many)),
     }
     messages
 }

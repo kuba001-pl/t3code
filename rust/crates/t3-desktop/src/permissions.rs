@@ -9,6 +9,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 use t3_client::t3_protocol::common::RuntimeMode;
 
+use crate::i18n::t;
 use crate::session::{Selection, Session};
 use crate::theme::RADIUS;
 use crate::ui::{icon, popup, runtime_mode_label, theme};
@@ -24,10 +25,10 @@ pub const MODES: [RuntimeMode; 4] = [
 /// `runtimeModeConfig[mode].description`.
 pub fn description(mode: RuntimeMode) -> &'static str {
     match mode {
-        RuntimeMode::ApprovalRequired => "Ask before commands and file changes.",
-        RuntimeMode::AutoAcceptEdits => "Auto-approve edits, ask before other actions.",
-        RuntimeMode::Auto => "Supported providers approve routine actions; others still ask.",
-        RuntimeMode::FullAccess => "Allow commands and edits without prompts.",
+        RuntimeMode::ApprovalRequired => t("Ask before commands and file changes."),
+        RuntimeMode::AutoAcceptEdits => t("Auto-approve edits, ask before other actions."),
+        RuntimeMode::Auto => t("Supported providers approve routine actions; others still ask."),
+        RuntimeMode::FullAccess => t("Allow commands and edits without prompts."),
     }
 }
 
@@ -41,10 +42,10 @@ fn limit_message(limits: &[Value], mode: RuntimeMode) -> Option<&'static str> {
         .iter()
         .find(|limit| parse(&limit["mode"]) == Some(mode))?;
     Some(match limit["reason"].as_str()? {
-        "managed-settings" => "Your organization's Claude settings turn auto mode off.",
-        "user-settings" => "Your Claude settings turn auto mode off.",
-        "project-settings" => "This project's Claude settings turn auto mode off.",
-        _ => "Claude's settings turn auto mode off.",
+        "managed-settings" => t("Your organization's Claude settings turn auto mode off."),
+        "user-settings" => t("Your Claude settings turn auto mode off."),
+        "project-settings" => t("This project's Claude settings turn auto mode off."),
+        _ => t("Claude's settings turn auto mode off."),
     })
 }
 
@@ -53,10 +54,10 @@ fn denial(policy: &Value, mode: RuntimeMode) -> Option<String> {
     let ceiling = parse(&policy["limits"]["maxRuntimeMode"])?;
     let rank = |mode| MODES.iter().position(|other| *other == mode);
     (rank(mode) > rank(ceiling)).then(|| {
-        format!(
-            "{} limits threads to {}.",
-            policy["organization"].as_str().unwrap_or_default(),
-            runtime_mode_label(ceiling).0
+        tr!(
+            "{organization} limits threads to {mode}.",
+            organization = policy["organization"].as_str().unwrap_or_default(),
+            mode = runtime_mode_label(ceiling).0
         )
     })
 }
@@ -326,7 +327,7 @@ impl Render for PermissionsMenu {
                             .line_height(px(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("Permissions"),
+                            .child(t("Permissions")),
                     )
                     .child(
                         div()

@@ -11,6 +11,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
+use crate::i18n::t;
 use crate::settings::SettingsView;
 use crate::settings::widgets;
 use crate::theme::{RADIUS, Theme};
@@ -480,7 +481,7 @@ fn not_toggle(id: SharedString, pressed: bool, theme: &Theme) -> gpui_kit::State
                     .hover(move |style| style.bg(hover))
             }
         })
-        .child("Not")
+        .child(t("Not"))
 }
 
 /// `SelectTrigger size="compact"` and its list, which opens inside the popover.
@@ -643,11 +644,11 @@ fn node_editor(
     let element_id = |part: &str| SharedString::from(format!("kb-when-{eid}-{key}-{part}"));
     let remove = removal.map(|(parent, index)| {
         let label = if depth == 0 {
-            "Clear all conditions"
+            t("Clear all conditions")
         } else if condition(node).is_some() {
-            "Remove condition"
+            t("Remove condition")
         } else {
-            "Remove group and its conditions"
+            t("Remove group and its conditions")
         };
         let eid = eid.to_owned();
         remove_button(element_id("remove"), label, theme).on_click(cx.listener(
@@ -690,7 +691,7 @@ fn node_editor(
 
     if let Some((name, negated)) = condition(node) {
         let warning = (!is_known(&name)).then(|| {
-            "T3 Code does not recognize this condition yet. It can still be saved, but it may not match unless the runtime provides it.".to_owned()
+            t("T3 Code does not recognize this condition yet. It can still be saved, but it may not match unless the runtime provides it.").to_owned()
         });
         let mut options: Vec<(String, String)> = VARIABLES
             .iter()
@@ -844,7 +845,7 @@ fn node_editor(
                 .child(
                     compact_button(
                         element_id("add-condition"),
-                        "Condition",
+                        t("Condition"),
                         false,
                         false,
                         theme,
@@ -854,11 +855,10 @@ fn node_editor(
                     })),
                 )
                 .child(
-                    compact_button(element_id("add-group"), "Group", false, false, theme).on_click(
-                        cx.listener(move |this, _, _, cx| {
+                    compact_button(element_id("add-group"), t("Group"), false, false, theme)
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             edit(this, &group_eid, &group_path, &Edit::AddGroup, cx);
-                        }),
-                    ),
+                        })),
                 )
                 .child(div().flex_1())
                 .children(remove),
@@ -905,7 +905,7 @@ fn builder(
     let field = view.bare_text_field(
         &input_id(eid),
         &text,
-        "Always",
+        t("Always"),
         window,
         cx,
         move |this, next, cx| {
@@ -929,9 +929,9 @@ fn builder(
     );
     let warning = (!unknown_names.is_empty()).then(|| {
         let label = if unknown_names.len() == 1 {
-            format!("Unknown condition: {}", unknown_names[0])
+            tr!("Unknown condition: {condition}", condition = unknown_names[0])
         } else {
-            format!("Unknown conditions: {}", unknown_names.join(", "))
+            tr!("Unknown conditions: {conditions}", conditions = unknown_names.join(", "))
         };
         let _ = label;
         div()
@@ -942,7 +942,7 @@ fn builder(
             .size(px(18.))
             .child(icon("triangle-alert", px(14.), theme.warning))
             .tip(
-                "T3 Code does not recognize this condition yet. It can still be saved, but it may not match unless the runtime provides it.",
+                t("T3 Code does not recognize this condition yet. It can still be saved, but it may not match unless the runtime provides it."),
             )
     });
     let input = widgets::field(theme, None)
@@ -969,7 +969,7 @@ fn builder(
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
-                .child("When"),
+                .child(t("When")),
         )
         .child(
             div()
@@ -980,7 +980,7 @@ fn builder(
                 .child(
                     compact_button(
                         SharedString::from(format!("kb-when-{eid}-root-condition")),
-                        "Condition",
+                        t("Condition"),
                         false,
                         parse_error,
                         theme,
@@ -995,7 +995,7 @@ fn builder(
                     let eid = root_group_eid.clone();
                     compact_button(
                         SharedString::from(format!("kb-when-{eid}-root-group")),
-                        "Group",
+                        t("Group"),
                         false,
                         parse_error,
                         theme,
@@ -1034,7 +1034,7 @@ fn builder(
                         .child(
                             compact_button(
                                 SharedString::from(format!("kb-when-{eid}-empty-condition")),
-                                "Condition",
+                                t("Condition"),
                                 true,
                                 false,
                                 theme,
@@ -1046,7 +1046,7 @@ fn builder(
                         .child(
                             compact_button(
                                 SharedString::from(format!("kb-when-{eid}-empty-group")),
-                                "Group",
+                                t("Group"),
                                 false,
                                 false,
                                 theme,
@@ -1080,7 +1080,7 @@ fn builder(
                             .text_size(px(11.))
                             .text_color(theme.error_foreground)
                             .child(icon("circle-x", px(14.), theme.error_foreground))
-                            .child(PARSE_ERROR),
+                            .child(t(PARSE_ERROR)),
                     )
                 }),
         )
@@ -1101,7 +1101,7 @@ fn builder(
                     .occlude()
                     .text_xs()
                     .text_color(theme.error_foreground)
-                    .child("Fix the expression above to continue editing visually."),
+                    .child(t("Fix the expression above to continue editing visually.")),
             )
         }))
         .into_any_element()
@@ -1156,7 +1156,7 @@ pub fn control(
                 .text_ellipsis()
                 .whitespace_nowrap()
                 .child(if when_now.is_empty() {
-                    "Always".to_owned()
+                    t("Always").to_owned()
                 } else {
                     when_now.to_owned()
                 }),

@@ -12,6 +12,7 @@ use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ThreadShell;
 
 use super::Sidebar;
+use crate::i18n::t;
 use crate::project_icon::project_icon;
 use crate::session::Session;
 use crate::theme::Theme;
@@ -121,13 +122,13 @@ fn card(sidebar: &Sidebar, session: &Session, thread: &ThreadShell, theme: &Them
         .is_some_and(Value::is_string)
         .then(|| {
             if thread.extra.get("lastErrorClass").and_then(Value::as_str) == Some("usage_limit") {
-                ("Usage limit reached", theme.warning)
+                (t("Usage limit reached"), theme.warning)
             } else {
-                ("Error occurred", theme.destructive)
+                (t("Error occurred"), theme.destructive)
             }
         });
     let title = if thread.title.trim().is_empty() {
-        "New thread".to_owned()
+        t("New thread").to_owned()
     } else {
         thread.title.clone()
     };
@@ -171,7 +172,7 @@ fn card(sidebar: &Sidebar, session: &Session, thread: &ThreadShell, theme: &Them
     let mark = provider_icon(&thread.provider_instance_id, machine, px(12.), theme);
     lines.push(line(div().opacity(0.6).child(mark), model, ink));
     if !handed_off.is_empty() {
-        let text = format!("Handed off from {}", handed_off.join(", "));
+        let text = tr!("Handed off from {}", _ = handed_off.join(", "));
         lines.push(line(glyph("arrow-right-left"), text, ink));
     }
     if let Some((text, tone)) = error {

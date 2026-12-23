@@ -24,6 +24,7 @@ use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
 use gpui_kit::Focusable as _;
 
 use crate::diff::view::{addition_foreground, compact_count};
+use crate::i18n::t;
 use crate::issues::{avatar, label_chip, page_button};
 use crate::list_states;
 use crate::menu;
@@ -125,9 +126,9 @@ impl PullRequestsView {
 
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search pull requests, or label:bug")
+            InputState::new(window, cx).placeholder(t("Search pull requests, or label:bug"))
         });
-        let facet_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let facet_query = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search")));
         let mut subscriptions = vec![cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.debounce = Some(cx.spawn(async move |this, cx| {
@@ -716,12 +717,12 @@ impl PullRequestsView {
             button.on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
         };
         let more = self.more().then(|| {
-            outline_button("pr-more", None, "Load more pull requests", false, theme)
+            outline_button("pr-more", None, t("Load more pull requests"), false, theme)
                 .on_click(cx.listener(|this, _, _, cx| this.load_more(cx)))
         });
         if !sections.is_empty() {
             let notice = self.error.as_ref().map(|error| {
-                let text = format!("{error} Showing the last pull requests loaded.");
+                let text = tr!("{error} Showing the last pull requests loaded.", error);
                 list_states::notice(text, |button| refresh(button, cx), theme)
             });
             let more = more.map(|more| div().py_3().flex().justify_center().child(more));
@@ -734,12 +735,12 @@ impl PullRequestsView {
         let reads_nothing = self.asked.is_empty();
         let connected = !self.machines(session).is_empty();
         if (busy && !answered) || (reads_nothing && !connected) {
-            return list_states::ghost(7, Some("Loading pull requests…".into()), theme);
+            return list_states::ghost(7, Some(t("Loading pull requests…").into()), theme);
         }
         if let Some(error) = &self.error {
-            let retry = list_states::action("pr-retry", "refresh-cw", "Retry", busy, theme);
+            let retry = list_states::action("pr-retry", "refresh-cw", t("Retry"), busy, theme);
             let retry = Some(refresh(retry, cx));
-            let title = "Could not load pull requests";
+            let title = t("Could not load pull requests");
             return list_states::unavailable(title, error.clone(), retry, theme);
         }
         let mark = list_states::branch_mark(theme);
@@ -747,18 +748,22 @@ impl PullRequestsView {
             let add = icon_button(
                 "pr-add-project",
                 Some("plus"),
-                "Add project",
+                t("Add project"),
                 ButtonKind::Primary,
                 theme,
             )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.session.update(cx, |_, cx| cx.emit(OpenAddProject));
             }));
-            let text = "Add a project, and the pull requests from its repository appear here.";
-            let title = "No projects in this workspace";
+            let text = t("Add a project, and the pull requests from its repository appear here.");
+            let title = t("No projects in this workspace");
             return list_states::empty(mark, title, Some(text.into()), vec![add], theme);
         }
-        let label = if busy { "Checking..." } else { "Check again" };
+        let label = if busy {
+            t("Checking...")
+        } else {
+            t("Check again")
+        };
         let again = list_states::action("pr-again", "refresh-cw", label, busy, theme);
         let again = refresh(again, cx);
         if !self.query.is_empty() {
@@ -767,30 +772,32 @@ impl PullRequestsView {
                 query = format!("{}…", query.trim_end());
             }
             if busy {
-                let caption = format!("Searching every host for “{query}”");
+                let caption = tr!("Searching every host for “{query}”", query);
                 return list_states::ghost(5, Some(caption.into()), theme);
             }
-            let clear = list_states::action("pr-clear", "search", "Clear search", false, theme)
+            let clear = list_states::action("pr-clear", "search", t("Clear search"), false, theme)
                 .on_click(cx.listener(|this, _, window, cx| {
                     let search = this.search.clone();
                     search.update(cx, |search, cx| search.set_value("", window, cx));
                     this.query.clear();
                     this.load(cx);
                 }));
-            let text = "The hosts were searched for it. Try fewer words, or search by number, \
-                        author or branch.";
-            let title = format!("Nothing matches “{query}”");
+            let text = t(
+                "The hosts were searched for it. Try fewer words, or search by number, \
+                        author or branch.",
+            );
+            let title = tr!("Nothing matches “{}”", _ = query);
             return list_states::empty(mark, title, Some(text.into()), vec![clear, again], theme);
         }
         let (title, text) = if self.filter_count() > 0 {
             (
-                "Nothing under these filters",
-                "Widen the state, involvement or project filter to see more.",
+                t("Nothing under these filters"),
+                t("Widen the state, involvement or project filter to see more."),
             )
         } else {
             (
-                "No pull requests",
-                "Pull requests from every project in this workspace appear here.",
+                t("No pull requests"),
+                t("Pull requests from every project in this workspace appear here."),
             )
         };
         let actions = more.into_iter().chain([again]).collect();
@@ -968,7 +975,7 @@ impl PullRequestsView {
                 Menu::Sort,
                 "pr-sort",
                 "arrow-down-up",
-                "Sort".into(),
+                t("Sort").into(),
                 false,
                 cx,
             ))
@@ -976,7 +983,7 @@ impl PullRequestsView {
                 Menu::Filters,
                 "pr-filters",
                 "list-filter",
-                "Filters".into(),
+                t("Filters").into(),
                 false,
                 cx,
             ))
@@ -998,7 +1005,7 @@ impl PullRequestsView {
             ))
             .child(
                 page_button("pr-refresh", "refresh-cw", None, theme)
-                    .tip("Refresh pull requests")
+                    .tip(t("Refresh pull requests"))
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
     }
@@ -1051,9 +1058,9 @@ impl PullRequestsView {
                 .px_1()
                 .text_size(px(10.))
                 .line_height(px(14.))
-                .tip("Matched in the description")
+                .tip(t("Matched in the description"))
                 .child(icon("search", px(12.), theme.muted_foreground))
-                .child(div().truncate().child("matched in the description"));
+                .child(div().truncate().child(t("matched in the description")));
             meta.push(mark.into_any_element());
         }
         meta.extend([
@@ -1205,16 +1212,16 @@ pub fn row_lines(lines: RowLines, theme: &Theme) -> Div {
 /// `ChecksGlyph`.
 pub fn checks_icon(id: (&'static str, usize), state: &Value, theme: &Theme) -> Option<AnyElement> {
     let (glyph, tone, label) = match state.as_str()? {
-        "passing" => ("circle-check", emerald(theme), "All checks have passed"),
+        "passing" => ("circle-check", emerald(theme), t("All checks have passed")),
         "failing" => (
             "circle-x",
             theme.destructive,
-            "Some checks were not successful",
+            t("Some checks were not successful"),
         ),
         "pending" => (
             "circle-dot",
             amber(theme, true),
-            "Some checks haven't completed yet",
+            t("Some checks haven't completed yet"),
         ),
         _ => return None,
     };
@@ -1228,12 +1235,12 @@ pub fn review_icon(
     theme: &Theme,
 ) -> Option<AnyElement> {
     let (glyph, tone, label) = match decision.as_str()? {
-        "approved" => ("user-check", emerald(theme), "Approved"),
-        "changes-requested" => ("user-round-x", amber(theme, true), "Changes requested"),
+        "approved" => ("user-check", emerald(theme), t("Approved")),
+        "changes-requested" => ("user-round-x", amber(theme, true), t("Changes requested")),
         "review-required" => (
             "user-round",
             theme.muted_foreground.opacity(0.6),
-            "Awaiting review",
+            t("Awaiting review"),
         ),
         _ => return None,
     };
@@ -1372,6 +1379,7 @@ impl Render for PullRequestsView {
             .iter()
             .map(|(index, rows)| {
                 let (_, label, icon_name) = GROUPS[*index];
+                let label = t(label);
                 let tone = theme.muted_foreground.opacity(0.7);
                 let rows: Vec<AnyElement> = rows
                     .iter()
@@ -1427,7 +1435,7 @@ impl Render for PullRequestsView {
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child("Pull requests"),
+                            .child(t("Pull requests")),
                     )
                     .when(panel.is_none(), |header| {
                         let available = self.detail.is_some();
@@ -1450,9 +1458,9 @@ impl Render for PullRequestsView {
                                         }))
                                 })
                                 .tip(if available {
-                                    "Toggle right panel"
+                                    t("Toggle right panel")
                                 } else {
-                                    "Select a pull request first"
+                                    t("Select a pull request first")
                                 })
                                 .child(icon(
                                     "panel-right",
@@ -1627,9 +1635,9 @@ impl menu::HasSubmenus for PullRequestsView {
                 input.set_value(String::new(), window, cx);
                 input.set_placeholder(
                     if key == "author" {
-                        "Search authors"
+                        t("Search authors")
                     } else {
-                        "Search labels"
+                        t("Search labels")
                     },
                     window,
                     cx,
@@ -1842,14 +1850,14 @@ impl PullRequestsView {
     /// `PullRequestAuthorFilter`.
     fn author_submenu(&self, theme: &Theme, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let trailing = menu::value(
-            self.author.clone().unwrap_or_else(|| "Anyone".into()),
+            self.author.clone().unwrap_or_else(|| t("Anyone").into()),
             theme,
         );
         menu::sub(
             "author",
             &self.submenus,
             menu::glyph("user-round", theme.muted_foreground.opacity(0.8)),
-            menu::Name("Author".into()),
+            menu::Name(t("Author").into()),
             Some(trailing),
             theme,
             cx,
@@ -1900,7 +1908,7 @@ impl PullRequestsView {
                             row.bg(theme.foreground.opacity(0.08))
                         })
                         .child(menu::glyph("layers", theme.foreground))
-                        .child(menu::Name("Anyone".into()))
+                        .child(menu::Name(t("Anyone").into()))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if this.author.take().is_some() {
                                 this.load(cx);
@@ -1929,11 +1937,7 @@ impl PullRequestsView {
                                         .flex_none()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child(if *merged == 1 {
-                                            "1 merge loaded".to_owned()
-                                        } else {
-                                            format!("{merged} merges loaded")
-                                        }),
+                                        .child(tr!("{count} merges loaded", count = merged)),
                                 )
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1951,9 +1955,9 @@ impl PullRequestsView {
                 if visible.is_empty() && !self.hosted_pending {
                     rows.push(menu::disabled_row(
                         if self.hosted_failed() {
-                            "Couldn't search authors on the host"
+                            t("Couldn't search authors on the host")
                         } else {
-                            "No authors found"
+                            t("No authors found")
                         },
                         theme,
                     ));
@@ -1966,15 +1970,15 @@ impl PullRequestsView {
     /// `PullRequestLabelFilter`.
     fn labels_submenu(&self, theme: &Theme, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let trailing = if self.labels.is_empty() {
-            "Any".to_owned()
+            t("Any").to_owned()
         } else {
-            format!("{} selected", self.labels.len())
+            tr!("{count} selected", count = self.labels.len())
         };
         menu::sub(
             "labels",
             &self.submenus,
             menu::glyph("tag", theme.muted_foreground.opacity(0.8)),
-            menu::Name("Labels".into()),
+            menu::Name(t("Labels").into()),
             Some(menu::value(trailing, theme)),
             theme,
             cx,
@@ -2013,9 +2017,9 @@ impl PullRequestsView {
                 if visible.is_empty() && !self.hosted_pending {
                     rows.push(menu::disabled_row(
                         if self.hosted_failed() {
-                            "Couldn't search labels on the host"
+                            t("Couldn't search labels on the host")
                         } else {
-                            "No labels found"
+                            t("No labels found")
                         },
                         theme,
                     ));
@@ -2083,7 +2087,7 @@ impl PullRequestsView {
             .flatten()
             .filter_map(|error| Some((error["projectId"].as_str()?, error["message"].as_str()?)))
             .collect();
-        let mut rows = vec![menu::PickRow::all("All projects", "layers")];
+        let mut rows = vec![menu::PickRow::all(t("All projects"), "layers")];
         rows.extend(choices.into_iter().map(|(project, title)| {
             let unavailable = errors.get(project.id.as_str());
             let unavailable = unavailable.map(|reason| SharedString::from((*reason).to_owned()));
@@ -2108,7 +2112,7 @@ impl PullRequestsView {
         menu::pick_sub(
             "project",
             &self.submenus,
-            "Project",
+            t("Project"),
             rows,
             picked,
             theme,
@@ -2128,7 +2132,7 @@ impl PullRequestsView {
             let text = |key: &str| provider[key].as_str().unwrap_or_default().to_owned();
             let unavailable = (provider["configured"] == false).then(|| {
                 let detail = provider["detail"].as_str();
-                let detail = detail.unwrap_or("This host could not be read.");
+                let detail = detail.unwrap_or(t("This host could not be read."));
                 SharedString::from(detail.to_owned())
             });
             match hosts.iter_mut().find(|(host, ..)| *host == text("host")) {
@@ -2152,7 +2156,7 @@ impl PullRequestsView {
                 unavailable: unavailable.clone(),
             }
         });
-        std::iter::once(menu::PickRow::all("All", "plug-2"))
+        std::iter::once(menu::PickRow::all(t("All"), "plug-2"))
             .chain(choices)
             .collect()
     }
@@ -2163,7 +2167,7 @@ impl PullRequestsView {
         match (picked, &self.host) {
             (Some(choice), _) => choice.label,
             (None, Some(host)) => host.clone().into(),
-            (None, None) => "All".into(),
+            (None, None) => t("All").into(),
         }
     }
 
@@ -2175,7 +2179,7 @@ impl PullRequestsView {
             return None;
         }
         machines.sort_by_key(|machine| machine.environment_id());
-        let mut rows = vec![menu::PickRow::all("All servers", "layers")];
+        let mut rows = vec![menu::PickRow::all(t("All servers"), "layers")];
         rows.extend(machines.into_iter().map(|machine| {
             let glyph = machine.icon();
             menu::PickRow {
@@ -2194,7 +2198,7 @@ impl PullRequestsView {
         let server = menu::pick_sub(
             "server",
             &self.submenus,
-            "Server",
+            t("Server"),
             rows,
             picked,
             theme,
@@ -2217,7 +2221,7 @@ impl PullRequestsView {
         let mut rows = vec![
             self.radio_submenu(
                 "state",
-                "State",
+                t("State"),
                 &STATE_OPTIONS,
                 state,
                 theme,
@@ -2228,7 +2232,7 @@ impl PullRequestsView {
             ),
             self.radio_submenu(
                 "involvement",
-                "Involvement",
+                t("Involvement"),
                 &INVOLVEMENT_OPTIONS,
                 involvement,
                 theme,
@@ -2240,7 +2244,7 @@ impl PullRequestsView {
             self.labels_submenu(theme, focused, cx),
             self.radio_submenu(
                 "draft",
-                "Draft",
+                t("Draft"),
                 &DRAFT_OPTIONS,
                 self.draft.unwrap_or("all"),
                 theme,
@@ -2249,7 +2253,7 @@ impl PullRequestsView {
             ),
             self.radio_submenu(
                 "review",
-                "Review",
+                t("Review"),
                 &REVIEW_OPTIONS,
                 self.review.unwrap_or("all"),
                 theme,
@@ -2258,7 +2262,7 @@ impl PullRequestsView {
             ),
             self.radio_submenu(
                 "checks",
-                "Checks",
+                t("Checks"),
                 &CHECKS_OPTIONS,
                 self.checks.unwrap_or("all"),
                 theme,
@@ -2277,7 +2281,7 @@ impl PullRequestsView {
             rows.push(menu::pick_sub(
                 "host",
                 &self.submenus,
-                "Host",
+                t("Host"),
                 hosts,
                 picked,
                 theme,

@@ -10,6 +10,7 @@ use gpui_kit::{
 use super::WorkflowsView;
 use super::model::{self, Beat, Node, ResultLine, Row, Run, Subject, ThreadTarget, Tone};
 use super::runs::{ago, info, prose, sm, xs};
+use crate::i18n::t;
 use crate::settings::widgets::{ghost_button, outline_button};
 use crate::theme::Theme;
 use crate::time::{now_ms, parse_iso_ms};
@@ -132,7 +133,7 @@ pub(super) fn reference_card(reference: &Subject, theme: &Theme) -> AnyElement {
         )
         .children(reference.url.clone().map(|url| {
             div().flex().child(
-                outline_button("workflow-reference-open", None, "Open", false, theme)
+                outline_button("workflow-reference-open", None, t("Open"), false, theme)
                     .child(icon("external-link", px(16.), muted).mx(px(-2.)))
                     .on_click(move |_, _, cx| cx.open_url(&url)),
             )
@@ -401,8 +402,8 @@ fn result_view(lines: &[ResultLine], theme: &Theme) -> Option<AnyElement> {
 
 fn queued(beat: &Beat) -> String {
     match beat.ahead {
-        None | Some(0) => "queued, next in line".into(),
-        Some(ahead) => format!("queued, {ahead} ahead"),
+        None | Some(0) => t("queued, next in line").into(),
+        Some(ahead) => tr!("queued, {count} ahead", count = ahead),
     }
 }
 
@@ -410,12 +411,12 @@ fn queued(beat: &Beat) -> String {
 fn wakes(beat: &Beat, now: i64) -> String {
     match beat.detail.as_deref().and_then(parse_iso_ms) {
         Some(at) if at > now => {
-            format!(
-                "wakes in {}",
-                model::duration(model::whole_seconds(at - now))
+            tr!(
+                "wakes in {duration}",
+                duration = model::duration(model::whole_seconds(at - now))
             )
         }
-        _ => "about to wake".into(),
+        _ => t("about to wake").into(),
     }
 }
 
@@ -494,9 +495,9 @@ impl WorkflowsView {
         };
         let indicator = t3_client::store::ThreadIndicator::of(shell);
         if indicator == t3_client::store::ThreadIndicator::Input {
-            ("Asks you", true)
+            (t("Asks you"), true)
         } else if indicator == t3_client::store::ThreadIndicator::Approval {
-            ("waits for your approval", true)
+            (t("waits for your approval"), true)
         } else if matches!(
             shell
                 .activity_run_status
@@ -535,7 +536,7 @@ impl WorkflowsView {
         let verb = match beat.kind.as_str() {
             _ if !under => None,
             "agent" => agent.map(|agent| agent.0.to_owned()),
-            "ask" => asks.then(|| "Asks you".into()),
+            "ask" => asks.then(|| t("Asks you").into()),
             "sleep" => Some(wakes(beat, now)),
             "wait" => Some("waiting".into()),
             "queue" => Some(queued(beat)),
@@ -553,10 +554,14 @@ impl WorkflowsView {
             match beat.kind.as_str() {
                 "agent" => said.as_deref().map(model::one_line),
                 "ask" => Some(match model::answer(&beat.result) {
-                    Some(answer) => format!("{} said {}", self.who(&answer), answer.choice),
+                    Some(answer) => tr!(
+                        "{who} said {choice}",
+                        who = self.who(&answer),
+                        choice = answer.choice
+                    ),
                     None => model::withdrawal(&beat.result).map_or_else(
-                        || "nobody answered".into(),
-                        |(by, _)| format!("withdrawn by {by}"),
+                        || t("nobody answered").into(),
+                        |(by, _)| tr!("withdrawn by {by}", by),
                     ),
                 }),
                 "run" => child.map(model::run_now),
@@ -624,7 +629,7 @@ impl WorkflowsView {
             || (answer.session.is_some() && answer.session == self.own_session);
         match &answer.answered_by {
             Some(name) if !own => name.clone(),
-            _ => "You".into(),
+            _ => t("You").into(),
         }
     }
 
@@ -970,10 +975,13 @@ impl WorkflowsView {
                             .min_w_0()
                             .truncate()
                             .when(running > 0, |name| name.font_weight(FontWeight::MEDIUM))
-                            .child(format!("{} in parallel", beats.len())),
+                            .child(tr!("{count} in parallel", count = beats.len())),
                     )
                     .when(working, |head| {
-                        head.child(xs(theme.info_foreground).child(format!("{running} running")))
+                        head.child(
+                            xs(theme.info_foreground)
+                                .child(tr!("{count} running", count = running)),
+                        )
                     })
                     .child(
                         xs(muted)
@@ -1004,15 +1012,15 @@ impl WorkflowsView {
             .and_then(|beat| beat.detail.clone())
             .or_else(|| run.detail.clone());
         let next = if run.retired {
-            "cannot go on until its workflow version is registered again".into()
+            t("cannot go on until its workflow version is registered again").into()
         } else {
             match run.resumes_at.as_deref().and_then(parse_iso_ms) {
-                None => "waits for you to resume it".into(),
-                Some(at) if at > now => format!(
-                    "tries again by itself in {}",
-                    model::duration(model::whole_seconds(at - now))
+                None => t("waits for you to resume it").into(),
+                Some(at) if at > now => tr!(
+                    "tries again by itself in {duration}",
+                    duration = model::duration(model::whole_seconds(at - now))
                 ),
-                Some(_) => "about to try again by itself".into(),
+                Some(_) => t("about to try again by itself").into(),
             }
         };
         let tries = if attempts > 0 {
@@ -1024,7 +1032,7 @@ impl WorkflowsView {
         let run_id = run.run_id.clone();
         let resume = button(
             "workflow-resume",
-            "Resume",
+            t("Resume"),
             if can_resume {
                 ButtonKind::Primary
             } else {
@@ -1039,7 +1047,7 @@ impl WorkflowsView {
                 this.act_on_run(
                     "workflows.resume",
                     run_id.clone(),
-                    "Could not resume the run",
+                    t("Could not resume the run"),
                     cx,
                 );
             }))
@@ -1052,8 +1060,8 @@ impl WorkflowsView {
             .child(card_head(
                 Some(icon("circle-alert", px(14.), theme.destructive).into_any_element()),
                 beat.map_or_else(
-                    || "Paused".into(),
-                    |beat| format!("Paused at {}", beat.name),
+                    || t("Paused").into(),
+                    |beat| tr!("Paused at {step}", step = beat.name),
                 ),
                 Some(format!("{tries}{} · {next}", ago(&run.updated_at))),
                 Some(resume.into_any_element()),
@@ -1061,11 +1069,9 @@ impl WorkflowsView {
             ))
             .children(reason.map(|reason| sm(theme.foreground).mt_3().child(reason)))
             .when(kept, |card| {
-                card.child(
-                    xs(theme.muted_foreground)
-                        .mt_2()
-                        .child("Only the failed step runs again; what finished before it is kept."),
-                )
+                card.child(xs(theme.muted_foreground).mt_2().child(t(
+                    "Only the failed step runs again; what finished before it is kept.",
+                )))
             })
             .into_any_element()
     }
@@ -1106,8 +1112,8 @@ impl WorkflowsView {
                         None => note(format!("nobody answered · {length}"), None),
                         Some((by, reason)) => {
                             let line = match reason {
-                                None => format!("Withdrawn by {by}."),
-                                Some(reason) => format!("Withdrawn by {by}: {reason}"),
+                                None => tr!("Withdrawn by {by}.", by),
+                                Some(reason) => tr!("Withdrawn by {by}: {reason}", by, reason),
                             };
                             let detail = sm(theme.foreground).mt_3().child(line);
                             note(
@@ -1120,8 +1126,8 @@ impl WorkflowsView {
                 let who = self.who(&answer);
                 let choice = who.len() + 6..who.len() + 6 + answer.choice.len();
                 let said = match &answer.reason {
-                    None => format!("{who} said {}.", answer.choice),
-                    Some(reason) => format!("{who} said {}: {reason}", answer.choice),
+                    None => tr!("{} said {}.", _ = who, _ = answer.choice),
+                    Some(reason) => tr!("{} said {}: {}", _ = who, _ = answer.choice, _ = reason),
                 };
                 let said = gpui_kit::StyledText::new(said)
                     .with_highlights(vec![(choice, FontWeight::SEMIBOLD.into())]);
@@ -1130,14 +1136,14 @@ impl WorkflowsView {
                     .children(
                         answer
                             .answered_at
-                            .map(|at| xs(muted).mt_1().child(format!("answered {}", ago(&at)))),
+                            .map(|at| xs(muted).mt_1().child(tr!("answered {}", _ = ago(&at)))),
                     );
                 note(length, Some(detail.into_any_element()))
             }
             "sleep" if !under => note(format!("slept · {length}"), None),
             "sleep" => quiet("moon", wakes(beat, now)),
             "wait" if !under => note(format!("waited · {length}"), None),
-            "wait" => quiet("hourglass", format!("{length} so far")),
+            "wait" => quiet("hourglass", tr!("{duration} so far", duration = length)),
             "queue" if !under => note(format!("queued · {length}"), None),
             "queue" => quiet("hourglass", format!("{} · {length}", queued(beat))),
             "run" => {
@@ -1153,7 +1159,7 @@ impl WorkflowsView {
                     Some(child) => format!("{workflow} · {}", model::run_now(child)),
                 };
                 let open = run.map(|run| run.run_id.clone()).map(|run_id| {
-                    outline_button("workflow-open-child", None, "Open run", false, theme)
+                    outline_button("workflow-open-child", None, t("Open run"), false, theme)
                         .px(px(7.))
                         .rounded(px(6.))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1231,11 +1237,15 @@ impl WorkflowsView {
             .map(|thread| match &thread.environment_id {
                 // Another server's thread opens from that server's own window.
                 Some(environment) => xs(muted)
-                    .child(format!("Thread on {environment}"))
+                    .child(tr!("Thread on {machine}", machine = environment))
                     .into_any_element(),
                 None => {
                     let id = thread.thread_id.clone();
-                    let label = if under { "Watch live" } else { "Transcript" };
+                    let label = if under {
+                        t("Watch live")
+                    } else {
+                        t("Transcript")
+                    };
                     let open = self.shows_agent(&id);
                     ghost_button("workflow-transcript", None, None, 28., theme)
                         .when(open, |button| button.bg(theme.accent))
@@ -1294,7 +1304,7 @@ impl WorkflowsView {
                                 .underline()
                                 .cursor_pointer()
                                 .hover(move |style| style.text_color(hover))
-                                .child(if all { "Show less" } else { "Show more" })
+                                .child(if all { t("Show less") } else { t("Show more") })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if !this.runs.expanded.remove(&key) {
                                         this.runs.expanded.insert(key.clone());
@@ -1344,7 +1354,7 @@ impl WorkflowsView {
             return page
                 .child(match error {
                     Some(error) => xs(theme.destructive).mt_4().child(error),
-                    None => xs(muted).mt_4().child("Loading steps…"),
+                    None => xs(muted).mt_4().child(t("Loading steps…")),
                 })
                 .when(run.status == "paused", |page| {
                     page.child(
@@ -1378,10 +1388,10 @@ impl WorkflowsView {
                     .any(|question| question.name == beat.name)
         };
         let end_word = match run.status.as_str() {
-            "completed" => "Finished",
-            "stopped" => "Stopped",
-            "skipped" => "Skipped",
-            _ => "Cancelled",
+            "completed" => t("Finished"),
+            "stopped" => t("Stopped"),
+            "skipped" => t("Skipped"),
+            _ => t("Cancelled"),
         };
         let mut extra: Vec<Line> = node
             .questions
@@ -1397,12 +1407,16 @@ impl WorkflowsView {
                     StepTone::Input,
                     question.name.clone(),
                 );
-                line.verb = Some(("Asks you".into(), theme.warning_foreground));
+                line.verb = Some((t("Asks you").into(), theme.warning_foreground));
                 line
             })
             .collect();
         if paused_apart {
-            extra.push(Line::new("pause".into(), StepTone::Failed, "Paused".into()));
+            extra.push(Line::new(
+                "pause".into(),
+                StepTone::Failed,
+                t("Paused").into(),
+            ));
         }
         // A finished run needs no closing row: the header says so, and the last step is the end.
         if ended.is_some() && run.status != "completed" {
@@ -1547,7 +1561,7 @@ impl WorkflowsView {
                 .children(result_view(&result, theme))
                 .into_any_element()
         } else {
-            xs(muted).child("Nothing yet.").into_any_element()
+            xs(muted).child(t("Nothing yet.")).into_any_element()
         };
         // `@2xl/feed`: the card sits beside the timeline from 42rem.
         let wide = width >= px(672.);
@@ -1609,16 +1623,19 @@ impl WorkflowsView {
         let (muted, hover) = (theme.muted_foreground, theme.foreground);
         let ran = now - parse_iso_ms(&run.started_at).unwrap_or(now);
         let took = if run.ended_at.is_some() {
-            format!("took {}", model::duration(ran))
+            tr!("took {duration}", duration = model::duration(ran))
         } else {
-            format!("{} so far", model::duration(model::whole_seconds(ran)))
+            tr!(
+                "{duration} so far",
+                duration = model::duration(model::whole_seconds(ran))
+            )
         };
-        let mut facts = vec![format!("started {}", ago(&run.started_at))];
+        let mut facts = vec![tr!("started {}", _ = ago(&run.started_at))];
         if run.status != "paused" {
             facts.push(took);
         }
         if run.retired {
-            facts.push("its version is no longer registered".into());
+            facts.push(t("its version is no longer registered").into());
         }
         let stop = run.ended_at.is_none().then(|| {
             let (run_id, title) = (run.run_id.clone(), run.title.clone());
@@ -1639,7 +1656,7 @@ impl WorkflowsView {
                 .cursor_pointer()
                 .hover(move |style| style.bg(accent).text_color(red))
                 .child(div().size(px(8.5)).mx(px(-1.25)).rounded(px(1.)).bg(muted))
-                .child("Stop")
+                .child(t("Stop"))
                 .on_click(cx.listener(move |this, _, _, cx| this.stop_run(&run_id, &title, cx)))
         });
         // Its padding stays without a chip in it, as the web's does.
@@ -1670,7 +1687,7 @@ impl WorkflowsView {
                         .underline()
                         .cursor_pointer()
                         .hover(move |style| style.text_color(hover))
-                        .child(format!("Part of {}", parent.title))
+                        .child(tr!("Part of {}", _ = parent.title))
                         .on_click(cx.listener(move |this, _, _, cx| this.open_run(id.clone(), cx))),
                 )
             }))

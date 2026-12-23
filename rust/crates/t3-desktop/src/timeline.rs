@@ -14,6 +14,7 @@ use t3_client::store::{ThreadDetail, item_request_id};
 use t3_client::t3_protocol::common::RunStatus;
 use t3_client::t3_protocol::thread::{Run, TurnItem, TurnItemBody};
 
+use crate::i18n::t;
 use crate::time;
 use crate::work_log::replies::{self, Entry, Reply};
 use crate::work_log::{self, Phase};
@@ -562,8 +563,8 @@ impl Turn<'_> {
         };
         out.push(Row::Thinking {
             label: (waiting_on > 0).then(|| match waiting_on {
-                1 => "Waiting on a subagent".to_owned(),
-                n => format!("Waiting on {n} subagents"),
+                1 => t("Waiting on a subagent").to_owned(),
+                n => tr!("Waiting on {count} subagents", count = n),
             }),
             group: failed,
         });
@@ -661,10 +662,10 @@ impl Turn<'_> {
                         Some((start, end.max(stopped_at.unwrap_or(end))))
                     });
                     let label = match (stopped, times.map(took)) {
-                        (true, Some(took)) => format!("You stopped after {took}"),
-                        (true, None) => "You stopped this response".into(),
-                        (false, Some(took)) => format!("Worked for {took}"),
-                        (false, None) => "Worked".into(),
+                        (true, Some(took)) => tr!("You stopped after {duration}", duration = took),
+                        (true, None) => t("You stopped this response").into(),
+                        (false, Some(took)) => tr!("Worked for {duration}", duration = took),
+                        (false, None) => t("Worked").into(),
                     };
                     (format!("fold:{id}"), label)
                 } else {
@@ -674,8 +675,8 @@ impl Turn<'_> {
                         (start, end_of(from..to).max(last).unwrap_or(start))
                     });
                     let label = match times.map(took) {
-                        Some(took) => format!("Continued for {took}"),
-                        None => "Continued".into(),
+                        Some(took) => tr!("Continued for {duration}", duration = took),
+                        None => t("Continued").into(),
                     };
                     (format!("fold:{id}:steer:{}", steer.base.id), label)
                 };

@@ -19,6 +19,7 @@ use crate::bridge;
 use crate::files::Text;
 use crate::files::table::TablePreview;
 use crate::files::view::{self as files_view, Rendered};
+use crate::i18n::t;
 use crate::preview::{self, DocumentPreview};
 use crate::settings::widgets::outline_button;
 use crate::theme::{RADIUS, Theme};
@@ -175,7 +176,7 @@ pub fn save(item: &Item, cx: &mut App) {
                         crate::toast::Kind::Error,
                         "Could not save attachment",
                     )
-                    .description("Please try again."),
+                    .description(t("Please try again.")),
                     cx,
                 );
             });
@@ -197,7 +198,7 @@ fn attach(item: &Item, cx: &mut App) {
             }
             None => crate::toast::show(
                 crate::toast::Toast::new(crate::toast::Kind::Error, "Could not attach file")
-                    .description("The file could not be loaded. Try again."),
+                    .description(t("The file could not be loaded. Try again.")),
                 cx,
             ),
         });
@@ -532,7 +533,9 @@ impl Render for Lightbox {
                 .bg(theme.background)
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child("Image unavailable. The file may have been moved or deleted.")
+                .child(t(
+                    "Image unavailable. The file may have been moved or deleted.",
+                ))
                 .into_any_element(),
         };
         let several = self.items.len() > 1;
@@ -554,7 +557,7 @@ impl Render for Lightbox {
                     gpui_kit::white().opacity(0.65),
                 ))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .tip("Add to chat")
+                .tip(t("Add to chat"))
                 .map(|button| {
                     if failed {
                         return button.opacity(0.64);
@@ -850,9 +853,9 @@ impl FilePreview {
                             .px(px(2.))
                             .text_color(theme.muted_foreground)
                             .child(if draft.is_some() {
-                                "Draft"
+                                t("Draft")
                             } else {
-                                "Attachment"
+                                t("Attachment")
                             }),
                     )
                     .child(
@@ -902,11 +905,11 @@ impl FilePreview {
                     "preview-copy",
                     if self.copied { "check" } else { "copy" },
                     if self.copied {
-                        "Copied"
+                        t("Copied")
                     } else if text.truncated {
-                        "Copy preview"
+                        t("Copy preview")
                     } else {
-                        "Copy contents"
+                        t("Copy contents")
                     },
                     None,
                     theme,
@@ -914,7 +917,7 @@ impl FilePreview {
                 .on_click(cx.listener(|this, _, _, cx| this.copy(cx)))
             }))
             .child(
-                files_view::action("preview-save", "download", "Save file", None, theme)
+                files_view::action("preview-save", "download", t("Save file"), None, theme)
                     .on_click(cx.listener(|this, _, _, cx| save(&this.item, cx))),
             )
             .when(inline, |row| {
@@ -922,7 +925,7 @@ impl FilePreview {
                     files_view::action(
                         "preview-attach",
                         "message-square-plus",
-                        "Add to chat",
+                        t("Add to chat"),
                         None,
                         theme,
                     )
@@ -933,7 +936,7 @@ impl FilePreview {
                 files_view::action(
                     "preview-remove",
                     "trash-2",
-                    "Remove from draft",
+                    t("Remove from draft"),
                     None,
                     theme,
                 )
@@ -943,7 +946,7 @@ impl FilePreview {
             }))
             .when(matches!(item.origin, Origin::Draft(..)), |row| {
                 row.child(
-                    files_view::action("preview-close", "x", "Close", None, theme)
+                    files_view::action("preview-close", "x", t("Close"), None, theme)
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(PreviewEvent::Close))),
                 )
             })
@@ -1027,7 +1030,7 @@ impl Render for FilePreview {
                     &theme,
                 )
                 .child(
-                    outline_button("preview-retry", None, "Try again", false, &theme)
+                    outline_button("preview-retry", None, t("Try again"), false, &theme)
                         .mt_3()
                         .on_click(cx.listener(|this, _, _, cx| {
                             let focus = this.focus.clone();
@@ -1057,10 +1060,7 @@ impl Render for FilePreview {
                         .border_color(theme.border.opacity(0.6))
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(format!(
-                            "Preview limited to the first 1 MB of a {} byte file. Save the file to read it in full.",
-                            crate::locale::number(self.item.size)
-                        )),
+                        .child(tr!("Preview limited to the first 1 MB of a {size} byte file. Save the file to read it in full.", size = crate::locale::number(self.item.size))),
                 )
             })
             .child(body)

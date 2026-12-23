@@ -7,6 +7,7 @@ use gpui_kit::{
 use t3_client::t3_protocol::common::ThreadId;
 
 use crate::composer::Composer;
+use crate::i18n::t;
 use crate::session::Session;
 use crate::thread_view::ThreadView;
 use crate::ui::theme;
@@ -61,9 +62,9 @@ impl Render for ThreadPane {
                     .line_height(px(16.))
                     .text_color(theme(cx).muted_foreground)
                     .child(if !session.is_loading() {
-                        "This thread is no longer there."
+                        t("This thread is no longer there.")
                     } else {
-                        "Loading the thread…"
+                        t("Loading the thread…")
                     }),
             );
         }

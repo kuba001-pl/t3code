@@ -13,6 +13,7 @@ use gpui_kit::{
 };
 use serde_json::Value;
 
+use crate::i18n::t;
 use crate::settings::SettingsView;
 use crate::settings::widgets;
 use crate::theme::Theme;
@@ -371,7 +372,7 @@ fn panel(
     let action: AnyElement = if current.is_none() {
         let on_commit = on_commit.clone();
         let shown = shown.clone();
-        super::wizard::primary_button(format!("{id}-add"), "Add color", false, theme)
+        super::wizard::primary_button(format!("{id}-add"), t("Add color"), false, theme)
             .h(px(24.))
             .text_xs()
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -403,7 +404,7 @@ fn panel(
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
                     .child(icon("x", px(14.), theme.muted_foreground))
-                    .child("Clear color")
+                    .child(t("Clear color"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         on_commit(this, String::new(), cx);
                         close_menu(this, cx);

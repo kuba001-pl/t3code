@@ -16,6 +16,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 
+use crate::i18n::t;
 use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
 use crate::ui::Tipped as _;
 use crate::ui::{icon, theme};
@@ -462,7 +463,11 @@ fn card(
             .size(px(20.))
             .rounded(px(4.))
             .cursor_pointer()
-            .tip(if copied { "Copied error" } else { "Copy error" })
+            .tip(if copied {
+                t("Copied error")
+            } else {
+                t("Copy error")
+            })
             .on_click(cx.listener(move |this, _, _, cx| this.copy(key, text.clone(), cx)))
             .child(if copied {
                 icon("check", px(12.), theme.success_foreground)

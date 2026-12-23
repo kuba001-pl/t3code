@@ -15,6 +15,7 @@ use serde_json::json;
 use t3_client::t3_protocol::common::ThreadId;
 
 use crate::dialog::{self, Dismissed};
+use crate::i18n::t;
 use crate::session::Session;
 use crate::settings::widgets::{field, focus_ring};
 use crate::thread_list::{Group, group, groups};
@@ -81,7 +82,7 @@ impl GroupDialog {
         };
         let name = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Group name")
+                .placeholder(t("Group name"))
                 .default_value(initial)
                 .validate(|text, _| text.chars().count() <= MAX_NAME)
         });
@@ -156,9 +157,9 @@ impl Render for GroupDialog {
         let theme = theme(cx).clone();
         let typed = self.typed(cx);
         let title = match self.request {
-            Request::Add(_) => "Add to group",
-            Request::Rename(_) => "Rename group",
-            Request::Dissolve(_) => "Ungroup threads",
+            Request::Add(_) => t("Add to group"),
+            Request::Rename(_) => t("Rename group"),
+            Request::Dissolve(_) => t("Ungroup threads"),
         };
         let dissolve = matches!(self.request, Request::Dissolve(_));
         let listed = match &self.request {
@@ -218,9 +219,9 @@ impl Render for GroupDialog {
         });
         let submit = match &self.request {
             Request::Dissolve(_) => title,
-            Request::Rename(_) => "Save",
-            Request::Add(_) if self.named(cx).is_some() => "Add to group",
-            Request::Add(_) => "Create group",
+            Request::Rename(_) => t("Save"),
+            Request::Add(_) if self.named(cx).is_some() => t("Add to group"),
+            Request::Add(_) => t("Create group"),
         };
         let empty = !dissolve && typed.is_empty();
         let [cancel, confirm] = &self.stops;
@@ -247,7 +248,7 @@ impl Render for GroupDialog {
             width: 448.,
             icon: Some("list-tree"),
             title: title.into(),
-            description: dissolve.then(|| "Threads stay in their current lists.".into()),
+            description: dissolve.then(|| t("Threads stay in their current lists.").into()),
             stops,
             ..Default::default()
         }

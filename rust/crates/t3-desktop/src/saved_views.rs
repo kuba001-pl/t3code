@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use gpui_kit::Focusable as _;
 
+use crate::i18n::t;
 use crate::menu;
 use crate::settings::widgets::{fade, field_bg, shadow_xs};
 use crate::theme::{RADIUS, RADIUS_2XL, Theme};
@@ -91,7 +92,7 @@ fn read_all() -> serde_json::Map<String, Value> {
 fn name_error(name: &str, views: &[View], editing: Option<&str>) -> Option<&'static str> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Some("Enter a name for this view.");
+        return Some(t("Enter a name for this view."));
     }
     if trimmed.chars().count() > NAME_MAX {
         return Some("Use 80 characters or fewer.");
@@ -99,7 +100,7 @@ fn name_error(name: &str, views: &[View], editing: Option<&str>) -> Option<&'sta
     views
         .iter()
         .any(|view| Some(view.id.as_str()) != editing && view.name.eq_ignore_ascii_case(trimmed))
-        .then_some("A view with this name already exists.")
+        .then_some(t("A view with this name already exists."))
 }
 
 impl SavedViews {
@@ -108,7 +109,7 @@ impl SavedViews {
             .get(kind.storage_key)
             .and_then(|views| serde_json::from_value(views.clone()).ok())
             .unwrap_or_default();
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder(kind.placeholder));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder(t(kind.placeholder)));
         Self {
             kind,
             views,
@@ -166,7 +167,7 @@ impl SavedViews {
     pub fn trigger(&self, preferences: &Value) -> (SharedString, bool) {
         match self.current() {
             Some(view) => (view.name.clone().into(), &view.preferences != preferences),
-            None => ("Views".into(), false),
+            None => (t("Views").into(), false),
         }
     }
 }
@@ -237,11 +238,11 @@ pub fn menu_rows<T: SavedViewsHost>(
     if !saved.views.is_empty() {
         rows.push(menu::separator(theme).into_any_element());
     }
-    let suggested = (saved.kind.suggested_name)(&preferences);
+    let suggested = t((saved.kind.suggested_name)(&preferences));
     rows.push(
         menu::row("saved-view-save", theme)
             .child(menu::glyph("plus", muted))
-            .child(menu::Name("Save current view…".into()))
+            .child(menu::Name(t("Save current view…").into()))
             .on_click(cx.listener(move |this, _, window, cx| {
                 open_editor(this, None, suggested.into(), window, cx);
             }))
@@ -253,7 +254,7 @@ pub fn menu_rows<T: SavedViewsHost>(
             let id = id.clone();
             rows.push(
                 menu::row("saved-view-update", theme)
-                    .child(menu::Name("Update saved view".into()))
+                    .child(menu::Name(t("Update saved view").into()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_views_menu();
                         let preferences = this.view_preferences();
@@ -270,7 +271,7 @@ pub fn menu_rows<T: SavedViewsHost>(
         let (rename_id, name) = (id.clone(), view.name.clone());
         rows.push(
             menu::row("saved-view-rename", theme)
-                .child(menu::Name("Rename view…".into()))
+                .child(menu::Name(t("Rename view…").into()))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     open_editor(this, Some(rename_id.clone()), name.clone(), window, cx);
                 }))
@@ -280,7 +281,7 @@ pub fn menu_rows<T: SavedViewsHost>(
         rows.push(
             menu::row("saved-view-delete", theme)
                 .text_color(destructive)
-                .child(menu::Name("Delete view".into()))
+                .child(menu::Name(t("Delete view").into()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.close_views_menu();
                     let views = this.saved_views();
@@ -355,7 +356,11 @@ pub fn dialog<T: SavedViewsHost>(
     let focused = saved.name.read(cx).focus_handle(cx).is_focused(window);
     let title = format!(
         "{} {} view",
-        if editing.is_some() { "Rename" } else { "Save" },
+        if editing.is_some() {
+            t("Rename")
+        } else {
+            t("Save")
+        },
         saved.kind.noun
     );
     let border: Hsla = if theme.is_dark() {
@@ -460,7 +465,9 @@ pub fn dialog<T: SavedViewsHost>(
                         .text_sm()
                         .line_height(px(20.))
                         .text_color(theme.muted_foreground)
-                        .child("Save your search, filters, and sort order on this device."),
+                        .child(t(
+                            "Save your search, filters, and sort order on this device.",
+                        )),
                 ),
         )
         .child(
@@ -477,7 +484,7 @@ pub fn dialog<T: SavedViewsHost>(
                         .line_height(px(16.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child("View name"),
+                        .child(t("View name")),
                 )
                 .child(field)
                 .children(error.filter(|_| !name.is_empty()).map(|error| {
@@ -513,7 +520,7 @@ pub fn dialog<T: SavedViewsHost>(
                         .shadow(shadow_xs(theme))
                         .text_color(theme.foreground)
                         .hover(move |style| style.bg(outline_hover))
-                        .child("Cancel")
+                        .child(t("Cancel"))
                         .on_click(cx.listener(|this, _, _, cx| close(this, cx))),
                 )
                 .child(
@@ -529,7 +536,7 @@ pub fn dialog<T: SavedViewsHost>(
                                 .hover(move |style| style.bg(primary_hover))
                                 .on_click(cx.listener(|this, _, _, cx| save(this, cx)))
                         })
-                        .child("Save"),
+                        .child(t("Save")),
                 ),
         )
         .child(

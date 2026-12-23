@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use super::scheduled_editor::{label, panel, text_sm};
 use super::scheduled_tasks::badge_label;
 use super::wizard;
+use crate::i18n::t;
 use crate::settings::{SettingsView, widgets};
 use crate::theme::Theme;
 
@@ -100,16 +101,16 @@ fn outcome_label(delivery: &Value) -> String {
     let outcome = delivery["outcome"].as_str().unwrap_or_default();
     let pending = delivery["pendingWindow"] == true;
     match outcome {
-        "accepted" if pending => "Opened window".into(),
-        "accepted" => "Ran".into(),
-        "dispatch_failed" => "Run failed".into(),
-        "duplicate" => "Duplicate".into(),
-        "coalesced" => "Coalesced".into(),
-        "filtered" => "Filtered".into(),
-        "rejected_signature" => "Bad signature".into(),
-        "disabled" => "Task paused".into(),
-        "rate_limited" => "Rate limited".into(),
-        "expired" => "Too old".into(),
+        "accepted" if pending => t("Opened window").into(),
+        "accepted" => t("Ran").into(),
+        "dispatch_failed" => t("Run failed").into(),
+        "duplicate" => t("Duplicate").into(),
+        "coalesced" => t("Coalesced").into(),
+        "filtered" => t("Filtered").into(),
+        "rejected_signature" => t("Bad signature").into(),
+        "disabled" => t("Task paused").into(),
+        "rate_limited" => t("Rate limited").into(),
+        "expired" => t("Too old").into(),
         other => other.replace('_', " "),
     }
 }
@@ -201,9 +202,9 @@ fn detail(delivery: &Value, theme: &Theme) -> AnyElement {
         .map(str::to_owned)
         .unwrap_or_else(|| {
             if pending {
-                "Run scheduled when the window closes; no run started yet.".into()
+                t("Run scheduled when the window closes; no run started yet.").into()
             } else {
-                "No run was started for this request.".into()
+                t("No run was started for this request.").into()
             }
         });
     let query = delivery["query"].as_str().unwrap_or_default();
@@ -227,7 +228,7 @@ fn detail(delivery: &Value, theme: &Theme) -> AnyElement {
                     received(delivery)
                 )))
                 .when(delivery["signatureVerified"] == true, |row| {
-                    row.child(div().text_color(muted).child("Signature verified"))
+                    row.child(div().text_color(muted).child(t("Signature verified")))
                 }),
         )
         .children(delivery["error"].as_str().map(|error| {
@@ -243,29 +244,29 @@ fn detail(delivery: &Value, theme: &Theme) -> AnyElement {
         .child(block(
             "prompt",
             if pending {
-                "Scheduled run"
+                t("Scheduled run")
             } else {
-                "Prompt sent to the agent"
+                t("Prompt sent to the agent")
             },
             prompt,
             theme,
         ))
         .when(!missing.is_empty(), |column| {
             column.child(text_sm(
-                format!("Empty placeholders: {}", missing.join(", ")),
+                tr!("Empty placeholders: {fields}", fields = missing.join(", ")),
                 muted,
             ))
         })
-        .child(block("headers", "Headers", headers, theme))
+        .child(block("headers", t("Headers"), headers, theme))
         .when(!query.is_empty(), |column| {
-            column.child(block("query", "Query", query.to_owned(), theme))
+            column.child(block("query", t("Query"), query.to_owned(), theme))
         })
         .child(block(
             "body",
             if delivery["bodyTruncated"] == true {
-                "Body (truncated)"
+                t("Body (truncated)")
             } else {
-                "Body"
+                t("Body")
             },
             if body.is_empty() {
                 "(empty)".into()
@@ -309,11 +310,11 @@ fn rows(deliveries: &[Value], theme: &Theme, cx: &mut Context<SettingsView>) -> 
                         .map(|error| div().text_color(muted).child(error.to_owned())),
                 )
                 .when(missing > 0, |row| {
-                    row.child(div().text_color(muted).child(if missing == 1 {
-                        "1 empty placeholder".to_owned()
-                    } else {
-                        format!("{missing} empty placeholders")
-                    }))
+                    row.child(
+                        div()
+                            .text_color(muted)
+                            .child(tr!("{count} empty placeholders", count = missing)),
+                    )
                 })
                 .on_click(cx.listener(move |this, _, _, cx| show(this, id.clone(), cx)))
         }))
@@ -347,18 +348,18 @@ pub fn render(
     };
     let body: Option<AnyElement> = if selected.is_some() {
         if detail_value.is_null() {
-            Some(text_sm("Loading delivery…", muted).into_any_element())
+            Some(text_sm(t("Loading delivery…"), muted).into_any_element())
         } else {
             detail_value["delivery"]
                 .is_object()
                 .then(|| detail(&detail_value["delivery"], theme))
         }
     } else if list.is_null() {
-        Some(text_sm("Loading deliveries…", muted).into_any_element())
+        Some(text_sm(t("Loading deliveries…"), muted).into_any_element())
     } else {
         list["deliveries"].as_array().map(|deliveries| {
             if deliveries.is_empty() {
-                text_sm("No requests yet.", muted).into_any_element()
+                text_sm(t("No requests yet."), muted).into_any_element()
             } else {
                 rows(deliveries, theme, cx)
             }
@@ -371,7 +372,7 @@ pub fn render(
         .children(error.map(|error| text_sm(error, theme.destructive)))
         .children(body);
     let back_or_refresh = if selected.is_some() {
-        widgets::outline_button("sched-deliveries-back", None, "Back", false, theme).on_click(
+        widgets::outline_button("sched-deliveries-back", None, t("Back"), false, theme).on_click(
             cx.listener(|this, _, _, cx| {
                 this.scratch.remove(SELECTED);
                 this.scratch.remove(DETAIL);
@@ -380,7 +381,7 @@ pub fn render(
         )
     } else {
         let pending = list.is_null();
-        widgets::outline_button("sched-deliveries-refresh", None, "Refresh", false, theme)
+        widgets::outline_button("sched-deliveries-refresh", None, t("Refresh"), false, theme)
             .when(pending, |button| button.opacity(0.64))
             .when(!pending, |button| {
                 button.on_click(cx.listener(|this, _, _, cx| refresh(this, cx)))
@@ -389,7 +390,7 @@ pub fn render(
     let footer = wizard::bordered_footer(
         vec![
             back_or_refresh.into_any_element(),
-            wizard::primary_button("sched-deliveries-done", "Done", false, theme)
+            wizard::primary_button("sched-deliveries-done", t("Done"), false, theme)
                 .on_click(cx.listener(|this, _, window, cx| {
                     wizard::close(this, cx);
                     window.focus(&this.focus_handle_of(), cx);
@@ -403,10 +404,10 @@ pub fn render(
         672.,
         vec![
             wizard::header(
-                &format!("Deliveries · {title}"),
+                &tr!("Deliveries · {}", _ = title),
                 Some(
                     div()
-                        .child("Recent requests to this task's webhook URL.")
+                        .child(t("Recent requests to this task's webhook URL."))
                         .into_any_element(),
                 ),
                 None,

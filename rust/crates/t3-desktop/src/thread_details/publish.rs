@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use super::script_editor::input_box;
 use crate::dialog::{self, Dismissed};
+use crate::i18n::t;
 use crate::session::{Session, request};
 use crate::settings::pages::source_control::option;
 use crate::settings::pages::wizard;
@@ -172,7 +173,7 @@ impl PublishDialog {
     fn blocked(&self, kind: &str) -> Option<String> {
         let Some(found) = self.found(kind) else {
             return Some(
-                "Provider status unavailable. Open Settings -> Source control & issues and rescan."
+                t("Provider status unavailable. Open Settings -> Source control & issues and rescan.")
                     .into(),
             );
         };
@@ -183,9 +184,7 @@ impl PublishDialog {
             let detail = option(&found["auth"]["detail"]).map(str::to_owned);
             return Some(detail.unwrap_or_else(|| {
                 let label = found["label"].as_str().unwrap_or_default();
-                format!(
-                    "{label} is not authenticated. Open Settings -> Source control & issues for setup guidance."
-                )
+                tr!("{provider} is not authenticated. Open Settings -> Source control & issues for setup guidance.", provider = label)
             }));
         }
         None
@@ -334,7 +333,7 @@ impl PublishDialog {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.warning_foreground)
                                 .cursor_pointer()
-                                .child("Setup Required")
+                                .child(t("Setup Required"))
                                 .tip(reason)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
@@ -350,7 +349,7 @@ impl PublishDialog {
                 }
             })
             .collect();
-        section("Provider", grid(cards), theme).into_any_element()
+        section(t("Provider"), grid(cards), theme).into_any_element()
     }
 
     fn repository_step(
@@ -425,8 +424,8 @@ impl PublishDialog {
                 .into_any_element()
         };
         let cards = vec![
-            card(false, "lock", "Private", "Only invited people", cx),
-            card(true, "globe", "Public", "Anyone on the web", cx),
+            card(false, "lock", t("Private"), t("Only invited people"), cx),
+            card(true, "globe", t("Public"), t("Anyone on the web"), cx),
         ];
         let ink = theme.foreground;
         let advanced = div()
@@ -452,7 +451,7 @@ impl PublishDialog {
                             px(14.),
                             muted,
                         ))
-                        .child("Advanced")
+                        .child(t("Advanced"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.advanced = !this.advanced;
                             cx.notify();
@@ -491,7 +490,7 @@ impl PublishDialog {
                         .gap_3()
                         .child(
                             self::section(
-                                "Remote",
+                                t("Remote"),
                                 div()
                                     .flex()
                                     .child(input_box(&self.remote, window, theme, cx)),
@@ -502,7 +501,7 @@ impl PublishDialog {
                         )
                         .child(
                             self::section(
-                                "Protocol",
+                                t("Protocol"),
                                 div()
                                     .flex()
                                     .gap(px(2.))
@@ -519,8 +518,8 @@ impl PublishDialog {
             .flex()
             .flex_col()
             .gap_5()
-            .child(section("Repository", path, theme))
-            .child(section("Visibility", grid(cards), theme))
+            .child(section(t("Repository"), path, theme))
+            .child(section(t("Visibility"), grid(cards), theme))
             .child(advanced)
             .when(self.publishing, |step| {
                 step.child(
@@ -528,7 +527,7 @@ impl PublishDialog {
                         .text_xs()
                         .text_color(muted)
                         .child(icon("loader-circle", px(16.), muted))
-                        .child(format!("Publishing repository to {}...", host.label)),
+                        .child(tr!("Publishing repository to {}...", _ = host.label)),
                 )
             })
             .children(
@@ -550,7 +549,7 @@ impl PublishDialog {
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child("Publish failed"),
+                                    .child(t("Publish failed")),
                             )
                             .child(div().mt(px(2.)).child(error))
                     }),
@@ -568,11 +567,15 @@ impl PublishDialog {
         let pushed = result["status"] == "pushed";
         let text = |key: &str| result[key].as_str().unwrap_or_default();
         let detail = if pushed {
-            format!("{} is now live on {}.", text("branch"), host.label)
+            tr!(
+                "{branch} is now live on {provider}.",
+                branch = text("branch"),
+                provider = host.label
+            )
         } else {
-            format!(
-                "Remote \"{}\" is set up. Make a commit and push it to share your code.",
-                text("remoteName")
+            tr!(
+                "Remote \"{remote}\" is set up. Make a commit and push it to share your code.",
+                remote = text("remoteName")
             )
         };
         let url = repository["url"].as_str().unwrap_or_default().to_owned();
@@ -604,9 +607,9 @@ impl PublishDialog {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
                             .child(if pushed {
-                                "Repository published"
+                                t("Repository published")
                             } else {
-                                "Repository created"
+                                t("Repository created")
                             }),
                     )
                     .child(
@@ -642,7 +645,7 @@ impl PublishDialog {
                 widgets::outline_button(
                     "publish-open",
                     None,
-                    format!("Open on {}", host.label),
+                    tr!("Open on {}", _ = host.label),
                     false,
                     theme,
                 )
@@ -767,11 +770,11 @@ impl Render for PublishDialog {
         let provider = if self.step > 0 {
             format!("Provider: {label}")
         } else {
-            "Provider".to_owned()
+            t("Provider").to_owned()
         };
         let steps = wizard::steps(
             "publish",
-            &[provider.as_str(), STEPS[1], STEPS[2]],
+            &[provider.as_str(), t(STEPS[1]), t(STEPS[2])],
             self.step,
             Some(back),
             &theme,
@@ -781,7 +784,7 @@ impl Render for PublishDialog {
         let footer = dialog::bare_footer().map(|footer| {
             if self.step == 2 {
                 return footer.child(
-                    dialog::submit_button(false, "Done", false, forward, &theme)
+                    dialog::submit_button(false, t("Done"), false, forward, &theme)
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(Dismissed))),
                 );
             }
@@ -793,16 +796,16 @@ impl Render for PublishDialog {
                 !self.ready(cx)
             };
             let forward_label = match (first, publishing) {
-                (true, _) => "Next",
-                (_, true) => "Publishing...",
-                _ => "Publish",
+                (true, _) => t("Next"),
+                (_, true) => t("Publishing..."),
+                _ => t("Publish"),
             };
             footer
                 .child(
                     dialog::outline_button(
                         false,
                         "publish-back",
-                        if first { "Cancel" } else { "Back" },
+                        if first { t("Cancel") } else { t("Back") },
                         back,
                         &theme,
                     )
@@ -848,8 +851,10 @@ impl Render for PublishDialog {
         dialog::Frame {
             id: "publish-dialog",
             width: 576.,
-            title: "Publish repository".into(),
-            description: Some("Pick where to host it, then point us at a repo to push to.".into()),
+            title: t("Publish repository").into(),
+            description: Some(
+                t("Pick where to host it, then point us at a repo to push to.").into(),
+            ),
             header: Some(steps),
             panel: Some(wizard::panel("publish", content, &theme)),
             stops,

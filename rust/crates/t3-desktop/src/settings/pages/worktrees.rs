@@ -4,6 +4,7 @@ use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, 
 use serde_json::Value;
 
 use super::choices;
+use crate::i18n::t;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section, title};
 use crate::theme::Theme;
@@ -21,7 +22,7 @@ pub fn render(
         let field = view.text_field(
             "worktrees-directory",
             &directory,
-            "Default",
+            t("Default"),
             Some(288.),
             window,
             cx,
@@ -30,7 +31,7 @@ pub fn render(
         creation.push(
             Row::new(title("storage-worktrees-location"))
                 .description(
-                    "Folder where new worktrees are created, on any drive, such as D:\\worktrees or ~/worktrees. Existing worktrees stay where they are. Leave empty to use the T3 home folder.",
+                    t("Folder where new worktrees are created, on any drive, such as D:\\worktrees or ~/worktrees. Existing worktrees stay where they are. Leave empty to use the T3 home folder."),
                 )
                 .reset(view.reset_for("worktrees-directory", "worktreesDirectory", theme, cx))
                 .control(field)
@@ -39,19 +40,19 @@ pub fn render(
     }
     creation.push(view.switch_row(
         "start-from-origin",
-        "Uses the latest commit of the base branch’s tracked remote branch, even if its name differs. Otherwise uses the same-named branch on origin. Uses your local branch if that remote branch is missing.",
+        t("Uses the latest commit of the base branch’s tracked remote branch, even if its name differs. Otherwise uses the same-named branch on origin. Uses your local branch if that remote branch is missing."),
         "newWorktreesStartFromOrigin",
         theme,
         cx,
     ));
     let submodules = view.select_row(
         "worktree-submodules",
-        "How new worktrees populate git submodules. Projects and their t3.json can override it.",
+        t("How new worktrees populate git submodules. Projects and their t3.json can override it."),
         "worktreeSubmodules",
         choices(&[
-            ("recursive", "Recursive"),
-            ("top-level", "Top level only"),
-            ("none", "Skip"),
+            ("recursive", t("Recursive")),
+            ("top-level", t("Top level only")),
+            ("none", t("Skip")),
         ]),
         160.,
         theme,
@@ -62,18 +63,18 @@ pub fn render(
     let mode = view.str("branchNamingMode", cx);
     let mut branches = vec![Row::new(title("worktree-branch-naming"))
         .description(if mode == "semantic" {
-            "The model chooses a prefix that describes the work, such as feat/add-search, fix/login-timeout, or refactor/auth."
+            t("The model chooses a prefix that describes the work, such as feat/add-search, fix/login-timeout, or refactor/auth.")
         } else {
-            "Choose how new worktree branches are named from your first message."
+            t("Choose how new worktree branches are named from your first message.")
         })
         .reset(view.reset_for("worktree-branch-naming", "branchNamingMode", theme, cx))
         .control(view.select(
             "worktree-branch-naming",
             &Value::from(mode.clone()),
             choices(&[
-                ("static", "Static prefix"),
-                ("semantic", "Semantic prefix"),
-                ("custom", "Custom instructions"),
+                ("static", t("Static prefix")),
+                ("semantic", t("Semantic prefix")),
+                ("custom", t("Custom instructions")),
             ]),
             160.,
             theme,
@@ -86,17 +87,17 @@ pub fn render(
         let field = view.text_field(
             "branch-prefix",
             &prefix,
-            "No prefix",
+            t("No prefix"),
             Some(234.),
             window,
             cx,
             |this, text, cx| this.update(vec![("branchNamePrefix", Value::from(text))], cx),
         );
         branches.push(
-            Row::new("Branch prefix")
-                .description(
+            Row::new(t("Branch prefix"))
+                .description(t(
                     "For example, t3 or t3/ produces t3/add-search. Leave empty for no prefix.",
-                )
+                ))
                 .reset(view.reset_for("branch-prefix", "branchNamePrefix", theme, cx))
                 .control(div().h(px(32.)).flex().items_center().child(field))
                 .render(theme),
@@ -107,16 +108,16 @@ pub fn render(
         let field = view.text_field(
             "branch-instructions",
             &instructions,
-            "Use julius/ followed by the issue ID and a short description.",
+            t("Use julius/ followed by the issue ID and a short description."),
             None,
             window,
             cx,
             |this, text, cx| this.update(vec![("branchNameInstructions", Value::from(text))], cx),
         );
         branches.push(
-            Row::new("Branch naming instructions")
+            Row::new(t("Branch naming instructions"))
                 .description(
-                    "Appended to the naming prompt. The model returns the complete branch name; no prefix or suffix is added.",
+                    t("Appended to the naming prompt. The model returns the complete branch name; no prefix or suffix is added."),
                 )
                 .reset(view.reset_for("branch-instructions", "branchNameInstructions", theme, cx))
                 .children(div().pt_3().pb_2().child(field))
@@ -128,14 +129,14 @@ pub fn render(
     let cleanup = if view.capability("storageCleanup", cx) {
         page_section(
             "storage-worktrees",
-            "Cleanup",
+            t("Cleanup"),
             vec![super::maintenance::worktree_cleanup_rows(view, theme, cx)],
             theme,
         )
     } else {
         widgets::section(
             "storage-worktrees",
-            "Cleanup",
+            t("Cleanup"),
             None,
             None,
             div()
@@ -148,7 +149,7 @@ pub fn render(
                         .line_height(px(20.))
                         .text_color(theme.muted_foreground)
                         .child(
-                            "Update the selected environments to use storage cleanup, or choose a machine that supports it.",
+                            t("Update the selected environments to use storage cleanup, or choose a machine that supports it."),
                         ),
                 )
                 .child(widgets::group(Vec::new(), theme).h(px(2.))),
@@ -158,8 +159,8 @@ pub fn render(
     };
 
     vec![
-        page_section("worktree-creation", "Creation", creation, theme),
-        page_section("worktree-branches", "Branches", branches, theme),
+        page_section("worktree-creation", t("Creation"), creation, theme),
+        page_section("worktree-branches", t("Branches"), branches, theme),
         cleanup,
     ]
 }

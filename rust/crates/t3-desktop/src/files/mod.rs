@@ -29,6 +29,7 @@ use t3_preview::protocol::Kind;
 
 use crate::bridge;
 use crate::diff::view::LineNames;
+use crate::i18n::t;
 use crate::preview::{self, DocumentPreview};
 use crate::session::{Selection, Session};
 use model::{Entry, Listings, Row};
@@ -184,7 +185,7 @@ impl Focusable for FilesPanel {
 
 impl FilesPanel {
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search files"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search files")));
         let subscriptions = vec![
             cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -833,7 +834,7 @@ impl FilesPanel {
             kind,
             local: self.session.read(cx).on_this_machine(),
             key: format!("{machine}:{absolute}"),
-            unavailable: (kind == Kind::Image).then_some("Unable to load workspace image."),
+            unavailable: (kind == Kind::Image).then_some(t("Unable to load workspace image.")),
             save: (kind == Kind::Pdf).then(|| {
                 let (files, path) = (files.clone(), path.to_owned());
                 let save: preview::Save = Rc::new(move |cx| {
@@ -1148,7 +1149,7 @@ impl FilesPanel {
         }});
         let failed = |cx: &mut App, message: &str| {
             crate::toast::show(
-                crate::toast::Toast::new(crate::toast::Kind::Error, "Could not download file")
+                crate::toast::Toast::new(crate::toast::Kind::Error, t("Could not download file"))
                     .description(message.to_owned()),
                 cx,
             );
@@ -1160,7 +1161,7 @@ impl FilesPanel {
                     .and_then(|value| value["relativeUrl"].as_str().map(str::to_owned))
                     .and_then(|url| base.join(&url).ok())
                 else {
-                    failed(cx, "The file could not be loaded. Try again.");
+                    failed(cx, t("The file could not be loaded. Try again."));
                     return;
                 };
                 let fetch = bridge::spawn(async move {
@@ -1186,7 +1187,7 @@ impl FilesPanel {
                     };
                     let saved = bytes.is_some_and(|bytes| std::fs::write(target, bytes).is_ok());
                     if !saved {
-                        cx.update(|cx| failed(cx, "Please try again."));
+                        cx.update(|cx| failed(cx, t("Please try again.")));
                     }
                 })
                 .detach();
@@ -1208,21 +1209,21 @@ impl FilesPanel {
             .collect();
         let mut items = Vec::new();
         if here && choice.available.contains(&"file-manager") {
-            items.push(Item::new("open", "Open").icon("pencil"));
+            items.push(Item::new("open", t("Open")).icon("pencil"));
             if session.reveals_files() {
                 let label = reveal_label(config);
                 items.push(Item::new("reveal-in-folder", label).icon("folder-tree"));
             }
         }
         if !editors.is_empty() {
-            items.push(Item::new("open-with", "Open with").submenu(editors));
+            items.push(Item::new("open-with", t("Open with")).submenu(editors));
         }
         if !row.dir {
-            items.push(Item::new("download", "Download"));
+            items.push(Item::new("download", t("Download")));
         }
-        items.push(Item::new("copy-path", "Copy path"));
-        items.push(Item::new("copy-mention", "Copy mention"));
-        items.push(Item::new("add-to-chat", "Add to chat"));
+        items.push(Item::new("copy-path", t("Copy path")));
+        items.push(Item::new("copy-mention", t("Copy mention")));
+        items.push(Item::new("add-to-chat", t("Add to chat")));
         self.cursor = Some(row.path.clone());
         self.row_menu = Some((MenuState::new(items, position), row));
         cx.notify();
@@ -1239,7 +1240,7 @@ impl FilesPanel {
         if let Some(absolute) = self.absolute(path) {
             let payload = json!({"cwd": absolute, "editor": "file-manager", "reveal": true});
             self.session.update(cx, |session, cx| {
-                session.open_on_host(payload, "Unable to reveal file", cx);
+                session.open_on_host(payload, t("Unable to reveal file"), cx);
             });
         }
     }
@@ -1270,10 +1271,10 @@ impl FilesPanel {
                     let mut payload =
                         serde_json::json!({"cwd": absolute, "editor": "file-manager"});
                     let title = if id == "open" {
-                        "Could not open file"
+                        t("Could not open file")
                     } else {
                         payload["reveal"] = true.into();
-                        "Unable to reveal file"
+                        t("Unable to reveal file")
                     };
                     self.session
                         .update(cx, |session, cx| session.open_on_host(payload, title, cx));
@@ -1402,13 +1403,13 @@ impl Text {
 
 fn reveal_label(config: &Value) -> &'static str {
     match config["shellRevealInFileManagerKind"].as_str() {
-        Some("finder") => "Reveal in Finder",
-        Some("file-explorer") => "Reveal in File Explorer",
-        Some(_) => "Reveal in Files",
+        Some("finder") => t("Reveal in Finder"),
+        Some("file-explorer") => t("Reveal in File Explorer"),
+        Some(_) => t("Reveal in Files"),
         None => match config["environment"]["platform"]["os"].as_str() {
-            Some("darwin") => "Reveal in Finder",
-            Some("windows") => "Reveal in File Explorer",
-            _ => "Reveal in Files",
+            Some("darwin") => t("Reveal in Finder"),
+            Some("windows") => t("Reveal in File Explorer"),
+            _ => t("Reveal in Files"),
         },
     }
 }
@@ -1431,17 +1432,18 @@ fn read_error_message(error: &CallError) -> String {
     };
     match failure(failed) {
         Some("workspace_path_outside_root") => {
-            "The requested path is outside the workspace.".into()
+            t("The requested path is outside the workspace.").into()
         }
         Some("resolved_path_outside_root") => {
-            "The path resolves to a location outside the workspace.".into()
+            t("The path resolves to a location outside the workspace.").into()
         }
         Some("operation_failed") => {
             let root = matches!(failed.as_ref(), RpcError::Other(value) if value["operation"] == "realpath-workspace-root");
             if root {
-                "The workspace folder could not be accessed.".into()
+                t("The workspace folder could not be accessed.").into()
             } else {
-                "The file could not be accessed or read. It may be missing or inaccessible.".into()
+                t("The file could not be accessed or read. It may be missing or inaccessible.")
+                    .into()
             }
         }
         _ => error_message(error),

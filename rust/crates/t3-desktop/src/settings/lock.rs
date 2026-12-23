@@ -9,6 +9,7 @@ use gpui_kit::{
 use serde_json::Value;
 
 use super::{SettingsView, store};
+use crate::i18n::t;
 use crate::theme::Theme;
 use crate::ui::Tipped;
 
@@ -57,11 +58,11 @@ impl SettingsView {
             .find(|policy| is_managed(policy, key));
         if let Some(policy) = managed {
             let organization = policy["organization"].as_str().unwrap_or_default();
-            return Some(format!("Managed by {organization}.").into());
+            return Some(tr!("Managed by {organization}.", organization).into());
         }
         if targets.is_empty() {
             return Some(
-                "This connection lacks permission to change settings on the selected environment."
+                t("This connection lacks permission to change settings on the selected environment.")
                     .into(),
             );
         }
@@ -71,7 +72,11 @@ impl SettingsView {
             .collect();
         (!refusing.is_empty()).then(|| {
             let names = refusing.join(", ");
-            format!("This connection lacks permission to change settings on {names}.").into()
+            tr!(
+                "This connection lacks permission to change settings on {environments}.",
+                environments = names
+            )
+            .into()
         })
     }
 }

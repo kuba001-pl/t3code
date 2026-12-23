@@ -9,6 +9,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use super::{Menu, Request, ThreadDetails, rows};
+use crate::i18n::t;
 use crate::menu;
 use crate::session::{Session, request};
 use crate::settings::store;
@@ -264,8 +265,8 @@ impl ThreadDetails {
             return Some(
                 rows::row("details-add-script", theme)
                     .child(icon("plus", px(14.), theme.foreground.opacity(0.64)))
-                    .child(rows::label("Add project script").ml(px(2.)))
-                    .tip("Add project script")
+                    .child(rows::label(t("Add project script")).ml(px(2.)))
+                    .tip(t("Add project script"))
                     .on_click(cx.listener(|this, _, _, cx| this.edit_script(None, cx)))
                     .into_any_element(),
             );
@@ -278,7 +279,7 @@ impl ThreadDetails {
                 rows::primary("details-run-script", theme)
                     .child(icon(glyph(script["icon"].as_str()), px(16.), ink))
                     .child(rows::label(name(&script).to_owned()))
-                    .tip(format!("Run {}", name(&script)))
+                    .tip(tr!("Run {name}", name = name(&script)))
                     .when_else(
                         watches,
                         |half| half.opacity(0.64).cursor_not_allowed(),
@@ -288,19 +289,19 @@ impl ThreadDetails {
                             }))
                         },
                     ),
-                "Script actions",
+                t("Script actions"),
             ),
             None => (
                 rows::primary("details-run-script", theme)
                     .child(icon("wrench", px(16.), ink))
-                    .child(rows::label("Actions"))
+                    .child(rows::label(t("Actions")))
                     .on_hover(
                         cx.listener(|this, hovered: &bool, _, _| this.over_trigger = *hovered),
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_menu(Menu::Scripts, window, cx);
                     })),
-                "Choose project action",
+                t("Choose project action"),
             ),
         };
         let row = self.split(half, Menu::Scripts, hint, true, theme, cx);
@@ -403,7 +404,7 @@ impl ThreadDetails {
         body.child(
             menu::row("details-new-script", theme)
                 .child(lead("plus"))
-                .child(label("Add project script".into()))
+                .child(label(t("Add project script").into()))
                 .on_click(cx.listener(|this, _, _, cx| this.edit_script(None, cx))),
         )
     }
@@ -432,7 +433,7 @@ impl ThreadDetails {
         let Some(project) = self.project(cx) else {
             return;
         };
-        let title = format!("Failed to import {}.", name(file));
+        let title = tr!("Failed to import {name}.", name = name(file));
         self.session.update(cx, |session, cx| {
             session.save_script(&project, None, script, cx, move |_, result, cx| {
                 if let Err(error) = result {

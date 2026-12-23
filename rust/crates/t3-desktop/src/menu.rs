@@ -25,6 +25,7 @@ use gpui_kit::{
 
 pub use keys::{List, Name, Surface, TYPING, reachable, typed_row};
 
+use crate::i18n::t;
 use crate::theme::Theme;
 use crate::ui::{Tipped as _, icon, popup};
 
@@ -383,7 +384,7 @@ impl PickRow {
     pub fn choice(&(value, label, icon_name): &Choice) -> Self {
         Self {
             value: Some(value.to_owned()),
-            ..Self::all(label, icon_name)
+            ..Self::all(t(label), icon_name)
         }
     }
 

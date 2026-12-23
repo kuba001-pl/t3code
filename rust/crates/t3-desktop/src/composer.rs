@@ -34,6 +34,7 @@ use t3_client::t3_protocol::shell::ThreadShell;
 use t3_client::t3_protocol::thread::{ResponseCapability, TurnItemBody, UserInputQuestion};
 use t3_client::{ConnectionStatus, FailureCause};
 
+use crate::i18n::t;
 use crate::mentions::{self, Mentions};
 use crate::permissions::{Closed, PermissionsMenu};
 use crate::prefs::chat_width;
@@ -47,6 +48,12 @@ use crate::ui::{Tipped, icon, provider_icon, theme};
 /// `text-sm leading-relaxed`.
 const BODY_LINE: gpui_kit::Pixels = px(22.75);
 const PLACEHOLDER: &str = "Ask anything. @ files, $ skills, / commands";
+/// The key that sends against the setting.
+const MODIFIER: &str = if cfg!(target_os = "macos") {
+    "Cmd"
+} else {
+    "Ctrl"
+};
 const APPROVAL_PLACEHOLDER: &str = "Send a message to decline and redirect the agent";
 const QUESTION_PLACEHOLDER: &str = "Type your answer";
 /// `COMPOSER_CONTEXT_TERMINAL_TEXT_MAX_CHARS`.
@@ -119,7 +126,7 @@ impl Composer {
         let picker_permissions = cx.new(|cx| PermissionsMenu::new(session.clone(), cx));
         let bar_status = cx.new(|cx| BarStatus::new(session.clone(), cx));
         let picker_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search models..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("Search models...")));
         let thread = session.read(cx).thread.clone();
         let subscriptions =
             vec![
@@ -226,7 +233,7 @@ impl Composer {
             chip_ids: Vec::new(),
             chips_settle: false,
             picker_search,
-            placeholder: PLACEHOLDER,
+            placeholder: t(PLACEHOLDER),
             picker_open: false,
             context_strip: None,
             permissions,
@@ -317,7 +324,9 @@ impl Composer {
                             .as_str()
                             .or(skill["description"].as_str())
                             .map(str::to_owned)
-                            .or_else(|| Some(format!("{} skill", skill["scope"].as_str()?)))
+                            .or_else(|| {
+                                Some(tr!("{scope} skill", scope = skill["scope"].as_str()?))
+                            })
                             .unwrap_or_default();
                         Some((name, description))
                     })
@@ -366,7 +375,7 @@ impl Composer {
                                 label: name.clone(),
                                 kind: mentions::ItemKind::Skill { name, slash: false },
                                 description: if description.is_empty() {
-                                    "Run provider skill".into()
+                                    t("Run provider skill").into()
                                 } else {
                                     description
                                 },
@@ -433,7 +442,7 @@ impl Composer {
                             title: thread.title.clone(),
                         },
                         label: thread.title.clone(),
-                        description: "Thread".into(),
+                        description: t("Thread").into(),
                     }),
             );
         }
@@ -532,7 +541,7 @@ impl Composer {
             id: "slash:model".into(),
             kind: mentions::ItemKind::Command("model"),
             label: "/model".into(),
-            description: "Switch response model for this thread".into(),
+            description: t("Switch response model for this thread").into(),
         }];
         if trigger.start == 0
             && session.side_chats_offered()
@@ -540,8 +549,8 @@ impl Composer {
         {
             let blocked = session.side_chat_blocked(cx);
             for (command, description) in [
-                ("side", "Ask a side question in a new side chat"),
-                ("btw", "Same as /side"),
+                ("side", t("Ask a side question in a new side chat")),
+                ("btw", t("Same as /side")),
             ] {
                 items.push(mentions::Item {
                     id: format!("slash:{command}"),
@@ -556,7 +565,7 @@ impl Composer {
                 id: "slash:clear".into(),
                 kind: mentions::ItemKind::Command("clear"),
                 label: "/clear".into(),
-                description: "Start a fresh session; earlier messages stay visible".into(),
+                description: t("Start a fresh session; earlier messages stay visible").into(),
             });
         }
         let provider = self.effective_model(cx).and_then(|model| {
@@ -586,7 +595,7 @@ impl Composer {
                 let description = command["description"]
                     .as_str()
                     .or(command["input"]["hint"].as_str())
-                    .unwrap_or("Run provider command")
+                    .unwrap_or(t("Run provider command"))
                     .to_owned();
                 Some(mentions::Item {
                     id: format!("provider-slash-command:{name}"),
@@ -921,9 +930,11 @@ impl Composer {
             crate::toast::show(
                 crate::toast::Toast::new(
                     crate::toast::Kind::Info,
-                    "Terminal output can't be added to a question answer.",
+                    t("Terminal output can't be added to a question answer."),
                 )
-                .description("Answer or dismiss the question first, then add it to chat."),
+                .description(t(
+                    "Answer or dismiss the question first, then add it to chat.",
+                )),
                 cx,
             );
             return;
@@ -1463,13 +1474,13 @@ impl Composer {
         let blocked = match self.session.read(cx).side_chat_blocked(cx) {
             Some(_) if answering => return false,
             None if answering && (context.is_some() || !attachments.is_empty()) => {
-                Some("Remove the attachments and context, then send it again.")
+                Some(t("Remove the attachments and context, then send it again."))
             }
             blocked => blocked,
         };
         if let Some(reason) = blocked {
             crate::toast::show(
-                crate::toast::Toast::new(crate::toast::Kind::Warning, "Side chat not started")
+                crate::toast::Toast::new(crate::toast::Kind::Warning, t("Side chat not started"))
                     .description(reason),
                 cx,
             );
@@ -1608,7 +1619,7 @@ impl Composer {
                 .justify_center()
                 .rounded(RADIUS)
                 .hover(move |style| style.bg(hover))
-                .tip("Dismiss question without answering")
+                .tip(t("Dismiss question without answering"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.session.update(cx, |session, cx| {
@@ -1778,16 +1789,22 @@ impl Composer {
             ConnectionStatus::Connecting | ConnectionStatus::Reconnecting { .. }
                 if session.reconnect_warning =>
             {
-                (format!("{label} is reconnecting"), "Retry now")
+                (
+                    tr!("{environment} is reconnecting", environment = label),
+                    t("Retry now"),
+                )
             }
             ConnectionStatus::Blocked(failure) => {
                 tint = Tint::of(theme.destructive, 0.32, theme);
                 let title = if failure.cause == Some(FailureCause::ApprovalPending) {
-                    format!("{label} is waiting to approve this device")
+                    tr!(
+                        "{environment} is waiting to approve this device",
+                        environment = label
+                    )
                 } else {
-                    format!("{label} is offline")
+                    tr!("{environment} is offline", environment = label)
                 };
-                (title, "Reconnect")
+                (title, t("Reconnect"))
             }
             _ => return None,
         };
@@ -1797,9 +1814,11 @@ impl Composer {
             .unwrap_or_default();
         let key = session.key;
         let disconnect = (session.long_away && key != session.primary().key).then(|| {
-            notice_button("disconnect-server", "Disconnect server", theme)
+            notice_button("disconnect-server", t("Disconnect server"), theme)
                 .rounded_tr(RADIUS)
-                .tip("Hide this server's threads. Switch it on again in Environments.")
+                .tip(t(
+                    "Hide this server's threads. Switch it on again in Environments.",
+                ))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.session.update(cx, |session, cx| {
                         session.set_machine_enabled(key, false, cx);
@@ -1876,8 +1895,13 @@ impl Composer {
     ) {
         if self.active_question(cx).is_some() {
             crate::toast::show(
-                crate::toast::Toast::new(crate::toast::Kind::Warning, "The composer is not ready")
-                    .description("Try replying after the connection or pending input is resolved."),
+                crate::toast::Toast::new(
+                    crate::toast::Kind::Warning,
+                    t("The composer is not ready"),
+                )
+                .description(t(
+                    "Try replying after the connection or pending input is resolved.",
+                )),
                 cx,
             );
             return;
@@ -1917,9 +1941,9 @@ impl Composer {
             attach(
                 notice_row(
                     "eraser",
-                    "Your next message starts a fresh session",
-                    "The agent won't see earlier messages in this thread.",
-                    notice_dismiss("keep-session", "Keep the current session", theme)
+                    t("Your next message starts a fresh session"),
+                    t("The agent won't see earlier messages in this thread."),
+                    notice_dismiss("keep-session", t("Keep the current session"), theme)
                         .on_click(cx.listener(|this, _, _, cx| this.set_fresh(false, cx))),
                     theme,
                 ),
@@ -1934,8 +1958,8 @@ impl Composer {
         }
         if let Some(record) = self.reply.as_ref().filter(|_| !answering) {
             let title = match crate::reply::subagents(record) {
-                Some(titles) => format!("Replying to {titles}"),
-                None => "Replying to".into(),
+                Some(titles) => tr!("Replying to {titles}", titles),
+                None => t("Replying to").into(),
             };
             let (session, target, ink) = (self.session.clone(), record.clone(), theme.foreground);
             attach(
@@ -1949,7 +1973,7 @@ impl Composer {
                         .hover(move |style| style.text_color(ink))
                         .child(crate::reply::preview(record))
                         .on_click(move |_, _, cx| crate::reply::show(&target, &session, cx)),
-                    notice_dismiss("cancel-reply", "Cancel reply", theme).on_click(cx.listener(
+                    notice_dismiss("cancel-reply", t("Cancel reply"), theme).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.reply = None;
                             cx.notify();
@@ -2231,7 +2255,7 @@ impl Composer {
                             .text_color(theme.muted_foreground)
                             .child(match &effort {
                                 Some((_, (label, _))) => label.clone(),
-                                None => "Effort".into(),
+                                None => t("Effort").into(),
                             }),
                     )
                     .child(
@@ -2272,7 +2296,7 @@ impl Composer {
                             .px_2()
                             .text_sm()
                             .text_color(theme.muted_foreground)
-                            .child("No effort levels"),
+                            .child(t("No effort levels")),
                     ),
                 );
             }
@@ -2748,7 +2772,7 @@ fn stop_button(theme: &Theme, size: f32, disabled: bool, cx: &Context<Composer>)
                         if crate::keybindings::is_bound("thread.stop", "escape", cx) {
                             "Interrupt (Esc)"
                         } else {
-                            "Interrupt"
+                            t("Interrupt")
                         },
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.interrupt(cx)))
@@ -2810,14 +2834,14 @@ impl Render for Composer {
                 != Some(false);
             dictation &= typed_allowed && !self.session.read(cx).responding.contains(request_id);
             match (has_options, chosen, typed_allowed) {
-                (false, _, _) => QUESTION_PLACEHOLDER,
-                (true, false, _) | (true, true, false) => CHOOSE_PLACEHOLDER,
-                (true, true, true) => CHOSEN_PLACEHOLDER,
+                (false, _, _) => t(QUESTION_PLACEHOLDER),
+                (true, false, _) | (true, true, false) => t(CHOOSE_PLACEHOLDER),
+                (true, true, true) => t(CHOSEN_PLACEHOLDER),
             }
         } else if self.pending_approval(cx) {
-            APPROVAL_PLACEHOLDER
+            t(APPROVAL_PLACEHOLDER)
         } else {
-            PLACEHOLDER
+            t(PLACEHOLDER)
         };
         self.placeholder = placeholder;
         let session = self.session.read(cx);
@@ -2844,17 +2868,25 @@ impl Render for Composer {
             .then(|| crate::ui::runtime_mode_label(mode));
 
         let follow_up = match (running, session.delivery(false, cx)) {
-            _ if self.editing.is_some() => "Update queued message",
-            (false, _) | (_, Delivery::Auto) => "Submit message",
-            (true, Delivery::Steer) => "Click to steer, Ctrl-click or Ctrl+Enter to queue",
+            _ if self.editing.is_some() => t("Update queued message"),
+            (false, _) | (_, Delivery::Auto) => t("Submit message"),
+            (true, Delivery::Steer) => crate::i18n::once(tr!(
+                "Click to steer, {modifier}-click or {shortcut} to queue",
+                modifier = MODIFIER,
+                shortcut = format!("{MODIFIER}+Enter")
+            )),
             (true, Delivery::Queue) if session.delivery(true, cx) == Delivery::Steer => {
-                "Click to queue, Ctrl-click or Ctrl+Enter to steer"
+                crate::i18n::once(tr!(
+                    "Click to queue, {modifier}-click or {shortcut} to steer",
+                    modifier = MODIFIER,
+                    shortcut = format!("{MODIFIER}+Enter")
+                ))
             }
-            (true, Delivery::Queue) => "Queue message",
+            (true, Delivery::Queue) => t("Queue message"),
         };
         let resume = self.resume_state(cx);
         let follow_up = if resume.is_some() {
-            "Resume thread"
+            t("Resume thread")
         } else {
             follow_up
         };
@@ -2886,11 +2918,11 @@ impl Render for Composer {
             // `formatPendingPrimaryActionLabel`, compact: the footer is narrower than the 780px
             // wide-actions breakpoint (the chat column is at most 736px).
             let label = if responding {
-                "Submitting..."
+                t("Submitting...")
             } else if last {
-                "Submit"
+                t("Submit")
             } else {
-                "Next"
+                t("Next")
             };
             let hover = theme.primary_hover;
             // `disabled:opacity-64` fades the pill as one picture.
@@ -3153,9 +3185,10 @@ impl Render for Composer {
                                     .when(open, |chip| chip.bg(hover))
                                     .hover(move |style| style.bg(hover))
                                     .when(!open, |chip| {
-                                        chip.tip(format!(
-                                            "Permissions: {label}. {}",
-                                            crate::permissions::description(mode)
+                                        chip.tip(tr!(
+                                            "Permissions: {mode}. {description}",
+                                            mode = label,
+                                            description = crate::permissions::description(mode)
                                         ))
                                     })
                                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -3200,7 +3233,7 @@ impl Render for Composer {
                     ghost_button(
                         "open-parent",
                         Some("arrow-up-left"),
-                        Some("Open parent".into()),
+                        Some(t("Open parent").into()),
                         28.,
                         &theme,
                     )

@@ -9,6 +9,7 @@ use t3_client::t3_protocol::common::ThreadId;
 
 use super::Composer;
 use crate::attachments::{Attachment, BOOTSTRAP_PROMPT, Upload};
+use crate::i18n::t;
 use crate::session::queue::{Delivery, Queue};
 use crate::session::{Outgoing, Selection};
 use crate::toast::{Kind, Toast, show};
@@ -184,8 +185,8 @@ impl Composer {
         let selection = Selection::Thread(editing.thread);
         self.restore(&selection, &message, terminal, window, cx);
         show(
-            Toast::new(Kind::Info, "Queued message is no longer queued")
-                .description("Your unsaved edit was kept in the composer."),
+            Toast::new(Kind::Info, t("Queued message is no longer queued"))
+                .description(t("Your unsaved edit was kept in the composer.")),
             cx,
         );
         cx.notify();

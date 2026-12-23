@@ -11,6 +11,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 
 use super::UsageView;
 use crate::dialog::{self, Dismissed};
+use crate::i18n::t;
 use crate::session::{Machine, Session};
 use crate::settings::pages::providers::driver_label;
 use crate::settings::widgets;
@@ -41,10 +42,10 @@ type Group = (ServerKey, String, Vec<(Prompt, String)>);
 /// `usageAccessReadsLabel`.
 fn reads(driver: &str) -> &'static str {
     match driver {
-        "claudeAgent" | "grok" | "antigravity" => "Session history and sign-in",
-        "opencode" => "Usage database and Go key",
-        "cursor" => "Account usage from Cursor",
-        _ => "Session history",
+        "claudeAgent" | "grok" | "antigravity" => t("Session history and sign-in"),
+        "opencode" => t("Usage database and Go key"),
+        "cursor" => t("Account usage from Cursor"),
+        _ => t("Session history"),
     }
 }
 
@@ -169,7 +170,7 @@ impl Question {
         if let Some(error) = error
             && !std::mem::replace(&mut self.failed, true)
         {
-            toast::show(Toast::new(Kind::Error, FAILED).description(error), cx);
+            toast::show(Toast::new(Kind::Error, t(FAILED)).description(error), cx);
         }
         if self.saving == 0 && !self.failed {
             cx.emit(Dismissed);
@@ -271,15 +272,20 @@ impl Question {
         let theme = theme(cx).clone();
         let saving = self.saving > 0;
         let none = (self.prompts.iter()).all(|prompt| self.declined.contains(&prompt.key()));
-        let mut deny =
-            dialog::outline_button(false, "usage-deny", "Don't allow", &self.focus[0], &theme);
+        let mut deny = dialog::outline_button(
+            false,
+            "usage-deny",
+            t("Don't allow"),
+            &self.focus[0],
+            &theme,
+        );
         if saving {
             deny = deny.opacity(0.64).cursor_default();
         } else {
             deny = deny.on_click(cx.listener(|this, _, _, cx| this.answer(false, cx)));
         }
         let mut allow =
-            dialog::submit_button(false, "Allow", saving || none, &self.focus[1], &theme);
+            dialog::submit_button(false, t("Allow"), saving || none, &self.focus[1], &theme);
         if !saving && !none {
             allow = allow.on_click(cx.listener(|this, _, _, cx| this.answer(true, cx)));
         }
@@ -297,8 +303,8 @@ impl Render for Question {
             return dialog::Frame {
                 id: "usage-access-dialog",
                 width: 448.,
-                title: TITLE.into(),
-                description: Some(INTRO.into()),
+                title: t(TITLE).into(),
+                description: Some(t(INTRO).into()),
                 stops: self.focus.to_vec(),
                 ..Default::default()
             }
@@ -332,14 +338,14 @@ impl Render for Question {
                             .text_xl()
                             .line_height(px(27.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(TITLE),
+                            .child(t(TITLE)),
                     )
                     .child(
                         div()
                             .text_sm()
                             .line_height(px(20.))
                             .text_color(theme.muted_foreground)
-                            .child(INTRO),
+                            .child(t(INTRO)),
                     ),
             )
             .child(rows)

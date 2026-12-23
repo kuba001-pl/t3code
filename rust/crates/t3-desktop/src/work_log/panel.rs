@@ -22,6 +22,7 @@ use super::row::{Place, bare_code, chained, fetched_item, ring};
 use super::{Action, action, answers, fields, kind, text, trimmed};
 use crate::diff::OpenToolDiff;
 use crate::highlight;
+use crate::i18n::t;
 use crate::prefs::mono_font;
 use crate::settings::widgets::outline_button;
 use crate::theme::Theme;
@@ -107,11 +108,11 @@ impl Panel {
 /// What the server's answer says when there is no item to show.
 fn status(fetched: Option<&Fetched>) -> Option<Part> {
     Some(match fetched? {
-        Fetched::Loading => Part::Status("Loading output…"),
+        Fetched::Loading => Part::Status(t("Loading output…")),
         Fetched::Gone => {
             Part::Failed("Couldn't load output: Output is no longer available.".into())
         }
-        Fetched::Failed(error) => Part::Failed(format!("Couldn't load output: {error}")),
+        Fetched::Failed(error) => Part::Failed(tr!("Couldn't load output: {}", _ = error)),
         Fetched::Item(_) | Fetched::Output(_) => return None,
     })
 }
@@ -142,7 +143,7 @@ pub fn panel(row: &ProjectedTurnItem, fetched: Option<&Fetched>, label: &str, ro
         } else if let Some(status) = status(fetched) {
             parts.push(status);
         } else if matches!(fetched, Some(Fetched::Item(_))) {
-            parts.push(Part::Status("No output."));
+            parts.push(Part::Status(t("No output.")));
         }
     };
     match &full.body {
@@ -152,7 +153,9 @@ pub fn panel(row: &ProjectedTurnItem, fetched: Option<&Fetched>, label: &str, ro
                 parts.push(Part::Thought(text.clone()));
             }
             match fetched {
-                Some(Fetched::Gone) => parts.push(Part::Status("Output is no longer available.")),
+                Some(Fetched::Gone) => {
+                    parts.push(Part::Status(t("Output is no longer available.")))
+                }
                 fetched => parts.extend(status(fetched)),
             }
         }
@@ -169,7 +172,7 @@ pub fn panel(row: &ProjectedTurnItem, fetched: Option<&Fetched>, label: &str, ro
                     });
                 }
                 Some(Fetched::Output(output)) if output.running => {}
-                Some(Fetched::Output(_)) => parts.push(Part::Status("No output.")),
+                Some(Fetched::Output(_)) => parts.push(Part::Status(t("No output."))),
                 _ => match body::output(full) {
                     Some(text) => parts.push(Part::Output {
                         text: text.into(),
@@ -319,7 +322,9 @@ fn edit(item: &TurnItem, label: &str, root: &str, call: OpenToolDiff, parts: &mu
 
 fn link(result: &Value) -> (String, Option<String>, Option<String>) {
     let url = result["url"].as_str();
-    let title = trimmed(&result["title"]).or(url).unwrap_or("Search result");
+    let title = trimmed(&result["title"])
+        .or(url)
+        .unwrap_or(t("Search result"));
     let opens = url.filter(|url| url.starts_with("https://") || url.starts_with("http://"));
     (
         title.to_owned(),
@@ -736,7 +741,7 @@ fn matches(
                             div()
                                 .flex_none()
                                 .text_color(theme.muted_foreground.opacity(0.6))
-                                .child(format!("{} matches", lines.len())),
+                                .child(tr!("{count} matches", count = lines.len())),
                         )
                     })
                     .children(inline.clone().map(|note| {
@@ -899,7 +904,7 @@ impl Part {
                             div()
                                 .italic()
                                 .text_color(ink)
-                                .child("Earlier output not shown"),
+                                .child(t("Earlier output not shown")),
                         )
                     })
                     .child(text)
@@ -950,7 +955,7 @@ impl Part {
                 .into_any_element(),
             Self::Exit(code) => div()
                 .text_color(theme.destructive)
-                .child(format!("exit {code}"))
+                .child(tr!("exit {}", _ = code))
                 .into_any_element(),
             Self::Read(excerpt) => read(id, &excerpt, root, place, window, cx),
             Self::Edit(counts, call) => {
@@ -976,7 +981,7 @@ impl Part {
                         outline_button(
                             SharedString::from(format!("{id}/diff")),
                             None,
-                            "Open diff",
+                            t("Open diff"),
                             true,
                             theme,
                         )

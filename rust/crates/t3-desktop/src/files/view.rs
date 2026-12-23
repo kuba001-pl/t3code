@@ -18,6 +18,7 @@ use gpui_kit::{
 use super::model::{Row, breadcrumbs, name_of};
 use super::table::{TablePreview, delimiter};
 use super::{FileState, FilesPanel, Text};
+use crate::i18n::t;
 use crate::prefs::mono_font;
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon, popup, theme};
@@ -208,9 +209,9 @@ pub(crate) fn wrap_action(
         id,
         "wrap-text",
         if wrap {
-            "Disable word wrap"
+            t("Disable word wrap")
         } else {
-            "Enable word wrap"
+            t("Enable word wrap")
         },
         Some(wrap),
         theme,
@@ -367,9 +368,9 @@ impl FilesPanel {
                     "files-refresh",
                     "refresh-cw",
                     if self.loading.is_empty() {
-                        "Refresh files"
+                        t("Refresh files")
                     } else {
-                        "Refreshing…"
+                        t("Refreshing…")
                     },
                     &theme,
                 )
@@ -437,9 +438,9 @@ impl FilesPanel {
                             "chevrons-up-down"
                         },
                         if collapses {
-                            "Collapse all folders"
+                            t("Collapse all folders")
                         } else {
-                            "Expand all folders"
+                            t("Expand all folders")
                         },
                         &theme,
                     )
@@ -465,18 +466,18 @@ impl FilesPanel {
                     .line_height(px(19.5))
                     .text_color(theme.destructive)
                     .cursor_pointer()
-                    .child(format!("{error} Click to retry."))
+                    .child(tr!("{error} Click to retry.", error))
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             );
         }
         if truncated {
             body = body.child(status(
-                "More matches available. Refine your search.".into(),
+                t("More matches available. Refine your search.").into(),
                 theme.muted_foreground,
             ));
         }
         if (!ready || (searching && self.search_pending)) && (rows.is_empty() || no_matches) {
-            body = body.child(status("Loading files…".into(), theme.muted_foreground));
+            body = body.child(status(t("Loading files…").into(), theme.muted_foreground));
         }
         if no_matches {
             body = body.when(ready && !self.search_pending, |body| {
@@ -486,7 +487,7 @@ impl FilesPanel {
                         .py_4()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child("No matching files."),
+                        .child(t("No matching files.")),
                 )
             });
         } else {
@@ -764,9 +765,9 @@ impl FilesPanel {
                         "files-copy",
                         if self.copied { "check" } else { "copy" },
                         if self.copied {
-                            "Copied"
+                            t("Copied")
                         } else {
-                            "Copy contents"
+                            t("Copy contents")
                         },
                         None,
                         theme,
@@ -776,7 +777,7 @@ impl FilesPanel {
             })
             .when(savable, |row| {
                 row.child(
-                    action("files-save", "download", "Save file", None, theme)
+                    action("files-save", "download", t("Save file"), None, theme)
                         .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                 )
             })
@@ -786,9 +787,9 @@ impl FilesPanel {
                         "files-explorer",
                         "folder-tree",
                         if self.explorer_open {
-                            "Hide file explorer"
+                            t("Hide file explorer")
                         } else {
-                            "Show file explorer"
+                            t("Show file explorer")
                         },
                         Some(self.explorer_open),
                         theme,
@@ -836,7 +837,7 @@ impl FilesPanel {
                         button
                             .cursor_pointer()
                             .hover(move |style| style.bg(hover))
-                            .tip("Open file in preferred editor")
+                            .tip(t("Open file in preferred editor"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_in_preferred(&target, cx);
                             }))
@@ -860,7 +861,7 @@ impl FilesPanel {
                     .when(menu_open, |button| button.bg(hover))
                     .hover(move |style| style.bg(hover))
                     .child(icon("chevron-down", px(16.), theme.muted_foreground))
-                    .when(!menu_open, |button| button.tip("Choose editor"))
+                    .when(!menu_open, |button| button.tip(t("Choose editor")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.editor_menu = !this.editor_menu;
                         cx.notify();
@@ -922,7 +923,7 @@ impl FilesPanel {
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
                     .child(icon("arrow-left", px(16.), theme.muted_foreground))
-                    .child(div().truncate().child(format!("Back to {label}")))
+                    .child(div().truncate().child(tr!("Back to {}", _ = label)))
                     .on_click(cx.listener(move |this, _, _, cx| this.crumb_menu_dir(&parent, cx)))
                     .into_any_element(),
             );
@@ -940,7 +941,7 @@ impl FilesPanel {
                 item("crumb-loading".into())
                     .opacity(0.64)
                     .child(icon("loader-circle", px(16.), theme.muted_foreground))
-                    .child("Loading folder…")
+                    .child(t("Loading folder…"))
                     .into_any_element(),
             ),
             Some(Err(_)) => {
@@ -950,7 +951,7 @@ impl FilesPanel {
                         .cursor_pointer()
                         .hover(move |style| style.bg(hover))
                         .child(icon("refresh-cw", px(16.), theme.muted_foreground))
-                        .child("Retry loading folder")
+                        .child(t("Retry loading folder"))
                         .on_click(cx.listener(move |this, _, _, cx| this.crumb_menu_dir(&dir, cx)))
                         .into_any_element(),
                 );
@@ -958,7 +959,7 @@ impl FilesPanel {
             Some(Ok(entries)) if entries.is_empty() => rows.push(
                 item("crumb-empty".into())
                     .opacity(0.64)
-                    .child("This folder is empty.")
+                    .child(t("This folder is empty."))
                     .into_any_element(),
             ),
             Some(Ok(entries)) => {
@@ -1183,7 +1184,7 @@ impl FilesPanel {
                             .children(attempted.map(|attempted| {
                                 div()
                                     .text_color(theme.muted_foreground)
-                                    .child("Attempted path")
+                                    .child(tr!("Attempted path{}", _ = ""))
                                     .child(
                                         div()
                                             .font_family(mono_font())
@@ -1371,12 +1372,12 @@ impl Rendered {
         theme: &Theme,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let label = match (self, rendered) {
-            (Self::Markdown, true) => "Show markdown source",
-            (Self::Markdown, false) => "Show rendered markdown",
-            (Self::Mermaid, true) => "Show Mermaid source",
-            (Self::Mermaid, false) => "Show rendered diagram",
-            (Self::Table(_), true) => "Show source",
-            (Self::Table(_), false) => "Show table",
+            (Self::Markdown, true) => t("Show markdown source"),
+            (Self::Markdown, false) => t("Show rendered markdown"),
+            (Self::Mermaid, true) => t("Show Mermaid source"),
+            (Self::Mermaid, false) => t("Show rendered diagram"),
+            (Self::Table(_), true) => t("Show source"),
+            (Self::Table(_), false) => t("Show table"),
         };
         let glyph = match (rendered, self) {
             (true, _) => "code-xml",
@@ -1424,8 +1425,12 @@ fn break_all(text: &str) -> String {
 
 /// "Workspace folder: <cwd>. …" with the folder in the mono font, as the web's inline `<code>`.
 fn workspace_note(cwd: &str, color: Hsla) -> StyledText {
-    let (lead, path) = ("Workspace folder: ", break_all(cwd));
-    let tail = ". Check the link's path or locate the file in Files.";
+    let path = break_all(cwd);
+    let text = tr!(
+        "Workspace folder: {}. Check the link's path or locate the file in Files.",
+        _ = '\u{0}'
+    );
+    let (lead, tail) = text.split_once('\u{0}').unwrap_or((&text, ""));
     let run = |len, family: SharedString| TextRun {
         len,
         font: gpui_kit::font(family),

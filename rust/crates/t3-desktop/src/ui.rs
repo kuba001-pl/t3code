@@ -9,6 +9,7 @@ use gpui_kit::{
 };
 use t3_client::store::ThreadIndicator;
 
+use crate::i18n::t;
 use crate::theme::{RADIUS, Theme};
 
 pub fn theme(cx: &App) -> &Theme {
@@ -184,7 +185,7 @@ pub fn pin_button(
     theme: &Theme,
     cx: &App,
 ) -> Stateful<Div> {
-    let verb = if pinned { "Unpin" } else { "Pin" };
+    let verb = if pinned { t("Unpin") } else { t("Pin") };
     let shortcut = crate::keybindings::shortcut("thread.pin", "mod+shift+p", cx)
         .map(|spec| format!(" ({})", crate::keybindings::label(&spec)));
     let ink = theme.foreground;
@@ -230,10 +231,10 @@ pub fn runtime_mode_label(
 ) -> (&'static str, &'static str) {
     use t3_client::t3_protocol::common::RuntimeMode;
     match mode {
-        RuntimeMode::ApprovalRequired => ("Supervised", "lock"),
-        RuntimeMode::AutoAcceptEdits => ("Auto-accept edits", "pen-line"),
-        RuntimeMode::Auto => ("Auto", "shield-check"),
-        RuntimeMode::FullAccess => ("Full access", "shield-off"),
+        RuntimeMode::ApprovalRequired => (t("Supervised"), "lock"),
+        RuntimeMode::AutoAcceptEdits => (t("Auto-accept edits"), "pen-line"),
+        RuntimeMode::Auto => (t("Auto"), "shield-check"),
+        RuntimeMode::FullAccess => (t("Full access"), "shield-off"),
     }
 }
 
@@ -243,17 +244,21 @@ pub fn indicator_style(
     theme: &Theme,
 ) -> Option<(&'static str, &'static str, Hsla)> {
     Some(match indicator {
-        ThreadIndicator::Approval => ("Approval", "shield-question-mark", theme.warning_foreground),
+        ThreadIndicator::Approval => (
+            t("Approval"),
+            "shield-question-mark",
+            theme.warning_foreground,
+        ),
         ThreadIndicator::Input => (
-            "Input",
+            t("Input"),
             "message-circle-question",
             theme.question_foreground,
         ),
-        ThreadIndicator::Request => ("Request", "user-round", crate::guest_share::ink(theme)),
-        ThreadIndicator::Preparing => ("Setting up", "circle-dashed", theme.info_foreground),
-        ThreadIndicator::Working => ("Working", "circle-dashed", theme.info_foreground),
-        ThreadIndicator::Failed => ("Failed", "circle-alert", theme.error_foreground),
-        ThreadIndicator::Done => ("Done", "circle-check", theme.success_foreground),
+        ThreadIndicator::Request => (t("Request"), "user-round", crate::guest_share::ink(theme)),
+        ThreadIndicator::Preparing => (t("Setting up"), "circle-dashed", theme.info_foreground),
+        ThreadIndicator::Working => (t("Working"), "circle-dashed", theme.info_foreground),
+        ThreadIndicator::Failed => (t("Failed"), "circle-alert", theme.error_foreground),
+        ThreadIndicator::Done => (t("Done"), "circle-check", theme.success_foreground),
         ThreadIndicator::Idle => return None,
     })
 }

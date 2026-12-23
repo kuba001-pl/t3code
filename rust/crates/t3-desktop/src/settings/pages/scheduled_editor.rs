@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use super::scheduled_tasks::{KEY, TEMPLATES, zone_label};
 use super::{dialogs, wizard};
+use crate::i18n::t;
 use crate::menu;
 use crate::settings::{Load, SettingsView, widgets};
 use crate::theme::{RADIUS, Theme};
@@ -306,8 +307,8 @@ pub fn open(
             put(view, TASK, Value::Null);
             // `TASK_TEMPLATES[].draft`, with the template's title and description as the prompt.
             if let Some(&(_, _, title, description)) = template.and_then(|at| TEMPLATES.get(at)) {
-                put(view, TITLE, title);
-                put(view, PROMPT, description);
+                put(view, TITLE, t(title));
+                put(view, PROMPT, t(description));
                 match template {
                     Some(0) => {
                         put(view, TIME, "02:00");
@@ -584,7 +585,7 @@ fn filter_rows(view: &SettingsView) -> Vec<FilterRow> {
 /// `parseWebhookFilterDrafts`: each row checked against `ScheduledTaskWebhookFilter`.
 fn parse_filters(rows: &[FilterRow]) -> Result<Vec<Value>, String> {
     if rows.len() > MAX_WEBHOOK_FILTERS {
-        return Err(format!("Use at most {MAX_WEBHOOK_FILTERS} filters."));
+        return Err(tr!("Use at most {max} filters.", max = MAX_WEBHOOK_FILTERS));
     }
     let mut filters = Vec::new();
     for (index, row) in rows.iter().enumerate() {
@@ -612,13 +613,18 @@ fn parse_filters(rows: &[FilterRow]) -> Result<Vec<Value>, String> {
         let Some(filter) = filter else {
             return Err(match row.op.as_str() {
                 "exists" => {
-                    format!("Filter {number} needs a path under body, headers or query.")
+                    tr!(
+                        "Filter {number} needs a path under body, headers or query.",
+                        number
+                    )
                 }
-                "in" => format!(
-                    "Filter {number} needs a path under body, headers or query, and at least one value."
+                "in" => tr!(
+                    "Filter {number} needs a path under body, headers or query, and at least one value.",
+                    number
                 ),
-                _ => format!(
-                    "Filter {number} needs a path under body, headers or query, and a value."
+                _ => tr!(
+                    "Filter {number} needs a path under body, headers or query, and a value.",
+                    number
                 ),
             });
         };
@@ -702,37 +708,38 @@ fn parse_max_age(text: &str) -> Result<Option<i64>, ()> {
 
 /// `scheduleDraftErrors`.
 fn schedule_errors(view: &SettingsView) -> Vec<(&'static str, String)> {
-    let invalid_time = |description: &str| vec![("Invalid run time", description.to_owned())];
+    let invalid_time = |description: &str| vec![(t("Invalid run time"), description.to_owned())];
     match text(view, MODE).as_str() {
         "once" => {
             if parse_local(&text(view, RUN_AT)).is_none() {
-                return invalid_time("Pick a date and time.");
+                return invalid_time(t("Pick a date and time."));
             }
             Vec::new()
         }
-        "fixed" if !valid_time(&text(view, TIME)) => invalid_time("Pick a time."),
+        "fixed" if !valid_time(&text(view, TIME)) => invalid_time(t("Pick a time.")),
         "webhook" => {
             if parse_max_age(&text(view, MAX_AGE)).is_err() {
                 return vec![(
-                    "Invalid age limit",
-                    format!(
-                        "Enter whole minutes from 1 to {MAX_WEBHOOK_DELIVERY_AGE_MINUTES}, or leave it blank."
+                    t("Invalid age limit"),
+                    tr!(
+                        "Enter whole minutes from 1 to {max}, or leave it blank.",
+                        max = MAX_WEBHOOK_DELIVERY_AGE_MINUTES
                     ),
                 )];
             }
             let mut errors = Vec::new();
             for (description, value) in [
                 (
-                    "Duplicate request key must contain a valid request placeholder.",
+                    t("Duplicate request key must contain a valid request placeholder."),
                     text(view, REPLAY),
                 ),
                 (
-                    "Coalesce key must contain a valid request placeholder.",
+                    t("Coalesce key must contain a valid request placeholder."),
                     text(view, COALESCE),
                 ),
             ] {
                 if !value.trim().is_empty() && !is_dedupe_template(value.trim()) {
-                    errors.push(("Invalid webhook settings", description.to_owned()));
+                    errors.push((t("Invalid webhook settings"), description.to_owned()));
                 }
             }
             let window = text(view, COALESCE_WINDOW);
@@ -743,8 +750,8 @@ fn schedule_errors(view: &SettingsView) -> Vec<(&'static str, String)> {
                     .is_ok_and(|seconds| seconds.fract() == 0. && (10. ..=3600.).contains(&seconds))
             {
                 errors.push((
-                    "Invalid webhook settings",
-                    "Coalesce window must be whole seconds from 10 to 3600.".into(),
+                    t("Invalid webhook settings"),
+                    t("Coalesce window must be whole seconds from 10 to 3600.").into(),
                 ));
             }
             errors
@@ -1085,8 +1092,8 @@ pub fn save(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
         || selection.is_null()
     {
         report(
-            "Scheduled task is incomplete",
-            "Add a title, prompt, project, and model.",
+            t("Scheduled task is incomplete"),
+            t("Add a title, prompt, project, and model."),
             cx,
         );
         return;
@@ -1095,7 +1102,7 @@ pub fn save(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
     if mode == "webhook"
         && let Err(error) = parse_filters(&filter_rows(view))
     {
-        report("Invalid filter", error, cx);
+        report(t("Invalid filter"), error, cx);
         return;
     }
     let Some(schedule) = schedule_from_draft(view) else {
@@ -1104,8 +1111,8 @@ pub fn save(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
         }
         if mode == "interval" {
             report(
-                "Invalid interval",
-                "Enter an interval of at least one minute.",
+                t("Invalid interval"),
+                t("Enter an interval of at least one minute."),
                 cx,
             );
         }
@@ -1120,8 +1127,8 @@ pub fn save(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
             || (signature.get("secret").is_none() && !has_secret))
     {
         report(
-            "Signing secret is required",
-            "Enter the signature header and secret.",
+            t("Signing secret is required"),
+            t("Enter the signature header and secret."),
             cx,
         );
         return;
@@ -1132,16 +1139,18 @@ pub fn save(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
             .is_none_or(|ms| !ms.is_finite() || ms < MIN_INTERVAL_MS || ms > 9_007_199_254_740_991.)
     {
         report(
-            "Invalid interval",
-            "Enter an interval of at least one minute.",
+            t("Invalid interval"),
+            t("Enter an interval of at least one minute."),
             cx,
         );
         return;
     }
     if schedule["type"] == "once" && !ctx.offers_once {
         report(
-            "Once is not available here",
-            "This environment runs an older T3 Code. Update it to schedule a one-time task, or pick another schedule.",
+            t("Once is not available here"),
+            t(
+                "This environment runs an older T3 Code. Update it to schedule a one-time task, or pick another schedule.",
+            ),
             cx,
         );
         return;
@@ -1150,8 +1159,8 @@ pub fn save(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
     let checkout = text(view, CHECKOUT).trim().to_owned();
     if workspace == "existing_worktree" && checkout.is_empty() {
         report(
-            "Checkout path is required",
-            "Enter the path of the checkout to run in.",
+            t("Checkout path is required"),
+            t("Enter the path of the checkout to run in."),
             cx,
         );
         return;
@@ -1208,7 +1217,7 @@ pub fn save(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
                 let _ = settings.update(cx, |view, cx| {
                     view.scratch.remove(SAVING);
                     match result {
-                        Err(error) => report("Could not save scheduled task", error, cx),
+                        Err(error) => report(t("Could not save scheduled task"), error, cx),
                         Ok(_) => {
                             if is_open(view) {
                                 wizard::close(view, cx);
@@ -1659,6 +1668,7 @@ fn weekday_group(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
                 .enumerate()
                 .map(|(index, (day, label))| {
                     let day = *day;
+                    let label = &t(label);
                     let on = picked.contains(&day);
                     div()
                         .id(SharedString::from(format!("sched-day-{day}")))
@@ -1763,7 +1773,7 @@ fn webhook_address(
         return (
             path.to_owned(),
             false,
-            Some("Link this environment to T3 Connect for a public URL."),
+            Some(t("Link this environment to T3 Connect for a public URL.")),
         );
     };
     let loopback = match url.host() {
@@ -1776,9 +1786,11 @@ fn webhook_address(
         url.to_string(),
         true,
         Some(if loopback {
-            "Only this computer can call this address. Link T3 Connect for a public URL."
+            t("Only this computer can call this address. Link T3 Connect for a public URL.")
         } else {
-            "Works wherever this environment's address is reachable, for example over Tailscale or your own proxy. Link T3 Connect for a public URL."
+            t(
+                "Works wherever this environment's address is reachable, for example over Tailscale or your own proxy. Link T3 Connect for a public URL.",
+            )
         }),
     )
 }
@@ -1792,7 +1804,7 @@ fn endpoint_field(
 ) -> AnyElement {
     let endpoint = &task["webhook"];
     if task.is_null() || !endpoint.is_object() {
-        return text_sm("The URL appears after you save.", theme.muted_foreground)
+        return text_sm(t("The URL appears after you save."), theme.muted_foreground)
             .into_any_element();
     }
     let base = view.session.read(cx).media().map(|(base, _)| base.clone());
@@ -1829,7 +1841,7 @@ fn endpoint_field(
                     widgets::outline_button(
                         "sched-webhook-copy",
                         Some("copy"),
-                        if copied { "Copied" } else { "Copy" },
+                        if copied { t("Copied") } else { t("Copy") },
                         false,
                         theme,
                     )
@@ -1853,19 +1865,25 @@ fn endpoint_field(
                     }),
                 )
                 .child(
-                    widgets::outline_button("sched-webhook-rotate", None, "Rotate", false, theme)
-                        .when(rotating, |button| button.opacity(0.64))
-                        .when(!rotating, |button| {
-                            button.on_click(cx.listener(move |this, _, _, cx| {
-                                let id = id.clone();
-                                this.confirm(
-                                    "Rotate this webhook URL?",
-                                    "The current URL stops working.",
-                                    move |this, cx| rotate(this, id.clone(), cx),
-                                    cx,
-                                );
-                            }))
-                        }),
+                    widgets::outline_button(
+                        "sched-webhook-rotate",
+                        None,
+                        t("Rotate"),
+                        false,
+                        theme,
+                    )
+                    .when(rotating, |button| button.opacity(0.64))
+                    .when(!rotating, |button| {
+                        button.on_click(cx.listener(move |this, _, _, cx| {
+                            let id = id.clone();
+                            this.confirm(
+                                t("Rotate this webhook URL?"),
+                                t("The current URL stops working."),
+                                move |this, cx| rotate(this, id.clone(), cx),
+                                cx,
+                            );
+                        }))
+                    }),
                 ),
         )
         .children(note.map(|note| text_xs(note, theme.muted_foreground)))
@@ -1887,7 +1905,7 @@ fn rotate(view: &mut SettingsView, id: String, cx: &mut Context<SettingsView>) {
                     let _ = settings.update(cx, |view, cx| {
                         view.scratch.remove(ROTATING);
                         match result {
-                            Err(error) => report("Could not rotate webhook URL", error, cx),
+                            Err(error) => report(t("Could not rotate webhook URL"), error, cx),
                             Ok(answer) => {
                                 if is_open(view) && answer["task"].is_object() {
                                     put(view, TASK, answer["task"].clone());
@@ -1925,14 +1943,14 @@ fn filters_field(
                     .flex_col()
                     .gap_1()
                     .min_w_0()
-                    .child(label("Filters", theme))
+                    .child(label(t("Filters"), theme))
                     .child(text_sm(
-                        "Run only when every filter matches. Other requests are logged as filtered. Separate “is one of” values with commas; a value can't contain a comma.",
+                        t("Run only when every filter matches. Other requests are logged as filtered. Separate “is one of” values with commas; a value can't contain a comma."),
                         theme.muted_foreground,
                     )),
             )
             .child(
-                widgets::outline_button("sched-filter-add", Some("plus"), "Add filter", false, theme)
+                widgets::outline_button("sched-filter-add", Some("plus"), t("Add filter"), false, theme)
                     .when(full, |button| button.opacity(0.64))
                     .when(!full, |button| {
                         button.on_click(cx.listener(|this, _, _, cx| {
@@ -1968,7 +1986,7 @@ fn filters_field(
         let op_label = FILTER_OPS
             .iter()
             .find(|(op, _)| *op == row.op)
-            .map_or("equals", |(_, label)| label);
+            .map_or(t("equals"), |(_, label)| t(label));
         let op_select = select(
             view,
             &format!("sched-filter-op-{}", row.id),
@@ -1976,7 +1994,7 @@ fn filters_field(
             op_label.into(),
             FILTER_OPS
                 .iter()
-                .map(|(op, label)| ((*op).to_owned(), SharedString::from(*label), None))
+                .map(|(op, label)| ((*op).to_owned(), SharedString::from(t(label)), None))
                 .collect(),
             &row.op,
             false,
@@ -2117,11 +2135,11 @@ fn destination(
             bound
                 .map(|shell| shell.title.trim().to_owned())
                 .filter(|title| !title.is_empty())
-                .unwrap_or_else(|| format!("Thread {thread}"))
+                .unwrap_or_else(|| tr!("Thread {id}", id = thread))
         } else if mode == "new_thread" {
-            "New thread each run".into()
+            t("New thread each run").into()
         } else {
-            "Started by the first run".into()
+            t("Started by the first run").into()
         };
         let query = text(view, THREAD_SEARCH).trim().to_lowercase();
         let matches = |title: &str| query.is_empty() || title.to_lowercase().contains(&query);
@@ -2146,7 +2164,7 @@ fn destination(
             (
                 shell.id.clone(),
                 if title.is_empty() {
-                    "Untitled thread".to_owned()
+                    t("Untitled thread").to_owned()
                 } else {
                     title.to_owned()
                 },
@@ -2155,24 +2173,24 @@ fn destination(
         (current_label, rows)
     };
     let detail = match (mode.as_str(), thread.is_empty()) {
-        ("new_thread", _) => "Each run starts a new thread with the workspace and model below.",
-        ("continue", true) => {
-            "The first run starts a thread with the workspace and model below. Later runs continue that conversation."
-        }
-        (_, true) => {
-            "The first run starts a thread with the workspace and model below. Later runs post there, each in a fresh session without earlier runs' context."
-        }
+        ("new_thread", _) => t("Each run starts a new thread with the workspace and model below."),
+        ("continue", true) => t(
+            "The first run starts a thread with the workspace and model below. Later runs continue that conversation.",
+        ),
+        (_, true) => t(
+            "The first run starts a thread with the workspace and model below. Later runs post there, each in a fresh session without earlier runs' context.",
+        ),
         ("continue", false) => {
-            "Each run continues this conversation, in its workspace and with its current model."
+            t("Each run continues this conversation, in its workspace and with its current model.")
         }
-        _ => "Each run starts a fresh session in this thread, without earlier runs' context.",
+        _ => t("Each run starts a fresh session in this thread, without earlier runs' context."),
     };
     let mut column = div().flex().flex_col().gap(px(6.));
     if ctx.offers_thread_modes {
         let label = THREAD_MODES
             .iter()
             .find(|(value, _)| *value == mode)
-            .map_or("New thread each run", |(_, label)| label);
+            .map_or(t("New thread each run"), |(_, label)| t(label));
         column = column.child(select(
             view,
             "sched-thread-mode",
@@ -2180,7 +2198,7 @@ fn destination(
             label.into(),
             THREAD_MODES
                 .iter()
-                .map(|(value, label)| ((*value).to_owned(), SharedString::from(*label), None))
+                .map(|(value, label)| ((*value).to_owned(), SharedString::from(t(label)), None))
                 .collect(),
             &mode,
             false,
@@ -2217,10 +2235,10 @@ fn destination(
                 view,
                 "sched-thread",
                 THREAD_SEARCH,
-                "Search all threads...",
+                t("Search all threads..."),
                 rows,
                 &thread,
-                "No threads found.",
+                t("No threads found."),
                 None,
                 theme,
                 window,
@@ -2241,12 +2259,12 @@ fn destination(
             .child(text_sm(detail, theme.muted_foreground))
             .when(mode != "new_thread", |details| {
                 details.child(text_sm(
-                    "Deleting the thread also deletes this task.",
+                    t("Deleting the thread also deletes this task."),
                     theme.muted_foreground,
                 ))
             }),
     );
-    field("Destination", None, column, theme)
+    field(t("Destination"), None, column, theme)
 }
 
 /// `WorktreeBaseBranchPicker`: "From <ref>" with the refs list and "Start from remote".
@@ -2279,11 +2297,11 @@ fn base_branch(
         .find(|r| r["name"].as_str() == Some(value.as_str()))
         .map(|r| r["isRemote"] == true);
     let label = if value.is_empty() {
-        "Select ref".to_owned()
+        t("Select ref").to_owned()
     } else if origin && remote == Some(false) {
-        format!("From {value} (remote)")
+        tr!("From {branch} (remote)", branch = value)
     } else {
-        format!("From {value}")
+        tr!("From {branch}", branch = value)
     };
     let menu_id = SharedString::from("sched-branch-combo");
     let open = !disabled && view.open_menu.as_ref() == Some(&menu_id);
@@ -2336,7 +2354,7 @@ fn base_branch(
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
                     .child(icon("refresh-cw", px(12.), theme.muted_foreground))
-                    .child("Start from remote"),
+                    .child(t("Start from remote")),
             )
             .child(
                 div()
@@ -2356,13 +2374,13 @@ fn base_branch(
             view,
             "sched-branch",
             BRANCH_SEARCH,
-            "Search refs...",
+            t("Search refs..."),
             rows,
             &value,
             if loading {
-                "Loading refs..."
+                t("Loading refs...")
             } else {
-                "No refs found."
+                t("No refs found.")
             },
             Some(footer),
             theme,
@@ -2375,7 +2393,7 @@ fn base_branch(
         )
     });
     select_field(
-        "Base branch",
+        t("Base branch"),
         div().relative().child(trigger).children(popup),
         theme,
     )
@@ -2471,7 +2489,7 @@ fn model_picker(
         .with_priority(2)
     });
     field(
-        "Model",
+        t("Model"),
         None,
         div()
             .flex()
@@ -2497,12 +2515,12 @@ fn schedule_section(
         && task["schedule"]["everyMs"]
             .as_f64()
             .is_some_and(|ms| ms < MIN_INTERVAL_MS);
-    let mut options = vec![("fixed", "At a time", false)];
+    let mut options = vec![("fixed", t("At a time"), false)];
     if ctx.offers_once || mode == "once" {
-        options.push(("once", "Once", false));
+        options.push(("once", t("Once"), false));
     }
-    options.push(("interval", "Every interval", false));
-    options.push(("webhook", "On webhook", false));
+    options.push(("interval", t("Every interval"), false));
+    options.push(("webhook", t("On webhook"), false));
     let toggle = segmented(options, &mode, theme, cx, |this, mode, window, cx| {
         if mode == "once" && text(this, RUN_AT).is_empty() {
             let suggested = next_local_hour(crate::time::now_ms());
@@ -2525,7 +2543,7 @@ fn schedule_section(
             .flex()
             .items_center()
             .gap_2()
-            .child(label("Run on", theme))
+            .child(label(t("Run on"), theme))
             .child(div().w(px(224.)).child(dialogs::input(
                 view,
                 RUN_AT,
@@ -2547,7 +2565,7 @@ fn schedule_section(
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(label("Run every", theme))
+                .child(label(t("Run every"), theme))
                 .child(div().w(px(96.)).child(dialogs::input(
                     view, INTERVAL, "", false, false, theme, window, cx,
                 )))
@@ -2566,7 +2584,7 @@ fn schedule_section(
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(label("Run at", theme))
+                        .child(label(t("Run at"), theme))
                         .child(
                             div()
                                 .relative()
@@ -2593,7 +2611,7 @@ fn schedule_section(
         .gap_3()
         .when(legacy, |section| {
             section.child(text_sm(
-                "This task uses a legacy interval below one minute. Saving updates it to at least one minute.",
+                t("This task uses a legacy interval below one minute. Saving updates it to at least one minute."),
                 theme.muted_foreground,
             ))
         })
@@ -2604,7 +2622,7 @@ fn schedule_section(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(label("Schedule", theme))
+                .child(label(t("Schedule"), theme))
                 .child(toggle),
         )
         .child(body)
@@ -2627,7 +2645,7 @@ fn webhook_fields(
         dialogs::input(view, key, placeholder, false, false, theme, window, cx)
     };
     let endpoint = endpoint_field(view, &ctx.live_task.clone(), theme, cx);
-    let max_age = input(view, MAX_AGE, "Run every request", window, cx);
+    let max_age = input(view, MAX_AGE, t("Run every request"), window, cx);
     let filters = filters_field(view, theme, window, cx);
     let replay = input(view, REPLAY, "{{headers.delivery-id}}", window, cx);
     let coalesce = input(view, COALESCE, "{{body.id}}", window, cx);
@@ -2635,7 +2653,7 @@ fn webhook_fields(
     let signature_enabled = flag(view, SIG_ENABLED);
     let signature = signature_enabled.then(|| {
         let header = input(view, SIG_HEADER, "", window, cx);
-        let prefix = input(view, SIG_PREFIX, "None", window, cx);
+        let prefix = input(view, SIG_PREFIX, t("None"), window, cx);
         let encoding = text(view, SIG_ENCODING);
         let encoding_select = select(
             view,
@@ -2660,7 +2678,11 @@ fn webhook_fields(
         let secret = dialogs::input(
             view,
             SIG_SECRET,
-            if stored { "Unchanged" } else { "Shared secret" },
+            if stored {
+                t("Unchanged")
+            } else {
+                t("Shared secret")
+            },
             true,
             false,
             theme,
@@ -2676,15 +2698,15 @@ fn webhook_fields(
                 div()
                     .flex()
                     .gap_3()
-                    .child(cell(field("Header", None, header, theme)))
-                    .child(cell(field("Prefix", None, prefix, theme))),
+                    .child(cell(field(t("Header"), None, header, theme)))
+                    .child(cell(field(t("Prefix"), None, prefix, theme))),
             )
             .child(
                 div()
                     .flex()
                     .gap_3()
-                    .child(cell(select_field("Encoding", encoding_select, theme)))
-                    .child(cell(field("Secret", None, secret, theme))),
+                    .child(cell(select_field(t("Encoding"), encoding_select, theme)))
+                    .child(cell(field(t("Secret"), None, secret, theme))),
             )
     });
     div()
@@ -2693,46 +2715,46 @@ fn webhook_fields(
         .gap_4()
         .child(endpoint)
         .child(text_xs(
-            "Each request runs the prompt. Use {{body.path}}, {{headers.name}}, {{query.name}}, {{body}} or {{request}} in the prompt; only what it names reaches the agent.",
+            tr!("Each request runs the prompt. Use {bodyPath}, {headerName}, {queryName}, {body} or {request} in the prompt; only what it names reaches the agent.", bodyPath = "{{body.path}}", headerName = "{{headers.name}}", queryName = "{{query.name}}", body = "{{body}}", request = "{{request}}"),
             muted,
         ))
         .child(field(
-            "Skip requests older than",
-            Some("minutes, optional"),
+            t("Skip requests older than"),
+            Some(t("minutes, optional")),
             max_age,
             theme,
         ))
         .child(filters)
         .child(field(
-            "Duplicate request key",
-            Some("template, optional"),
+            t("Duplicate request key"),
+            Some(t("template, optional")),
             replay,
             theme,
         ))
         .child(text_xs(
-            "Requests with the same key run only once within 7 days.",
+            t("Requests with the same key run only once within 7 days."),
             muted,
         ))
         .child(field(
-            "Coalesce key",
-            Some("template, optional"),
+            t("Coalesce key"),
+            Some(t("template, optional")),
             coalesce,
             theme,
         ))
         .child(field(
-            "Coalesce window",
-            Some("seconds, 10–3600"),
+            t("Coalesce window"),
+            Some(t("seconds, 10–3600")),
             coalesce_window,
             theme,
         ))
         .child(text_xs(
-            "Coalescing runs the latest payload once when the window from the first delivery closes. Empty keys run normally.",
+            t("Coalescing runs the latest payload once when the window from the first delivery closes. Empty keys run normally."),
             muted,
         ))
         .child(switch_row(
             "sched-signature",
-            "Require signature",
-            "Reject requests without a valid HMAC-SHA256 signature of the body.",
+            t("Require signature"),
+            t("Reject requests without a valid HMAC-SHA256 signature of the body."),
             signature_enabled,
             SIG_ENABLED,
             theme,
@@ -2777,7 +2799,7 @@ pub fn render(
     let title = dialogs::input(
         view,
         TITLE,
-        "e.g. Check for Sentry issues",
+        t("e.g. Check for Sentry issues"),
         false,
         false,
         theme,
@@ -2827,7 +2849,7 @@ pub fn render(
     let project_label = ctx
         .selected_project
         .as_ref()
-        .map_or("Select a project".to_owned(), |p| p.title.clone());
+        .map_or(t("Select a project").to_owned(), |p| p.title.clone());
     let project = select(
         view,
         "sched-project",
@@ -2847,7 +2869,7 @@ pub fn render(
     let workspace_label = WORKSPACE_MODES
         .iter()
         .find(|(value, _)| *value == workspace_mode)
-        .map_or("Create a new worktree", |(_, label)| label);
+        .map_or(t("Create a new worktree"), |(_, label)| t(label));
     let workspace = select(
         view,
         "sched-workspace",
@@ -2855,7 +2877,7 @@ pub fn render(
         workspace_label.into(),
         WORKSPACE_MODES
             .iter()
-            .map(|(value, label)| ((*value).to_owned(), SharedString::from(*label), None))
+            .map(|(value, label)| ((*value).to_owned(), SharedString::from(t(label)), None))
             .collect(),
         &workspace_mode,
         false,
@@ -2879,7 +2901,7 @@ pub fn render(
                 window,
                 cx,
             );
-            Some(field("Checkout path", None, input, theme))
+            Some(field(t("Checkout path"), None, input, theme))
         }
         _ => None,
     };
@@ -2898,7 +2920,7 @@ pub fn render(
         .relative()
         .when(prompt_state.read(cx).value().is_empty(), |field| {
             field.child(crate::ui::textarea_hint(
-                "What should the agent do each time this runs?",
+                t("What should the agent do each time this runs?"),
                 11.,
                 5.,
                 theme,
@@ -2935,16 +2957,16 @@ pub fn render(
             .flex()
             .flex_col()
             .gap_2()
-            .child(field("Gate script", Some("optional"), input, theme))
+            .child(field(t("Gate script"), Some("optional"), input, theme))
             .child(text_xs(
-                "Runs before each scheduled run. The agent starts only if it exits 0.",
+                t("Runs before each scheduled run. The agent starts only if it exits 0."),
                 theme.muted_foreground,
             ))
     });
     let enabled = switch_row(
         "sched-enabled",
-        "Enabled",
-        "Disabled tasks stay saved but do not run.",
+        t("Enabled"),
+        t("Disabled tasks stay saved but do not run."),
         flag(view, ENABLED),
         ENABLED,
         theme,
@@ -2960,28 +2982,28 @@ pub fn render(
         .when(saving, |form| form.opacity(0.64))
         .when(!ctx.connected, |form| {
             form.child(text_sm(
-                "Reconnect this environment before saving.",
+                t("Reconnect this environment before saving."),
                 theme.destructive,
             ))
         })
-        .child(select_field("Runs on", runs_on, theme))
+        .child(select_field(t("Runs on"), runs_on, theme))
         .when(ctx.editing_missing, |form| {
             form.child(text_xs(
-                "This scheduled task no longer exists.",
+                t("This scheduled task no longer exists."),
                 theme.destructive,
             ))
         })
-        .child(field("Name", None, title, theme))
+        .child(field(t("Name"), None, title, theme))
         .child(destination)
         .child(
             div()
                 .flex()
                 .gap_3()
-                .child(cell(select_field("Project", project, theme)))
-                .child(cell(select_field("Workspace", workspace, theme))),
+                .child(cell(select_field(t("Project"), project, theme)))
+                .child(cell(select_field(t("Workspace"), workspace, theme))),
         )
         .children(workspace_detail)
-        .child(field("Prompt", None, prompt, theme))
+        .child(field(t("Prompt"), None, prompt, theme))
         .child(model)
         .child(schedule)
         .children(gate)
@@ -2995,7 +3017,7 @@ pub fn render(
         !saving && !ctx.editing_missing && ctx.connected && ctx.loaded && !ctx.base_ref_loading;
     let footer = wizard::bordered_footer(
         vec![
-            widgets::outline_button("sched-cancel", None, "Cancel", false, theme)
+            widgets::outline_button("sched-cancel", None, t("Cancel"), false, theme)
                 .when(saving, |button| button.opacity(0.64))
                 .when(!saving, |button| {
                     button.on_click(cx.listener(|this, _, window, cx| {
@@ -3006,7 +3028,11 @@ pub fn render(
                 .into_any_element(),
             wizard::primary_button(
                 "sched-save",
-                if editing { "Save task" } else { "Create task" },
+                if editing {
+                    t("Save task")
+                } else {
+                    t("Create task")
+                },
                 !can_save,
                 theme,
             )
@@ -3022,11 +3048,11 @@ pub fn render(
         576.,
         vec![
             wizard::header(
-                if editing { "Edit task" } else { "New task" },
+                if editing { t("Edit task") } else { t("New task") },
                 Some(
                     div()
                         .child(
-                            "Run a prompt automatically on an interval, at a fixed time, once at a set date, or when a webhook is called.",
+                            t("Run a prompt automatically on an interval, at a fixed time, once at a set date, or when a webhook is called."),
                         )
                         .into_any_element(),
                 ),

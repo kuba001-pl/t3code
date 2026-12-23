@@ -26,6 +26,7 @@ use super::links::{self, Kind};
 use super::paint::{self, Metrics, PADDING, TerminalColors};
 use super::text::{self, Match};
 use crate::context_menu::{self, Item, KeyOutcome, MenuState};
+use crate::i18n::t;
 use crate::ui::{icon, theme};
 
 /// The pane's shell ended; the drawer closes its tab.
@@ -354,7 +355,7 @@ impl TerminalPane {
         if self.find.is_none() {
             let input = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Find in terminal")
+                    .placeholder(t("Find in terminal"))
                     .context_menu(false)
             });
             let events = cx.subscribe_in(
@@ -572,11 +573,11 @@ impl TerminalPane {
         let selected = lock(&self.handle().emulator).has_selection();
         self.menu = Some(MenuState::new(
             vec![
-                Item::new("add-to-chat", "Add to chat").disabled(!selected),
-                Item::new("copy", "Copy").disabled(!selected),
-                Item::new("paste", "Paste").disabled(!self.running()),
-                Item::new("select-all", "Select all"),
-                Item::new("scroll-to-bottom", "Jump to latest"),
+                Item::new("add-to-chat", t("Add to chat")).disabled(!selected),
+                Item::new("copy", t("Copy")).disabled(!selected),
+                Item::new("paste", t("Paste")).disabled(!self.running()),
+                Item::new("select-all", t("Select all")),
+                Item::new("scroll-to-bottom", t("Jump to latest")),
             ],
             position,
         ));

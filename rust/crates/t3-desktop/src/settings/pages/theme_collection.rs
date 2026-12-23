@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use super::appearance::{Card, assign, card_actions, orb_image, remove};
 use super::wizard;
+use crate::i18n::t;
 use crate::settings::{SettingsView, widgets};
 use crate::theme::{Appearance, RADIUS, RADIUS_XL, Theme};
 use crate::theme_palette as palette;
@@ -122,8 +123,8 @@ pub fn card(
             .unwrap_or(first);
         let active = uses(picked, mode);
         let (key, name, glyph, root) = match mode {
-            Appearance::Light => ("light", "Light", "sun", -52.),
-            Appearance::Dark => ("dark", "Dark", "moon", 52.),
+            Appearance::Light => ("light", t("Light"), "sun", -52.),
+            Appearance::Dark => ("dark", t("Dark"), "moon", 52.),
         };
         let arc = format!("{collection}:{key}");
         let is_open = open == Some(arc.as_str()) && options.len() > 1;
@@ -238,7 +239,11 @@ pub fn card(
                         } else {
                             widgets::fade(theme.border, 0.7)
                         })
-                        .tip(format!("Use {} for {key} mode", labels[at]))
+                        .tip(if key == "light" {
+                            tr!("Use {label} for light mode", label = labels[at])
+                        } else {
+                            tr!("Use {label} for dark mode", label = labels[at])
+                        })
                         .on_click(choose(at))
                         .child(circle(saved(at), mode, 24., theme)),
                 );
@@ -415,9 +420,9 @@ pub fn remove_dialog(
     }
     let ready = !chosen.is_empty();
     let action = if ready {
-        format!("Remove selected ({})", chosen.len())
+        tr!("Remove selected ({count})", count = chosen.len())
     } else {
-        "Remove selected".into()
+        t("Remove selected").into()
     };
     let faded = |color: gpui_kit::Hsla| {
         if ready {
@@ -428,7 +433,7 @@ pub fn remove_dialog(
     };
     let fill = theme.destructive.opacity(0.9);
     let buttons = vec![
-        widgets::outline_button("theme-remove-cancel", None, "Cancel", false, theme)
+        widgets::outline_button("theme-remove-cancel", None, t("Cancel"), false, theme)
             .h(px(32.))
             .px(px(11.))
             .on_click(cx.listener(|this, _, _, cx| wizard::close(this, cx)))
@@ -466,10 +471,10 @@ pub fn remove_dialog(
             div()
                 .pb_3()
                 .child(wizard::header(
-                    &format!("Remove themes from “{label}”?"),
+                    &tr!("Remove themes from “{removeDialogCollectionLabel}”?", removeDialogCollectionLabel = label),
                     Some(
                         div()
-                            .child("Select the variants you want to remove. You can restore them by importing the extension again.")
+                            .child(t("Select the variants you want to remove. You can restore them by importing the extension again."))
                             .into_any_element(),
                     ),
                     None,

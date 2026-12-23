@@ -31,6 +31,7 @@ pub use self::format::tokens as format_tokens;
 use self::limits_view::Limits;
 use self::merge::{CONTRACT_VERSIONS, Reading, Usage, is_compatible, merge};
 use self::prices::PriceDialog;
+use crate::i18n::t;
 use crate::session::{Machine, Session};
 use crate::settings::store::{client_value, set_client};
 use crate::theme::Theme;
@@ -324,7 +325,7 @@ fn provider(kind: &str) -> (&'static str, Option<u32>) {
         "antigravity" => ("Antigravity", Some(0x8c7bd1)),
         "pi" => ("Pi", Some(0x4d9f8a)),
         "muse" => ("Muse Code", Some(0x0866ff)),
-        _ => ("Other", None),
+        _ => (t("Other"), None),
     }
 }
 
@@ -831,13 +832,15 @@ impl UsageView {
         let summary = reply.and_then(|reply| reply.summary.as_deref());
         let denied = machine.grants.deny("diagnostics:read");
         let error = if denied {
-            Some("This connection does not have access to diagnostics and usage.")
+            Some(t(
+                "This connection does not have access to diagnostics and usage.",
+            ))
         } else if reply.is_some_and(|reply| reply.failed) {
-            Some("This environment could not report usage.")
+            Some(t("This environment could not report usage."))
         } else if machine.is_connected() || machine.is_connecting() {
             None
         } else {
-            Some("This environment is not connected.")
+            Some(t("This environment is not connected."))
         };
         let phase = match summary {
             _ if !machine.is_connected() || error.is_some() => Phase::Inactive,
@@ -881,16 +884,16 @@ impl UsageView {
 impl Report {
     fn status(&self) -> String {
         match &self.phase {
-            _ if self.error.is_some() => "Unavailable".into(),
-            _ if self.newer.is_some() => "Update required".into(),
-            _ if !self.connected => "Connecting…".into(),
-            Phase::Loading => "Scanning…".into(),
-            Phase::Stale => "Refreshing…".into(),
+            _ if self.error.is_some() => t("Unavailable").into(),
+            _ if self.newer.is_some() => t("Update required").into(),
+            _ if !self.connected => t("Connecting…").into(),
+            Phase::Loading => t("Scanning…").into(),
+            Phase::Stale => t("Refreshing…").into(),
             Phase::Partway(kinds) => match &kinds[..] {
-                [only] => format!("Updating {}…", provider(only).0),
-                several => format!("Updating {} providers…", several.len()),
+                [only] => tr!("Updating {provider}…", provider = provider(only).0),
+                several => tr!("Updating {count} providers…", count = several.len()),
             },
-            Phase::Inactive | Phase::Ready => "Ready".into(),
+            Phase::Inactive | Phase::Ready => t("Ready").into(),
         }
     }
 }
@@ -983,9 +986,9 @@ impl UsageView {
         }
         if counted().next().is_none() {
             let verb = if reports.is_empty() {
-                "Connect"
+                t("Connect")
             } else {
-                "Select"
+                t("Select")
             };
             let what = if limits { "limits" } else { "usage" };
             return note(format!("{verb} an environment to see {what}.")).into_any_element();

@@ -8,6 +8,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
+use crate::i18n::t;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, Page, SettingsView, page_section, title};
 use crate::theme::Theme;
@@ -37,7 +38,7 @@ fn skipped_runs(
     let mixed = view.mixed(KEY, cx);
     let kept = view.value(KEY, cx).as_u64().unwrap_or_default();
     let (shown, placeholder) = if mixed {
-        (String::new(), "Mixed")
+        (String::new(), t("Mixed"))
     } else {
         (kept.to_string(), "")
     };
@@ -57,7 +58,7 @@ fn skipped_runs(
         },
     );
     Row::new(title(id))
-        .description("How many skipped runs each workflow keeps in its history. Older skipped runs are deleted; runs that did something are always kept.")
+        .description(t("How many skipped runs each workflow keeps in its history. Older skipped runs are deleted; runs that did something are always kept."))
         .reset(view.reset_for(id, KEY, theme, cx))
         .control(field)
         .render(theme)
@@ -69,19 +70,28 @@ pub fn labs(
     window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
-    let access = link("labs-access-link", "Sharing & access", theme)
+    let access = link("labs-access-link", t("Sharing & access"), theme)
         .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Access, cx)));
-    let guest = widgets::with_link(
-        "Share a thread with a guest who watches it live in a browser and sends messages you approve. Needs T3 Connect: sign in and link this machine in ",
-        access,
-        ". Turning it off stops every guest link.",
-    );
-    let devices = link("labs-devices-link", "Devices", theme)
+    let [guest_before, _, guest_after] = crate::i18n::around(tr_pieces!(
+        "Share a thread with a guest who watches it live in a browser and sends messages you approve. Needs T3 Connect: sign in and link this machine in Sharing & access. Turning it off stops every guest link."
+    ));
+    let guest = widgets::with_link(&guest_before, access, &guest_after);
+    let devices = link("labs-devices-link", t("Devices"), theme)
         .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Devices, cx)));
+    let simlock_words = tr_pieces!(
+        "Let the Device panel lease simulators and emulators from your own Simlock pool, added in Devices. An alpha that may change or break. T3 Code never installs Simlock."
+    );
+    let devices_at = simlock_words
+        .iter()
+        .position(|piece| piece.mark == Some(2))
+        .unwrap_or(0);
+    let words = |pieces: &[crate::i18n::Piece]| -> String {
+        pieces.iter().map(|piece| piece.text.as_str()).collect()
+    };
     let simlock = widgets::with_link(
-        "Let the Device panel lease simulators and emulators from your own pool, added in ",
+        &words(&simlock_words[..devices_at]),
         devices,
-        ". An alpha that may change or break. T3 Code never installs Simlock.",
+        &words(&simlock_words[devices_at + 1..]),
     );
     let skipped_runs = view
         .bool("workflowsEnabled", cx)
@@ -89,14 +99,14 @@ pub fn labs(
     let mut beta = vec![
         view.switch_row(
             "boring-sidebar",
-            "Group sidebar threads into project folders. Pinned threads stay on top, and Snoozed and Settled stay below the folders.",
+            t("Group sidebar threads into project folders. Pinned threads stay on top, and Snoozed and Settled stay below the folders."),
             "boringSidebarEnabled",
             theme,
             cx,
         ),
         view.switch_row(
             "thread-groups",
-            "Keep this machine's related threads together in the sidebar, with threads from other projects and machines. Its agents can read and change groups. Turn it on for each machine. While off, its threads keep their groups but nothing shows them.",
+            t("Keep this machine's related threads together in the sidebar, with threads from other projects and machines. Its agents can read and change groups. Turn it on for each machine. While off, its threads keep their groups but nothing shows them."),
             "threadGroupsEnabled",
             theme,
             cx,
@@ -104,7 +114,7 @@ pub fn labs(
         view.switch_row("guest-links", guest, "guestSharingEnabled", theme, cx),
         view.switch_row(
             "workflows-beta",
-            "Run multi-step workflows from files in the workflows folder of this server's T3 home. Open them from the command palette. While off, nothing in that folder runs; runs wait until it is on again.",
+            t("Run multi-step workflows from files in the workflows folder of this server's T3 home. Open them from the command palette. While off, nothing in that folder runs; runs wait until it is on again."),
             "workflowsEnabled",
             theme,
             cx,
@@ -114,14 +124,14 @@ pub fn labs(
     beta.extend([
         view.switch_row(
             "background-compaction-beta",
-            "Prepare context while the agent works with Codex, Claude, Pi, OpenCode 1.x. In Codex tests, pauses fell from 7–8 seconds to about 20 ms. Codex requires remote compaction v2 and applies changes on the next turn.",
+            tr!("Prepare context while the agent works with {providers}. In Codex tests, pauses fell from 7–8 seconds to about 20 ms. Codex requires remote compaction v2 and applies changes on the next turn.", providers = "Codex, Claude, Pi, OpenCode 1.x"),
             "backgroundCompactionEnabled",
             theme,
             cx,
         ),
         view.switch_row(
             "mcp-gateway-beta",
-            "Agents reach HTTP MCP servers through T3 Code, which signs them in and keeps the sign-in out of the agent's config. Servers signed in elsewhere sign in again here. Open threads switch over when their agent restarts.",
+            t("Agents reach HTTP MCP servers through T3 Code, which signs them in and keeps the sign-in out of the agent's config. Servers signed in elsewhere sign in again here. Open threads switch over when their agent restarts."),
             "mcpGatewayEnabled",
             theme,
             cx,
@@ -135,7 +145,7 @@ pub fn labs(
             cx,
         ),
     ]);
-    vec![page_section("beta", "Beta", beta, theme)]
+    vec![page_section("beta", t("Beta"), beta, theme)]
 }
 
 pub fn about(
@@ -145,37 +155,42 @@ pub fn about(
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     let version = env!("CARGO_PKG_VERSION");
-    let version_title = div().flex().items_center().gap_2().child("Version").child(
-        div()
-            .id("app-version-copy")
-            .px_1()
-            .rounded(px(4.))
-            .text_size(px(11.))
-            .line_height(px(16.))
-            .font_family(crate::prefs::mono_font())
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.muted_foreground)
-            .cursor_pointer()
-            .child(version)
-            .tip("Copy version")
-            .on_click(move |_, _, cx| {
-                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(version.to_owned()));
-                crate::toast::show(
-                    crate::toast::Toast::new(crate::toast::Kind::Success, "Version copied"),
-                    cx,
-                );
-            }),
-    );
+    let version_title = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(t("Version"))
+        .child(
+            div()
+                .id("app-version-copy")
+                .px_1()
+                .rounded(px(4.))
+                .text_size(px(11.))
+                .line_height(px(16.))
+                .font_family(crate::prefs::mono_font())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .cursor_pointer()
+                .child(version)
+                .tip(t("Copy version"))
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(version.to_owned()));
+                    crate::toast::show(
+                        crate::toast::Toast::new(crate::toast::Kind::Success, t("Version copied")),
+                        cx,
+                    );
+                }),
+        );
     let open_url = |url: &'static str| {
         move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| cx.open_url(url)
     };
     let app = vec![
         Row::new("")
             .title_element(version_title)
-            .description("Current version of the application.")
+            .description(t("Current version of the application."))
             .render(theme),
         Row::new(title("mobile-app"))
-            .description("Connect to your server from your phone or tablet.")
+            .description(t("Connect to your server from your phone or tablet."))
             .control(
                 div()
                     .flex()
@@ -184,7 +199,7 @@ pub fn about(
                         view,
                         "ios",
                         "apple",
-                        "iPhone and iPad",
+                        t("iPhone and iPad"),
                         "App Store",
                         "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824",
                         theme,
@@ -203,9 +218,11 @@ pub fn about(
             )
             .render(theme),
         Row::new(title("welcome-page"))
-            .description("See your agents, import projects, and set up your phone.")
+            .description(t(
+                "See your agents, import projects, and set up your phone.",
+            ))
             .control(
-                widgets::outline_button("welcome-open", None, "Open", false, theme).on_click(
+                widgets::outline_button("welcome-open", None, t("Open"), false, theme).on_click(
                     cx.listener(|_, _, _, cx| cx.emit(super::super::SettingsEvent::OpenWelcome)),
                 ),
             )
@@ -214,25 +231,25 @@ pub fn about(
     let legal = vec![
         Row::new(title("privacy-policy"))
             .description(
-                "How we handle your data, including the pseudonymous product usage data T3 Code collects.",
+                t("How we handle your data, including the pseudonymous product usage data T3 Code collects."),
             )
             .control(
-                widgets::outline_button("privacy-policy", None, "View policy", false, theme)
+                widgets::outline_button("privacy-policy", None, t("View policy"), false, theme)
                     .on_click(open_url("https://t3.codes/privacy-policy")),
             )
             .render(theme),
         Row::new(title("open-source-licenses"))
-            .description("Notices for dependencies, assets, and optional tools used by T3 Code.")
+            .description(t("Notices for dependencies, assets, and optional tools used by T3 Code."))
             .control(
-                widgets::outline_button("view-licenses", None, "View licenses", false, theme)
+                widgets::outline_button("view-licenses", None, t("View licenses"), false, theme)
                     .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Licenses, cx))),
             )
             .render(theme),
     ];
     let _ = view;
     vec![
-        page_section("about", "App", app, theme),
-        page_section("legal", "Legal", legal, theme),
+        page_section("about", t("App"), app, theme),
+        page_section("legal", t("Legal"), legal, theme),
     ]
 }
 
@@ -348,19 +365,19 @@ pub fn archived(
     match view.loaded("archived").cloned() {
         None | Some(Load::Loading) => vec![page_section(
             "archive",
-            "Archive",
+            t("Archive"),
             vec![
-                Row::new("Loading archived threads")
-                    .description("Checking connected environments.")
+                Row::new(t("Loading archived threads"))
+                    .description(t("Checking connected environments."))
                     .render(theme),
             ],
             theme,
         )],
         Some(Load::Failed(error)) => vec![page_section(
             "archive",
-            "Archive",
+            t("Archive"),
             vec![
-                Row::new("Could not load archived threads")
+                Row::new(t("Could not load archived threads"))
                     .description(error)
                     .render(theme),
             ],
@@ -371,19 +388,19 @@ pub fn archived(
             if threads.is_empty() {
                 return vec![page_empty(
                     "archive",
-                    "No archived threads",
-                    "Threads you archive stay here and can be restored at any time.",
+                    t("No archived threads"),
+                    t("Threads you archive stay here and can be restored at any time."),
                     vec![
                         tile(
                             "archive",
-                            "Archive a thread",
-                            "From its menu in the sidebar.",
+                            t("Archive a thread"),
+                            t("From its menu in the sidebar."),
                             theme,
                         ),
                         tile(
                             "check-check",
-                            "Settled threads",
-                            "Cleared from Settled.",
+                            t("Settled threads"),
+                            t("Cleared from Settled."),
                             theme,
                         ),
                     ],
@@ -405,7 +422,7 @@ pub fn archived(
                     .iter()
                     .find(|project| project["id"].as_str() == Some(&project_id))
                     .and_then(|project| project["title"].as_str())
-                    .unwrap_or("Project")
+                    .unwrap_or(t("Project"))
                     .to_owned();
                 let rows = threads
                     .iter()
@@ -432,10 +449,10 @@ fn archived_row(
         .or(thread["createdAt"].as_str())
         .unwrap_or_default();
     let created_at = thread["createdAt"].as_str().unwrap_or_default();
-    let description = format!(
+    let description = tr!(
         "Archived {} · Created {}",
-        crate::time::relative_ago(archived_at, now),
-        crate::time::relative_ago(created_at, now)
+        _ = crate::time::relative_ago(archived_at, now),
+        _ = crate::time::relative_ago(created_at, now)
     );
     let action =
         |kind: &'static str, icon_name: &'static str, label: &'static str, destructive: bool| {
@@ -485,9 +502,9 @@ fn archived_row(
                                         crate::toast::Toast::new(
                                             crate::toast::Kind::Error,
                                             if kind == "thread.delete" {
-                                                "Failed to delete thread"
+                                                t("Failed to delete thread")
                                             } else {
-                                                "Failed to unarchive thread"
+                                                t("Failed to unarchive thread")
                                             },
                                         )
                                         .description(error),
@@ -513,8 +530,13 @@ fn archived_row(
             div()
                 .flex()
                 .gap_2()
-                .child(action("thread.unarchive", "archive-x", "Unarchive", false))
-                .child(action("thread.delete", "trash-2", "Delete", true)),
+                .child(action(
+                    "thread.unarchive",
+                    "archive-x",
+                    t("Unarchive"),
+                    false,
+                ))
+                .child(action("thread.delete", "trash-2", t("Delete"), true)),
         )
         .render(theme)
 }
@@ -523,13 +545,13 @@ fn archived_row(
 fn license_bundles(entry: &Value) -> String {
     let label = |bundle: &str| match bundle {
         "android" => "Android".to_owned(),
-        "assets" => "Assets".to_owned(),
-        "desktop" => "Desktop".to_owned(),
-        "device-tools" => "Device tools".to_owned(),
+        "assets" => t("Assets").to_owned(),
+        "desktop" => t("Desktop").to_owned(),
+        "device-tools" => t("Device tools").to_owned(),
         "ios" => "iOS".to_owned(),
-        "mobile" => "Mobile".to_owned(),
-        "server" => "Server".to_owned(),
-        "web" => "Web".to_owned(),
+        "mobile" => t("Mobile").to_owned(),
+        "server" => t("Server").to_owned(),
+        "web" => t("Web").to_owned(),
         other => other.to_owned(),
     };
     entry["bundles"]
@@ -712,7 +734,7 @@ pub fn licenses(
         view.bare_text_field(
             LICENSES_SEARCH,
             "",
-            "Search licenses",
+            t("Search licenses"),
             window,
             cx,
             |_, _, cx| cx.notify(),
@@ -767,7 +789,7 @@ pub fn licenses(
             .text_sm()
             .line_height(px(24.))
             .text_color(theme.muted_foreground)
-            .child("Loading open-source notices…")
+            .child(t("Loading open-source notices…"))
             .into_any_element(),
         Some(Load::Failed(error)) => div()
             .flex()
@@ -786,7 +808,7 @@ pub fn licenses(
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child("Open-source notices are unavailable"),
+                            .child(t("Open-source notices are unavailable")),
                     )
                     .child(
                         div()
@@ -796,7 +818,7 @@ pub fn licenses(
                     ),
             )
             .child(
-                widgets::outline_button("licenses-retry", None, "Try again", false, theme)
+                widgets::outline_button("licenses-retry", None, t("Try again"), false, theme)
                     .w(px(96.))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.data.remove("licenses");
@@ -826,7 +848,7 @@ pub fn licenses(
                     .text_sm()
                     .line_height(px(24.))
                     .text_color(theme.muted_foreground)
-                    .child("No licenses match that search.")
+                    .child(t("No licenses match that search."))
                     .into_any_element()
             } else {
                 div().flex().flex_col().children(rows).into_any_element()
@@ -841,9 +863,9 @@ pub fn licenses(
         .text_xs()
         .text_color(theme.muted_foreground)
         .child(if shown == total {
-            format!("{total} notices")
+            tr!("{count} notices", count = total)
         } else {
-            format!("{shown} of {total}")
+            tr!("{selected} of {total}", selected = shown, total)
         });
     let action = (total > 0).then(|| match search {
         None => div()
@@ -895,7 +917,7 @@ pub fn licenses(
     vec![
         widgets::section(
             "open-source-licenses",
-            "Third-party notices",
+            t("Third-party notices"),
             action,
             None,
             widgets::group(vec![body], theme),
@@ -946,7 +968,7 @@ fn store_button(
                                     .text_xs()
                                     .line_height(px(16.))
                                     .text_color(theme.muted_foreground)
-                                    .child("Scan with your phone camera."),
+                                    .child(t("Scan with your phone camera.")),
                             )
                             .child(
                                 div()
@@ -965,7 +987,7 @@ fn store_button(
                                 widgets::outline_button(
                                     SharedString::from(format!("mobile-{key}-open")),
                                     None,
-                                    format!("Open {store}"),
+                                    tr!("Open {}", _ = store),
                                     false,
                                     theme,
                                 )

@@ -12,6 +12,7 @@ use gpui_kit::{
 
 use super::patch::Change;
 use super::{DiffPanel, Entry};
+use crate::i18n::t;
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon};
 
@@ -273,7 +274,7 @@ pub fn render(
                         .px_1()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child("Files"),
+                        .child(t("Files")),
                 )
                 .child(div().ml_auto().child(entries.len().to_string()))
                 .when(has_folders, |header| {
@@ -297,9 +298,9 @@ pub fn render(
                                 theme.muted_foreground,
                             ))
                             .tip(if all_expanded {
-                                "Collapse all folders"
+                                t("Collapse all folders")
                             } else {
-                                "Expand all folders"
+                                t("Expand all folders")
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.tree_folds.is_empty() {

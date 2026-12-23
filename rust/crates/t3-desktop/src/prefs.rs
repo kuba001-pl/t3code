@@ -138,6 +138,7 @@ pub fn apply(cx: &mut App) {
     let blue_orange = text("diffColorScheme") == "blue-orange";
     let shelf = values.get("sidebarWorkingShelfEnabled") != Some(&Value::Bool(false));
     let bars = text("effortDisplay") == "bars";
+    let language = text("language").to_owned();
     let apart = values.get("typographyAdvanced") == Some(&Value::Bool(true));
     let size = number(if apart {
         "fontSizeTerminal"
@@ -178,6 +179,7 @@ pub fn apply(cx: &mut App) {
     changed |= WORKING_SHELF.swap(shelf, Ordering::Relaxed) != shelf;
     changed |= EFFORT_BARS.swap(bars, Ordering::Relaxed) != bars;
     changed |= TERMINAL_SIZE.swap(size.to_bits(), Ordering::Relaxed) != size.to_bits();
+    changed |= crate::i18n::select(&language);
     if fonts() != next {
         gpui_kit::component::Theme::update(cx, |theme| {
             theme.font_family = next.ui.clone();

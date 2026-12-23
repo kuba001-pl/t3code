@@ -11,6 +11,7 @@ use t3_client::t3_protocol::common::ProjectId;
 use t3_client::t3_protocol::shell::ServerKey;
 
 use super::BranchToolbar;
+use crate::i18n::t;
 use crate::session::{RequestAddToMachine, Selection};
 use crate::theme::Theme;
 use crate::ui::Tipped as _;
@@ -240,7 +241,7 @@ impl BranchToolbar {
                         px(12.),
                         theme.muted_foreground.opacity(if here { 1. } else { 0.55 }),
                     ))
-                    .child("Add to another machine")
+                    .child(t("Add to another machine"))
                     .into_any_element(),
             );
         }
@@ -272,7 +273,7 @@ impl BranchToolbar {
                     .line_height(px(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
-                    .child("Run on"),
+                    .child(t("Run on")),
             )
             .children(rows)
             .into_any_element()

@@ -17,6 +17,7 @@ use t3_client::t3_protocol::shell::ServerKey;
 
 use super::{Act, Detail, Group, Item, ItemIcon, Palette, PaletteEvent, View, plain_item, search};
 use crate::diff::view::{LineNames, highlighted, line_names};
+use crate::i18n::t;
 use crate::prefs::mono_font;
 use crate::theme::Theme;
 use crate::ui::{Tipped as _, icon};
@@ -227,9 +228,9 @@ impl Palette {
 
     pub(super) fn finder_placeholder(&self) -> String {
         match (&self.finder.target, self.view) {
-            (_, View::Files) => "Search files\u{2026}".into(),
-            (Some(target), _) => format!("Search in {}", target.project),
-            (None, _) => "Search project contents\u{2026}".into(),
+            (_, View::Files) => t("Search files…").into(),
+            (Some(target), _) => tr!("Search in {project}", project = target.project),
+            (None, _) => t("Search project contents…").into(),
         }
     }
 
@@ -257,8 +258,12 @@ impl Palette {
         if contents && (blank || typed.encode_utf16().count() > QUERY_MAX) {
             self.finder.found = Rc::default();
             self.finder.selected = 0;
-            self.finder.error =
-                (!blank).then(|| format!("Search is limited to {QUERY_MAX} characters."));
+            self.finder.error = (!blank).then(|| {
+                tr!(
+                    "Search is limited to {count} characters.",
+                    count = QUERY_MAX
+                )
+            });
             return;
         }
         let (method, payload, query) = if contents {
@@ -341,7 +346,7 @@ impl Palette {
     pub(super) fn file_group(&self) -> Option<Group> {
         let items = self.finder.files.clone();
         (!items.is_empty()).then_some(Group {
-            label: "Files",
+            label: t("Files"),
             items,
         })
     }
@@ -362,14 +367,14 @@ impl Palette {
     pub(super) fn files_message(&self, cx: &gpui_kit::App) -> SharedString {
         let searching = !self.query(cx).trim().is_empty();
         if !self.has_target() {
-            return "Open a project to search its files.".into();
+            return t("Open a project to search its files.").into();
         }
         match (&self.finder.error, self.finder.pending, searching) {
             (Some(error), ..) => error.clone().into(),
-            (None, true, true) => "Searching workspace files\u{2026}".into(),
-            (None, true, false) => "Indexing workspace files\u{2026}".into(),
-            (None, false, true) => "No matching files.".into(),
-            (None, false, false) => "No files found.".into(),
+            (None, true, true) => t("Searching workspace files…").into(),
+            (None, true, false) => t("Indexing workspace files…").into(),
+            (None, false, true) => t("No matching files.").into(),
+            (None, false, false) => t("No files found.").into(),
         }
     }
 
@@ -523,20 +528,26 @@ impl Palette {
                 .tip(label)
         };
         let row = [
-            button("find-case", "Aa", "Match case", options.case, |options| {
-                options.case = !options.case;
-            }),
+            button(
+                "find-case",
+                "Aa",
+                t("Match case"),
+                options.case,
+                |options| {
+                    options.case = !options.case;
+                },
+            ),
             button(
                 "find-word",
                 "ab",
-                "Match whole word",
+                t("Match whole word"),
                 options.word,
                 |options| options.word = !options.word,
             ),
             button(
                 "find-regex",
                 ".*",
-                "Use regular expression",
+                t("Use regular expression"),
                 options.regex,
                 |options| options.regex = !options.regex,
             ),
@@ -570,13 +581,13 @@ impl Palette {
             } else if let Some(error) = &finder.error {
                 (error.clone(), theme.destructive)
             } else if finder.options.regex && found.invalid_regex {
-                ("Invalid regular expression".into(), theme.destructive)
+                (t("Invalid regular expression").into(), theme.destructive)
             } else {
                 let (lines, files) = (found.lines.len(), found.files.len());
                 let lines = if found.truncated {
-                    format!("{lines}+ results")
+                    tr!("{results}+ results", results = lines)
                 } else {
-                    format!("{lines} result{}", plural(lines))
+                    crate::i18n::counted(lines, "{n} result", "{n} results")
                 };
                 (format!("{lines} in {files} file{}", plural(files)), muted)
             };
@@ -599,11 +610,11 @@ impl Palette {
         });
         let body = if found.lines.is_empty() {
             let text = if !self.has_target() {
-                "Open a project to search its files."
+                t("Open a project to search its files.")
             } else if searching && !finder.pending && finder.error.is_none() {
-                "No results found."
+                t("No results found.")
             } else {
-                "Type to search across your project."
+                t("Type to search across your project.")
             };
             div()
                 .flex()

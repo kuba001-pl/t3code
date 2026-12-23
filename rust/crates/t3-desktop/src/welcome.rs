@@ -11,6 +11,7 @@ use gpui_kit::{
 use serde_json::Value;
 use t3_client::t3_protocol::config::ServerProvider;
 
+use crate::i18n::t;
 use crate::session::Session;
 use crate::settings::widgets::{fade, outline_button};
 use crate::theme::{RADIUS, Theme};
@@ -256,7 +257,7 @@ fn ready_mark(theme: &Theme) -> Div {
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.success_foreground)
         .child(icon("check", px(14.), theme.success_foreground))
-        .child("Ready")
+        .child(t("Ready"))
 }
 
 impl WelcomeView {
@@ -337,7 +338,7 @@ impl WelcomeView {
         match state {
             AgentState::Disabled => xs_button(
                 format!("welcome-turn-on-{}", provider.instance_id.as_str()),
-                "Turn on",
+                t("Turn on"),
                 false,
                 theme,
             )
@@ -345,9 +346,9 @@ impl WelcomeView {
                 cx.emit(WelcomeEvent::OpenSettings("/settings/providers"));
             }))
             .into_any_element(),
-            AgentState::SignIn => self.settings_action(provider, "Sign in", false, theme, cx),
-            AgentState::Attention => self.settings_action(provider, "Details", false, theme, cx),
-            _ => self.settings_action(provider, "Set up", false, theme, cx),
+            AgentState::SignIn => self.settings_action(provider, t("Sign in"), false, theme, cx),
+            AgentState::Attention => self.settings_action(provider, t("Details"), false, theme, cx),
+            _ => self.settings_action(provider, t("Set up"), false, theme, cx),
         }
     }
 }
@@ -380,17 +381,13 @@ impl Render for WelcomeView {
 
         let (bright, muted) = if agent_ready {
             (
-                "You're set.".to_owned(),
-                if groups.ready_count == 1 {
-                    "1 agent ready.".to_owned()
-                } else {
-                    format!("{} agents ready.", groups.ready_count)
-                },
+                t("You're set.").to_owned(),
+                tr!("{count} agents ready.", count = groups.ready_count),
             )
         } else {
             (
-                "Set up your agents.".to_owned(),
-                "Install, sign in, paste a code.".to_owned(),
+                t("Set up your agents.").to_owned(),
+                t("Install, sign in, paste a code.").to_owned(),
             )
         };
         let headline = div()
@@ -412,7 +409,7 @@ impl Render for WelcomeView {
             )
             .when(to_set_up.len() > 1, |row| {
                 row.child(
-                    outline_button("welcome-set-up-all", None, "Set up all", false, &theme)
+                    outline_button("welcome-set-up-all", None, t("Set up all"), false, &theme)
                         .on_click(cx.listener(|_, _, _, cx| {
                             cx.emit(WelcomeEvent::OpenSettings("/settings/providers"));
                         })),
@@ -443,17 +440,19 @@ impl Render for WelcomeView {
                     ),
                     None,
                 ),
-                AgentState::Checking => (Some(div().child("Checking…").into_any_element()), None),
+                AgentState::Checking => {
+                    (Some(div().child(t("Checking…")).into_any_element()), None)
+                }
                 AgentState::Attention => (
                     provider
                         .message
                         .clone()
                         .map(|message| div().child(message).into_any_element()),
-                    Some(self.settings_action(provider, "Details", false, &theme, cx)),
+                    Some(self.settings_action(provider, t("Details"), false, &theme, cx)),
                 ),
                 _ => (
-                    Some(div().child("Not set up").into_any_element()),
-                    Some(self.settings_action(provider, "Set up", primary, &theme, cx)),
+                    Some(div().child(t("Not set up")).into_any_element()),
+                    Some(self.settings_action(provider, t("Set up"), primary, &theme, cx)),
                 ),
             };
             rows.push(
@@ -508,7 +507,7 @@ impl Render for WelcomeView {
                     .text_sm()
                     .line_height(px(40.))
                     .text_color(theme.muted_foreground)
-                    .child(format!("Checking {environment_label}…"))
+                    .child(tr!("Checking {}…", _ = environment_label))
                     .into_any_element(),
             );
         }
@@ -541,9 +540,9 @@ impl Render for WelcomeView {
                         })
                         .group_hover("welcome-more", move |style| style.text_color(trigger_hover))
                         .child(if lists_agents {
-                            "Add more agents"
+                            t("Add more agents")
                         } else {
-                            "Set up an agent"
+                            t("Set up an agent")
                         }),
                 )
                 .when(!more_open, |trigger| {
@@ -587,7 +586,7 @@ impl Render for WelcomeView {
                         AgentState::Checking => div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("Checking…")
+                            .child(t("Checking…"))
                             .into_any_element(),
                         _ => self.action_for(provider, state, &theme, cx),
                     };
@@ -622,10 +621,10 @@ impl Render for WelcomeView {
                             .min_w_0()
                             .text_sm()
                             .text_color(theme.muted_foreground)
-                            .child("More agents in the ACP Registry"),
+                            .child(t("More agents in the ACP Registry")),
                     )
                     .child(
-                        xs_button("welcome-acp-browse", "Browse", false, &theme).on_click(
+                        xs_button("welcome-acp-browse", t("Browse"), false, &theme).on_click(
                             cx.listener(|_, _, _, cx| {
                                 cx.emit(WelcomeEvent::OpenSettings("/settings/providers"));
                             }),
@@ -649,7 +648,7 @@ impl Render for WelcomeView {
                         .text_sm()
                         .line_height(px(40.))
                         .text_color(theme.muted_foreground)
-                        .child("Agents"),
+                        .child(t("Agents")),
                 )
                 .child(div().flex_1().min_w_0().flex().flex_col().children(rows)),
         );
@@ -668,7 +667,7 @@ impl Render for WelcomeView {
                     .line_height(px(20.))
                     .text_color(fade(theme.muted_foreground, 0.6))
                     .when(agent_ready, Styled::invisible)
-                    .child("Projects · after your first agent is ready"),
+                    .child(t("Projects · after your first agent is ready")),
             )
             .child(
                 div()
@@ -686,7 +685,7 @@ impl Render for WelcomeView {
                                 .cursor_pointer()
                                 .hover(move |style| style.text_color(start_hover))
                                 .on_click(cx.listener(|_, _, _, cx| cx.emit(WelcomeEvent::Done)))
-                                .child("Start without an agent"),
+                                .child(t("Start without an agent")),
                         )
                     })
                     .child({
@@ -715,11 +714,14 @@ impl Render for WelcomeView {
                                         cx.listener(|_, _, _, cx| cx.emit(WelcomeEvent::Done)),
                                     )
                             })
-                            .child("Start")
+                            .child(t("Start"))
                     }),
             );
 
         let link_color = fade(theme.muted_foreground, 0.7);
+        let [privacy_before, privacy_link, privacy_after] = crate::i18n::around(tr_pieces!(
+            "T3 Code collects pseudonymous product usage data to improve the app. To opt out, see the privacy policy."
+        ));
         let telemetry = div()
             .mt_auto()
             .pt_12()
@@ -728,19 +730,16 @@ impl Render for WelcomeView {
             .text_size(px(11.))
             .line_height(px(17.875))
             .text_color(link_color)
-            .child(
-                "T3 Code collects pseudonymous product usage data to improve the app. To opt out, \
-                 see the\u{a0}",
-            )
+            .child(privacy_before.trim_end().to_owned() + "\u{a0}")
             .child(
                 div()
                     .id("welcome-privacy")
                     .underline()
                     .cursor_pointer()
                     .on_click(|_, _, cx| cx.open_url(PRIVACY_POLICY_URL))
-                    .child("privacy policy"),
+                    .child(privacy_link),
             )
-            .child(".");
+            .child(privacy_after);
 
         div()
             .id("welcome-scroll")

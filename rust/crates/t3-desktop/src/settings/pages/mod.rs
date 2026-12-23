@@ -51,6 +51,7 @@ use serde_json::Value;
 
 use super::widgets::{self, Row};
 use super::{Page, SettingsView, store};
+use crate::i18n::t;
 use crate::theme::Theme;
 use crate::ui::Tipped as _;
 
@@ -181,7 +182,7 @@ fn load_licenses(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
     let Some(base) = view.session.read(cx).server_url() else {
         view.data.insert(
             "licenses".into(),
-            super::Load::Failed("The license manifest could not load.".into()),
+            super::Load::Failed(t("The license manifest could not load.").into()),
         );
         return;
     };
@@ -200,7 +201,7 @@ fn load_licenses(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
                 "licenses".into(),
                 match result {
                     Some(manifest) => super::Load::Ready(manifest),
-                    None => super::Load::Failed("The license manifest could not load.".into()),
+                    None => super::Load::Failed(t("The license manifest could not load.").into()),
                 },
             );
             cx.notify();
@@ -290,7 +291,7 @@ impl Choice {
 pub fn choices(pairs: &[(&'static str, &'static str)]) -> Vec<Choice> {
     pairs
         .iter()
-        .map(|(value, label)| Choice::new(*value, *label))
+        .map(|(value, label)| Choice::new(*value, t(label)))
         .collect()
 }
 
@@ -354,14 +355,14 @@ pub fn changed_device_settings(cx: &mut App) -> Vec<&'static str> {
         .as_array()
         .is_none_or(Vec::is_empty)
     {
-        labels.push("Navigation entries");
+        labels.push(t("Navigation entries"));
     }
     if crate::appearance_mode(cx) != crate::theme::AppearanceMode::System {
-        labels.push("Theme");
+        labels.push(t("Theme"));
     }
     for (key, label) in RESTORABLE {
         if store::client_value(key, cx) != store::default_of(key) {
-            labels.push(label);
+            labels.push(t(label));
         }
     }
     labels
@@ -374,8 +375,8 @@ pub fn restore_device_defaults(view: &mut SettingsView, cx: &mut Context<Setting
         return;
     }
     cx.emit(super::SettingsEvent::Confirm {
-        title: "Restore default settings?".into(),
-        description: format!("This will reset: {}.", labels.join(", ")).into(),
+        title: t("Restore default settings?").into(),
+        description: tr!("This will reset: {settings}.", settings = labels.join(", ")).into(),
         action: super::ConfirmAction::RestoreDefaults,
     });
     let _ = view;
@@ -543,7 +544,7 @@ impl SettingsView {
                         px(14.),
                         muted,
                     ))
-                    .child("Advanced"),
+                    .child(t("Advanced")),
             )
             .when(open, |fold| {
                 fold.child(
@@ -578,7 +579,7 @@ impl SettingsView {
             && (self.mixed(key, cx) || self.value(key, cx) != default);
         let reset = resets.then(|| {
             widgets::reset_button(SharedString::from(format!("{id}-reset")), theme)
-                .tip("Reset to default")
+                .tip(t("Reset to default"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.update(vec![(key, default.clone())], cx);
@@ -652,7 +653,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let current = if self.mixed(key, cx) {
-            Value::from("Mixed")
+            Value::from(t("Mixed"))
         } else {
             self.value(key, cx)
         };

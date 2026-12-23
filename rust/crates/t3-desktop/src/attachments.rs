@@ -2,6 +2,7 @@
 //! `imageCompression.ts`), their uploads (`attachmentUploadQueue.ts`), and the pictures of sent
 //! ones, fetched through signed asset URLs.
 
+use crate::i18n::t;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
@@ -168,33 +169,39 @@ impl Attachment {
 /// `formatAttachmentSize`.
 pub fn size_label(bytes: u64) -> String {
     if bytes == 0 {
-        return "0 bytes".into();
+        return t("0 bytes").into();
     }
     let kilobytes = bytes.div_ceil(1024);
     if kilobytes < 1024 {
-        return format!("{kilobytes} KB");
+        return tr!("{size} KB", size = kilobytes);
     }
-    format!("{} MB", crate::locale::tenths(bytes as f64 / MIB as f64))
+    tr!(
+        "{size} MB",
+        size = crate::locale::tenths(bytes as f64 / MIB as f64)
+    )
 }
 
 /// `fileAttachmentTooLargeMessage`.
 pub fn too_large(name: &str, limit: u64) -> String {
     let size = if limit >= MIB && limit.is_multiple_of(MIB) {
-        format!("{} MB", limit / MIB)
+        tr!("{size} MB", size = limit / MIB)
     } else if limit >= 1024 && limit.is_multiple_of(1024) {
-        format!("{} KB", limit / 1024)
+        tr!("{size} KB", size = limit / 1024)
     } else {
-        format!("{limit} bytes")
+        tr!("{count} bytes", count = limit)
     };
-    format!("'{name}' exceeds the {size} attachment limit.")
+    tr!("'{name}' exceeds the {size} attachment limit.", name, size)
 }
 
 pub fn unreadable_image(name: &str) -> String {
-    format!("'{name}' could not be read as an image.")
+    tr!("'{name}' could not be read as an image.", name)
 }
 
 pub fn incompressible(name: &str) -> String {
-    format!("'{name}' is too large to attach, even after compression.")
+    tr!(
+        "'{name}' is too large to attach, even after compression.",
+        name
+    )
 }
 
 /// The type a browser gives a file, from its name.
@@ -398,7 +405,7 @@ async fn send(
             .as_str()
             .and_then(|url| base.join(url).ok()),
     ) else {
-        return Err("Upload could not start".into());
+        return Err(t("Upload could not start").into());
     };
     let _ = minted.set(id.clone());
     let reader: Box<dyn AsyncRead + Send + Unpin> = match &attachment.source {
@@ -446,7 +453,7 @@ async fn send(
             response = &mut request => break response,
             () = tokio::time::sleep(UPLOAD_STALL) => {
                 if sent.load(Ordering::Relaxed) == before {
-                    return Err("Upload timed out".into());
+                    return Err(t("Upload timed out").into());
                 }
             }
         }
@@ -455,7 +462,10 @@ async fn send(
     if response.status().is_success() {
         Ok(id)
     } else {
-        Err(format!("Upload rejected ({})", response.status().as_u16()))
+        Err(tr!(
+            "Upload rejected ({status})",
+            status = response.status().as_u16()
+        ))
     }
 }
 

@@ -15,6 +15,7 @@ use t3_client::t3_protocol::shell::{ProjectShell, ServerKey, ThreadShell};
 use crate::add_to_machine::{AddToMachineDialog, Cloned};
 use crate::composer::radio;
 use crate::dialog::{self, Dismissed};
+use crate::i18n::t;
 use crate::session::Session;
 use crate::session::machine::Machine;
 use crate::settings::widgets::{fade, field, focus_ring, menu_item, select_trigger};
@@ -77,8 +78,8 @@ pub fn turn_into_project(session: &mut Session, thread: &ThreadId, cx: &mut Cont
         cx,
         |_, result, cx| {
             let toast = match result {
-                Ok(_) => Toast::new(Kind::Success, "Project created").description(title),
-                Err(error) => Toast::new(Kind::Error, "Could not turn thread into a project")
+                Ok(_) => Toast::new(Kind::Success, t("Project created")).description(title),
+                Err(error) => Toast::new(Kind::Error, t("Could not turn thread into a project"))
                     .description(error),
             };
             crate::toast::show(toast, cx);
@@ -127,7 +128,7 @@ impl MoveDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search projects"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search projects")));
         search.update(cx, |search, cx| search.focus(window, cx));
         let events = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -176,7 +177,7 @@ impl MoveDialog {
             })
             .collect();
         if query.is_empty() && !root.as_ref().is_some_and(|root| is_scratch(machine, root)) {
-            targets.push((Target::Scratch, "No project".into(), None));
+            targets.push((Target::Scratch, t("No project").into(), None));
         }
         (thread.worktree_path.clone().or(root), targets)
     }
@@ -214,7 +215,7 @@ impl MoveDialog {
                         match result {
                             Ok(_) => {
                                 crate::toast::show(
-                                    Toast::new(Kind::Success, "Thread workspace updated"),
+                                    Toast::new(Kind::Success, t("Thread workspace updated")),
                                     cx,
                                 );
                                 cx.emit(Dismissed);
@@ -325,7 +326,7 @@ impl Render for MoveDialog {
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
-                            .child("Current folder"),
+                            .child(t("Current folder")),
                     )
                     .child(
                         div()
@@ -340,7 +341,7 @@ impl Render for MoveDialog {
                 body.child(div().flex().flex_col().gap_3().children(cards))
             })
             .when(empty, |body| {
-                body.child(notice("No matching projects.", &theme))
+                body.child(notice(t("No matching projects."), &theme))
             })
             .children(
                 self.error
@@ -359,9 +360,9 @@ impl Render for MoveDialog {
                 dialog::submit_button(
                     false,
                     if self.pending {
-                        "Saving…"
+                        t("Saving…")
                     } else {
-                        "Move thread"
+                        t("Move thread")
                     },
                     disabled,
                     submit,
@@ -381,9 +382,9 @@ impl Render for MoveDialog {
         dialog::Frame {
             id: "thread-move-dialog",
             width: 512.,
-            title: "Move thread to project".into(),
+            title: t("Move thread to project").into(),
             description: Some(
-                "The conversation stays with the thread. Files stay in their current folder."
+                t("The conversation stays with the thread. Files stay in their current folder.")
                     .into(),
             ),
             header: Some(search.into_any_element()),
@@ -588,9 +589,9 @@ impl HandoffDialog {
             };
             input["projectId"] = json!(project);
         }
-        let failure = format!(
-            "Could not move the thread to {}",
-            chosen["label"].as_str().unwrap_or_default()
+        let failure = tr!(
+            "Could not move the thread to {machine}",
+            machine = chosen["label"].as_str().unwrap_or_default()
         );
         let thread = self.thread.clone();
         self.session.update(cx, |session, cx| {
@@ -689,7 +690,7 @@ impl HandoffDialog {
         let picked = self.destination(cx);
         let label = match &picked {
             Some(project) => project.title.clone(),
-            None => "Choose a project".to_owned(),
+            None => t("Choose a project").to_owned(),
         };
         let rows = candidates.into_iter().enumerate().map(|(index, project)| {
             let selected = picked
@@ -757,7 +758,7 @@ impl Render for HandoffDialog {
                 .items_center()
                 .gap_2()
                 .child(icon("loader-circle", px(14.), theme.muted_foreground))
-                .child("Asking linked machines…")
+                .child(t("Asking linked machines…"))
                 .into_any_element(),
             Some(Err(error)) => notice(error.clone(), &theme)
                 .text_color(theme.destructive)
@@ -765,13 +766,13 @@ impl Render for HandoffDialog {
             Some(Ok(options)) if options.is_empty() => plain_notice(&theme)
                 .flex()
                 .gap_1()
-                .child("This machine has no linked machines.")
+                .child(t("This machine has no linked machines."))
                 .child(
                     div()
                         .id("handoff-link-machine")
                         .underline()
                         .cursor_pointer()
-                        .child("Link one in Settings")
+                        .child(t("Link one in Settings"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.emit(Dismissed);
                             this.session.update(cx, |_, cx| {
@@ -791,9 +792,12 @@ impl Render for HandoffDialog {
         let chosen = self.chosen();
         let clones = self.clonable(cx).is_some();
         let label = match chosen {
-            Some(_) if clones => "Add project and move".to_owned(),
-            Some(chosen) => format!("Move to {}", chosen["label"].as_str().unwrap_or_default()),
-            None => "Move thread".to_owned(),
+            Some(_) if clones => t("Add project and move").to_owned(),
+            Some(chosen) => tr!(
+                "Move to {machine}",
+                machine = chosen["label"].as_str().unwrap_or_default()
+            ),
+            None => t("Move thread").to_owned(),
         };
         let disabled = chosen.is_none_or(|chosen| {
             chosen["projectSelectionRequired"] == true && !clones && self.destination(cx).is_none()
@@ -816,8 +820,8 @@ impl Render for HandoffDialog {
         let frame = dialog::Frame {
             id: "thread-handoff-dialog",
             width: 512.,
-            title: "Continue on another machine".into(),
-            description: Some("The thread moves with its conversation and its code, including commits you have not pushed and uncommitted changes. This copy becomes read-only.".into()),
+            title: t("Continue on another machine").into(),
+            description: Some(t("The thread moves with its conversation and its code, including commits you have not pushed and uncommitted changes. This copy becomes read-only.").into()),
             stops,
             ..Default::default()
         }

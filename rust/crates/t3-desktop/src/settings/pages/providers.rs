@@ -13,6 +13,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 use t3_client::t3_protocol::config::{ProviderStatus, ServerProvider};
 
+use crate::i18n::t;
 use crate::settings::lock::area;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
@@ -242,7 +243,7 @@ fn status_key(provider: Option<&ServerProvider>, enabled: bool) -> StatusKey {
 fn auth_label(provider: &ServerProvider) -> Option<String> {
     let auth_type = auth_extra(provider, "type").as_str();
     if auth_type == Some("customEndpoint") {
-        return Some("Custom API endpoint".into());
+        return Some(t("Custom API endpoint").into());
     }
     auth_extra(provider, "label")
         .as_str()
@@ -253,62 +254,63 @@ fn auth_label(provider: &ServerProvider) -> Option<String> {
 /// `getProviderSummary`: headline and detail.
 fn summary(provider: Option<&ServerProvider>, enabled: bool) -> (String, Option<String>) {
     if !enabled {
-        return ("Disabled".into(), None);
+        return (t("Disabled").into(), None);
     }
     let Some(provider) = provider else {
         return (
-            "Checking provider status".into(),
+            t("Checking provider status").into(),
             Some(
-                "Waiting for the server to report installation and authentication details.".into(),
+                t("Waiting for the server to report installation and authentication details.")
+                    .into(),
             ),
         );
     };
     let message = provider.message.clone();
     if !provider.enabled || provider.status == ProviderStatus::Disabled {
         return (
-            "Disabled".into(),
+            t("Disabled").into(),
             Some(message.unwrap_or_else(|| {
-                "This provider is installed but disabled for new sessions in T3 Code.".into()
+                t("This provider is installed but disabled for new sessions in T3 Code.").into()
             })),
         );
     }
     if !provider.installed {
         return (
-            "Not found".into(),
-            Some(message.unwrap_or_else(|| "CLI not detected on PATH.".into())),
+            t("Not found").into(),
+            Some(message.unwrap_or_else(|| t("CLI not detected on PATH.").into())),
         );
     }
     if provider.auth.status == "unauthenticated" {
         return (
             auth_label(provider).map_or_else(
-                || "Not authenticated".into(),
-                |label| format!("Not authenticated · {label}"),
+                || t("Not authenticated").into(),
+                |label| tr!("Not authenticated · {method}", method = label),
             ),
             message,
         );
     }
     if antigravity_sign_in_unchecked(provider) {
-        return ("Installed · Sign-in not checked".into(), message);
+        return (t("Installed · Sign-in not checked").into(), message);
     }
     match provider.status {
         ProviderStatus::Warning => (
-            "Needs attention".into(),
+            t("Needs attention").into(),
             Some(message.unwrap_or_else(|| {
-                "The provider is installed, but the server could not fully verify it.".into()
+                t("The provider is installed, but the server could not fully verify it.").into()
             })),
         ),
         ProviderStatus::Error => (
-            "Unavailable".into(),
-            Some(message.unwrap_or_else(|| "The provider failed its startup checks.".into())),
+            t("Unavailable").into(),
+            Some(message.unwrap_or_else(|| t("The provider failed its startup checks.").into())),
         ),
         _ if provider.auth.status == "authenticated" => (
             auth_label(provider).map_or_else(
-                || "Authenticated".into(),
-                |label| format!("Authenticated · {label}"),
+                || t("Authenticated").into(),
+                |label| tr!("Authenticated · {detail}", detail = label),
             ),
             message,
         ),
-        _ => ("Available".into(), message),
+        _ => (t("Available").into(), message),
     }
 }
 
@@ -365,7 +367,7 @@ fn persist_instance(
     mutate_instance(
         view,
         json!({ "operation": "upsert", "instanceId": id, "instance": instance }),
-        "Could not update provider instance",
+        t("Could not update provider instance"),
         cx,
     );
 }
@@ -497,7 +499,7 @@ pub fn render(
         .hover(move |style| style.bg(hover).text_color(foreground))
         .on_click(cx.listener(|this, _, _, cx| super::add_provider::open(this, cx)))
         .child(icon("plus", px(16.), muted))
-        .child("Add provider")
+        .child(t("Add provider"))
         .into_any_element();
     list.extend((!read_only).then_some(add_row));
     let detail = selected.map(|row| {
@@ -514,7 +516,7 @@ pub fn render(
         .max();
     let refreshing = view.scratch.contains_key("providers-refreshing");
     let refresh_label: AnyElement = if refreshing {
-        div().child("Refreshing providers").into_any_element()
+        div().child(t("Refreshing providers")).into_any_element()
     } else {
         match checked {
             Some(checked) => {
@@ -530,8 +532,12 @@ pub fn render(
                         )
                         .child("\u{a0}ago")
                         .into_any_element(),
-                    None if ago.is_empty() => div().child("Checked unavailable").into_any_element(),
-                    None => div().child(format!("Checked {ago}")).into_any_element(),
+                    None if ago.is_empty() => {
+                        div().child(t("Checked unavailable")).into_any_element()
+                    }
+                    None => div()
+                        .child(tr!("Checked {time}", time = ago))
+                        .into_any_element(),
                 }
             }
             None => div().into_any_element(),
@@ -556,7 +562,7 @@ pub fn render(
             let foreground = theme.foreground;
             move |style| style.bg(hover).text_color(foreground)
         })
-        .tip("Refresh provider status")
+        .tip(t("Refresh provider status"))
         .child(icon("refresh-cw", px(14.), theme.muted_foreground))
         .child(refresh_label)
         .on_click(cx.listener(|this, _, _, cx| {
@@ -584,7 +590,7 @@ pub fn render(
 
     let add = widgets::ghost_button("providers-add", Some("plus"), None, 24., theme)
         .text_color(theme.muted_foreground)
-        .tip("Add provider")
+        .tip(t("Add provider"))
         .on_click(cx.listener(|this, _, _, cx| super::add_provider::open(this, cx)));
     let header = div()
         .flex()
@@ -603,16 +609,17 @@ pub fn render(
                         .line_height(px(24.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child("Providers"),
+                        .child(t("Providers")),
                 )
                 .when(!read_only, |title| title.child(add)),
         )
         .child(div().mr(px(-8.)).child(refresh));
     let limited = read_only.then(|| {
-        let text = format!(
-            "This session can view {environment}'s providers but can't change their settings."
+        let text = tr!(
+            "This session can view {environment}'s providers but can't change their settings.",
+            environment
         );
-        let row = Row::new("Limited permissions").description(text);
+        let row = Row::new(t("Limited permissions")).description(text);
         widgets::group(vec![row.render(theme)], theme)
     });
     let list_scroll = view
@@ -672,7 +679,7 @@ pub fn render(
                             .p_6()
                             .text_sm()
                             .text_color(theme.muted_foreground)
-                            .child("No providers configured.")
+                            .child(t("No providers configured."))
                             .into_any_element(),
                     )
                 },
@@ -715,9 +722,9 @@ fn list_row(
     let inline_detail = if has_compat_warning {
         Some(
             match compat_status {
-                Some("broken") => "Incompatible",
-                Some("unsupported") => "Unsupported",
-                _ => "Limited support",
+                Some("broken") => t("Incompatible"),
+                Some("unsupported") => t("Unsupported"),
+                _ => t("Limited support"),
             }
             .to_owned(),
         )
@@ -1019,16 +1026,13 @@ fn editor(
         let instance = instance.clone();
         actions = actions.child(
             widgets::reset_button(SharedString::from(format!("provider-{id}-reset")), theme)
-                .tip("Reset to default")
+                .tip(t("Reset to default"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let turns_off =
                         instance_enabled(&instance) && !instance_enabled(&json!({ "driver": driver }));
                     let id = driver.clone();
                     this.confirm(
-                        format!(
-                            "Reset the {} provider to its defaults?",
-                            instance_name(&instance)
-                        ),
+                        tr!("Reset the {provider} provider to its defaults?", provider = instance_name(&instance)),
                         format!(
                             "Its saved settings, including any custom binary path, will be removed.{}",
                             if turns_off { " It will also be turned off." } else { "" }
@@ -1037,7 +1041,7 @@ fn editor(
                             mutate_instance(
                                 this,
                                 json!({ "operation": "remove", "instanceId": id }),
-                                "Could not reset provider instance",
+                                t("Could not reset provider instance"),
                                 cx,
                             );
                         },
@@ -1065,13 +1069,16 @@ fn editor(
                     let id = id.clone();
                     let instance = instance.clone();
                     this.confirm(
-                        format!("Remove the {} provider instance?", instance_name(&instance)),
-                        "Its saved settings, including any custom binary path, will be removed.",
+                        tr!(
+                            "Remove the {provider} provider instance?",
+                            provider = instance_name(&instance)
+                        ),
+                        t("Its saved settings, including any custom binary path, will be removed."),
                         move |this, cx| {
                             mutate_instance(
                                 this,
                                 json!({ "operation": "remove", "instanceId": id }),
-                                "Could not delete provider instance",
+                                t("Could not delete provider instance"),
                                 cx,
                             );
                             if instance["driver"].as_str() == Some("acpRegistry")
@@ -1129,7 +1136,7 @@ fn editor(
         if needs_attention {
             status = status.children(status_dot(key, theme));
         }
-        status = status.child(format!("Authenticated as {email}"));
+        status = status.child(tr!("Authenticated as {account}", account = email));
         if let Some(label) = live.and_then(auth_label) {
             status = status.child(format!("· {label}"));
         }
@@ -1141,7 +1148,7 @@ fn editor(
     if let Some(detail) = detail.filter(|_| enabled) {
         status = status.child(div().min_w_0().child(format!("· {detail}")));
     }
-    let status_row = Row::new("Status").stacked().status(status).render(theme);
+    let status_row = Row::new(t("Status")).stacked().status(status).render(theme);
 
     // Display name with the accent colour picker.
     let accent = instance["accentColor"]
@@ -1191,7 +1198,7 @@ fn editor(
             }
         },
     );
-    let display_row = Row::new("Display name")
+    let display_row = Row::new(t("Display name"))
         .stacked()
         .control(
             div()
@@ -1207,19 +1214,19 @@ fn editor(
     if READS_USAGE.contains(&driver.as_str()) {
         let allowed = instance["usageAccess"].as_str() == Some("allowed");
         let description = match driver.as_str() {
-            "claudeAgent" => {
-                "Reads its session history, and its sign-in to match limits to your account and ask Anthropic for your reset credits."
-            }
+            "claudeAgent" => t(
+                "Reads its session history, and its sign-in to match limits to your account and ask Anthropic for your reset credits.",
+            ),
             "opencode" => {
-                "Reads its usage database, and its Go key to ask OpenCode for your Go limits."
+                t("Reads its usage database, and its Go key to ask OpenCode for your Go limits.")
             }
             "antigravity" => {
-                "Reads its conversation history, and its sign-in to ask Google for your limits."
+                t("Reads its conversation history, and its sign-in to ask Google for your limits.")
             }
             "cursor" => {
-                "Asks Grok Build for your account's usage, using the API key you gave T3 Code."
+                t("Asks Grok Build for your account's usage, using the API key you gave T3 Code.")
             }
-            _ => "Reads its session history.",
+            _ => t("Reads its session history."),
         };
         let switch = view.switch(
             &format!("provider-{id}-usage"),
@@ -1240,7 +1247,7 @@ fn editor(
             cx,
         );
         basics.push(
-            Row::new("Usage access")
+            Row::new(t("Usage access"))
                 .stacked()
                 .description(description)
                 .control(switch)
@@ -1272,7 +1279,7 @@ fn editor(
     let read_only = view.session.read(cx).grants.deny("providers:manage");
     if !setup_rows.is_empty() && !read_only {
         sections.push(flat_section(
-            heading("Setup", theme).into_any_element(),
+            heading(t("Setup"), theme).into_any_element(),
             setup_rows,
             theme,
         ));
@@ -1289,13 +1296,14 @@ fn editor(
         })
         .unwrap_or_default();
     if !known {
-        let description = format!(
-            "This instance uses {driver}, which is not available in this build. Its configuration is preserved."
+        let description = tr!(
+            "This instance uses {}, which is not available in this build. Its configuration is preserved.",
+            _ = driver
         );
         sections.push(flat_section(
-            heading("Runtime", theme).into_any_element(),
+            heading(t("Runtime"), theme).into_any_element(),
             vec![
-                Row::new("Driver")
+                Row::new(t("Driver"))
                     .description(
                         live.filter(|_| driver == "grok")
                             .and_then(|live| extra(live, "unavailableReason").as_str())
@@ -1312,7 +1320,7 @@ fn editor(
             .map(|field| runtime_field_row(view, &id, &instance, field, theme, window, cx))
             .collect();
         sections.push(flat_section(
-            heading("Runtime", theme).into_any_element(),
+            heading(t("Runtime"), theme).into_any_element(),
             rows,
             theme,
         ));
@@ -1329,7 +1337,7 @@ fn editor(
         })
         .unwrap_or_default();
     sections.push(flat_section(
-        heading("Environment", theme).into_any_element(),
+        heading(t("Environment"), theme).into_any_element(),
         vec![super::provider_models::environment_row(
             view,
             &id,
@@ -1345,7 +1353,7 @@ fn editor(
     // Models.
     if known {
         sections.push(flat_section(
-            heading("Models", theme).into_any_element(),
+            heading(t("Models"), theme).into_any_element(),
             vec![super::provider_models::models(
                 view, &id, &driver, &instance, live, theme, window, cx,
             )],
@@ -1490,9 +1498,9 @@ pub fn field_row(
             let value = config[&key].as_str().unwrap_or_default().to_owned();
             let configured = secret && !value.is_empty();
             let placeholder = match (secret, stacked) {
-                (true, false) if configured => "Stored secret, enter a new value to replace",
-                (true, false) => "Not set",
-                _ if configured => "Saved",
+                (true, false) if configured => t("Stored secret, enter a new value to replace"),
+                (true, false) => t("Not set"),
+                _ if configured => t("Saved"),
                 _ => field["placeholder"].as_str().unwrap_or_default(),
             };
             let clear = (configured && !stacked).then(|| {
@@ -1577,7 +1585,7 @@ fn environment_field_row(
     let sensitive = field["sensitive"].as_bool() == Some(true);
     let configured = current.is_some();
     let placeholder = if configured && sensitive {
-        "Saved".to_owned()
+        t("Saved").to_owned()
     } else {
         field["placeholder"].as_str().unwrap_or_default().to_owned()
     };

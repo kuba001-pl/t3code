@@ -13,6 +13,7 @@ use gpui_kit::{
 use super::format;
 use super::merge::{Period, Usage};
 use super::{Range, UsageView, provider, provider_color, provider_mark, tabular};
+use crate::i18n::t;
 use crate::theme::Theme;
 use crate::ui::{css_blur, text_width};
 
@@ -326,7 +327,7 @@ impl Chart<'_> {
         let partial = !self.loading.is_empty();
         let title = self.range.tip(key);
         let sum = self.text(total);
-        let mut width = measure(&title).max(measure("Total") + GAP + measure(&sum));
+        let mut width = measure(&title).max(measure(t("Total")) + GAP + measure(&sum));
         let mut rows = Vec::new();
         for kind in self.kinds {
             let name = provider(kind).0;
@@ -389,7 +390,7 @@ impl Chart<'_> {
                     .justify_between()
                     .border_t_1()
                     .border_color(theme.border)
-                    .child(div().text_color(muted).child("Total"))
+                    .child(div().text_color(muted).child(t("Total")))
                     .child(
                         tabular(div())
                             .text_color(if partial { muted } else { theme.foreground })

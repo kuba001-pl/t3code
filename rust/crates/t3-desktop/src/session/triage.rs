@@ -9,6 +9,7 @@ use t3_client::t3_protocol::common::ProjectId;
 
 use super::queue::Delivery;
 use super::{DraftRestored, Outgoing, Session};
+use crate::i18n::t;
 use crate::toast::{self, Kind, Toast};
 
 pub const CLI_COMMAND: &str = "npx t3 triage";
@@ -27,12 +28,14 @@ pub fn copy_command(cx: &mut App) {
 fn fail(reason: &str, cx: &mut App) {
     toast::dismiss(PENDING, cx);
     toast::show(
-        Toast::new(Kind::Error, "Could not start triage")
-            .description(format!(
-                "{reason} Run {CLI_COMMAND} in a terminal on that machine instead."
+        Toast::new(Kind::Error, t("Could not start triage"))
+            .description(tr!(
+                "{description} Run {command} in a terminal on that machine instead.",
+                description = reason,
+                command = CLI_COMMAND
             ))
             .timeout(Duration::ZERO)
-            .action("Copy command", copy_command),
+            .action(t("Copy command"), copy_command),
         cx,
     );
 }
@@ -40,7 +43,10 @@ fn fail(reason: &str, cx: &mut App) {
 impl Session {
     pub fn start_triage(&mut self, cx: &mut Context<Self>) {
         if self.scratch_root().is_none() {
-            fail("This machine cannot start threads without a project.", cx);
+            fail(
+                t("This machine cannot start threads without a project."),
+                cx,
+            );
             return;
         }
         let asked_from = (self.selection.clone(), self.page);
@@ -51,7 +57,7 @@ impl Session {
                 .await;
             cx.update(|cx| {
                 toast::show(
-                    Toast::new(Kind::Loading, "Starting triage…")
+                    Toast::new(Kind::Loading, t("Starting triage…"))
                         .id(PENDING)
                         .timeout(Duration::ZERO),
                     cx,

@@ -28,6 +28,7 @@ use t3_client::t3_protocol::shell::{ProjectShell, ThreadShell};
 
 use crate::composer::SavedDrafts;
 use crate::context_menu::{KeyOutcome, MenuState};
+use crate::i18n::t;
 use crate::project_groups::Grouping;
 use crate::project_icon::{ICON_SIZE, project_icon, project_icon_with};
 use crate::session::{Selection, Session};
@@ -107,7 +108,7 @@ fn session_key(session: &Session) -> (u64, u64, Selection, crate::session::Page)
 
 impl Sidebar {
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search")));
         let subscriptions = vec![
             cx.observe(&session, |this: &mut Self, session, cx| {
                 let seen = session_key(session.read(cx));
@@ -240,7 +241,7 @@ impl Sidebar {
                                 .h(px(10.))
                                 .text_color(brand),
                         )
-                        .child(div().text_color(brand_muted).child("Code")),
+                        .child(div().text_color(brand_muted).child(t("Code"))),
                 )
             })
     }
@@ -729,7 +730,7 @@ impl Sidebar {
             active,
             draft: !active && SavedDrafts::has(&thread.id, cx),
             title: if thread.title.trim().is_empty() {
-                "New thread".to_owned()
+                t("New thread").to_owned()
             } else {
                 thread.title.clone()
             },
@@ -818,7 +819,7 @@ impl Sidebar {
             .iter()
             .find(|project| project.id == thread.project_id);
         let title = if thread.title.trim().is_empty() {
-            "New thread".to_owned()
+            t("New thread").to_owned()
         } else {
             thread.title.clone()
         };
@@ -928,7 +929,7 @@ impl Sidebar {
                     .opacity(0.)
                     .group_hover("unpin", |pin| pin.opacity(1.)),
             )
-            .tip("Unpin thread")
+            .tip(t("Unpin thread"))
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -972,7 +973,7 @@ impl Sidebar {
         let buttons: Vec<AnyElement> = match section {
             Section::Snoozed => vec![
                 control("wake", "alarm-clock-off", 12.)
-                    .tip("Wake thread now")
+                    .tip(t("Wake thread now"))
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         session.update(cx, |session, cx| session.unsnooze(thread_id.clone(), cx));
@@ -981,7 +982,7 @@ impl Sidebar {
             ],
             Section::Settled => vec![
                 control("unsettle", "undo-2", 14.)
-                    .tip("Un-settle thread")
+                    .tip(t("Un-settle thread"))
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         session.update(cx, |session, cx| session.unsettle(thread_id.clone(), cx));
@@ -998,7 +999,7 @@ impl Sidebar {
                             .flex()
                             .child(
                                 control("snooze", "clock", 12.)
-                                    .when(!menu_open, |button| button.tip("Snooze thread"))
+                                    .when(!menu_open, |button| button.tip(t("Snooze thread")))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.snooze_menu =
@@ -1019,9 +1020,9 @@ impl Sidebar {
                         .when_else(
                             compact,
                             |button| button.px_2().mr(px(-8.)),
-                            |button| button.mr(px(-4.)).child("Settle"),
+                            |button| button.mr(px(-4.)).child(t("Settle")),
                         )
-                        .tip("Settle thread")
+                        .tip(t("Settle thread"))
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             session.update(cx, |session, cx| session.settle(thread_id.clone(), cx));
@@ -1035,7 +1036,7 @@ impl Sidebar {
         let discard = (card && SavedDrafts::has(&thread.id, cx)).then(|| {
             let (session, thread_id) = (self.session.clone(), thread.id.clone());
             control("discard-draft", "x", 14.)
-                .tip("Discard draft")
+                .tip(t("Discard draft"))
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     session.update(cx, |session, cx| {
@@ -1060,7 +1061,7 @@ impl Sidebar {
         };
         let has_presets = !presets.is_empty();
         let custom_thread = thread.id.clone();
-        let custom = crate::menu::item("snooze-custom", "Custom…", theme).on_click(cx.listener(
+        let custom = crate::menu::item("snooze-custom", t("Custom…"), theme).on_click(cx.listener(
             move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.snooze_menu = None;
@@ -1116,19 +1117,19 @@ impl Sidebar {
         let (id, label, count, open) = match section {
             Section::Working => (
                 "working-shelf",
-                "Working",
+                t("Working"),
                 shelves.working.len(),
                 self.working_open,
             ),
             Section::Snoozed => (
                 "snoozed-shelf",
-                "Snoozed",
+                t("Snoozed"),
                 shelves.snoozed.len(),
                 self.snoozed_open,
             ),
             _ => (
                 "settled-shelf",
-                "Settled",
+                t("Settled"),
                 shelves.settled.len(),
                 self.settled_open,
             ),
@@ -1285,8 +1286,11 @@ impl Sidebar {
         let session = self.session.read(cx);
         let undo = session.undo.as_ref().map(|notice| {
             let label = match crate::keybindings::shortcut("thread.undo", "mod+z", cx) {
-                Some(spec) => format!("{} to undo", crate::keybindings::label(&spec)),
-                None => "Undo".to_owned(),
+                Some(spec) => tr!(
+                    "{shortcut} to undo",
+                    shortcut = crate::keybindings::label(&spec)
+                ),
+                None => t("Undo").to_owned(),
             };
             let session = self.session.clone();
             div()
@@ -1349,7 +1353,7 @@ impl Sidebar {
                             });
                         })
                         .child(icon("arrow-left", px(16.), theme.sidebar_icon))
-                        .child("Back"),
+                        .child(t("Back")),
                 );
         }
         div()
@@ -1360,7 +1364,7 @@ impl Sidebar {
             .px(px(8.))
             .pb(px(8.))
             .pt_1()
-            .child(item("settings", "Settings").on_click({
+            .child(item("settings", t("Settings")).on_click({
                 let session = self.session.clone();
                 move |_, _, cx| {
                     session.update(cx, |_, cx| {
@@ -1370,7 +1374,7 @@ impl Sidebar {
             }))
             .when(!hides("pullRequests"), |row| {
                 let session = self.session.clone();
-                row.child(item("git-pull-request-arrow", "Pull requests").on_click(
+                row.child(item("git-pull-request-arrow", t("Pull requests")).on_click(
                     move |_, _, cx| {
                         session.update(cx, |session, cx| {
                             session.open_page(crate::session::Page::PullRequests, cx);
@@ -1381,7 +1385,7 @@ impl Sidebar {
             // Issues only when the server advertises them (`useIssuesSupported`).
             .when(issues && !hides("issues"), |row| {
                 let session = self.session.clone();
-                row.child(item("circle-dot", "Issues").on_click(move |_, _, cx| {
+                row.child(item("circle-dot", t("Issues")).on_click(move |_, _, cx| {
                     session.update(cx, |session, cx| {
                         session.open_page(crate::session::Page::Issues, cx);
                     });
@@ -1390,7 +1394,7 @@ impl Sidebar {
             .when(!hides("usage"), |row| {
                 let session = self.session.clone();
                 row.child(
-                    item("chart-no-axes-column", "Usage").on_click(move |_, _, cx| {
+                    item("chart-no-axes-column", t("Usage")).on_click(move |_, _, cx| {
                         session.update(cx, |_, cx| cx.emit(crate::session::OpenUsage));
                     }),
                 )
@@ -1453,7 +1457,7 @@ fn draft_mark(theme: &Theme) -> impl IntoElement {
     div()
         .id("draft-mark")
         .flex_none()
-        .tip("Unsent draft")
+        .tip(t("Unsent draft"))
         .child(icon("square-pen", px(12.), theme.warning_foreground))
 }
 
@@ -1541,9 +1545,9 @@ impl Render for Sidebar {
                     .line_height(px(16.))
                     .text_color(theme.muted_foreground.opacity(0.6))
                     .child(if session.shell.projects.is_empty() {
-                        "No projects yet"
+                        t("No projects yet")
                     } else {
-                        "No threads yet"
+                        t("No threads yet")
                     })
                     .when(session.shell.projects.is_empty(), |empty| {
                         let hover = theme.sidebar_row_hover;
@@ -1570,7 +1574,7 @@ impl Render for Sidebar {
                                     px(12.),
                                     theme.sidebar_muted_foreground,
                                 )))
-                                .child("Add project")
+                                .child(t("Add project"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.session.update(cx, |_, cx| {
                                         cx.emit(crate::session::OpenAddProject);

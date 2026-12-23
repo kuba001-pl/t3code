@@ -10,6 +10,7 @@ use serde_json::Value;
 use t3_client::t3_protocol::shell::ServerKey;
 
 use super::{SettingsView, store, widgets};
+use crate::i18n::t;
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon};
 
@@ -21,59 +22,63 @@ fn shown(key: &str, value: &Value) -> String {
     let word = |text: &str| text.to_owned();
     match value {
         Value::Null => word(match key {
-            "pullRequestMergeMethod" => "Last selected",
-            "sidebarAutoSettleAfterDays" => "Never",
-            "defaultModelSelection" => "Automatic",
-            "sourceControlWriterModelSelection" => "Text generation model",
-            "reviewGuideModelSelection" => "Source control writer model",
-            "defaultThreadEnvMode" | "worktreeSubmodules" => "Inherit",
-            _ => "Not set",
+            "pullRequestMergeMethod" => t("Last selected"),
+            "sidebarAutoSettleAfterDays" => t("Never"),
+            "defaultModelSelection" => t("Automatic"),
+            "sourceControlWriterModelSelection" => t("Text generation model"),
+            "reviewGuideModelSelection" => t("Source control writer model"),
+            "defaultThreadEnvMode" | "worktreeSubmodules" => t("Inherit"),
+            _ => t("Not set"),
         }),
-        Value::Bool(on) => word(if *on { "On" } else { "Off" }),
+        Value::Bool(on) => word(if *on { t("On") } else { t("Off") }),
         Value::Number(count) if key == "sidebarAutoSettleAfterDays" => match count.as_u64() {
             Some(1) => word("1 day"),
-            _ => format!("{count} days"),
+            _ => tr!("{count} days", count),
         },
         Value::Number(count) => count.to_string(),
         Value::String(text) => match (key, text.as_str()) {
-            (_, "") => word("Empty"),
-            ("defaultThreadEnvMode", "local") => word("Current checkout"),
-            ("defaultThreadEnvMode", "worktree") => word("New worktree"),
-            ("worktreeSubmodules", "recursive") => word("Recursive"),
-            ("worktreeSubmodules", "top-level") => word("Top level only"),
-            ("worktreeSubmodules", "none") => word("Skip"),
-            ("pullRequestMergeMethod", "merge") => word("Merge"),
-            ("pullRequestMergeMethod", "squash") => word("Squash and merge"),
-            ("pullRequestMergeMethod", "rebase") => word("Rebase and merge"),
-            ("pullRequestMergeMethod", "fast-forward") => word("Fast-forward merge"),
+            (_, "") => word(t("Empty")),
+            ("defaultThreadEnvMode", "local") => word(t("Current checkout")),
+            ("defaultThreadEnvMode", "worktree") => word(t("New worktree")),
+            ("worktreeSubmodules", "recursive") => word(t("Recursive")),
+            ("worktreeSubmodules", "top-level") => word(t("Top level only")),
+            ("worktreeSubmodules", "none") => word(t("Skip")),
+            ("pullRequestMergeMethod", "merge") => word(t("Merge")),
+            ("pullRequestMergeMethod", "squash") => word(t("Squash and merge")),
+            ("pullRequestMergeMethod", "rebase") => word(t("Rebase and merge")),
+            ("pullRequestMergeMethod", "fast-forward") => word(t("Fast-forward merge")),
             _ => text.clone(),
         },
         Value::Array(items) => match items.len() {
             1 => word("1 item"),
-            count => format!("{count} items"),
+            count => tr!("{count} items", count),
         },
         Value::Object(fields) => {
             let text = |name: &str| fields.get(name).and_then(Value::as_str);
             match (key, text("profile"), text("model"), text("mode")) {
                 ("backgroundActivity", Some(profile), ..) => word(match profile {
-                    "balanced" => "Balanced",
-                    "performance" => "Performance",
-                    "battery-saver" => "Battery saver",
-                    "custom" => "Advanced",
+                    "balanced" => t("Balanced"),
+                    "performance" => t("Performance"),
+                    "battery-saver" => t("Battery saver"),
+                    "custom" => t("Advanced"),
                     other => other,
                 }),
                 (_, _, Some(model), _) => word(model),
                 (_, _, _, Some(mode)) => word(match (key, mode) {
-                    ("worktreeCleanup" | "agentFeedback", "off") => "Off",
-                    ("worktreeCleanup", _) => "Custom",
-                    ("agentFeedback", "on-request") => "When I ask",
-                    ("agentFeedback", "auto") => "Automatic",
-                    ("sourceControlWritingStyle", "repo_conventions") => "Repository conventions",
-                    ("sourceControlWritingStyle", "conventional_commits") => "Conventional Commits",
-                    ("sourceControlWritingStyle", "custom") => "Custom instructions",
+                    ("worktreeCleanup" | "agentFeedback", "off") => t("Off"),
+                    ("worktreeCleanup", _) => t("Custom"),
+                    ("agentFeedback", "on-request") => t("When I ask"),
+                    ("agentFeedback", "auto") => t("Automatic"),
+                    ("sourceControlWritingStyle", "repo_conventions") => {
+                        t("Repository conventions")
+                    }
+                    ("sourceControlWritingStyle", "conventional_commits") => {
+                        t("Conventional Commits")
+                    }
+                    ("sourceControlWritingStyle", "custom") => t("Custom instructions"),
                     (_, other) => other,
                 }),
-                _ => word("Custom"),
+                _ => word(t("Custom")),
             }
         }
     }
@@ -107,11 +112,11 @@ impl SettingsView {
             .iter()
             .any(|target| self.value_on(*target, key, cx) != default);
         let summary = if mixed {
-            "Mixed across selected environments"
+            t("Mixed across selected environments")
         } else if customized {
-            "Set on the environment"
+            t("Set on the environment")
         } else {
-            "Built-in default"
+            t("Built-in default")
         };
         let menu = SharedString::from(format!("{id}-source"));
         let open = self.open_menu.as_ref() == Some(&menu);
@@ -211,11 +216,11 @@ impl SettingsView {
                     let own = if set {
                         shown(key, &value)
                     } else {
-                        "Inherits".to_owned()
+                        t("Inherits").to_owned()
                     };
                     div()
-                        .child(layer("Environment", own, set, set, theme))
-                        .child(layer("Default", shown(key, &default), !set, true, theme))
+                        .child(layer(t("Environment"), own, set, set, theme))
+                        .child(layer(t("Default"), shown(key, &default), !set, true, theme))
                 };
                 let section = div().px_3().py(px(10.)).when(index > 0, |section| {
                     section.border_t_1().border_color(divider)
@@ -238,7 +243,7 @@ impl SettingsView {
                             .text_xs()
                             .line_height(px(16.))
                             .text_color(muted)
-                            .child("Same on all machines"),
+                            .child(t("Same on all machines")),
                     );
                 }
                 let fold = format!("{id}-source-{index}");
@@ -277,7 +282,7 @@ impl SettingsView {
                                     .text_xs()
                                     .line_height(px(16.))
                                     .text_color(muted)
-                                    .child(if set { "Environment" } else { "Default" }),
+                                    .child(if set { t("Environment") } else { t("Default") }),
                             )
                             .child(icon(
                                 if unfolded {

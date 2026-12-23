@@ -18,6 +18,7 @@ use gpui_kit::{
 };
 use serde_json::Value;
 
+use crate::i18n::t;
 use crate::prefs::mono_font;
 use crate::settings::widgets::{fade, field, focus_ring, ghost_button, shadow_xs, switch};
 use crate::settings::{hex_to_hsv, hsv_to_hex};
@@ -311,16 +312,16 @@ impl ThemeEditor {
             .or(session.name)
             .unwrap_or_default();
         let placeholder = if editing.is_some() {
-            "Theme name"
+            t("Theme name")
         } else {
-            "e.g. Rosewood"
+            t("e.g. Rosewood")
         };
         let name = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(placeholder)
                 .default_value(label)
         });
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter colors"));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t("Filter colors")));
         let css_text = source
             .as_ref()
             .and_then(|source| source["css"].as_str())
@@ -519,7 +520,7 @@ impl ThemeEditor {
     fn try_save(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let name = self.typed_name(cx);
         if name.trim().is_empty() {
-            return Err("Name your theme first.".into());
+            return Err(t("Name your theme first.").into());
         }
         let target = self.merge_target(cx);
         let css = self.css.read(cx).value().to_string();
@@ -528,9 +529,9 @@ impl ThemeEditor {
             && !css.trim().is_empty()
             && theirs != css
         {
-            return Err(format!(
-                "“{}” has different custom CSS. Use the same CSS or pick another name.",
-                label_of(target)
+            return Err(tr!(
+                "“{label}” has different custom CSS. Use the same CSS or pick another name.",
+                label = label_of(target)
             ));
         }
         // A merge keeps the target's CSS when this draft has none.
@@ -588,9 +589,9 @@ impl ThemeEditor {
                         palette::mode_key(*mode)
                     )
                 } else {
-                    format!(
-                        "“{}” already has light and dark palettes. Pick another name.",
-                        label_of(target)
+                    tr!(
+                        "“{label}” already has light and dark palettes. Pick another name.",
+                        label = label_of(target)
                     )
                 });
             }
@@ -878,7 +879,7 @@ impl ThemeEditor {
                             .border_color(theme.foreground.opacity(0.3))
                             .bg(paint(&value))
                             .cursor_pointer()
-                            .tip(format!("Choose {label} color"))
+                            .tip(tr!("Choose {label} color", label))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_picker(role, window, cx);
                             })),
@@ -1105,7 +1106,7 @@ impl ThemeEditor {
                                     .text_size(px(11.))
                                     .line_height(px(16.5))
                                     .text_color(theme.muted_foreground)
-                                    .child("Choose a color"),
+                                    .child(t("Choose a color")),
                             ),
                     )
                     .child(
@@ -1154,7 +1155,7 @@ impl ThemeEditor {
         if !self.advanced {
             let rows: Vec<_> = SIMPLE
                 .into_iter()
-                .map(|(role, label)| self.color_field(role, label, theme, window, cx))
+                .map(|(role, label)| self.color_field(role, t(label), theme, window, cx))
                 .collect();
             return div()
                 .flex()
@@ -1170,10 +1171,10 @@ impl ThemeEditor {
                 .iter()
                 .filter(|family| {
                     query.is_empty()
-                        || format!("{} {}", family.label.to_lowercase(), family.also)
+                        || format!("{} {}", t(family.label).to_lowercase(), family.also)
                             .contains(&query)
                 })
-                .map(|family| self.color_field(family.role, family.label, theme, window, cx))
+                .map(|family| self.color_field(family.role, t(family.label), theme, window, cx))
                 .collect();
             if !rows.is_empty() {
                 sections.push(
@@ -1181,7 +1182,12 @@ impl ThemeEditor {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(t(title)),
+                        )
                         .child(div().flex().flex_col().gap_1().children(rows)),
                 );
             }
@@ -1197,7 +1203,7 @@ impl ThemeEditor {
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child("No matches."),
+                        .child(t("No matches.")),
                 )
             })
             .into_any_element()
@@ -1218,7 +1224,7 @@ impl ThemeEditor {
                 ghost_button(
                     "theme-css",
                     Some(if open { "chevron-down" } else { "chevron-right" }),
-                    Some("Custom CSS".into()),
+                    Some(t("Custom CSS").into()),
                     24.,
                     theme,
                 )
@@ -1263,7 +1269,7 @@ impl ThemeEditor {
                                     .py_1()
                                     .text_xs()
                                     .child("CSS")
-                                    .child(format!("Ln {}, Col {}", at.line + 1, at.character + 1)),
+                                    .child(tr!("Ln {}, Col {}", _ = at.line + 1, _ = at.character + 1)),
                             ),
                     )
                     .child(
@@ -1271,7 +1277,7 @@ impl ThemeEditor {
                             ghost_button(
                                 "theme-css-clear",
                                 None,
-                                Some("Clear CSS".into()),
+                                Some(t("Clear CSS").into()),
                                 24.,
                                 theme,
                             )
@@ -1288,7 +1294,7 @@ impl ThemeEditor {
     }
 
     fn header(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let status = self.selected.map_or("Select a color below", |role| {
+        let status = self.selected.map_or(t("Select a color below"), |role| {
             GROUPS
                 .iter()
                 .flat_map(|(_, families)| families.iter())
@@ -1334,9 +1340,9 @@ impl ThemeEditor {
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .child(if self.editing.is_some() {
-                                "Edit theme"
+                                t("Edit theme")
                             } else {
-                                "Create theme"
+                                t("Create theme")
                             }),
                     )
                     .when(!self.minimized, |line| {
@@ -1353,7 +1359,7 @@ impl ThemeEditor {
                 ghost_button(
                     "theme-inspect",
                     Some("mouse-pointer-2"),
-                    Some("Inspect".into()),
+                    Some(t("Inspect").into()),
                     24.,
                     theme,
                 )
@@ -1457,20 +1463,20 @@ impl ThemeEditor {
                 .p(px(2.))
                 .rounded(RADIUS)
                 .bg(theme.input.opacity(0.4))
-                .child(appearance_button(Appearance::Light, "Light", cx))
-                .child(appearance_button(Appearance::Dark, "Dark", cx)),
+                .child(appearance_button(Appearance::Light, t("Light"), cx))
+                .child(appearance_button(Appearance::Dark, t("Dark"), cx)),
         );
         let advanced = self.advanced;
         let colors_header = row(
             div()
-                .child(title("Colors"))
+                .child(title(t("Colors")))
                 .when(!advanced, |block| {
                     block.child(
                         div()
                             .text_xs()
                             .line_height(px(16.))
                             .text_color(theme.muted_foreground)
-                            .child("Two colors, rest derived"),
+                            .child(t("Two colors, rest derived")),
                     )
                 })
                 .into_any_element(),
@@ -1498,7 +1504,7 @@ impl ThemeEditor {
                         .items_center()
                         .gap_2()
                         .ml_auto()
-                        .child(title("Advanced"))
+                        .child(title(t("Advanced")))
                         .child(switch("theme-advanced", advanced, false, theme).on_click(
                             cx.listener(move |this, _, _, cx| this.set_advanced(!advanced, cx)),
                         )),
@@ -1523,7 +1529,7 @@ impl ThemeEditor {
                     .pl_3()
                     .pr(px(6.))
                     .child(row(
-                        title("Theme name").into_any_element(),
+                        title(t("Theme name")).into_any_element(),
                         field(theme, None)
                             .when(name_focused, |field| focus_ring(field, theme))
                             .child(
@@ -1543,7 +1549,7 @@ impl ThemeEditor {
                         }),
                     )
                     .child(row(
-                        title("Appearance").into_any_element(),
+                        title(t("Appearance")).into_any_element(),
                         segments.into_any_element(),
                     ))
                     .child(colors_header)
@@ -1557,10 +1563,12 @@ impl ThemeEditor {
         let named = !self.typed_name(cx).trim().is_empty();
         let side = palette::mode_key(self.appearance);
         let (glyph, label) = match (&self.editing, target) {
-            (Some(_), Some(target)) => (None, format!("Merge into “{}”", label_of(target))),
-            (Some(_), None) => (None, "Save changes".to_owned()),
+            (Some(_), Some(target)) => {
+                (None, tr!("Merge into “{label}”", label = label_of(target)))
+            }
+            (Some(_), None) => (None, t("Save changes").to_owned()),
             (None, Some(_)) => (Some("plus"), format!("Add {side} palette")),
-            (None, None) => (Some("paintbrush"), "Create theme".to_owned()),
+            (None, None) => (Some("paintbrush"), t("Create theme").to_owned()),
         };
         div()
             .flex()
@@ -1573,7 +1581,7 @@ impl ThemeEditor {
             .px_3()
             .py_2()
             .child(
-                ghost_button("theme-cancel", None, Some("Cancel".into()), 28., theme)
+                ghost_button("theme-cancel", None, Some(t("Cancel").into()), 28., theme)
                     .text_sm()
                     .px(px(10.))
                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),

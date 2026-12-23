@@ -21,6 +21,7 @@ use super::fleet::{Graph, NodeKind, Offer, OfferPath, Outgoing};
 use super::pairing_link::checkbox;
 use super::{Choice, dialogs, wizard};
 use crate::environments::is_loopback;
+use crate::i18n::t;
 use crate::peer_links::{Access, Health, PeerLink};
 use crate::session::Session;
 use crate::session::grants::Grants;
@@ -160,7 +161,7 @@ fn list(view: &mut SettingsView, key: ServerKey, cx: &mut Context<SettingsView>)
 
 /// `size="xs" variant="default"` with a plus: starts a link from one machine.
 pub(super) fn link_button(id: impl Into<SharedString>, theme: &Theme) -> Stateful<Div> {
-    wizard::primary_button(id, "Link", false, theme)
+    wizard::primary_button(id, t("Link"), false, theme)
         .h(px(24.))
         .px(px(8.))
         .gap_1()
@@ -201,7 +202,7 @@ pub(super) fn sections(
                     widgets::outline_button(
                         SharedString::from(format!("link-several-{key}")),
                         None,
-                        "Link several…",
+                        t("Link several…"),
                         true,
                         theme,
                     )
@@ -224,12 +225,12 @@ pub(super) fn sections(
         };
         let rows = match &outgoing {
             Outgoing::Failed(error) => message(
-                "Could not load linked environments",
+                t("Could not load linked environments"),
                 Some(error.clone()),
             ),
             Outgoing::Loaded(links) if links.is_empty() => message(
-                "No linked environments",
-                Some("Link another machine running T3 Code, such as a VPS, so agents here can launch and drive threads there.".into()),
+                t("No linked environments"),
+                Some(t("Link another machine running T3 Code, such as a VPS, so agents here can launch and drive threads there.").into()),
             ),
             Outgoing::Loaded(links) => {
                 let now = crate::time::now_ms();
@@ -237,11 +238,11 @@ pub(super) fn sections(
                     .map(|link| link_row(view, key, link, now, theme, cx))
                     .collect()
             }
-            _ => message("Loading linked environments…", None),
+            _ => message(t("Loading linked environments…"), None),
         };
         let title = match named {
-            true => format!("Linked environments · {label}"),
-            false => "Linked environments".into(),
+            true => format!("{} · {label}", t("Linked environments")),
+            false => t("Linked environments").into(),
         };
         let group = widgets::group(rows, theme);
         let id = SharedString::from(format!("links-{key}"));
@@ -341,7 +342,11 @@ pub(super) fn forget_button(
     let busy = view.links.forgetting.contains(&target);
     let label = link.label.clone();
     let id = SharedString::from(format!("forget-{key}-{}", link.environment_id));
-    let text = if busy { "Forgetting…" } else { "Forget" };
+    let text = if busy {
+        t("Forgetting…")
+    } else {
+        t("Forget")
+    };
     Some(
         widgets::outline_button(id, None, text, true, theme)
             .text_color(theme.error_foreground)
@@ -349,9 +354,10 @@ pub(super) fn forget_button(
             .when(!busy, |button| {
                 button.on_click(cx.listener(move |this, _, _, cx| {
                     let (target, name) = (target.clone(), label.clone());
+                    let (title, text) = crate::i18n::question(&tr!("Forget {label}? Agents here stop working there, and their session on {label} ends too if it answers.", label));
                     this.confirm(
-                        format!("Forget {label}?"),
-                        format!("Agents here stop working there, and their session on {label} ends too if it answers."),
+                        title,
+                        text,
                         move |this, cx| forget(this, target.clone(), name.clone(), cx),
                         cx,
                     );
@@ -376,7 +382,7 @@ fn forget(
             this.links.forgetting.remove(&target);
             match result {
                 Err(failure) => toast(
-                    Toast::new(Kind::Error, "Could not forget the link")
+                    Toast::new(Kind::Error, t("Could not forget the link"))
                         .description(failure.message),
                     cx,
                 ),
@@ -384,8 +390,8 @@ fn forget(
                     let removed = done["removed"].as_bool() == Some(true);
                     if removed && done["endedThere"].as_bool() != Some(true) {
                         toast(
-                            Toast::new(Kind::Warning, format!("{label} did not answer"))
-                                .description(format!("Revoke \"T3 Code · …\" in {label}'s Sharing & access to end the session there too.")),
+                            Toast::new(Kind::Warning, tr!("{label} did not answer", label))
+                                .description(tr!("Revoke \"T3 Code · …\" in {label}'s Sharing & access to end the session there too.", label)),
                             cx,
                         );
                     }
@@ -413,12 +419,18 @@ fn back_offer(view: &SettingsView, source: &Machine, target: Option<&Machine>) -
         return Back::Hidden;
     };
     let (from, to) = (&source.saved.label, &target.saved.label);
-    let blocked = |why: String| Back::Blocked(format!("{to} cannot link back: {why}"));
+    let blocked = Back::Blocked;
     if !target.offers_linked_environments() {
-        return blocked("Linked environments is off there.".into());
+        return blocked(tr!(
+            "{target} cannot link back: Linked environments is off there.",
+            target = to
+        ));
     }
     if !manages_access(target) {
-        return blocked("your session there cannot create links.".into());
+        return blocked(tr!(
+            "{target} cannot link back: your session there cannot create links.",
+            target = to
+        ));
     }
     if !manages_access(source) {
         return blocked(format!(
@@ -426,7 +438,11 @@ fn back_offer(view: &SettingsView, source: &Machine, target: Option<&Machine>) -
         ));
     }
     if reachable_urls(source).is_empty() {
-        return blocked(format!("this app has no address for {from} it can reach."));
+        return blocked(tr!(
+            "{target} cannot link back: this app has no address for {source} it can reach.",
+            target = to,
+            source = from
+        ));
     }
     // Unknown or already there: offering it could replace a working token.
     let source = id_of(source);
@@ -737,35 +753,37 @@ fn pairing(machine: Option<&Machine>, needs_address: bool, form: &One) -> Pairin
     };
     if !machine.saved.enabled {
         return away(
-            format!("{name} is turned off in this app."),
-            Some("Turn it on to link without a pairing code."),
-            Some("Turn on"),
+            tr!("{target} is turned off in this app.", target = name),
+            Some(t("Turn it on to link without a pairing code.")),
+            Some(t("Turn on")),
         );
     }
     match &machine.status {
         ConnectionStatus::Connected { .. } => {}
         ConnectionStatus::Connecting => {
-            return away(format!("Connecting to {name}…"), None, None);
+            return away(tr!("Connecting to {label}…", label = name), None, None);
         }
         ConnectionStatus::Blocked(error) if error.reason == FailureReason::ApprovalPending => {
             return away(
-                format!("{name} has not approved this device yet."),
+                tr!("{target} has not approved this device yet.", target = name),
                 Some(&error.detail),
                 None,
             );
         }
         ConnectionStatus::Blocked(error) => {
             return away(
-                format!("Could not connect to {name}."),
+                tr!("Could not connect to {target}.", target = name),
                 Some(&error.detail),
-                Some("Reconnect"),
+                Some(t("Reconnect")),
             );
         }
         ConnectionStatus::Reconnecting { .. } | ConnectionStatus::Closed => {
             return away(
-                format!("{name} is not online in T3 Code."),
-                Some("Start T3 Code there, then reconnect to link without a pairing code."),
-                Some("Reconnect"),
+                tr!("{target} is not online in T3 Code.", target = name),
+                Some(t(
+                    "Start T3 Code there, then reconnect to link without a pairing code.",
+                )),
+                Some(t("Reconnect")),
             );
         }
     }
@@ -966,11 +984,14 @@ fn access_picker(
         },
     );
     let about = format!(
-        "{} An agent never gets more access there than its own mode here. Below full access, it can change only threads this link started, not that machine's own threads, projects or settings.",
-        dialog.access.about().1
+        "{} {}",
+        dialog.access.about().1,
+        t(
+            "An agent never gets more access there than its own mode here. Below full access, it can change only threads this link started, not that machine's own threads, projects or settings."
+        )
     );
     stack()
-        .child(label("What agents here may do there", theme))
+        .child(label(t("What agents here may do there"), theme))
         .child(select)
         .child(hint(about, theme))
 }
@@ -1073,9 +1094,9 @@ fn machine_select(
 ) -> Div {
     let choices = resolved.targets.iter().map(|target| {
         let state = if target.linked {
-            Some("Linked")
+            Some(t("Linked"))
         } else {
-            (!target.connected).then_some("Not connected")
+            (!target.connected).then_some(t("Not connected"))
         };
         let label = match state {
             Some(state) => format!("{} · {state}", target.label),
@@ -1089,11 +1110,11 @@ fn machine_select(
     });
     let unpicked = (resolved.pick == Pick::Nothing).then(|| Choice {
         disabled: true,
-        ..Choice::new("", "Choose a machine")
+        ..Choice::new("", t("Choose a machine"))
     });
     let choices = (unpicked.into_iter())
         .chain(choices)
-        .chain([Choice::new(ANOTHER, "Another address…")])
+        .chain([Choice::new(ANOTHER, t("Another address…"))])
         .collect();
     let current = match &resolved.pick {
         Pick::Machine(id) => id.as_str(),
@@ -1127,7 +1148,7 @@ fn machine_select(
     );
     // The web's select ends with a hidden input, which takes the stack's gap too.
     stack()
-        .child(label("Machine", theme))
+        .child(label(t("Machine"), theme))
         .child(select)
         .child(div())
 }
@@ -1147,9 +1168,9 @@ fn one_dialog(
         .map(|(via, _, target)| (host.machine(*via).saved.label.clone(), target.clone()));
     let busy = dialog.busy;
     let title = match (&via, &resolved.target) {
-        (Some((_, target)), _) => format!("Link {source} to {target}"),
-        (None, Some(target)) => format!("Link {source} to {}", target.label),
-        _ => format!("Link {source} to another machine"),
+        (Some((_, target)), _) => tr!("Link {source} to {target}", source, target),
+        (None, Some(target)) => tr!("Link {source} to {target}", source, target = target.label),
+        _ => tr!("Link {label} to another machine", label = source),
     };
     let mut fields: Vec<AnyElement> = Vec::new();
     let from_map = (resolved.known.as_ref()).is_some_and(|known| known.through.is_some());
@@ -1157,12 +1178,14 @@ fn one_dialog(
         fields.push(machine_select(view, &resolved, theme, cx).into_any_element());
     }
     if resolved.target.as_ref().is_some_and(|target| target.linked) {
-        let text = "Already linked. Linking again renews it with the access you pick.";
+        let text = t("Already linked. Linking again renews it with the access you pick.");
         fields.push(hint(text, theme).into_any_element());
     }
     if let Some((via, target)) = &via {
-        let text = format!(
-            "{via} links to {target} at full access, so it gets the pairing code. No code to paste."
+        let text = tr!(
+            "{via} links to {target} at full access, so it gets the pairing code. No code to paste.",
+            via,
+            target
         );
         fields.push(hint(text, theme).into_any_element());
     }
@@ -1178,23 +1201,28 @@ fn one_dialog(
             cx,
         );
         let note = resolved.target.as_ref().map(|target| {
-            format!(
-                "This app has no address for {} that another machine can reach. Enter its https or Tailscale address.",
-                target.label
-            )
+            tr!("This app has no address for {} that another machine can reach. Enter its https or Tailscale address.", _ = target.label)
         });
         let field = stack()
-            .child(label("Address", theme))
+            .child(label(t("Address"), theme))
             .child(input)
             .children(note.map(|note| hint(note, theme)));
         fields.push(field.into_any_element());
         let address = dialogs::text(view, ADDRESS);
         if !address.trim().is_empty() {
-            let text = "This app cannot confirm it is one of your machines. The pairing code you paste is sent there.";
+            let text = t(
+                "This app cannot confirm it is one of your machines. The pairing code you paste is sent there.",
+            );
             let detail = format!("{text}\n{}", destination(&address));
             fields.push(
-                alert("Check this address".into(), Some(detail), true, None, theme)
-                    .into_any_element(),
+                alert(
+                    t("Check this address").into(),
+                    Some(detail),
+                    true,
+                    None,
+                    theme,
+                )
+                .into_any_element(),
             );
         }
     }
@@ -1203,20 +1231,20 @@ fn one_dialog(
         Pairing::Paste { denied } if unpaired => {
             let machine = resolved.target.as_ref().map(|target| target.label.clone());
             let placeholder = if machine.is_none() {
-                "From Sharing & access there, or t3 pair"
+                t("From Sharing & access there, or t3 pair")
             } else {
-                "Paste the code"
+                t("Paste the code")
             };
             let input = dialogs::input(view, CODE, placeholder, false, busy, theme, window, cx);
             let field = stack()
-                .child(label("Pairing code", theme))
+                .child(label(t("Pairing code"), theme))
                 .child(input)
                 .children(machine.as_ref().filter(|_| *denied).map(|machine| {
-                    let text = format!("Your session on {machine} cannot create pairing codes.");
+                    let text = tr!("Your session on {} cannot create pairing codes.", _ = machine);
                     hint(text, theme)
                 }))
                 .children(machine.as_ref().map(|machine| {
-                    let text = format!("Create a link on {machine}: Settings → Sharing & access → Authorized clients → Create link, then paste its code here.");
+                    let text = tr!("Create a link on {}: Settings → Sharing & access → Authorized clients → Create link, then paste its code here.", _ = machine);
                     hint(text, theme)
                 }));
             fields.push(field.into_any_element());
@@ -1232,8 +1260,16 @@ fn one_dialog(
             Back::Offered => fields.push(
                 back_row(
                     dialog,
-                    format!("Also link {} back to {source}", target.label),
-                    format!("Agents on {} can then work on {source} too.", target.label),
+                    tr!(
+                        "Also link {target} back to {source}",
+                        target = target.label,
+                        source
+                    ),
+                    tr!(
+                        "Agents on {target} can then work on {source} too.",
+                        target = target.label,
+                        source
+                    ),
                     theme,
                     cx,
                 )
@@ -1245,10 +1281,10 @@ fn one_dialog(
     }
     let ready = resolved.ready && !busy;
     let buttons = vec![
-        cancel_button("Cancel", busy, theme, cx),
+        cancel_button(t("Cancel"), busy, theme, cx),
         dialogs::button(
             "link-submit",
-            if busy { "Linking…" } else { "Link" },
+            if busy { t("Linking…") } else { t("Link") },
             true,
             !ready,
             theme,
@@ -1258,7 +1294,9 @@ fn one_dialog(
         })
         .into_any_element(),
     ];
-    let about = "Agents here can then launch, message and wait on threads there. It appears under Authorized clients in that environment's Sharing & access, where it can be revoked.";
+    let about = t(
+        "Agents here can then launch, message and wait on threads there. It appears under Authorized clients in that environment's Sharing & access, where it can be revoked.",
+    );
     card(&title, about, fields, buttons, theme, cx)
 }
 
@@ -1326,7 +1364,12 @@ fn wait(
         } => (title.clone(), detail.clone(), *retry, true),
         _ => {
             let name = target.map_or("", |target| target.label.as_str());
-            (format!("Checking access on {name}…"), None, None, false)
+            (
+                tr!("Checking access on {target}…", target = name),
+                None,
+                None,
+                false,
+            )
         }
     };
     let key = target.and_then(|target| target.key);
@@ -1347,7 +1390,7 @@ fn wait(
     let paste = widgets::ghost_button(
         "link-paste",
         None,
-        Some("Use a pairing code instead".into()),
+        Some(t("Use a pairing code instead").into()),
         24.,
         theme,
     )
@@ -1415,7 +1458,7 @@ impl Linker {
     ) -> Result<Value, Failed> {
         let Some((url, more)) = urls.split_first() else {
             return Err(Failed {
-                label: "Unreachable",
+                label: t("Unreachable"),
                 detail: None,
             });
         };
@@ -1440,16 +1483,16 @@ impl Linker {
                 Some(RpcError::Other(error)) if error["_tag"] == "PeerLinkError" => error,
                 _ => {
                     return Failed {
-                        label: "Could not link",
+                        label: t("Could not link"),
                         detail: None,
                     };
                 }
             };
             let label = match error["reason"].as_str() {
-                _ if error["answeredAs"].is_string() => "Another environment answered",
-                Some("unreachable" | "not_a_t3_environment") => "Unreachable",
-                Some("pairing_rejected") => "Pairing code refused",
-                _ => "Could not link",
+                _ if error["answeredAs"].is_string() => t("Another environment answered"),
+                Some("unreachable" | "not_a_t3_environment") => t("Unreachable"),
+                Some("pairing_rejected") => t("Pairing code refused"),
+                _ => t("Could not link"),
             };
             Failed {
                 label,
@@ -1543,9 +1586,9 @@ fn submit_one(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
                         toast(
                             Toast::new(
                                 Kind::Error,
-                                format!("{via} could not get a pairing code from {label}"),
+                                tr!("{via} could not get a pairing code from {target}", via, target = label),
                             )
-                            .description("Enter its address and a pairing code from it instead."),
+                            .description(t("Enter its address and a pairing code from it instead.")),
                             cx,
                         );
                         settle(this, cx);
@@ -1562,7 +1605,7 @@ fn submit_one(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
                 None => {
                     let _ = this.update(cx, |this, cx| {
                         toast(
-                            Toast::new(Kind::Error, "Could not link the environment").description(
+                            Toast::new(Kind::Error, t("Could not link the environment")).description(
                                 "Could not get a pairing code from there. Paste a code from there instead.",
                             ),
                             cx,
@@ -1586,7 +1629,7 @@ fn submit_one(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
                     settle(this, cx);
                     let detail = failed.detail.unwrap_or_else(|| failed.label.into());
                     toast(
-                        Toast::new(Kind::Error, "Could not link the environment")
+                        Toast::new(Kind::Error, t("Could not link the environment"))
                             .description(detail),
                         cx,
                     );
@@ -1608,13 +1651,13 @@ fn submit_one(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
             wizard::close(this, cx);
             let target = linked["label"].as_str().unwrap_or_default();
             let title = if matches!(returned, Some(Ok(_))) {
-                format!("Linked {source_label} and {target} both ways")
+                tr!("Linked {source} and {target} both ways", source = source_label, target)
             } else {
-                format!("Linked {target}")
+                tr!("Linked {target}", target)
             };
             toast(Toast::new(Kind::Success, title), cx);
             if let Some(Err(failed)) = returned {
-                let title = format!("Could not link {target} back to {source_label}");
+                let title = tr!("Could not link {target} back to {source}", target, source = source_label);
                 let detail = failed.detail.unwrap_or_else(|| failed.label.into());
                 toast(Toast::new(Kind::Error, title).description(detail), cx);
             }
@@ -1643,22 +1686,27 @@ fn blocked(
 ) -> Option<&'static str> {
     let machine = view.host.read(cx).machine(target.key?);
     if !matches!(links, Outgoing::Loaded(_)) {
-        Some("Not known yet whether it is linked")
+        Some(t("Not known yet whether it is linked"))
     } else if target.linked {
-        Some("Already linked")
+        Some(t("Already linked"))
     } else if !target.connected {
-        Some("This app is not connected to it")
+        Some(t("This app is not connected to it"))
     } else if !manages_access(machine) {
-        Some("Your session there cannot create pairing codes")
+        Some(t("Your session there cannot create pairing codes"))
     } else if target.urls.is_empty() {
-        Some("No address another machine can reach")
+        Some(t("No address another machine can reach"))
     } else {
         None
     }
 }
 
 fn plural(count: usize, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
+    crate::i18n::counted_as(
+        count,
+        &count.to_string(),
+        &format!("{{n}} {one}"),
+        &format!("{{n}} {many}"),
+    )
 }
 
 /// `LinkSeveralEnvironmentsDialog`.
@@ -1701,9 +1749,9 @@ fn several_dialog(
     let mut fields: Vec<AnyElement> = Vec::new();
     if machines.is_empty() {
         let text = if form.only.is_some() {
-            "This app is not connected to any of the machines you picked."
+            t("This app is not connected to any of the machines you picked.")
         } else {
-            "This app knows no other machines. Add them under Environments first."
+            t("This app knows no other machines. Add them under Environments first.")
         };
         fields.push(
             div()
@@ -1726,12 +1774,19 @@ fn several_dialog(
             .items_center()
             .justify_between()
             .gap_2()
-            .child(label("Machines", theme))
+            .child(label(t("Machines"), theme))
             .child(
                 widgets::ghost_button(
                     "link-select-all",
                     None,
-                    Some(if all { "Select none" } else { "Select all" }.into()),
+                    Some(
+                        if all {
+                            t("Select none")
+                        } else {
+                            t("Select all")
+                        }
+                        .into(),
+                    ),
                     24.,
                     theme,
                 )
@@ -1798,17 +1853,21 @@ fn several_dialog(
     }
     fields.push(access_picker(view, dialog, theme, cx).into_any_element());
     if returns {
-        let mut text = format!("Agents there can then work on {source} too.");
+        let mut text = tr!("Agents there can then work on {source} too.", source);
         if dialog.back && one_way > 0 {
-            let stays = plural(one_way, "machine stays one-way.", "machines stay one-way.");
+            let stays = crate::i18n::counted(
+                one_way,
+                "{n} machine stays one-way.",
+                "{n} machines stay one-way.",
+            );
             text = format!("{text} {stays}");
         }
-        let title = format!("Also link each machine back to {source}");
+        let title = tr!("Also link each machine back to {source}", source);
         fields.push(back_row(dialog, title, text, theme, cx).into_any_element());
     }
     let finished = !form.outcomes.is_empty();
     let mut buttons = vec![cancel_button(
-        if finished { "Done" } else { "Cancel" },
+        if finished { t("Done") } else { t("Cancel") },
         busy,
         theme,
         cx,
@@ -1816,9 +1875,12 @@ fn several_dialog(
     if !finished || busy || !chosen.is_empty() {
         let ready = !busy && !chosen.is_empty();
         let text = if busy {
-            "Linking…".to_owned()
+            t("Linking…").to_owned()
         } else {
-            format!("Link {}", plural(chosen.len(), "machine", "machines"))
+            tr!(
+                "Link {target}",
+                target = plural(chosen.len(), "machine", "machines")
+            )
         };
         let returning: HashSet<ServerKey> = (chosen.iter().copied())
             .filter(|key| dialog.back && returnable.contains(key))
@@ -1833,8 +1895,10 @@ fn several_dialog(
                 .into_any_element(),
         );
     }
-    let about = "Agents here can then launch, message and wait on threads on each machine you pick. Each appears under Authorized clients in that machine's Sharing & access, where it can be revoked.";
-    let title = format!("Link several machines from {source}");
+    let about = t(
+        "Agents here can then launch, message and wait on threads on each machine you pick. Each appears under Authorized clients in that machine's Sharing & access, where it can be revoked.",
+    );
+    let title = tr!("Link several machines from {source}", source);
     card(&title, about, fields, buttons, theme, cx)
 }
 
@@ -1848,8 +1912,9 @@ fn list_state(
     match links {
         Outgoing::Loaded(_) => None,
         Outgoing::Failed(error) => {
-            let text = format!(
-                "Could not check which machines are already linked, so none can be picked: {error}"
+            let text = tr!(
+                "Could not check which machines are already linked, so none can be picked: {error}",
+                error
             );
             Some(
                 hint(text, theme)
@@ -1859,12 +1924,15 @@ fn list_state(
                     .gap_2()
                     .text_color(theme.destructive)
                     .child(
-                        widgets::outline_button("link-retry", None, "Retry", true, theme)
+                        widgets::outline_button("link-retry", None, t("Retry"), true, theme)
                             .on_click(cx.listener(move |this, _, _, cx| list(this, source, cx))),
                     ),
             )
         }
-        _ => Some(hint("Checking which machines are already linked…", theme)),
+        _ => Some(hint(
+            t("Checking which machines are already linked…"),
+            theme,
+        )),
     }
 }
 
@@ -1880,15 +1948,15 @@ fn machine_row(
     let mut problems: Vec<String> = Vec::new();
     let mut failed = false;
     let status = match outcome {
-        Some(Outcome::Linking) => Some("Linking…"),
+        Some(Outcome::Linking) => Some(t("Linking…")),
         Some(Outcome::Linked { back }) => Some(match back {
-            None => "Linked",
-            Some(Ok(())) => "Linked both ways",
+            None => t("Linked"),
+            Some(Ok(())) => t("Linked both ways"),
             Some(Err(failure)) => {
                 failed = true;
                 let reason = failure.detail.as_deref().unwrap_or(failure.label);
-                problems.push(format!("Could not link back: {reason}"));
-                "Linked one way"
+                problems.push(tr!("Could not link back: {reason}", reason));
+                t("Linked one way")
             }
         }),
         Some(Outcome::Failed(failure)) => {
@@ -1960,13 +2028,19 @@ fn summary(form: &Several) -> Option<String> {
     let mut text = if linked == total {
         format!("Linked {}.", plural(linked, "machine", "machines"))
     } else {
-        format!(
-            "Linked {linked} of {total}. The ones that failed stay selected, so you can try them again."
+        tr!(
+            "Linked {linked} of {total}. The ones that failed stay selected, so you can try them again.",
+            linked,
+            total
         )
     };
     if one_way > 0 {
-        let machines = plural(one_way, "machine", "machines");
-        text = format!("{text} {machines} could not link back.");
+        let machines = crate::i18n::counted(
+            one_way,
+            "{n} machine could not link back.",
+            "{n} machines could not link back.",
+        );
+        text = format!("{text} {machines}");
     }
     Some(text)
 }

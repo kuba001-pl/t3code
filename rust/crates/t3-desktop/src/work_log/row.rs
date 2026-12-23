@@ -16,6 +16,7 @@ use t3_client::t3_protocol::thread::{ItemStatus, TurnItem};
 use super::detail::Fetched;
 use super::panel::{Panel, panel};
 use super::{Phase, body, fields, kind, phase, text};
+use crate::i18n::t;
 use crate::session::{Session, ThreadModel};
 use crate::subagents::Intent;
 use crate::subagents::card::{Card, Cards};
@@ -237,7 +238,7 @@ impl Entry {
                         time::upcoming(at),
                         time::zone()
                     ),
-                    None => "Usage limit reached.".into(),
+                    None => t("Usage limit reached.").into(),
                 };
             }
             let of = |name: &str| super::trimmed(&failure[name]).map(str::to_owned);
@@ -267,20 +268,20 @@ impl Entry {
         let open = open && opens;
         if is_thought && open {
             label = if phase(item) == Phase::Running {
-                "Thinking".into()
+                t("Thinking").into()
             } else {
-                "Thought".into()
+                t("Thought").into()
             };
         }
         let source = fields(item).get("source");
         let link = match kind(item) {
             "thread_created" => {
-                text(item, "targetThreadId").map(|thread| ("Open chat", thread.to_owned()))
+                text(item, "targetThreadId").map(|thread| (t("Open chat"), thread.to_owned()))
             }
             "notification" => source
                 .filter(|source| source["kind"] == "subagent" || source["kind"] == "delegated_task")
                 .and_then(|source| source["childThreadId"].as_str())
-                .map(|thread| ("Open subagent", thread.to_owned())),
+                .map(|thread| (t("Open subagent"), thread.to_owned())),
             _ => None,
         };
         let panel =
@@ -357,7 +358,7 @@ impl Entry {
         }
         if let Some((label, thread)) = self.link {
             let session = place.session.clone();
-            let main = label == "Open chat";
+            let main = label == t("Open chat");
             trailing.push(
                 div()
                     .id(ElementId::from(SharedString::from(format!(
@@ -452,7 +453,7 @@ fn failure(id: &SharedString, error: Failure, theme: &Theme) -> Div {
                 crate::settings::widgets::outline_button_with(
                     ElementId::from(id),
                     None,
-                    "Verify Google account",
+                    t("Verify Google account"),
                     true,
                     theme,
                 )
@@ -523,7 +524,7 @@ pub fn render(row: &Row, place: &Place, window: &mut Window, cx: &mut App) -> Op
                     .flex_1()
                     .truncate()
                     .text_color(theme.secondary_label)
-                    .child(label.clone().unwrap_or_else(|| "Thinking".into()))
+                    .child(label.clone().unwrap_or_else(|| t("Thinking").into()))
                     .into_any_element(),
                 trailing: Vec::new(),
                 wraps: false,
@@ -597,7 +598,7 @@ fn live(
             })
             .filter(|line| !line.is_empty());
         let label = if thought_line.is_some() && thought == Some(shown) {
-            if active { "Thinking" } else { "Thought" }.to_owned()
+            if active { t("Thinking") } else { t("Thought") }.to_owned()
         } else {
             super::live_label(item, &model.workspace_root, active)
         };

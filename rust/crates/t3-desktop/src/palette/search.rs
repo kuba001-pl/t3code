@@ -10,6 +10,7 @@ use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ThreadShell;
 
 use super::messages::{self, FindAt};
+use crate::i18n::t;
 
 const WHOLE_WORD: f64 = 1.;
 const WHOLE_NAME: f64 = 1.5;
@@ -236,7 +237,7 @@ impl Query {
     /// `threadFieldQuery`: without the prefixes the stored fields leave out.
     fn for_thread(&self) -> Option<Self> {
         let mut text = self.text.as_str();
-        for prefix in ["pull request", "pull", "pr"] {
+        for prefix in [t("pull request"), "pull", "pr"] {
             if let Some(rest) = text.strip_prefix(prefix).map(str::trim_start)
                 && rest
                     .trim_start_matches('#')
@@ -755,7 +756,7 @@ fn canonical_link(link: &str) -> String {
 
 /// `linkedItemHint`: the pull request or issue the whole query names.
 fn names_linked(query: &str, links: &[Linked]) -> Option<Hint> {
-    let bare = ["pull request", "pull", "pr", "issue"]
+    let bare = [t("pull request"), "pull", "pr", "issue"]
         .iter()
         .find_map(|kind| Some((*kind, query.strip_prefix(kind)?.trim_start())));
     let digits = |text: &str| {
@@ -790,7 +791,7 @@ fn names_linked(query: &str, links: &[Linked]) -> Option<Hint> {
     }?;
     Some(Hint {
         message: None,
-        label: if item.issue { "Issue" } else { "PR" },
+        label: if item.issue { t("Issue") } else { t("PR") },
         text: match &item.title {
             Some(title) => format!("{} {title}", item.name),
             None => item.name.clone(),
@@ -846,7 +847,7 @@ fn explain(query: &Query, fields: &[(&'static str, String)], typos: bool) -> Opt
         return Some(hint);
     }
     let named = |label: &str| fields.iter().find(|(name, _)| *name == label);
-    let (project, environment) = (named("Project"), named("Environment"));
+    let (project, environment) = (named(t("Project")), named(t("Environment")));
     let (mut ranges, mut rest, mut words) = (Vec::new(), Vec::new(), 0);
     for token in &query.tokens {
         if query.filler_optional && is_filler(token) {
@@ -983,7 +984,7 @@ pub(super) fn score_thread(
     } else if reference {
         Some(Hint {
             message: None,
-            label: "ID or link",
+            label: t("ID or link"),
             text: query.text.clone(),
             ranges: Vec::new(),
         })
@@ -992,14 +993,14 @@ pub(super) fn score_thread(
             .iter()
             .filter(|link| !link.issue)
             .map(|link| match &link.title {
-                Some(title) => ("PR", format!("{} {title}", link.name)),
-                None => ("PR", link.name.clone()),
+                Some(title) => (t("PR"), format!("{} {title}", link.name)),
+                None => (t("PR"), link.name.clone()),
             })
             .collect();
         let named = [
-            ("Branch", branch),
-            ("Project", project),
-            ("Environment", environment),
+            (t("Branch"), branch),
+            (t("Project"), project),
+            (t("Environment"), environment),
         ];
         places.extend(
             named

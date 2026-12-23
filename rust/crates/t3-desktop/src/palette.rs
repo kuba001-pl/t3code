@@ -25,6 +25,7 @@ use t3_client::t3_protocol::shell::{ServerKey, ThreadShell, ThreadStatus};
 
 use crate::add_project::{self, Entry};
 use crate::copy_reference::CopyTarget;
+use crate::i18n::t;
 use crate::project_icon::project_icon;
 use crate::right_panel::Surface;
 use crate::session::machine::Machine;
@@ -48,7 +49,7 @@ const DIALOG_MAX_HEIGHT: f32 = 420.;
 /// has no icon.
 fn location(session: &Session, server: ServerKey) -> (Option<&'static str>, String) {
     if server == session.primary().key {
-        return (None, "Local".into());
+        return (None, t("Local").into());
     }
     let machine = session.machine(server);
     (Some(machine.icon()), machine.saved.label.clone())
@@ -324,7 +325,7 @@ impl Palette {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search commands, projects, and threads...")
+            InputState::new(window, cx).placeholder(t("Search commands, projects, and threads..."))
         });
         input.update(cx, |input, cx| input.focus(window, cx));
         let subscriptions =
@@ -440,21 +441,21 @@ impl Palette {
             .source
             .as_ref()
             .map(|source| match source.kind.as_str() {
-                "url" => "Enter Git clone URL".to_owned(),
-                kind => format!(
-                    "Enter {} repository ({})",
-                    source.label,
-                    repository_hint(kind)
+                "url" => t("Enter Git clone URL").to_owned(),
+                kind => tr!(
+                    "Enter {source} repository ({hint})",
+                    source = source.label,
+                    hint = repository_hint(kind)
                 ),
             });
         let finder = self.finder_placeholder();
         let placeholder = match view {
             View::Files | View::Contents => &finder,
             View::Repository => repository.as_deref().unwrap_or_default(),
-            View::Root => "Search commands, projects, and threads...",
-            View::NewProject => "Project name",
-            View::Browse => "Enter path (e.g. ~/projects/my-app)",
-            _ => "Search...",
+            View::Root => t("Search commands, projects, and threads..."),
+            View::NewProject => t("Project name"),
+            View::Browse => t("Enter path (e.g. ~/projects/my-app)"),
+            _ => t("Search..."),
         };
         self.input.update(cx, |input, cx| {
             input.set_placeholder(placeholder.to_owned(), window, cx);
@@ -584,11 +585,11 @@ impl Palette {
         let grants = &session.machine(self.adding_on(session)).grants;
         let operate = grants.deny("orchestration:operate");
         if self.found.is_some() && (operate || grants.deny("source-control:write")) {
-            return Some(
+            return Some(t(
                 "This connection needs permission to write source control and add projects.",
-            );
+            ));
         }
-        operate.then_some("This connection cannot add projects.")
+        operate.then_some(t("This connection cannot add projects."))
     }
 
     /// `submitBrowseFolder`: adds the typed folder (absolute, via the listing).
@@ -654,7 +655,7 @@ impl Palette {
                 let host = found.and_then(|found| found.iter().find(|host| host["kind"] == *kind));
                 let missing = match host {
                     None => Some(
-                        "Provider status unavailable. Open Source Control settings and rescan."
+                        t("Provider status unavailable. Open Source Control settings and rescan.")
                             .to_owned(),
                     ),
                     Some(host) if host["status"] != "available" => {
@@ -663,7 +664,7 @@ impl Palette {
                     Some(host) if host["auth"]["status"] == "unauthenticated" => {
                         let detail = crate::settings::pages::source_control::option(&host["auth"]["detail"]);
                         Some(detail.map_or_else(
-                            || format!("{label} is not authenticated. Open Source Control settings for setup guidance."),
+                            || tr!("{provider} is not authenticated. Open Source Control settings for setup guidance.", provider = label),
                             str::to_owned,
                         ))
                     }
@@ -701,9 +702,11 @@ impl Palette {
             && typed.trim_end_matches('/').find('/').is_none()
             && typed.ends_with('/')
         {
-            let toast =
-                crate::toast::Toast::new(crate::toast::Kind::Error, "Repository name incomplete");
-            let toast = toast.description("Enter the full owner/repository name.");
+            let toast = crate::toast::Toast::new(
+                crate::toast::Kind::Error,
+                t("Repository name incomplete"),
+            );
+            let toast = toast.description(t("Enter the full owner/repository name."));
             crate::toast::show(toast, cx);
             return;
         }
@@ -729,7 +732,7 @@ impl Palette {
                     Err(error) => {
                         let toast = crate::toast::Toast::new(
                             crate::toast::Kind::Error,
-                            "Repository lookup failed",
+                            t("Repository lookup failed"),
                         );
                         crate::toast::show(toast.description(error), cx);
                         return;
@@ -811,8 +814,10 @@ impl Palette {
                             }
                         }
                         Err(error) => {
-                            let toast =
-                                crate::toast::Toast::new(crate::toast::Kind::Error, "Clone failed");
+                            let toast = crate::toast::Toast::new(
+                                crate::toast::Kind::Error,
+                                t("Clone failed"),
+                            );
                             crate::toast::show(toast.description(error), cx);
                         }
                     }
@@ -927,7 +932,7 @@ impl Palette {
             .map(|machine| {
                 let label = machine.saved.label.as_str();
                 let about = if machine.key == primary {
-                    "This device"
+                    t("This device")
                 } else {
                     machine.environment_id().unwrap_or_default()
                 };
@@ -971,35 +976,39 @@ impl Palette {
             items.push(plain_item(
                 "add-project:new",
                 "folder-git-2",
-                "New project",
+                t("New project"),
                 &["new project", "create", "empty", "repository", "git init"],
-                Some("Start a new Git repository from a name"),
+                Some(t("Start a new Git repository from a name")),
                 Act::Open(View::NewProject),
             ));
         }
         items.push(plain_item(
             "add-project:local",
             "folder-plus",
-            "Local folder",
+            t("Local folder"),
             &["local", "folder", "directory", "browse"],
-            Some("Browse a folder on disk"),
+            Some(t("Browse a folder on disk")),
             Act::BrowseLocal,
         ));
         let terms = ["clone", "remote", "repository", "repo", "git"];
         items.push(plain_item(
             "add-project:url",
             "link",
-            "Git URL",
-            &[&terms[..], &["Git URL"]].concat(),
-            Some("Clone from a remote URL"),
+            t("Git URL"),
+            &[&terms[..], &[t("Git URL")]].concat(),
+            Some(t("Clone from a remote URL")),
             Act::CloneFrom(0),
         ));
         for (at, (kind, label, missing)) in self.clone_hosts(machine).into_iter().enumerate() {
-            let about = format!("Clone {label} {}", repository_hint(&kind));
+            let about = tr!(
+                "Clone {source} {hint}",
+                source = label,
+                hint = repository_hint(&kind)
+            );
             let mut item = plain_item(
                 &format!("add-project:{kind}"),
                 "link",
-                &format!("{label} repository"),
+                &tr!("{source} repository", source = label),
                 &[&terms[..], &[label.as_str()]].concat(),
                 Some(&about),
                 Act::CloneFrom(at + 1),
@@ -1158,7 +1167,7 @@ impl Palette {
             let mut scratch = plain_item(
                 "new-thread-in:no-project",
                 "message-square-dashed",
-                "No project",
+                t("No project"),
                 &["no project", "without project", "none"],
                 None,
                 Act::NewScratch,
@@ -1235,12 +1244,13 @@ impl Palette {
                     .iter()
                     .find(|project| &project.id == id)
             }) {
-                let stem = "New thread in ";
-                let title = format!("{stem}{}", project.title);
+                let words = tr!("New thread in {}", _ = '\u{0}');
+                let named = words.find('\u{0}').unwrap_or(words.len());
+                let title = words.replace('\u{0}', &project.title);
                 items.push(Item {
                     key: "action:new-thread".into(),
                     icon: ItemIcon::Lucide("square-pen"),
-                    bold: Some(stem.len()..title.len()),
+                    bold: Some(named..named + project.title.len()),
                     terms: vec![
                         title.clone(),
                         "new thread".into(),
@@ -1263,10 +1273,10 @@ impl Palette {
             items.push(Item {
                 key: "action:new-thread-in".into(),
                 icon: ItemIcon::Lucide("square-pen"),
-                title: "New thread in...".into(),
+                title: t("New thread in...").into(),
                 bold: None,
                 terms: [
-                    "New thread in...",
+                    t("New thread in..."),
                     "new thread",
                     "project",
                     "pick",
@@ -1290,7 +1300,7 @@ impl Palette {
             let mut scratch = plain_item(
                 "action:new-thread-without-project",
                 "message-square-dashed",
-                "New thread without a project",
+                t("New thread without a project"),
                 &[
                     "new thread",
                     "no project",
@@ -1309,11 +1319,13 @@ impl Palette {
             items.push(plain_item(
                 "action:triage",
                 "bug",
-                "Triage an issue",
+                t("Triage an issue"),
                 &[
                     "triage", "bug", "issue", "report", "broken", "debug", "help", "support",
                 ],
-                Some("An agent investigates a T3 Code problem and helps file an issue"),
+                Some(t(
+                    "An agent investigates a T3 Code problem and helps file an issue",
+                )),
                 Act::Triage,
             ));
         }
@@ -1321,7 +1333,7 @@ impl Palette {
             items.push(plain_item(
                 "action:copy-prompt-link",
                 "link",
-                "Copy prompt link",
+                t("Copy prompt link"),
                 &["copy", "share", "prompt", "link"],
                 None,
                 Act::CopyPromptLink(link.clone()),
@@ -1331,7 +1343,7 @@ impl Palette {
             items.push(plain_item(
                 "action:copy-prompt-link-with-context",
                 "link",
-                "Copy prompt link with repo and model",
+                t("Copy prompt link with repo and model"),
                 &["copy", "share", "prompt", "link", "repository", "model"],
                 None,
                 Act::CopyPromptLink(link.clone()),
@@ -1343,7 +1355,7 @@ impl Palette {
                 ..plain_item(
                     "find-current-thread",
                     "text-search",
-                    "Find in current thread",
+                    t("Find in current thread"),
                     &["find", "search", "messages", "plans"],
                     None,
                     Act::Find,
@@ -1356,7 +1368,7 @@ impl Palette {
             ..plain_item(
                 "action:open-file-picker",
                 "file-search",
-                "Go to file",
+                t("Go to file"),
                 &[
                     "go to file",
                     "open file",
@@ -1373,7 +1385,7 @@ impl Palette {
             ..plain_item(
                 "action:search-project-contents",
                 "text-search",
-                "Search project contents",
+                t("Search project contents"),
                 &[
                     "search project",
                     "find in files",
@@ -1390,7 +1402,7 @@ impl Palette {
             items.push(plain_item(
                 "action:new-project",
                 "folder-git-2",
-                "New project",
+                t("New project"),
                 &[
                     "new project",
                     "create project",
@@ -1406,7 +1418,7 @@ impl Palette {
         items.push(plain_item(
             "action:add-project",
             "folder-plus",
-            "Add project",
+            t("Add project"),
             &[
                 "add project",
                 "folder",
@@ -1428,7 +1440,7 @@ impl Palette {
             ..plain_item(
                 "action:change-theme",
                 "palette",
-                "Change theme",
+                t("Change theme"),
                 &["change theme", "appearance", "colors", "palette"],
                 None,
                 Act::Open(View::Theme),
@@ -1437,10 +1449,10 @@ impl Palette {
         items.push(Item {
             key: "action:change-appearance".into(),
             icon: ItemIcon::Lucide("monitor"),
-            title: "Change appearance".into(),
+            title: t("Change appearance").into(),
             bold: None,
             terms: [
-                "Change appearance",
+                t("Change appearance"),
                 "change appearance",
                 "light",
                 "dark",
@@ -1463,7 +1475,7 @@ impl Palette {
         items.push(plain_item(
             "action:theme-editor",
             "palette",
-            "Toggle theme editor",
+            t("Toggle theme editor"),
             &["theme", "appearance", "colors", "palette", "customize"],
             None,
             Act::ToggleThemeEditor,
@@ -1471,7 +1483,7 @@ impl Palette {
         items.push(plain_item(
             "action:pull-requests",
             "git-pull-request-arrow",
-            "Open pull requests",
+            t("Open pull requests"),
             &[
                 "pull requests",
                 "merge requests",
@@ -1496,7 +1508,7 @@ impl Palette {
             items.push(plain_item(
                 "action:issues",
                 "circle-dot",
-                "Open issues",
+                t("Open issues"),
                 &["issues", "issue", "bugs", "tracker", "github", "triage"],
                 None,
                 Act::Page(Page::Issues),
@@ -1506,7 +1518,7 @@ impl Palette {
             items.push(plain_item(
                 "action:workflows",
                 "workflow",
-                "Open workflows",
+                t("Open workflows"),
                 &[
                     "workflows",
                     "workflow",
@@ -1524,7 +1536,7 @@ impl Palette {
             ..plain_item(
                 "action:usage",
                 "chart-no-axes-column",
-                "Open usage",
+                t("Open usage"),
                 &[
                     "usage",
                     "use",
@@ -1542,7 +1554,7 @@ impl Palette {
         items.push(plain_item(
             "action:settings",
             "settings",
-            "Open settings",
+            t("Open settings"),
             &["settings", "preferences", "configuration", "keybindings"],
             None,
             Act::Settings("/settings"),
@@ -1555,7 +1567,7 @@ impl Palette {
             items.push(plain_item(
                 "action:project-settings",
                 "folder",
-                "Project settings",
+                t("Project settings"),
                 &[
                     "project",
                     "settings",
@@ -1622,8 +1634,8 @@ impl Palette {
         items.push(plain_item(
             "action:link-pull-request",
             "link-2",
-            "Link pull request to thread",
-            &["link", "pull request", "pr", "attach", "stack"],
+            t("Link pull request to thread"),
+            &["link", t("pull request"), "pr", "attach", "stack"],
             None,
             Act::LinkPullRequest(id.clone()),
         ));
@@ -1632,7 +1644,7 @@ impl Palette {
             ..plain_item(
                 "action:open-thread-pull-requests",
                 "link-2",
-                "Show linked items",
+                t("Show linked items"),
                 &["pull requests", "issues", "linked", "stack", "prs"],
                 None,
                 Act::Panel(Surface::LinkedItems),
@@ -1643,7 +1655,7 @@ impl Palette {
             ..plain_item(
                 "action:open-thread-subagents",
                 "bot",
-                "Show subagents",
+                t("Show subagents"),
                 &[
                     "subagents",
                     "agents",
@@ -1660,7 +1672,7 @@ impl Palette {
             items.push(plain_item(
                 "action:share-thread-with-guest",
                 "user-plus",
-                "Share with guest",
+                t("Share with guest"),
                 &["share", "guest", "invite", "link", "teammate"],
                 None,
                 Act::OnThread(id.clone(), ThreadAct::ShareWithGuest),
@@ -1669,7 +1681,7 @@ impl Palette {
         items.push(Item {
             key: "action:restart-agent-session".into(),
             terms: [
-                "Restart agent session",
+                t("Restart agent session"),
                 "restart",
                 "reset",
                 "reload",
@@ -1684,7 +1696,7 @@ impl Palette {
             ..item(
                 "restart-agent-session",
                 "rotate-ccw",
-                "Restart agent session".into(),
+                t("Restart agent session").into(),
                 ThreadAct::RestartSession,
             )
         });
@@ -1778,9 +1790,9 @@ impl Palette {
             } else {
                 vec![Group {
                     label: if self.found.is_some() {
-                        "Select where to clone"
+                        t("Select where to clone")
                     } else {
-                        "Directories"
+                        t("Directories")
                     },
                     items,
                 }]
@@ -1793,7 +1805,7 @@ impl Palette {
             View::NewProject => {
                 let machines = self.machine_items(session, "new-project");
                 let several = (machines.len() > 1).then_some(Group {
-                    label: "Environments",
+                    label: t("Environments"),
                     items: machines,
                 });
                 return (
@@ -1806,9 +1818,9 @@ impl Palette {
                                 ..plain_item(
                                     "new-project:existing",
                                     "folder-plus",
-                                    "Add existing project",
+                                    t("Add existing project"),
                                     &[],
-                                    Some("Open a folder or clone a repository"),
+                                    Some(t("Open a folder or clone a repository")),
                                     Act::ExistingProject,
                                 )
                             }],
@@ -1821,7 +1833,7 @@ impl Palette {
             View::AddProject if query.is_none() => {
                 return (
                     vec![Group {
-                        label: "Sources",
+                        label: t("Sources"),
                         items: self.source_items(session),
                     }],
                     false,
@@ -1849,39 +1861,39 @@ impl Palette {
                     .take(RECENT_THREAD_LIMIT)
                     .collect();
                 let mut groups = vec![Group {
-                    label: "Actions",
+                    label: t("Actions"),
                     items: actions.clone(),
                 }];
                 if !recent.is_empty() && !actions_only {
                     groups.push(Group {
-                        label: "Recent Threads",
+                        label: t("Recent Threads"),
                         items: recent,
                     });
                 }
                 groups
             }
             View::NewThreadIn => vec![Group {
-                label: "Projects",
+                label: t("Projects"),
                 items: self.new_thread_in_items(session, current_project.as_ref(), cx),
             }],
             View::Theme => vec![Group {
-                label: "Change theme",
+                label: t("Change theme"),
                 items: self.theme_items(),
             }],
             View::Appearance => vec![Group {
-                label: "Change appearance",
+                label: t("Change appearance"),
                 items: Self::appearance_items(cx),
             }],
             View::Snooze => vec![Group {
-                label: "Snooze",
+                label: t("Snooze"),
                 items: self.thread_submenu_items(View::Snooze, session, cx),
             }],
             View::AutoSettle => vec![Group {
-                label: "Auto-settle behavior",
+                label: t("Auto-settle behavior"),
                 items: self.thread_submenu_items(View::AutoSettle, session, cx),
             }],
             View::Copy => vec![Group {
-                label: "Copy",
+                label: t("Copy"),
                 items: self.thread_submenu_items(View::Copy, session, cx),
             }],
             View::Group => vec![Group {
@@ -1889,11 +1901,11 @@ impl Palette {
                 items: self.thread_submenu_items(View::Group, session, cx),
             }],
             View::AddMachine => vec![Group {
-                label: "Environments",
+                label: t("Environments"),
                 items: self.machine_items(session, "add-project"),
             }],
             View::AddProject => vec![Group {
-                label: "Sources",
+                label: t("Sources"),
                 items: self.source_items(session),
             }],
             View::NewProject | View::Browse | View::Repository | View::Files | View::Contents => {
@@ -1910,7 +1922,7 @@ impl Palette {
             }
         }
         let mut searchable = vec![Group {
-            label: "Actions",
+            label: t("Actions"),
             items: actions.clone(),
         }];
         if !actions_only {
@@ -1918,24 +1930,27 @@ impl Palette {
             let top_level: Vec<&str> = actions.iter().map(|item| item.title.as_ref()).collect();
             for (parent, children) in [
                 (
-                    "New thread in...",
+                    t("New thread in..."),
                     self.project_items(session, "new-thread-in", None, cx),
                 ),
-                ("Change theme", self.theme_items()),
-                ("Change appearance", Self::appearance_items(cx)),
+                (t("Change theme"), self.theme_items()),
+                (t("Change appearance"), Self::appearance_items(cx)),
                 (
-                    "Snooze",
+                    t("Snooze"),
                     self.thread_submenu_items(View::Snooze, session, cx),
                 ),
                 (
-                    "Auto-settle behavior",
+                    t("Auto-settle behavior"),
                     self.thread_submenu_items(View::AutoSettle, session, cx),
                 ),
                 (
                     group_title,
                     self.thread_submenu_items(View::Group, session, cx),
                 ),
-                ("Copy", self.thread_submenu_items(View::Copy, session, cx)),
+                (
+                    t("Copy"),
+                    self.thread_submenu_items(View::Copy, session, cx),
+                ),
             ] {
                 if !actions.iter().any(|item| item.title.as_ref() == parent) {
                     continue;
@@ -1962,20 +1977,20 @@ impl Palette {
                 }
             }
             searchable.push(Group {
-                label: "Suggestions",
+                label: t("Suggestions"),
                 items: nested,
             });
             searchable.push(Group {
-                label: "Threads",
+                label: t("Threads"),
                 items: self.thread_items(session, now),
             });
             searchable.push(Group {
-                label: "Projects",
+                label: t("Projects"),
                 items: self.project_items(session, "project", None, cx),
             });
             // `useCommandPaletteSettingsItems`: every setting, under "Settings".
             searchable.push(Group {
-                label: "Settings",
+                label: t("Settings"),
                 items: crate::settings::search_items(&session.server_settings)
                     .into_iter()
                     .map(|setting| {
@@ -2010,8 +2025,8 @@ impl Palette {
         };
         let is_phrase = |item: &Item| messages[..phrases].iter().any(|row| row.key == item.key);
         let limit = |label: &str, threads: bool| match label {
-            "Threads" => THREAD_LIMIT,
-            "Suggestions" => SECONDARY_LIMIT,
+            _ if label == t("Threads") => THREAD_LIMIT,
+            _ if label == t("Suggestions") => SECONDARY_LIMIT,
             _ if threads && !actions_only => SECONDARY_LIMIT,
             _ => usize::MAX,
         };
@@ -2037,7 +2052,7 @@ impl Palette {
         let in_messages = |mut items: Vec<Item>| {
             items.retain(|item| !listed.contains(&item.key));
             Group {
-                label: "In messages",
+                label: t("In messages"),
                 items,
             }
         };
@@ -2422,7 +2437,7 @@ const CLONE_HOSTS: [(&str, &str, &str); 8] = [
 
 fn repository_hint(kind: &str) -> &'static str {
     let host = CLONE_HOSTS.iter().find(|(host, ..)| *host == kind);
-    host.map_or("URL", |(_, _, hint)| hint)
+    host.map_or(t("URL"), |(_, _, hint)| hint)
 }
 
 /// The other groups the thread can join (`joinableGroups`).
@@ -2494,9 +2509,9 @@ fn menu_rows(session: &Session, thread: &ThreadShell, of: Option<View>, cx: &App
 
 fn group_label(thread: &ThreadShell) -> &'static str {
     if crate::thread_list::group(thread).is_some() {
-        "Move to group"
+        t("Move to group")
     } else {
-        "Add to group"
+        t("Add to group")
     }
 }
 
@@ -2527,36 +2542,42 @@ fn status_pill(
     let away = match session.machine(thread.server).status {
         _ if !active => None,
         ConnectionStatus::Connected { .. } => None,
-        ConnectionStatus::Connecting => Some("Connecting"),
-        ConnectionStatus::Reconnecting { .. } => Some("Reconnecting"),
-        _ => Some("Offline"),
+        ConnectionStatus::Connecting => Some(t("Connecting")),
+        ConnectionStatus::Reconnecting { .. } => Some(t("Reconnecting")),
+        _ => Some(t("Offline")),
     };
     let plan_ready = flag("hasActionableProposedPlan")
         && thread.extra.get("interactionMode").and_then(Value::as_str) == Some("plan");
     let (label, (ink, dot)) = match indicator {
         ThreadIndicator::Approval => (
-            "Pending Approval",
+            t("Pending Approval"),
             tone(0xe1_71_00, 0xfe_9a_00, 0xff_d2_30, 0.9),
         ),
         ThreadIndicator::Input => (
-            "Awaiting Input",
+            t("Awaiting Input"),
             tone(0x4f_39_f6, 0x61_5f_ff, 0xa3_b3_ff, 0.9),
         ),
         ThreadIndicator::Request => {
             let ink = crate::guest_share::ink(theme);
-            ("Guest Request", (ink, ink))
+            (t("Guest Request"), (ink, ink))
         }
         _ if away.is_some() => (away.unwrap_or_default(), (muted, muted)),
-        ThreadIndicator::Working if flag("blockedOnThreadWait") => ("Waiting", (muted, muted)),
+        ThreadIndicator::Working if flag("blockedOnThreadWait") => (t("Waiting"), (muted, muted)),
         ThreadIndicator::Working
             if !matches!(thread.status, ThreadStatus::Queued | ThreadStatus::Starting) =>
         {
-            ("Working", working())
+            (t("Working"), working())
         }
-        ThreadIndicator::Working | ThreadIndicator::Preparing => ("Connecting", working()),
-        ThreadIndicator::Failed => ("Failed", tone(0xe7_00_0b, 0xfb_2c_36, 0xff_a2_a2, 0.9)),
-        _ if plan_ready => ("Plan Ready", tone(0x7f_22_fe, 0x8e_51_ff, 0xc4_b4_ff, 0.9)),
-        ThreadIndicator::Done => ("Completed", tone(0x00_99_66, 0x00_bc_7d, 0x5e_e9_b5, 0.9)),
+        ThreadIndicator::Working | ThreadIndicator::Preparing => (t("Connecting"), working()),
+        ThreadIndicator::Failed => (t("Failed"), tone(0xe7_00_0b, 0xfb_2c_36, 0xff_a2_a2, 0.9)),
+        _ if plan_ready => (
+            t("Plan Ready"),
+            tone(0x7f_22_fe, 0x8e_51_ff, 0xc4_b4_ff, 0.9),
+        ),
+        ThreadIndicator::Done => (
+            t("Completed"),
+            tone(0x00_99_66, 0x00_bc_7d, 0x5e_e9_b5, 0.9),
+        ),
         ThreadIndicator::Idle => return None,
     };
     Some((label, ink, dot))
@@ -2657,7 +2678,9 @@ fn rank(
         };
         found.map(|found| (found, item.secondary))
     });
-    let threads_match = ranked.iter().any(|group| labels[group.group] == "Threads");
+    let threads_match = ranked
+        .iter()
+        .any(|group| labels[group.group] == t("Threads"));
     ranked
         .into_iter()
         .map(|group| {
@@ -2803,7 +2826,12 @@ impl Palette {
                 );
                 if *current {
                     parts.push(meta_dot(theme).into_any_element());
-                    parts.push(div().flex_none().child("Current thread").into_any_element());
+                    parts.push(
+                        div()
+                            .flex_none()
+                            .child(t("Current thread"))
+                            .into_any_element(),
+                    );
                 }
                 Some(
                     div()
@@ -2923,8 +2951,8 @@ impl Palette {
         let has_icon = !matches!(item.icon, ItemIcon::None);
         let inline = match &item.detail {
             Detail::Theme { at, .. } => match self.themes[*at].modes()[..] {
-                [Appearance::Light] => Some("For light mode".to_owned()),
-                [Appearance::Dark] => Some("For dark mode".to_owned()),
+                [Appearance::Light] => Some(t("For light mode").to_owned()),
+                [Appearance::Dark] => Some(t("For dark mode").to_owned()),
                 _ => None,
             },
             Detail::Inline(text) if !item.disabled => Some(text.clone()),
@@ -3031,7 +3059,7 @@ impl Palette {
                     .line_height(px(16.))
                     .text_color(meta)
                     .when(*current, |row| {
-                        row.child(div().flex_none().child("Current"))
+                        row.child(div().flex_none().child(t("Current")))
                             .child(meta_dot(theme))
                     })
                     .children(place.0.map(|name| icon(name, px(12.), meta)))
@@ -3160,7 +3188,7 @@ impl Palette {
                             .text_color(theme.warning_foreground)
                             .cursor_pointer()
                             .hover(move |style| style.bg(hover))
-                            .child("Setup Required")
+                            .child(t("Setup Required"))
                             .tip(hint)
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.emit(PaletteEvent::OpenSettings("/settings/source-control"));
@@ -3189,7 +3217,7 @@ impl Palette {
                             .gap_2()
                             .text_xs()
                             .text_color(meta)
-                            .when(current, |end| end.child("Current"))
+                            .when(current, |end| end.child(t("Current")))
                             .child(div().flex().items_center().gap_1().children(
                                 card.modes().into_iter().map(|mode| {
                                     card.drawing(mode).size(px(12.)).flex_none().rounded_full()
@@ -3204,7 +3232,7 @@ impl Palette {
                         .flex_none()
                         .text_xs()
                         .text_color(meta)
-                        .child("Current"),
+                        .child(t("Current")),
                 )
             })
             .children(trailing)
@@ -3296,17 +3324,21 @@ impl Palette {
                     .gap_3()
                     .child(hint(
                         vec![arrow("arrow-up"), arrow("arrow-down")],
-                        "Navigate",
+                        t("Navigate"),
                     ))
                     .when_some(action, |row, action| {
                         row.child(hint(vec![text_key("Enter")], action))
                     })
                     .when(self.view != View::Root && !self.finding(), |row| {
-                        row.child(hint(vec![text_key("Backspace")], "Back"))
+                        row.child(hint(vec![text_key("Backspace")], t("Back")))
                     })
                     .child(hint(
                         vec![text_key("Esc")],
-                        if self.finding() { "Back" } else { "Close" },
+                        if self.finding() {
+                            t("Back")
+                        } else {
+                            t("Close")
+                        },
                     )),
             )
             .when(self.messages.pending(), |footer| {
@@ -3314,7 +3346,7 @@ impl Palette {
                     div()
                         .text_xs()
                         .font_weight(FontWeight::NORMAL)
-                        .child("Searching messages…"),
+                        .child(t("Searching messages…")),
                 )
             })
     }
@@ -3414,24 +3446,24 @@ impl Render for Palette {
         let empty: &str = if self.view == View::Files {
             &files_message
         } else if self.found.is_some() {
-            "Choose a destination path and press Enter to clone."
+            t("Choose a destination path and press Enter to clone.")
         } else if self.view == View::Repository {
             match &self.source {
                 Some(source) if source.kind != "url" => {
-                    "Enter a repository path and press Enter to look it up."
+                    t("Enter a repository path and press Enter to look it up.")
                 }
-                _ => "Enter a Git clone URL and press Enter to continue.",
+                _ => t("Enter a Git clone URL and press Enter to continue."),
             }
         } else if will_create {
-            "Press Enter to create this folder and add it as a project."
+            t("Press Enter to create this folder and add it as a project.")
         } else if actions_only {
-            "No matching actions."
+            t("No matching actions.")
         } else if self.messages.pending() {
-            "Searching thread messages…"
+            t("Searching thread messages…")
         } else if self.messages.failed() {
-            "Couldn't search thread messages."
+            t("Couldn't search thread messages.")
         } else {
-            "No matching commands, projects, or threads."
+            t("No matching commands, projects, or threads.")
         };
         // Above the list: why a folder can't be listed, or that it is loading.
         let browse_status = if !browsing {
@@ -3442,7 +3474,7 @@ impl Render for Palette {
         {
             Some(error)
         } else if self.browse.pending.is_some() && self.browse.listing.is_none() {
-            Some("Loading folders...".to_owned())
+            Some(t("Loading folders...").to_owned())
         } else {
             None
         };
@@ -3468,22 +3500,30 @@ impl Render for Palette {
         // `CommandPaletteSubmitButton`: Create / Add / Create & Add with its shortcut.
         let accessory = if self.view == View::NewProject {
             let highlighted = active.is_some();
-            let label = if self.creating { "Creating" } else { "Create" };
+            let label = if self.creating {
+                t("Creating")
+            } else {
+                t("Create")
+            };
             let enabled = !self.creating && !self.query(cx).trim().is_empty();
             Some((label, highlighted, enabled && refusal.is_none()))
         } else if browsing {
             let label = match (self.found.is_some(), will_create) {
-                (true, true) => "Create & Clone",
-                (true, false) => "Clone",
-                (false, true) => "Create & Add",
-                (false, false) => "Add",
+                (true, true) => t("Create & Clone"),
+                (true, false) => t("Clone"),
+                (false, true) => t("Create & Add"),
+                (false, false) => t("Add"),
             };
             let enabled = !self.creating && refusal.is_none();
             Some((label, browse_highlighted, enabled))
         } else if self.view == View::Repository {
             let url = (self.source.as_ref()).is_some_and(|source| source.kind == "url");
             let enabled = !self.creating && !self.query(cx).trim().is_empty();
-            Some((if url { "Continue" } else { "Lookup" }, false, enabled))
+            Some((
+                if url { t("Continue") } else { t("Lookup") },
+                false,
+                enabled,
+            ))
         } else {
             None
         };
@@ -3561,21 +3601,29 @@ impl Render for Palette {
             let machine = session.machine(self.adding_on(session));
             let root = machine.new_projects_root.clone().unwrap_or_default();
             let several = self.machine_items(session, "new-project").len() > 1;
-            let on = if several {
-                format!(" on {}", machine.saved.label)
-            } else {
-                String::new()
-            };
+            let on = several.then(|| machine.saved.label.clone());
             let name = self.query(cx).trim().to_owned();
             let (title, description) = if name.is_empty() {
-                ("New project".to_owned(), format!("Goes in {root}{on}"))
+                (
+                    t("New project").to_owned(),
+                    match &on {
+                        Some(environment) => {
+                            tr!("Goes in {root} on {environment}", root, environment)
+                        }
+                        None => tr!("Goes in {root}", root),
+                    },
+                )
             } else {
                 let path = format!(
                     "{}/{}",
                     root.trim_end_matches('/'),
                     add_project::folder_name(&name)
                 );
-                (name, format!("Creates {path}{on}"))
+                let creates = match &on {
+                    Some(environment) => tr!("Creates {path} on {environment}", path, environment),
+                    None => tr!("Creates {path}", path),
+                };
+                (name, creates)
             };
             (title, description)
         });
@@ -3624,20 +3672,24 @@ impl Render for Palette {
                 .line_height(px(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
-                .child("Repository");
+                .child(t("Repository"));
             let row = row(glyph, found.title.clone(), found.address.clone());
             Some(div().flex_none().p_2().pb_0().child(heading).child(row))
         });
         let options = (self.view == View::Contents).then(|| self.search_options(&theme, cx));
         let contents = (self.view == View::Contents).then(|| self.contents(&theme, cx));
         let footer_action = if self.finding() {
-            Some("Open file")
+            Some(t("Open file"))
         } else if self.view == View::NewProject {
-            Some(if active.is_none() { "Create" } else { "Select" })
+            Some(if active.is_none() {
+                t("Create")
+            } else {
+                t("Select")
+            })
         } else if browsing && !browse_highlighted {
             None
         } else {
-            Some("Select")
+            Some(t("Select"))
         };
 
         div()

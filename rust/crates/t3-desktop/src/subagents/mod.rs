@@ -22,6 +22,7 @@ use t3_client::t3_protocol::shell::ThreadShell;
 
 use self::logic::{Member, Overview, Row, Stop, Timing, is_active, text};
 use crate::context_menu::{self, Item, KeyOutcome, MenuState};
+use crate::i18n::t;
 use crate::prefs::mono_font;
 use crate::session::{Session, request};
 use crate::settings::widgets::ghost_button;
@@ -299,8 +300,8 @@ impl Subagents {
             );
         let stop = stop.filter(|_| self.may_stop(cx)).map(|stop| {
             let label = match stop {
-                Stop::Workflow { .. } => "Stop entire workflow",
-                _ => "Stop subagent",
+                Stop::Workflow { .. } => t("Stop entire workflow"),
+                _ => t("Stop subagent"),
             };
             let key = format!("thread:{thread}");
             let idle = self.stopping.is_none();
@@ -338,7 +339,7 @@ impl Subagents {
                     input,
                     cx,
                     |this: &mut Self, result, cx| {
-                        this.stopped(result.err(), "Could not stop workflow", cx);
+                        this.stopped(result.err(), t("Could not stop workflow"), cx);
                     },
                 );
             }
@@ -360,7 +361,7 @@ impl Subagents {
                     cx,
                     move |this, error, cx| match &child {
                         Some(child) => this.stop_thread(child, cx),
-                        None => this.stopped(error, "Could not stop subagent", cx),
+                        None => this.stopped(error, t("Could not stop subagent"), cx),
                     },
                 );
             }
@@ -384,7 +385,7 @@ impl Subagents {
             return;
         };
         self.command(kind, thread, fields, cx, |this, error, cx| {
-            this.stopped(error, "Could not stop subagent", cx);
+            this.stopped(error, t("Could not stop subagent"), cx);
         });
     }
 
@@ -674,8 +675,8 @@ impl Subagents {
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     let items = vec![
-                        Item::new("panel", "Open in side panel"),
-                        Item::new("main", "Open in main view"),
+                        Item::new("panel", t("Open in side panel")),
+                        Item::new("main", t("Open in main view")),
                     ];
                     this.menu = Some((MenuState::new(items, event.position), right.clone()));
                     window.focus(&this.focus, cx);
@@ -707,7 +708,7 @@ impl Subagents {
             .or_else(|| filled(&shell.as_ref()?.title))
             .or_else(|| filled(text(agent?, "title")))
             .or_else(|| Some(logic::prompt_title(&filled(text(agent?, "prompt"))?)))
-            .unwrap_or_else(|| "Subagent".into());
+            .unwrap_or_else(|| t("Subagent").into());
         let title = logic::display_title(&title);
         // A child the app runs can be switched to another model; a provider's own keeps its own.
         let own = agent.map(|agent| agent["modelSelection"].clone());
@@ -842,7 +843,7 @@ impl Subagents {
                     .flex_none()
                     .text_size(px(11.))
                     .text_color(theme.muted_foreground)
-                    .child(format!("on {remote}"))
+                    .child(tr!("on {}", _ = remote))
                     .into_any_element(),
             );
         }
@@ -1077,9 +1078,9 @@ impl Subagents {
             let key = row.key.clone();
             let busy = self.stopping.is_some();
             let label = if matches!(stop, Stop::Workflow { .. }) {
-                "Stop entire workflow"
+                t("Stop entire workflow")
             } else {
-                "Stop subagent"
+                t("Stop subagent")
             };
             actions.push(
                 ghost_button(
@@ -1108,7 +1109,7 @@ impl Subagents {
                     20.,
                     theme,
                 )
-                .tip("Open in main view")
+                .tip(t("Open in main view"))
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();
                     cx.emit(OpenSubagent {
@@ -1165,9 +1166,9 @@ struct Identity {
 /// What a thread's pending request asks of the user.
 fn attention(shell: Option<&ThreadShell>) -> Option<&'static str> {
     match shell?.pending_runtime_request.as_ref()?.kind.as_str() {
-        "user_input" => Some("Needs input"),
+        "user_input" => Some(t("Needs input")),
         "dynamic_tool_call" | "auth_refresh" => None,
-        _ => Some("Needs approval"),
+        _ => Some(t("Needs approval")),
     }
 }
 
@@ -1232,7 +1233,7 @@ impl Card {
             None => div().child(icon("bot", px(12.), muted)),
         };
         let model = if model.is_empty() {
-            "Not reported".to_owned()
+            t("Not reported").to_owned()
         } else {
             model
         };
@@ -1355,7 +1356,7 @@ impl Render for Subagents {
                         .text_sm()
                         .line_height(px(20.))
                         .font_weight(FontWeight::MEDIUM)
-                        .child("No subagents yet"),
+                        .child(t("No subagents yet")),
                 )
                 .into_any_element();
         }

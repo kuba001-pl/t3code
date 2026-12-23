@@ -22,6 +22,7 @@ use crate::copy_reference::CopyTarget;
 use crate::device_panel::{Device, DevicePanel, DevicePanelEvent};
 use crate::diff::{DiffPanel, GitKind, OpenToolDiff, Resolved};
 use crate::files::{FilesEvent, FilesPanel, Target};
+use crate::i18n::t;
 use crate::issues::IssuesView;
 use crate::linked_items::{LinkedItems, LinkedItemsEvent};
 use crate::pr_detail::{PrDetail, PrRef};
@@ -398,8 +399,11 @@ pub(crate) fn encode_component(text: &str) -> String {
 
 pub fn toggle_label(cx: &App) -> String {
     match crate::keybindings::shortcut("rightPanel.toggle", "mod+alt+b", cx) {
-        Some(spec) => format!("Toggle right panel ({})", crate::keybindings::label(&spec)),
-        None => "Toggle right panel".to_owned(),
+        Some(spec) => tr!(
+            "Toggle right panel ({shortcut})",
+            shortcut = crate::keybindings::label(&spec)
+        ),
+        None => t("Toggle right panel").to_owned(),
     }
 }
 
@@ -1534,7 +1538,7 @@ impl RightPanel {
                         px(16.),
                         theme.muted_foreground.opacity(0.8),
                     ))
-                    .child(div().flex_1().min_w_0().truncate().child(action.label))
+                    .child(div().flex_1().min_w_0().truncate().child(t(action.label)))
                     .child(
                         div()
                             .ml_auto()
@@ -1568,7 +1572,7 @@ impl RightPanel {
             Some(Launch::SideChat) => self.session.read(cx).side_chat_blocked(cx),
             _ => None,
         }
-        .unwrap_or(otherwise)
+        .unwrap_or(t(otherwise))
     }
 
     /// Subagents is listed only for a thread the server has (`isServerThread`), not a draft.
@@ -1624,7 +1628,7 @@ impl RightPanel {
                             }))
                     })
                     .child(icon(action.icon, px(16.), theme.foreground))
-                    .child(div().flex_1().min_w_0().truncate().child(action.label))
+                    .child(div().flex_1().min_w_0().truncate().child(t(action.label)))
                     .child(kbd(action.shortcut, theme))
             });
         div()
@@ -1653,7 +1657,7 @@ impl RightPanel {
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child("Open a surface"),
+                            .child(t("Open a surface")),
                     )
                     .child(div().flex().flex_col().gap(px(2.)).children(rows)),
             )
@@ -1676,9 +1680,9 @@ impl RightPanel {
                 .child(icon(name, px(16.), color))
         };
         let maximize_label = if maximized {
-            "Restore panel size"
+            t("Restore panel size")
         } else {
-            "Maximize panel"
+            t("Maximize panel")
         };
         let maximize_tip =
             match crate::keybindings::shortcut("rightPanel.toggleMaximized", "mod+alt+e", cx) {
@@ -1686,12 +1690,12 @@ impl RightPanel {
                 None => maximize_label.to_owned(),
             };
         let terminal_tip = if self.terminal_available {
-            format!(
-                "Toggle terminal drawer ({})",
-                crate::terminal::drawer::shortcut_label("Mod+J")
+            tr!(
+                "Toggle terminal drawer ({shortcut})",
+                shortcut = crate::terminal::drawer::shortcut_label("Mod+J")
             )
         } else {
-            "Terminal drawer is unavailable".to_owned()
+            t("Terminal drawer is unavailable").to_owned()
         };
         let panel_tip = toggle_label(cx);
         let available = self.terminal_available;
@@ -1807,11 +1811,11 @@ impl Render for RightPanel {
                     .when(!self.add_menu_open, |button| {
                         button.tip(
                             match crate::keybindings::shortcut("rightPanel.new", "mod+t", cx) {
-                                Some(spec) => format!(
-                                    "Add panel surface ({})",
-                                    crate::keybindings::label(&spec)
+                                Some(spec) => tr!(
+                                    "Add panel surface ({shortcut})",
+                                    shortcut = crate::keybindings::label(&spec)
                                 ),
-                                None => "Add panel surface".to_owned(),
+                                None => t("Add panel surface").to_owned(),
                             },
                         )
                     })
