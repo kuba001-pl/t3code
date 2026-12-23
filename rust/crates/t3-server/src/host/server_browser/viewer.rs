@@ -78,11 +78,8 @@ impl Drop for Hold {
             state.next_ack = at + ACK_INTERVAL;
             at
         });
-        let (viewer, session, frame) = (
-            self.viewer.clone(),
-            self.session.clone(),
-            self.frame.take(),
-        );
+        let (viewer, session, frame) =
+            (self.viewer.clone(), self.session.clone(), self.frame.take());
         tokio::spawn(async move {
             if let Some(turn) = turn {
                 tokio::time::sleep_until(turn.into()).await;
@@ -930,10 +927,9 @@ impl Viewer {
         let since = now_ms() as u64;
         let typed = message["text"].as_str().filter(|text| !text.is_empty());
         let code_of_key = match key.chars().next() {
-            Some(only) if key.encode_utf16().count() == 1 => only
-                .to_uppercase()
-                .next()
-                .map_or(0, u32::from),
+            Some(only) if key.encode_utf16().count() == 1 => {
+                only.to_uppercase().next().map_or(0, u32::from)
+            }
             _ => 0,
         };
         let mut event = json!({
@@ -1001,9 +997,7 @@ impl Viewer {
         let tab = self.tab.clone();
         self.tab.control.track_until_handoff(start(
             async move {
-                let _ = tab
-                    .settle_on_auth(async move { Ok(work.await?) })
-                    .await;
+                let _ = tab.settle_on_auth(async move { Ok(work.await?) }).await;
             },
             (),
         ));
@@ -1096,17 +1090,14 @@ impl Viewer {
             "text" => {
                 if let Some(text) = message["text"].as_str().filter(|text| !text.is_empty()) {
                     self.session
-                        .send(
-                            "Input.insertText",
-                            json!({"text": cut_text(text, 10_000)}),
-                        )
+                        .send("Input.insertText", json!({"text": cut_text(text, 10_000)}))
                         .await?;
                 }
             }
             "resize" => self.resize(&message).await?,
             "viewport" => {
-                let setting = crate::host::preview::viewport(&message["setting"])
-                    .map_err(Failure::Other)?;
+                let setting =
+                    crate::host::preview::viewport(&message["setting"]).map_err(Failure::Other)?;
                 let mut input = self.tab.named();
                 input["viewport"] = setting.clone();
                 let resized = self.tab.server.previews.resize(&input);

@@ -214,9 +214,7 @@ impl Tab {
             async move {
                 match selector {
                     None => page.mouse_click(point, button, count).await,
-                    Some(selector) => {
-                        page.click(&selector, button, count, deadline.left()).await
-                    }
+                    Some(selector) => page.click(&selector, button, count, deadline.left()).await,
                 }
                 .map_err(Failure::from)
             },
@@ -418,7 +416,8 @@ impl Tab {
                 .into_iter()
                 .zip(&wanted)
                 .map(|(choice, entry)| {
-                    let entry = choice.map_or_else(|| json!(entry), |choice| choice["value"].clone());
+                    let entry =
+                        choice.map_or_else(|| json!(entry), |choice| choice["value"].clone());
                     json!({"valueOrLabel": entry})
                 })
                 .collect()
@@ -488,7 +487,7 @@ impl Tab {
     pub async fn wait_for(&self, input: &Value) -> Result<()> {
         let timeout = timeout_of(input);
         let selector = self.refs.selector(input)?;
-        let holds = async || -> Result<bool> {
+        let holds = || async {
             let found = async {
                 match &selector {
                     Some(selector) => Ok(self.page.count(selector).await? > 0),
@@ -501,13 +500,16 @@ impl Tab {
                 };
                 let script = format!("(document.body?.innerText ?? \"\").includes({text})");
                 // A navigation can end the document meanwhile; that counts as not yet.
-                self.page.evaluate(&script).await.is_ok_and(|shown| shown == true)
+                self.page
+                    .evaluate(&script)
+                    .await
+                    .is_ok_and(|shown| shown == true)
             };
             let (found, shown): (Result<bool>, bool) = tokio::join!(found, shown);
             let there = input["urlIncludes"]
                 .as_str()
                 .is_none_or(|part| self.page.url().contains(part));
-            Ok(found? && shown && there)
+            Ok::<_, Failure>(found? && shown && there)
         };
         let waiting = async {
             while !holds().await? {

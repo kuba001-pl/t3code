@@ -69,19 +69,21 @@ async fn take_copies(session: &Session, since: u64, until: u64) -> Vec<String> {
     let Ok(tree) = session.send("Page.getFrameTree", json!({})).await else {
         return Vec::new();
     };
-    let copies = scripts::frame_ids(&tree).into_iter().map(|frame| async move {
-        let world = scripts::isolated_world(session, Some(&frame), CLIPBOARD_WORLD).await?;
-        session
-            .send(
-                "Runtime.evaluate",
-                json!({
-                    "contextId": world,
-                    "expression": format!("globalThis.takeCopy?.({since}, {until})"),
-                    "returnByValue": true,
-                }),
-            )
-            .await
-    });
+    let copies = scripts::frame_ids(&tree)
+        .into_iter()
+        .map(|frame| async move {
+            let world = scripts::isolated_world(session, Some(&frame), CLIPBOARD_WORLD).await?;
+            session
+                .send(
+                    "Runtime.evaluate",
+                    json!({
+                        "contextId": world,
+                        "expression": format!("globalThis.takeCopy?.({since}, {until})"),
+                        "returnByValue": true,
+                    }),
+                )
+                .await
+        });
     join_all(copies)
         .await
         .into_iter()
@@ -114,8 +116,8 @@ impl Tab {
             }
         };
         if let Some(saved) = &offered {
-            let in_tab = navigation == Some(self.state().generation)
-                && self.page.url() == "about:blank";
+            let in_tab =
+                navigation == Some(self.state().generation) && self.page.url() == "about:blank";
             if !in_tab && let Some(controller) = self.controller() {
                 controller.tell(json!({
                     "type": "download",
@@ -277,7 +279,11 @@ impl Tab {
             return Ok(false);
         }
         if !files.is_empty() {
-            let count = if open.chooser.multiple { files.len() } else { 1 };
+            let count = if open.chooser.multiple {
+                files.len()
+            } else {
+                1
+            };
             open.chooser.set_files(&files[..count]).await?;
         }
         if self.is_open(&open) {
@@ -329,7 +335,10 @@ impl Tab {
     pub fn record_frame_copies(self: &Arc<Self>, frame: String) {
         let known = |tab: &Self| {
             let state = tab.state();
-            state.frame_sessions.iter().any(|(known, _)| *known == frame)
+            state
+                .frame_sessions
+                .iter()
+                .any(|(known, _)| *known == frame)
         };
         if !self.page.has_own_session(&frame)
             || self.page.main_frame().as_ref() == Some(&frame)
@@ -342,14 +351,17 @@ impl Tab {
             let Ok(session) = tab.page.new_session_for(&frame).await else {
                 return;
             };
-            {
-                let mut state = tab.state();
-                if state.frame_sessions.iter().any(|(known, _)| *known == frame) {
-                    drop(state);
-                    session.detach().await;
-                    return;
+            let taken = {
+                let sessions = &mut tab.state().frame_sessions;
+                let taken = sessions.iter().any(|(known, _)| *known == frame);
+                if !taken {
+                    sessions.push((frame.clone(), session.clone()));
                 }
-                state.frame_sessions.push((frame.clone(), session.clone()));
+                taken
+            };
+            if taken {
+                session.detach().await;
+                return;
             }
             let (weak, own) = (Arc::downgrade(&tab), session.clone());
             session.on_close(move || {

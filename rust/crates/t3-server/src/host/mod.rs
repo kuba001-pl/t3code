@@ -97,11 +97,7 @@ impl HostState {
             keybinding_changes: tokio::sync::broadcast::channel(8).0,
             usage_sources: usage_sources::Sources::default(),
             agent_sessions: agent_sessions::Cache::default(),
-            browser: server_browser::ServerBrowser::new(
-                config,
-                previews.clone(),
-                profiles.clone(),
-            ),
+            browser: server_browser::ServerBrowser::new(config, previews.clone(), profiles.clone()),
             previews,
             browser_profiles: profiles,
         }

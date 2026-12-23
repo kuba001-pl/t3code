@@ -194,7 +194,10 @@ impl Profiles {
     pub fn resolve(&self, requested: Option<&str>) -> Result<Option<String>, String> {
         let Some(requested) = requested else {
             let known = self.known();
-            return Ok(known.catalog.as_ref().map(|catalog| catalog.default.clone()));
+            return Ok(known
+                .catalog
+                .as_ref()
+                .map(|catalog| catalog.default.clone()));
         };
         let all = self.all();
         let wanted = requested.to_lowercase();

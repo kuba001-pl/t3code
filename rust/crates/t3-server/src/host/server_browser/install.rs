@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use futures_util::StreamExt as _;
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
 
@@ -281,7 +280,7 @@ impl Installer {
         release: &Release,
         path: &Path,
     ) -> std::result::Result<(), Option<&'static str>> {
-        let response = reqwest::get(&release.url)
+        let mut response = reqwest::get(&release.url)
             .await
             .and_then(reqwest::Response::error_for_status)
             .map_err(|_| None)?;
@@ -297,9 +296,7 @@ impl Installer {
         let mut file = tokio::fs::File::create_new(path).await.map_err(|_| None)?;
         let mut hash = Sha256::new();
         let mut size = 0;
-        let mut chunks = response.bytes_stream();
-        while let Some(chunk) = chunks.next().await {
-            let chunk = chunk.map_err(|_| None)?;
+        while let Some(chunk) = response.chunk().await.map_err(|_| None)? {
             size += chunk.len() as u64;
             self.progress.downloaded.store(size, Ordering::Relaxed);
             if size > release.bytes {

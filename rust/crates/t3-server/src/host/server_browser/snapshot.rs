@@ -123,30 +123,34 @@ impl Reader {
         if ids.len() != self.frames.len() {
             return Err(page_changed());
         }
-        let reads = join_all(ids.iter().map(|frame| async move {
-            let world = scripts::isolated_world(&self.session, Some(frame), "t3-preview").await?;
-            let answer = self
-                .session
-                .send(
-                    "Runtime.evaluate",
-                    json!({
-                        "contextId": world,
-                        "expression": scripts::HIDDEN_VALUES,
-                        "returnByValue": true,
-                    }),
-                )
-                .await?;
-            if !answer["exceptionDetails"].is_null() {
-                return Err(page_changed());
-            }
-            let values = answer["result"]["value"].as_array();
-            Ok(values
-                .into_iter()
-                .flatten()
-                .filter_map(|value| value.as_str().map(str::to_owned))
-                .collect::<Vec<_>>())
-        }));
-        let values: Result<Vec<Vec<String>>> = reads.await.into_iter().collect();
+        let reads: Vec<_> = ids
+            .iter()
+            .map(|frame| async move {
+                let world =
+                    scripts::isolated_world(&self.session, Some(frame), "t3-preview").await?;
+                let answer = self
+                    .session
+                    .send(
+                        "Runtime.evaluate",
+                        json!({
+                            "contextId": world,
+                            "expression": scripts::HIDDEN_VALUES,
+                            "returnByValue": true,
+                        }),
+                    )
+                    .await?;
+                if !answer["exceptionDetails"].is_null() {
+                    return Err(page_changed());
+                }
+                let values = answer["result"]["value"].as_array();
+                Ok(values
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|value| value.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>())
+            })
+            .collect();
+        let values: Result<Vec<Vec<String>>> = join_all(reads).await.into_iter().collect();
         Ok(values?.concat())
     }
 }
@@ -166,25 +170,27 @@ impl Readers {
         let own = known
             .iter()
             .filter(|frame| Some(*frame) != main.as_ref() && tab.page.has_own_session(frame));
-        let opened = join_all(own.map(|frame| async move {
-            let kept = tab
-                .state()
-                .reader_sessions
-                .iter()
-                .find(|(known, session)| known == frame && !session.is_closed())
-                .map(|(_, session)| session.clone());
-            if let Some(session) = kept {
-                return Some((frame.clone(), session));
-            }
-            let session = tab.page.new_session_for(frame).await.ok()?;
-            let mut state = tab.state();
-            state
-                .reader_sessions
-                .retain(|(known, session)| known != frame && !session.is_closed());
-            state.reader_sessions.push((frame.clone(), session.clone()));
-            Some((frame.clone(), session))
-        }))
-        .await;
+        let opened: Vec<_> = own
+            .map(|frame| async move {
+                let kept = tab
+                    .state()
+                    .reader_sessions
+                    .iter()
+                    .find(|(known, session)| known == frame && !session.is_closed())
+                    .map(|(_, session)| session.clone());
+                if let Some(session) = kept {
+                    return Some((frame.clone(), session));
+                }
+                let session = tab.page.new_session_for(frame).await.ok()?;
+                let mut state = tab.state();
+                state
+                    .reader_sessions
+                    .retain(|(known, session)| known != frame && !session.is_closed());
+                state.reader_sessions.push((frame.clone(), session.clone()));
+                Some((frame.clone(), session))
+            })
+            .collect();
+        let opened = join_all(opened).await;
         let owned: HashMap<String, Session> = opened.into_iter().flatten().collect();
         // A frame that refused a session of its own is read through its parent's.
         let owner = |frame: &str| {
@@ -223,23 +229,28 @@ impl Readers {
         if tab.page.frames() != self.known {
             return Err(page_changed());
         }
-        let reads = self.readers.iter().enumerate().map(|(at, reader)| async move {
-            if reader.frame.is_none() {
-                return reader.read().await.map(Some).map_err(|_| page_changed());
-            }
-            if before.is_some_and(|before| before[at].is_none()) {
-                return Ok(None);
-            }
-            let read = tokio::time::timeout(FRAME_ANSWER, reader.read()).await;
-            if let Ok(Err(_)) = &read {
-                // The frame may have moved to another process; the next snapshot asks anew.
-                tab.state()
-                    .reader_sessions
-                    .retain(|(_, session)| !session.same(&reader.session));
-                reader.session.detach().await;
-            }
-            Ok(read.ok().and_then(Result::ok))
-        });
+        let reads: Vec<_> = self
+            .readers
+            .iter()
+            .enumerate()
+            .map(|(at, reader)| async move {
+                if reader.frame.is_none() {
+                    return reader.read().await.map(Some).map_err(|_| page_changed());
+                }
+                if before.is_some_and(|before| before[at].is_none()) {
+                    return Ok(None);
+                }
+                let read = tokio::time::timeout(FRAME_ANSWER, reader.read()).await;
+                if let Ok(Err(_)) = &read {
+                    // The frame may have moved to another process; the next snapshot asks anew.
+                    tab.state()
+                        .reader_sessions
+                        .retain(|(_, session)| !session.same(&reader.session));
+                    reader.session.detach().await;
+                }
+                Ok(read.ok().and_then(Result::ok))
+            })
+            .collect();
         join_all(reads).await.into_iter().collect()
     }
 }
@@ -337,7 +348,9 @@ impl Tab {
         let tree = self.refs.issue(&prefix(&tree, TEXT_LIMIT), &generation);
         let text = page["visibleText"].as_str().unwrap_or_default();
         let text = hidden.map_or_else(|| text.to_owned(), |hidden| hidden.mask(text));
-        page["url"] = json!(without_data_payload(page["url"].as_str().unwrap_or_default()));
+        page["url"] = json!(without_data_payload(
+            page["url"].as_str().unwrap_or_default()
+        ));
         page["visibleText"] = json!(prefix(&text, TEXT_LIMIT));
         page["accessibilityTree"] = json!(tree);
         {

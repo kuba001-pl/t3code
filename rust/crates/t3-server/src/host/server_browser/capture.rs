@@ -26,7 +26,9 @@ const SETTLED: &str = "(async () => {
 
 /// Chromium sizes the capture, so the size reported is the picture's own.
 pub fn png_size(encoded: &str) -> Result<Size> {
-    let header = encoded.get(..32).and_then(|head| STANDARD.decode(head).ok());
+    let header = encoded
+        .get(..32)
+        .and_then(|head| STANDARD.decode(head).ok());
     let side = |at: usize| {
         let bytes = header.as_ref()?.get(at..at + 4)?;
         Some(u32::from_be_bytes(bytes.try_into().ok()?))
@@ -196,8 +198,5 @@ pub async fn last_frame(session: &Session, quality: u32) -> Option<String> {
         session.send("Runtime.evaluate", settled).await?;
         jpeg(session, quality, TIMEOUT).await
     };
-    tokio::time::timeout(FINAL_FRAME, captured)
-        .await
-        .ok()?
-        .ok()
+    tokio::time::timeout(FINAL_FRAME, captured).await.ok()?.ok()
 }

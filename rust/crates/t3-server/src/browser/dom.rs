@@ -41,7 +41,7 @@ pub(super) struct Progress {
 }
 
 impl Progress {
-    fn new(timeout: Duration) -> Self {
+    pub(super) fn new(timeout: Duration) -> Self {
         Self {
             deadline: Instant::now() + timeout,
             timeout,
@@ -65,11 +65,10 @@ impl Progress {
 /// Runs one API call under its time limit.
 pub(super) async fn limited<T>(
     api: &str,
-    timeout: Duration,
-    call: impl AsyncFnOnce(&Progress) -> Result<T>,
+    progress: &Progress,
+    call: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    let progress = Progress::new(timeout);
-    let answer = tokio::time::timeout_at(progress.deadline.into(), call(&progress)).await;
+    let answer = tokio::time::timeout_at(progress.deadline.into(), call).await;
     match answer {
         Ok(answer) => answer.map_err(|error| error.named(api)),
         Err(_) => Err(progress.expired().named(api)),
@@ -903,11 +902,11 @@ impl Page {
 
     /// Tries `step` until it has something, at Playwright's pace. A step that only failed
     /// because its document went away counts as nothing found yet.
-    async fn until<T>(
+    async fn until<T, F: Future<Output = Result<Option<T>>>>(
         &self,
         progress: &Progress,
         waits: &[u64],
-        mut step: impl AsyncFnMut() -> Result<Option<T>>,
+        step: impl Fn() -> F,
     ) -> Result<T> {
         let most = u64::try_from(progress.timeout.as_millis() / 5).unwrap_or(u64::MAX);
         let waits: Vec<u64> = waits
@@ -943,15 +942,15 @@ impl Page {
     }
 
     /// Acts on the first match once it can: finds the element again whenever the page replaces it.
-    async fn on_element<T>(
+    async fn on_element<T, F: Future<Output = Result<Step<T>>>>(
         self: &Arc<Self>,
         progress: &Progress,
         selector: &str,
         see_frame: bool,
         checks: bool,
-        mut action: impl AsyncFnMut(&Element) -> Result<Step<T>>,
+        action: impl Fn(Element) -> F,
     ) -> Result<T> {
-        self.until(progress, &RETRY_QUERY, async || {
+        self.until(progress, &RETRY_QUERY, || async {
             if checks {
                 self.settle_navigation().await;
             }
@@ -961,7 +960,7 @@ impl Page {
             if see_frame && !element.frame_visible {
                 return Ok(None);
             }
-            Ok(match action(&element).await? {
+            Ok(match action(element).await? {
                 Step::Done(done) => Some(done),
                 Step::Again(_) => None,
             })
@@ -971,10 +970,10 @@ impl Page {
 
     /// `_retryAction`: repeats a step on the same element until it goes through or the element
     /// leaves the document.
-    async fn retry<T>(
+    async fn retry<T, F: Future<Output = Result<Step<T>>>>(
         &self,
         checks: bool,
-        mut step: impl AsyncFnMut(usize) -> Result<Step<T>>,
+        step: impl Fn(usize) -> F,
     ) -> Result<Step<T>> {
         let mut tries = 0;
         loop {
@@ -1005,7 +1004,7 @@ impl Page {
         action: Pointer,
     ) -> Result<Step<()>> {
         let checks = !matches!(action, Pointer::Release { .. });
-        self.retry(checks, async |tries| {
+        self.retry(checks, |tries| async move {
             self.pointer_once(progress, element, action, tries).await
         })
         .await
@@ -1018,7 +1017,7 @@ impl Page {
         action: Pointer,
         tries: usize,
     ) -> Result<Step<()>> {
-        let scroll = async || -> Result<Step<()>> {
+        let scroll = || async {
             let place = match tries % 4 {
                 0 => return element.scroll_into_view().await,
                 1 => "end",
@@ -1167,9 +1166,10 @@ impl Page {
         count: u32,
         timeout: Duration,
     ) -> Result<()> {
-        limited("locator.click", timeout, async |progress| {
-            self.on_element(progress, selector, true, true, async |element| {
-                self.pointer(progress, element, Pointer::Click { button, count })
+        let progress = &Progress::new(timeout);
+        limited("locator.click", progress, async {
+            self.on_element(progress, selector, true, true, |element| async move {
+                self.pointer(progress, &element, Pointer::Click { button, count })
                     .await
             })
             .await
@@ -1178,9 +1178,10 @@ impl Page {
     }
 
     pub async fn hover(self: &Arc<Self>, selector: &str, timeout: Duration) -> Result<()> {
-        limited("locator.hover", timeout, async |progress| {
-            self.on_element(progress, selector, true, true, async |element| {
-                self.pointer(progress, element, Pointer::Hover).await
+        let progress = &Progress::new(timeout);
+        limited("locator.hover", progress, async {
+            self.on_element(progress, selector, true, true, |element| async move {
+                self.pointer(progress, &element, Pointer::Hover).await
             })
             .await
         })
@@ -1194,13 +1195,14 @@ impl Page {
         steps: u32,
         timeout: Duration,
     ) -> Result<()> {
-        limited("locator.dragTo", timeout, async |progress| {
-            self.on_element(progress, source, true, true, async |element| {
-                self.pointer(progress, element, Pointer::Press).await
+        let progress = &Progress::new(timeout);
+        limited("locator.dragTo", progress, async {
+            self.on_element(progress, source, true, true, |element| async move {
+                self.pointer(progress, &element, Pointer::Press).await
             })
             .await?;
-            self.on_element(progress, target, true, false, async |element| {
-                self.pointer(progress, element, Pointer::Release { steps })
+            self.on_element(progress, target, true, false, |element| async move {
+                self.pointer(progress, &element, Pointer::Release { steps })
                     .await
             })
             .await
@@ -1214,9 +1216,10 @@ impl Page {
         value: &str,
         timeout: Duration,
     ) -> Result<()> {
-        limited("locator.fill", timeout, async |progress| {
-            self.on_element(progress, selector, true, true, async |element| {
-                self.retry(true, async |_| {
+        let progress = &Progress::new(timeout);
+        limited("locator.fill", progress, async {
+            self.on_element(progress, selector, true, true, |element| async move {
+                self.retry(true, |_| async {
                     let answer = element
                         .try_call(
                             "async (helper, node, { value, frameVisible }) => \
@@ -1254,9 +1257,10 @@ impl Page {
         options: &[Value],
         timeout: Duration,
     ) -> Result<Vec<String>> {
-        limited("locator.selectOption", timeout, async |progress| {
-            self.on_element(progress, selector, true, true, async |element| {
-                self.retry(true, async |_| {
+        let progress = &Progress::new(timeout);
+        limited("locator.selectOption", progress, async {
+            self.on_element(progress, selector, true, true, |element| async move {
+                self.retry(true, |_| async {
                     let answer = element
                         .try_call(
                             "async (helper, node, { options, frameVisible }) => \
@@ -1296,7 +1300,7 @@ impl Page {
         selector: &str,
         world: World,
     ) -> Result<Element> {
-        self.until(progress, &RETRY_QUERY, async || {
+        self.until(progress, &RETRY_QUERY, || async {
             self.settle_navigation().await;
             let Some(element) = self.query(selector, true, false).await? else {
                 return Ok(None);
@@ -1318,7 +1322,8 @@ impl Page {
         argument: Value,
         timeout: Duration,
     ) -> Result<Value> {
-        limited("locator.evaluate", timeout, async |progress| {
+        let progress = &Progress::new(timeout);
+        limited("locator.evaluate", progress, async {
             let element = self.element(progress, selector, World::Main).await?;
             let mut answer = element
                 .context
@@ -1346,30 +1351,27 @@ impl Page {
     }
 
     pub async fn scroll_to(self: &Arc<Self>, selector: &str, timeout: Duration) -> Result<()> {
-        limited(
-            "locator.scrollIntoViewIfNeeded",
-            timeout,
-            async |progress| {
-                let element = self.element(progress, selector, World::Utility).await?;
-                let done = self
-                    .retry(true, async |_| {
-                        match element.wait_for_states(progress, &["stable"], true).await? {
-                            Step::Done(()) => {}
-                            waiting @ Step::Again(_) => return Ok(waiting),
-                        }
-                        let scrolled = element.scroll_into_view().await?;
-                        if matches!(scrolled, Step::Again(Blocked::Later)) {
-                            progress.saw("element is not visible");
-                        }
-                        Ok(scrolled)
-                    })
-                    .await?;
-                match done {
-                    Step::Done(()) => Ok(()),
-                    Step::Again(_) => Err(Error::other(NOT_ATTACHED)),
-                }
-            },
-        )
+        let progress = &Progress::new(timeout);
+        limited("locator.scrollIntoViewIfNeeded", progress, async {
+            let element = self.element(progress, selector, World::Utility).await?;
+            let done = self
+                .retry(true, |_| async {
+                    match element.wait_for_states(progress, &["stable"], true).await? {
+                        Step::Done(()) => {}
+                        waiting @ Step::Again(_) => return Ok(waiting),
+                    }
+                    let scrolled = element.scroll_into_view().await?;
+                    if matches!(scrolled, Step::Again(Blocked::Later)) {
+                        progress.saw("element is not visible");
+                    }
+                    Ok(scrolled)
+                })
+                .await?;
+            match done {
+                Step::Done(()) => Ok(()),
+                Step::Again(_) => Err(Error::other(NOT_ATTACHED)),
+            }
+        })
         .await
     }
 
@@ -1378,7 +1380,8 @@ impl Page {
         selector: &str,
         timeout: Duration,
     ) -> Result<Option<Rect>> {
-        limited("locator.boundingBox", timeout, async |progress| {
+        let progress = &Progress::new(timeout);
+        limited("locator.boundingBox", progress, async {
             let element = self.element(progress, selector, World::Utility).await?;
             element.bounding_box().await
         })
@@ -1412,7 +1415,8 @@ impl Page {
         selector: &str,
         timeout: Duration,
     ) -> Result<Option<String>> {
-        limited("locator.elementHandle", timeout, async |progress| {
+        let progress = &Progress::new(timeout);
+        limited("locator.elementHandle", progress, async {
             let element = self.element(progress, selector, World::Utility).await?;
             let node = element
                 .context
@@ -1433,14 +1437,11 @@ impl Page {
         paths: &[String],
         timeout: Duration,
     ) -> Result<()> {
-        limited("locator.setInputFiles", timeout, async |progress| {
+        let progress = &Progress::new(timeout);
+        limited("locator.setInputFiles", progress, async {
             all_exist(paths).await?;
-            self.on_element(
-                progress,
-                selector,
-                false,
-                true,
-                async |element| match element.file_input(paths.len()).await? {
+            self.on_element(progress, selector, false, true, |element| async move {
+                match element.file_input(paths.len()).await? {
                     None => Ok(Step::Again(Blocked::NotConnected)),
                     Some(object) => {
                         element
@@ -1453,8 +1454,8 @@ impl Page {
                             .await?;
                         Ok(Step::Done(()))
                     }
-                },
-            )
+                }
+            })
             .await
         })
         .await
@@ -1462,7 +1463,8 @@ impl Page {
 
     /// What the page shows, as Playwright's indented list of roles with refs and boxes.
     pub async fn aria_snapshot(self: &Arc<Self>, timeout: Duration) -> Result<String> {
-        limited("page.ariaSnapshot", timeout, async |progress| {
+        let progress = &Progress::new(timeout);
+        limited("page.ariaSnapshot", progress, async {
             let main = self.main_frame().ok_or_else(Error::closed)?;
             let tree = self.aria_tree(progress, "body,frameset").await?;
             let (_, rendered) = self
@@ -1481,7 +1483,7 @@ impl Page {
 
     async fn aria_tree(self: &Arc<Self>, progress: &Progress, selector: &str) -> Result<Value> {
         let mut found = self
-            .until(progress, &ARIA_WAITS, async || {
+            .until(progress, &ARIA_WAITS, || async {
                 let Some(at) = self.resolve(selector, false).await? else {
                     return Ok(None);
                 };
@@ -1511,15 +1513,19 @@ impl Page {
             .filter(|name| depths.get(name).is_some())
             .map(str::to_owned)
             .collect();
-        let inner = futures_util::future::join_all(refs.iter().map(|name| async move {
-            let selector =
-                format!("aria-ref={name} >> internal:control=enter-frame >> body,frameset");
-            let tree = Box::pin(self.aria_tree(progress, &selector)).await;
-            (name.clone(), tree.unwrap_or_else(|_| json!([])))
-        }))
-        .await
-        .into_iter()
-        .collect::<std::collections::HashMap<_, _>>();
+        let inner: Vec<_> = refs
+            .iter()
+            .map(|name| async move {
+                let selector =
+                    format!("aria-ref={name} >> internal:control=enter-frame >> body,frameset");
+                let tree = Box::pin(self.aria_tree(progress, &selector)).await;
+                (name.clone(), tree.unwrap_or_else(|_| json!([])))
+            })
+            .collect();
+        let inner = futures_util::future::join_all(inner)
+            .await
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>();
         let mut tree = found["json"].take();
         fill_frames(&mut tree, &inner);
         Ok(tree)
@@ -1625,7 +1631,8 @@ impl FileChooser {
     }
 
     pub async fn set_paths(&self, paths: &[String], timeout: Duration) -> Result<()> {
-        limited("fileChooser.setFiles", timeout, async |_| {
+        let progress = &Progress::new(timeout);
+        limited("fileChooser.setFiles", progress, async {
             all_exist(paths).await?;
             let object = self
                 .element

@@ -55,7 +55,7 @@ async fn handle(
     payload: &Value,
 ) -> Result<Reply, String> {
     let previews = &state.host.previews;
-    let answer = |result: Result<Value, sessions::PreviewError>| match result {
+    let answer = |result: Result<Value, PreviewError>| match result {
         Ok(value) => success(value),
         Err(error) => fail(error.to_wire()),
     };

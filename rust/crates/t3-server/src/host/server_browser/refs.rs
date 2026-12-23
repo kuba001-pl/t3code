@@ -50,9 +50,8 @@ impl Refs {
 
     /// Replaces the browser's own refs in a tree by ones of this generation.
     pub fn issue(&self, tree: &str, generation: &str) -> String {
-        static REF: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"\[ref=((?:f[0-9]+)?e[0-9]+)\]").expect("valid pattern")
-        });
+        static REF: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\[ref=((?:f[0-9]+)?e[0-9]+)\]").expect("valid pattern"));
         let mut state = lock(&self.0);
         REF.replace_all(tree, |found: &regex::Captures| {
             let issued = format!("t3-{generation}-{}", &found[1]);
@@ -69,12 +68,10 @@ impl Refs {
             Regex::new(r#"\\.|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`"#)
                 .expect("valid pattern")
         });
-        static USES_REF: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"(?:^|>>)\s*\*?aria-ref\s*=").expect("valid pattern")
-        });
-        static ONLY_REF: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"^\s*aria-ref\s*=\s*(\S+)\s*$").expect("valid pattern")
-        });
+        static USES_REF: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?:^|>>)\s*\*?aria-ref\s*=").expect("valid pattern"));
+        static ONLY_REF: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^\s*aria-ref\s*=\s*(\S+)\s*$").expect("valid pattern"));
         let Some(selector) = input["locator"]
             .as_str()
             .or_else(|| input["selector"].as_str())

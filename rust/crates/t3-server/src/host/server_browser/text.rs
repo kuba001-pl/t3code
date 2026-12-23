@@ -74,7 +74,8 @@ pub fn without_data_payload(url: &str) -> Cow<'_, str> {
             return u32::from_str_radix(&code[1..], 16)
                 .ok()
                 .and_then(char::from_u32)
-                .unwrap_or('\u{1}');
+                .unwrap_or('\u{1}')
+                .to_string();
         }
         match code {
             "t" => '\t',
@@ -84,6 +85,7 @@ pub fn without_data_payload(url: &str) -> Cow<'_, str> {
             "\\" => '\\',
             _ => '\u{1}',
         }
+        .to_string()
     });
     let read: String = decoded
         .chars()

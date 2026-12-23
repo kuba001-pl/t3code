@@ -33,7 +33,9 @@ const UNATTACHED: Size = Size {
 pub enum Answer {
     Page(Dialog),
     /// A paused request that asks for a sign-in.
-    Auth { request: String },
+    Auth {
+        request: String,
+    },
 }
 
 pub struct PendingDialog {
@@ -235,14 +237,15 @@ impl Tab {
         let cdp = page.new_session().await?;
         let refs = Arc::new(Refs::default());
         let revoked = refs.clone();
-        let crash = (adopted.is_none() && snapshot["navStatus"]["_tag"] == "LoadFailed").then(|| {
-            let failed = &snapshot["navStatus"];
-            json!({
-                "url": failed["url"],
-                "code": failed["code"],
-                "description": failed["description"],
-            })
-        });
+        let crash =
+            (adopted.is_none() && snapshot["navStatus"]["_tag"] == "LoadFailed").then(|| {
+                let failed = &snapshot["navStatus"];
+                json!({
+                    "url": failed["url"],
+                    "code": failed["code"],
+                    "description": failed["description"],
+                })
+            });
         let setting = snapshot
             .get("viewport")
             .filter(|setting| setting.is_object())
@@ -379,7 +382,8 @@ impl Tab {
         );
         self.state().initial_navigation = Some(navigation.clone());
         if self.control.agent_id().is_some() {
-            self.control.track(start(async move { drop(navigation.await) }, ()));
+            self.control
+                .track(start(async move { drop(navigation.await) }, ()));
         }
     }
 
@@ -466,9 +470,7 @@ impl Tab {
     }
 
     fn is_main_navigation(&self, request: &Request) -> bool {
-        request.is_navigation
-            && request.frame.is_some()
-            && request.frame == self.page.main_frame()
+        request.is_navigation && request.frame.is_some() && request.frame == self.page.main_frame()
     }
 
     fn requested(self: &Arc<Self>, request: &Arc<Request>) {
@@ -652,8 +654,7 @@ impl Tab {
                         return;
                     }
                     let same = same_error(state.load_error.as_ref(), load_error.as_ref());
-                    if nav_status["_tag"] == "Success"
-                        && (state.generation != generation || !same)
+                    if nav_status["_tag"] == "Success" && (state.generation != generation || !same)
                     {
                         return;
                     }
@@ -741,7 +742,11 @@ impl Tab {
     fn title_changed(self: &Arc<Self>, world: i64) {
         {
             let mut state = self.state();
-            if state.title_watch.take_if(|(known, _)| *known == world).is_none() {
+            if state
+                .title_watch
+                .take_if(|(known, _)| *known == world)
+                .is_none()
+            {
                 return;
             }
             // A dropped tab's page can still change its title while it unloads.
@@ -1044,11 +1049,7 @@ impl Tab {
     }
 
     /// Notes what the agent did, and how it went, for snapshots.
-    pub async fn acting<T>(
-        &self,
-        action: &str,
-        run: impl Future<Output = Result<T>>,
-    ) -> Result<T> {
+    pub async fn acting<T>(&self, action: &str, run: impl Future<Output = Result<T>>) -> Result<T> {
         let id = uuid::Uuid::new_v4().to_string();
         let event = json!({
             "id": id,
@@ -1060,7 +1061,11 @@ impl Tab {
         let result = run.await;
         let mut state = self.state();
         if let Some(event) = state.actions.iter_mut().find(|event| event["id"] == *id) {
-            event["status"] = json!(if result.is_ok() { "succeeded" } else { "failed" });
+            event["status"] = json!(if result.is_ok() {
+                "succeeded"
+            } else {
+                "failed"
+            });
             event["completedAt"] = json!(now_iso());
             if let Err(failure) = &result {
                 let message = failure.message();
@@ -1161,9 +1166,7 @@ impl Tab {
                 .find(&tab.named())
                 .filter(|snapshot| snapshot["runtime"] == "server")
                 .ok_or(Failure::TabNotFound)?;
-            tab.server
-                .create_tab(&snapshot, Some(tab.page.url()))
-                .await
+            tab.server.create_tab(&snapshot, Some(tab.page.url())).await
         });
     }
 

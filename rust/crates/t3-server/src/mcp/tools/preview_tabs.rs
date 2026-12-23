@@ -7,7 +7,10 @@ use crate::SharedState;
 use crate::mcp::{Caller, ThreadCaller, ToolResult};
 
 /// `requireThreadMcpCapability("preview")`.
-fn own_thread<'a>(state: &SharedState, caller: &'a Caller) -> Result<&'a ThreadCaller, Value> {
+pub(super) fn own_thread<'a>(
+    state: &SharedState,
+    caller: &'a Caller,
+) -> Result<&'a ThreadCaller, Value> {
     caller
         .thread
         .as_ref()
@@ -37,9 +40,21 @@ pub async fn list(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
 pub async fn close(state: &SharedState, caller: &Caller, args: &Value) -> ToolResult {
     super::delegate::acts_as_caller(state, caller).await?;
     let thread = own_thread(state, caller)?;
-    state
-        .host
-        .previews
-        .close(&thread.thread_id, args["tabId"].as_str());
+    let tab = args["tabId"].as_str().unwrap_or_default();
+    let listed = state.host.previews.list(&thread.thread_id);
+    let in_browser = listed["sessions"].as_array().is_some_and(|sessions| {
+        sessions
+            .iter()
+            .any(|session| session["tabId"] == tab && session["runtime"] == "server")
+    });
+    if in_browser {
+        super::preview::close(state, caller, tab).await?;
+    } else {
+        state
+            .host
+            .browser
+            .close_tabs(&thread.thread_id, Some(tab))
+            .await;
+    }
     ok(json!({}))
 }

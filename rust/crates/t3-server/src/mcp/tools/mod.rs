@@ -26,6 +26,7 @@ pub mod pr_create;
 pub mod pr_forge;
 pub mod pr_guides;
 pub mod pr_watch;
+pub mod preview;
 mod preview_tabs;
 pub mod project;
 pub mod project_clone;
@@ -101,6 +102,8 @@ fn call<'a>(
             "t3_thread_handoff" => thread_handoff::propose(state, caller, &args).await,
             "t3_preview_list" => preview_tabs::list(state, caller, &args).await,
             "t3_preview_close" => preview_tabs::close(state, caller, &args).await,
+            "preview_snapshot" => preview::snapshot(state, caller, &args).await,
+            name if name.starts_with("preview_") => preview::call(state, caller, name, &args).await,
             "html_preview" => html::preview(state, caller, &args).await,
             "html_render" => html::render(state, caller, &args).await,
             "t3_thread_organize" => organize::organize(state, caller, &args).await,

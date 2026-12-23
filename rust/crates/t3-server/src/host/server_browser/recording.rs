@@ -56,7 +56,9 @@ fn screencast() -> Value {
 
 /// A stalled viewer or recording keeps its own late answer; the capture goes on without it.
 async fn settle(pending: Vec<Turn>) -> bool {
-    tokio::time::timeout(SETTLE, join_all(pending)).await.is_ok()
+    tokio::time::timeout(SETTLE, join_all(pending))
+        .await
+        .is_ok()
 }
 
 async fn encode(encoder: &Page, data: &str, width: u32) -> crate::browser::Result<bool> {
@@ -89,7 +91,9 @@ impl Recording {
                 let Some(Frame { data, width }) = next else {
                     break;
                 };
-                let accepted = encode(&recording.encoder, &data, width).await.unwrap_or(true);
+                let accepted = encode(&recording.encoder, &data, width)
+                    .await
+                    .unwrap_or(true);
                 if !accepted {
                     lock(&recording.delivery).next = None;
                     let _ = recording
@@ -405,7 +409,11 @@ impl Tab {
         };
         // Recorded, the click waits until the cursor has glided there, which begins once the
         // encoder's page answers. One that is closing or stalled never does.
-        let glide = if encoder.is_some() { GLIDE } else { CURSOR_MOVE };
+        let glide = if encoder.is_some() {
+            GLIDE
+        } else {
+            CURSOR_MOVE
+        };
         let _ = tokio::time::timeout(glide, show(false)).await;
         tokio::time::sleep(glide).await;
         if phase == Phase::Click {
@@ -433,7 +441,9 @@ async fn export(encoder: &Arc<Page>, target: &std::path::Path, bytes: u64) -> Re
         .await
         .map_or(0, |saved| saved.len());
     if size != bytes {
-        return Err(Failure::Other("The recording download is incomplete.".into()));
+        return Err(Failure::Other(
+            "The recording download is incomplete.".into(),
+        ));
     }
     Ok(())
 }

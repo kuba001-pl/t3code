@@ -252,7 +252,7 @@ async fn read_submission(
     Ok(decode_submit(&share, &text).map(|(s, t)| (s, t, uploads)))
 }
 
-fn multipart_boundary(content_type: &str) -> Option<String> {
+pub(crate) fn multipart_boundary(content_type: &str) -> Option<String> {
     content_type.split(';').skip(1).find_map(|param| {
         let (key, value) = param.trim().split_once('=')?;
         key.eq_ignore_ascii_case("boundary")
@@ -260,11 +260,11 @@ fn multipart_boundary(content_type: &str) -> Option<String> {
     })
 }
 
-struct Part {
-    name: String,
-    filename: Option<String>,
-    content_type: Option<String>,
-    body: Vec<u8>,
+pub(crate) struct Part {
+    pub name: String,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
 }
 
 fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
@@ -276,7 +276,12 @@ fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 }
 
 fn disposition_param(header: &str, key: &str) -> Option<String> {
-    header.split(';').skip(1).find_map(|param| {
+    let mut quoted = false;
+    let params = header.split(|c: char| {
+        quoted ^= c == '"';
+        c == ';' && !quoted
+    });
+    params.skip(1).find_map(|param| {
         let (k, v) = param.trim().split_once('=')?;
         k.trim()
             .eq_ignore_ascii_case(key)
@@ -285,7 +290,7 @@ fn disposition_param(header: &str, key: &str) -> Option<String> {
 }
 
 /// A plain `multipart/form-data` reader: parts split on the boundary, each with its headers.
-fn parse_multipart(body: &[u8], boundary: &str) -> Option<Vec<Part>> {
+pub(crate) fn parse_multipart(body: &[u8], boundary: &str) -> Option<Vec<Part>> {
     let delimiter = format!("--{boundary}");
     let mut position = find(body, delimiter.as_bytes(), 0)? + delimiter.len();
     let mut parts = Vec::new();

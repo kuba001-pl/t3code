@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use super::connection::lock;
-use super::dom::limited;
+use super::dom::{Progress, limited};
 use super::error::{Error, Kind, Result};
 use super::frames::{Lifecycle, Navigation, World};
 use super::page::Page;
@@ -78,7 +78,8 @@ impl Page {
         until: Lifecycle,
         timeout: Duration,
     ) -> Result<()> {
-        limited("page.goto", timeout, async |_| {
+        let progress = &Progress::new(timeout);
+        limited("page.goto", progress, async {
             let url = completed(url);
             let (main, before) = self.mark()?;
             let answer = self
@@ -144,7 +145,8 @@ impl Page {
     }
 
     pub async fn reload(self: &Arc<Self>, until: Lifecycle, timeout: Duration) -> Result<()> {
-        limited("page.reload", timeout, async |_| {
+        let progress = &Progress::new(timeout);
+        limited("page.reload", progress, async {
             let (_, before) = self.mark()?;
             self.session.send("Page.reload", json!({})).await?;
             self.arrive(before, true, until).await
@@ -174,11 +176,13 @@ impl Page {
 
     /// Whether there was a page to go back to.
     pub async fn go_back(self: &Arc<Self>, until: Lifecycle, timeout: Duration) -> Result<bool> {
-        limited("page.goBack", timeout, async |_| self.step(-1, until).await).await
+        let progress = &Progress::new(timeout);
+        limited("page.goBack", progress, self.step(-1, until)).await
     }
 
     pub async fn go_forward(self: &Arc<Self>, until: Lifecycle, timeout: Duration) -> Result<bool> {
-        limited("page.goForward", timeout, async |_| {
+        let progress = &Progress::new(timeout);
+        limited("page.goForward", progress, async {
             self.step(1, until).await
         })
         .await
@@ -189,7 +193,8 @@ impl Page {
         until: Lifecycle,
         timeout: Duration,
     ) -> Result<()> {
-        limited("page.waitForLoadState", timeout, async |_| {
+        let progress = &Progress::new(timeout);
+        limited("page.waitForLoadState", progress, async {
             self.reached(until).await
         })
         .await

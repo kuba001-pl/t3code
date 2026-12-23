@@ -92,7 +92,11 @@ fn preset_or_size(input: &Value) -> Result<Value> {
         } else {
             input["orientation"] == "portrait"
         };
-        let (width, height) = if swap { (height, width) } else { (width, height) };
+        let (width, height) = if swap {
+            (height, width)
+        } else {
+            (width, height)
+        };
         return Ok(json!({
             "_tag": "preset",
             "width": width,
@@ -101,7 +105,9 @@ fn preset_or_size(input: &Value) -> Result<Value> {
         }));
     }
     if !(input["width"].is_number() && input["height"].is_number()) {
-        return Err(execution("Custom preview viewport requires width and height"));
+        return Err(execution(
+            "Custom preview viewport requires width and height",
+        ));
     }
     Ok(json!({"_tag": "freeform", "width": input["width"], "height": input["height"]}))
 }
@@ -167,7 +173,11 @@ impl Tab {
         failure["url"] = json!(url);
         let description = failure["description"].as_str().unwrap_or_default();
         let message = format!("Navigation to {url} failed: {description}");
-        Err(detailed("PreviewAutomationExecutionError", message, failure))
+        Err(detailed(
+            "PreviewAutomationExecutionError",
+            message,
+            failure,
+        ))
     }
 
     /// Lets the page answer before it is left. A dialog also leaves it silent, but then its script
@@ -193,7 +203,12 @@ impl Tab {
         };
         self.leave_busy_page(Some(timeout / 2)).await;
         let (page, target) = (self.page.clone(), url.to_owned());
-        let going = async move { Ok(page.goto(&target, Lifecycle::Commit, left()).await.map(drop)?) };
+        let going = async move {
+            Ok(page
+                .goto(&target, Lifecycle::Commit, left())
+                .await
+                .map(drop)?)
+        };
         let Some(readiness) = readiness else {
             let tab = self.clone();
             self.control.track(start(
@@ -275,10 +290,14 @@ impl Tab {
         self.apply_rendering(snapshot).await?;
         let request = &event["request"];
         if request["clear"] == "cookies" {
-            self.cdp.send("Network.clearBrowserCookies", json!({})).await?;
+            self.cdp
+                .send("Network.clearBrowserCookies", json!({}))
+                .await?;
         }
         if request["clear"] == "cache" {
-            self.cdp.send("Network.clearBrowserCache", json!({})).await?;
+            self.cdp
+                .send("Network.clearBrowserCache", json!({}))
+                .await?;
         }
         if request["hardReload"] == true {
             self.state().pending_initial_url = None;
@@ -296,7 +315,9 @@ impl Tab {
         // Time a request spent waiting for its turn counts, so its work ends before its answer
         // is given up on.
         let hurried = || {
-            let left = deadline.saturating_duration_since(Instant::now()).as_millis();
+            let left = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis();
             let mut input = input.clone();
             if !input.is_object() {
                 input = json!({});
@@ -649,9 +670,8 @@ impl ServerBrowser {
             });
         }
         // Another session's tab must be named; having read it grants no takeover.
-        Ok(found.filter(|tab| {
-            request.explicit || tab.control.agent_id() == request.agent.as_deref()
-        }))
+        Ok(found
+            .filter(|tab| request.explicit || tab.control.agent_id() == request.agent.as_deref()))
     }
 
     async fn open(self: &Arc<Self>, request: &Request, deadline: Instant) -> Result<Value> {
@@ -671,9 +691,7 @@ impl ServerBrowser {
             let profile = self
                 .profiles
                 .resolve(input["profileId"].as_str())
-                .map_err(|message| {
-                    operation("PreviewAutomationUnknownProfileError", message)
-                })?;
+                .map_err(|message| operation("PreviewAutomationUnknownProfileError", message))?;
             self.close_idle();
             let mut wanted = json!({"threadId": request.thread});
             if let Some(url) = &url {
@@ -765,7 +783,10 @@ impl Tab {
                 if url.is_some() && !self.has_sign_in() {
                     let _ = self
                         .settle_on_auth(async {
-                            Ok(self.page.wait_for_load_state(Lifecycle::Load, timeout).await?)
+                            Ok(self
+                                .page
+                                .wait_for_load_state(Lifecycle::Load, timeout)
+                                .await?)
                         })
                         .await;
                 }
@@ -799,8 +820,7 @@ impl Tab {
                 let left = deadline.saturating_duration_since(Instant::now());
                 let mut joined = self.joined.subscribe();
                 if !self.is_visible() {
-                    let _ =
-                        tokio::time::timeout(REVEAL_WAIT.min(left), joined.changed()).await;
+                    let _ = tokio::time::timeout(REVEAL_WAIT.min(left), joined.changed()).await;
                 }
             }
         }

@@ -1,6 +1,7 @@
 //! The browser this server runs for agents (`apps/server/src/preview/ServerBrowser*.ts`).
 
 pub mod actions;
+pub mod broker;
 pub mod capture;
 pub mod contexts;
 pub mod control;
@@ -14,6 +15,7 @@ pub mod recording;
 mod refs;
 mod scripts;
 mod snapshot;
+pub mod stream;
 pub mod tab;
 pub mod text;
 pub mod viewer;
@@ -123,6 +125,7 @@ pub struct ServerBrowser {
     downloads: PathBuf,
     attachments: PathBuf,
     tables: Mutex<Tables>,
+    pub broker: broker::Broker,
 }
 
 impl ServerBrowser {
@@ -165,6 +168,7 @@ impl ServerBrowser {
                 downloads: folder.join("downloads"),
                 attachments: config.attachments_dir(),
                 tables: Mutex::default(),
+                broker: broker::Broker::default(),
             }
         })
     }
@@ -536,8 +540,7 @@ impl ServerBrowser {
 
     fn mark_used(&self, request: &Request) {
         for tab in self.tabs() {
-            let own = request.agent.is_some()
-                && tab.control.agent_id() == request.agent.as_deref();
+            let own = request.agent.is_some() && tab.control.agent_id() == request.agent.as_deref();
             if tab.thread_id == request.thread
                 && (own || request.tab.as_deref() == Some(&tab.tab_id))
             {

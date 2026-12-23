@@ -225,6 +225,11 @@ pub enum ToolOutput {
         metadata: Value,
         png: Vec<u8>,
     },
+    /// Content blocks of the tool's own, beside the structured result.
+    Blocks {
+        content: Vec<Value>,
+        structured: Value,
+    },
 }
 
 /// `Err` carries the tool's tagged failure.
@@ -1168,6 +1173,7 @@ fn image_tool_operation(name: &str) -> Option<&'static str> {
     match name {
         "device_screenshot" => Some("screenshot"),
         "html_preview" => Some("preview"),
+        "preview_snapshot" => Some("snapshot"),
         _ => None,
     }
 }
@@ -1193,6 +1199,14 @@ pub fn tool_result(name: &str, result: ToolResult) -> Value {
                 },
             ],
             "structuredContent": metadata,
+            "isError": false,
+        }),
+        Ok(ToolOutput::Blocks {
+            content,
+            structured,
+        }) => json!({
+            "content": content,
+            "structuredContent": structured,
             "isError": false,
         }),
         Err(failure) => {
@@ -1234,7 +1248,8 @@ fn image_tool_failure(name: &str, operation: &str, failure: &Value) -> Value {
         "html_preview" if tag != "OrchestratorMcpFailure" && tag != "AiError" => {
             "HTML preview failed.".to_owned()
         }
-        _ => message,
+        "preview_snapshot" => format!("Preview snapshot failed: {message}"),
+        _ => message.clone(),
     };
     json!({
         "content": [{"type": "text", "text": text}],
@@ -1242,7 +1257,7 @@ fn image_tool_failure(name: &str, operation: &str, failure: &Value) -> Value {
             "_tag": tag,
             "operation": operation,
             "failureCount": 1,
-            "message": text,
+            "message": if name == "preview_snapshot" { &message } else { &text },
         }},
         "isError": true,
     })
@@ -1554,6 +1569,7 @@ fn linked_environment(
 /// The checks the TS input schemas add beyond JSON Schema (`Schema.makeFilter`), for the tools
 /// this server runs.
 fn refine(name: &str, args: &serde_json::Map<String, Value>) -> Result<(), String> {
+    tools::preview::refine(name, args)?;
     let given = |key: &str| args.get(key).is_some_and(|value| !value.is_null());
     if name == "t3_thread_update"
         && (args.get("action") == Some(&json!("rename"))) != given("title")

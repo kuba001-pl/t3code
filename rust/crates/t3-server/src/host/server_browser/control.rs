@@ -140,7 +140,7 @@ impl SessionControl {
         &self,
         state: &mut State,
         run: impl Future<Output = Result<A>> + Send + 'static,
-    ) -> impl Future<Output = Result<A>> + Send + use<A> {
+    ) -> BoxFuture<'static, Result<A>> {
         state.latest = None;
         let (ended, end) = oneshot::channel::<()>();
         let (answer, answered) = oneshot::channel();
@@ -155,7 +155,7 @@ impl SessionControl {
             pending.await;
             drop(ended);
         });
-        async move { answered.await.unwrap_or_else(|_| Err(closed())) }
+        async move { answered.await.unwrap_or_else(|_| Err(closed())) }.boxed()
     }
 
     /// An action can answer before its navigation arrives, while later actions still wait for it.
@@ -182,7 +182,7 @@ impl SessionControl {
         allowed: Allowed,
         deadline: Option<Instant>,
         run: impl Future<Output = Result<A>> + Send + 'static,
-    ) -> Result<impl Future<Output = Result<A>> + Send + use<A>> {
+    ) -> Result<BoxFuture<'static, Result<A>>> {
         let mut state = lock(&self.0.state);
         if state.closed {
             return Err(closed());
@@ -273,14 +273,14 @@ impl SessionControl {
         &self,
         viewer: &str,
         run: impl Future<Output = Result<A>> + Send + 'static,
-    ) -> impl Future<Output = Result<A>> + Send + use<A> {
+    ) -> BoxFuture<'static, Result<A>> {
         let viewer = viewer.to_owned();
         let turn = self.act(
             Box::new(move |state| state.owner.as_deref() == Some(&viewer)),
             None,
             run,
         );
-        async move { turn?.await }
+        async move { turn?.await }.boxed()
     }
 
     /// Joins work of the same kind that is next in line; the running action and what lies between
@@ -342,7 +342,7 @@ impl SessionControl {
     }
 
     /// Makes `viewer` the owner; the answer comes once earlier work is done.
-    pub fn take(&self, viewer: &str) -> impl Future<Output = Result<()>> + Send + use<> {
+    pub fn take(&self, viewer: &str) -> BoxFuture<'static, Result<()>> {
         let refused = {
             let mut state = lock(&self.0.state);
             if state.closed {
@@ -368,13 +368,14 @@ impl SessionControl {
                 (None, None) => Ok(()),
             }
         }
+        .boxed()
     }
 
     pub fn release(
         &self,
         viewer: &str,
         after: impl Future<Output = ()> + Send + 'static,
-    ) -> impl Future<Output = Result<()>> + Send + use<> {
+    ) -> BoxFuture<'static, Result<()>> {
         let turn = {
             let mut state = lock(&self.0.state);
             if state.closed {
@@ -397,7 +398,7 @@ impl SessionControl {
         if turn.is_ok() {
             (self.0.changed)();
         }
-        async move { turn?.await }
+        async move { turn?.await }.boxed()
     }
 
     /// Ends all control. Work under way still finishes.

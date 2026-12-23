@@ -515,12 +515,15 @@ impl Page {
                 .map(|frame| frame.id.clone())
                 .collect()
         };
-        let answers = frames.iter().map(|frame| {
-            self.unless_stalled(
-                frame,
-                self.evaluate_frame(frame, World::Utility, expression),
-            )
-        });
+        let answers: Vec<_> = frames
+            .iter()
+            .map(|frame| {
+                self.unless_stalled(
+                    frame,
+                    self.evaluate_frame(frame, World::Utility, expression),
+                )
+            })
+            .collect();
         futures_util::future::join_all(answers)
             .await
             .into_iter()

@@ -63,6 +63,7 @@ pub fn router(state: SharedState) -> Router {
         .merge(crate::peer::serve::routes())
         .merge(crate::host::assets::routes())
         .merge(crate::host::preview_tunnel::routes())
+        .merge(crate::host::server_browser::stream::routes())
         .merge(crate::guest::http::routes())
         .fallback(crate::static_app::handle)
         .layer(middleware::from_fn_with_state(state.clone(), cors))
