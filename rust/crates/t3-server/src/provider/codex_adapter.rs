@@ -243,6 +243,24 @@ impl TurnTokenUsageState {
     }
 }
 
+/// The running tool items by id, in the order they started.
+#[derive(Default)]
+struct OpenTools(Vec<(String, (Value, Value))>);
+
+impl OpenTools {
+    fn insert(&mut self, id: String, tool: (Value, Value)) {
+        match self.0.iter_mut().find(|(known, _)| *known == id) {
+            Some((_, known)) => *known = tool,
+            None => self.0.push((id, tool)),
+        }
+    }
+
+    fn remove(&mut self, id: &str) -> Option<(Value, Value)> {
+        let at = self.0.iter().position(|(known, _)| known == id)?;
+        Some(self.0.remove(at).1)
+    }
+}
+
 pub struct CodexTurn {
     pub ctx: CodexContext,
     /// When each native item was first seen (its `startedAt`).
@@ -273,7 +291,7 @@ pub struct CodexTurn {
     /// The run goes on in a new native turn, so nothing here was cut off.
     pub(super) continues: bool,
     /// Tool items still running, with their last turn item and node.
-    open_tools: HashMap<String, (Value, Value)>,
+    open_tools: OpenTools,
     /// The terminal each command runs in, by item id.
     processes: HashMap<String, String>,
     plan: Option<(String, String, Option<Value>)>,
@@ -354,7 +372,7 @@ impl CodexTurn {
             apps: Vec::new(),
             settled: false,
             continues: false,
-            open_tools: HashMap::new(),
+            open_tools: OpenTools::default(),
             processes: HashMap::new(),
             plan: None,
             proposed_plans: HashMap::new(),
@@ -674,9 +692,8 @@ impl CodexTurn {
 
     /// The process ids of the turn's running commands (`collectTrackedTerminals`).
     pub fn terminals(&self) -> Vec<String> {
-        self.open_tools
-            .keys()
-            .filter_map(|id| self.processes.get(id).cloned())
+        let open = self.open_tools.0.iter();
+        open.filter_map(|(id, _)| self.processes.get(id).cloned())
             .collect()
     }
 
@@ -1197,8 +1214,8 @@ impl CodexTurn {
         if status != "running" {
             self.open_tools.remove(id);
         } else if let [node, item] = events.as_slice() {
-            self.open_tools
-                .insert(id.to_owned(), (node.payload.clone(), item.payload.clone()));
+            let tool = (node.payload.clone(), item.payload.clone());
+            self.open_tools.insert(id.to_owned(), tool);
         }
         events
     }
@@ -1757,7 +1774,7 @@ impl CodexTurn {
         // its commands and persistent tools running.
         let now = now_iso();
         let stopped = if completed { "cancelled" } else { status };
-        let mut tools: Vec<(String, (Value, Value))> = self.open_tools.drain().collect();
+        let mut tools = std::mem::take(&mut self.open_tools).0;
         // Commands end first, then searches, then other tools.
         let rank = |item: &Value| match item["type"].as_str() {
             Some("command_execution") => 0,
@@ -1816,7 +1833,7 @@ impl CodexTurn {
     pub fn has_background_work(&self) -> bool {
         self.images.is_pending()
             || !self.apps.is_empty()
-            || self.open_tools.values().any(|(_, item)| {
+            || self.open_tools.0.iter().any(|(_, (_, item))| {
                 item["type"] == "command_execution" || item["input"]["persistent"] == true
             })
     }
@@ -1824,16 +1841,15 @@ impl CodexTurn {
     /// A Stop after the turn ended reaches everything it left running.
     pub fn end_background(&mut self) -> Vec<Event> {
         let now = now_iso();
-        let mut tools: Vec<(Value, Value)> =
-            self.open_tools.drain().map(|(_, tool)| tool).collect();
-        tools.sort_by(|(_, left), (_, right)| {
+        let mut tools = std::mem::take(&mut self.open_tools).0;
+        tools.sort_by(|(_, (_, left)), (_, (_, right))| {
             let rank = |item: &Value| item["type"] != "command_execution";
             (rank(left), left["startedAt"].as_str())
                 .cmp(&(rank(right), right["startedAt"].as_str()))
         });
         let mut events: Vec<Event> = tools
             .into_iter()
-            .flat_map(|(node, item)| self.close_tool(node, item, "interrupted", &now))
+            .flat_map(|(_, (node, item))| self.close_tool(node, item, "interrupted", &now))
             .collect();
         let mut waiting = std::mem::take(&mut self.apps);
         events.extend(self.end_apps(&mut waiting));
@@ -1844,6 +1860,7 @@ impl CodexTurn {
     /// The turn's running commands with the process id Codex gave each, if any.
     pub fn running_commands(&self) -> Vec<(String, Option<String>)> {
         self.open_tools
+            .0
             .iter()
             .filter(|(_, (_, item))| item["type"] == "command_execution")
             .map(|(id, _)| (id.clone(), self.processes.get(id).cloned()))
