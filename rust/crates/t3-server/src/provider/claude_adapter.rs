@@ -229,6 +229,8 @@ pub struct ClaudeTurn {
     native_ref_strong: bool,
     model: Option<String>,
     token_usage: Option<Value>,
+    /// The usage was reported since [`ClaudeTurn::take_usage`] last returned it.
+    usage_reported: bool,
     /// The root message's streamed usage (`streamUsage`): its id, usage, and request start.
     stream_usage: Option<StreamUsage>,
     /// Models on the turn's root assistant messages, in order (`rootModels`).
@@ -711,6 +713,7 @@ impl ClaudeTurn {
             native_ref_strong: false,
             model: None,
             token_usage: None,
+            usage_reported: false,
             stream_usage: None,
             root_models: Vec::new(),
             reported_window: None,
@@ -1156,7 +1159,15 @@ impl ClaudeTurn {
         self.outcome.compaction_tokens = None;
         self.native_ref_strong = true;
         self.token_usage = Some(snapshot);
+        self.usage_reported = true;
         vec![self.turn_event(self.provider_turn())]
+    }
+
+    /// The context usage, once each time it is reported.
+    pub(crate) fn take_usage(&mut self) -> Option<&Value> {
+        std::mem::take(&mut self.usage_reported)
+            .then_some(self.token_usage.as_ref())
+            .flatten()
     }
 
     /// The context size a compaction left (`emitContextUsage` with a count).
@@ -1169,6 +1180,7 @@ impl ClaudeTurn {
         }
         usage["updatedAt"] = json!(now_iso());
         self.token_usage = Some(usage);
+        self.usage_reported = true;
         vec![self.turn_event(self.provider_turn())]
     }
 

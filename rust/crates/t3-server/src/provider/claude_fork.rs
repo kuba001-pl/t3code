@@ -358,11 +358,12 @@ pub struct Forked {
     pub head_message_id: Option<String>,
 }
 
-/// `forkSession(sessionId, {upToMessageId})`.
+/// `forkSession(sessionId, {upToMessageId, title})`.
 pub fn fork_session(
     config_dir: &Path,
     session_id: &str,
     up_to: Option<&str>,
+    title: Option<&str>,
 ) -> Result<Forked, String> {
     if uuid::Uuid::parse_str(session_id).is_err() {
         return Err(format!("Invalid sessionId: {session_id}"));
@@ -571,9 +572,12 @@ pub fn fork_session(
     if let Some(cwd) = relocated {
         out.push(json!({"type": "relocated", "sessionId": forked_id, "relocatedCwd": cwd}));
     }
-    let title = format!(
-        "{} (fork)",
-        source_title(&text).unwrap_or_else(|| "Forked session".to_owned())
+    let title = title.map_or_else(
+        || {
+            let source = source_title(&text).unwrap_or_else(|| "Forked session".to_owned());
+            format!("{source} (fork)")
+        },
+        str::to_owned,
     );
     out.push(
         json!({"type": "custom-title", "sessionId": forked_id, "customTitle": title,

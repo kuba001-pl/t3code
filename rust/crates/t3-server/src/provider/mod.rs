@@ -29,6 +29,7 @@ mod acp_wake;
 pub mod attachments;
 pub(crate) mod auth;
 pub(crate) mod auth_flow;
+pub(crate) mod background_compaction;
 pub mod child;
 pub mod command_output;
 pub mod document_text;
@@ -43,6 +44,7 @@ pub mod claude_adapter;
 mod claude_attachments;
 mod claude_auth;
 mod claude_catalog;
+mod claude_compaction;
 mod claude_echo;
 mod claude_fork;
 mod claude_goals;
@@ -100,6 +102,7 @@ mod native_fork;
 pub(crate) mod notification;
 pub mod opencode;
 pub mod opencode1;
+mod opencode1_compaction;
 pub mod opencode1_server;
 mod opencode1_state;
 pub mod opencode_adapter;
@@ -643,6 +646,7 @@ pub struct Providers {
     pub(crate) auth: auth::AuthControllers,
     /// Run starts an interrupt can still cancel.
     pub(crate) starts: start_cancel::Starts,
+    pub(crate) compactions: background_compaction::Compactions,
     /// Wake runs adapters ask for, dispatched by the orchestrator.
     pub(crate) continuations: continuations::Continuations,
     /// Live command output for expanded rows (`orchestration.subscribeCommandOutput`).
@@ -1201,6 +1205,7 @@ impl Providers {
             suggestions: Arc::default(),
             auth: auth::AuthControllers::default(),
             starts: start_cancel::Starts::default(),
+            compactions: background_compaction::Compactions::default(),
             continuations: continuations::Continuations::default(),
             command_output,
         }
@@ -1278,7 +1283,15 @@ impl Providers {
         self.mcp.touch(&start.thread_id);
         // The baseline lands before the prompt, so the turn's own edits are what it diffs.
         crate::orchestration::checkpoints::capture_run_baseline(&self.engine, run_id).await;
-        let abandoned = self.end_abandoned_turns(&start).await?;
+        let (abandoned, ended_turns) = self.end_abandoned_turns(&start).await?;
+        if abandoned.is_none() && !ended_turns {
+            use background_compaction::Applied;
+            match background_compaction::apply(self, &start, run_id).await? {
+                Applied::Unused => {}
+                Applied::Switched => return Box::pin(self.start_turn(run_id, will_retry)).await,
+                Applied::Done => return Ok(()),
+            }
+        }
         let recovery = start.clone();
         let started = match abandoned {
             Some(reason) => Err(ProviderError::ResumeLost(reason.to_owned())),
@@ -1339,11 +1352,11 @@ impl Providers {
 
     /// A failed start or an ignored Stop leaves its provider turn running: it is stopped before
     /// the thread's native conversation is used again. Returns why that conversation has to be
-    /// left for a fresh one, if it has to.
+    /// left for a fresh one, if it has to, and whether a turn was stopped.
     async fn end_abandoned_turns(
         &self,
         start: &RunStartContext,
-    ) -> Result<Option<&'static str>, ProviderError> {
+    ) -> Result<(Option<&'static str>, bool), ProviderError> {
         let source = start.clone();
         let (turns, abandoned) = self
             .engine
@@ -1365,7 +1378,7 @@ impl Providers {
             .await
             .map_err(|error| failed(error.to_string()))?;
         let Some((last, _)) = turns.last() else {
-            return Ok(abandoned);
+            return Ok((abandoned, false));
         };
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
         self.interrupt(
@@ -1392,7 +1405,7 @@ impl Providers {
             .write(events, Vec::new())
             .await
             .map_err(|error| failed(error.to_string()))?;
-        Ok(abandoned)
+        Ok((abandoned, true))
     }
 
     /// `loadProviderThread` after a failed resume: a fresh native session takes over the thread.
@@ -1517,6 +1530,13 @@ impl Providers {
             }
         };
 
+        let attached = events
+            .iter()
+            .position(|event: &Event| event.kind == "provider-session.attached")
+            .map(|at| events[at].clone());
+        if background_compaction::nothing_to_compact(self, &start, run_id, attached).await? {
+            return Ok(());
+        }
         // A fork's first run forks the source's session (`loadProviderThread`).
         let mut forked = None;
         if start.provider_thread["nativeThreadRef"]["nativeId"].is_null()
@@ -3396,6 +3416,7 @@ impl Providers {
     pub async fn shutdown(&self) {
         // The stopped sessions are recorded by `Orchestrator::shutdown` (`shutdown_session_events`).
         self.closing.store(true, Ordering::SeqCst);
+        self.compactions.shutdown(self).await;
         let sessions: Vec<Arc<Session>> = self
             .sessions
             .lock()

@@ -44,7 +44,8 @@ const STREAM_GONE: &str =
 /// What a turn needs of a model's catalog entry.
 #[derive(Clone, Default)]
 pub(super) struct CatalogModel {
-    window: Option<i64>,
+    pub(super) window: Option<i64>,
+    pub(super) limit: Option<super::opencode1_compaction::Limit>,
     pub(super) variants: HashSet<String>,
 }
 
@@ -70,6 +71,7 @@ pub(super) async fn read_catalog_model(
             window: entry["limit"]["input"]
                 .as_i64()
                 .or_else(|| entry["limit"]["context"].as_i64()),
+            limit: super::opencode1_compaction::Limit::of(entry),
             variants: entry["variants"]
                 .as_object()
                 .map(|variants| variants.keys().cloned().collect())
@@ -80,22 +82,25 @@ pub(super) async fn read_catalog_model(
 
 pub struct Session {
     me: Weak<Self>,
-    providers: Weak<Providers>,
+    pub(super) providers: Weak<Providers>,
     instance_id: String,
     id: String,
     thread_id: String,
     cwd: String,
     connection: Connection,
-    client: Client,
+    pub(super) client: Client,
     /// T3's own instructions, fixed when its MCP server was added.
     system_prompt: Option<String>,
-    state: Mutex<State>,
+    pub(super) state: Mutex<State>,
     /// Orders events with turn installation, so a held wake replays before later events.
     events: tokio::sync::Mutex<()>,
     /// A turn's installation and Stop take turns.
     lifecycle: tokio::sync::Mutex<()>,
     /// Models read from the catalog; `None` for one it does not list.
-    models: Mutex<HashMap<String, Option<CatalogModel>>>,
+    pub(super) models: Mutex<HashMap<String, Option<CatalogModel>>>,
+    /// OpenCode's `compaction` config once read, and the output cap its server runs with.
+    pub(super) compaction_config: Mutex<Option<Value>>,
+    pub(super) output_token_max: i64,
     /// The last message id's millisecond and its place in it.
     clock: Mutex<(i64, i64)>,
     /// `/command` requests still open, which answer only when their generation ends.
@@ -116,7 +121,7 @@ pub struct Sessions {
     opening: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
-fn session_path(session_id: &str, rest: &str) -> String {
+pub(super) fn session_path(session_id: &str, rest: &str) -> String {
     format!("/session/{session_id}{rest}")
 }
 
@@ -155,7 +160,7 @@ async fn abortable<T>(abort: &Signal, request: impl Future<Output = T>) -> Optio
 }
 
 impl Sessions {
-    async fn get(&self, provider_session_id: &str) -> Option<Arc<Session>> {
+    pub(super) async fn get(&self, provider_session_id: &str) -> Option<Arc<Session>> {
         self.by_id.lock().await.get(provider_session_id).cloned()
     }
 
@@ -337,6 +342,8 @@ impl Session {
             return Err(ProviderError::Known(broken));
         }
         let client = connection.client.clone();
+        let output_token_max =
+            super::opencode1_compaction::output_token_max(launch, connection.external);
         let instance_id = opening.instance_id().to_owned();
         let mcp = providers.mcp.read(&opening.thread_id);
         let has_mcp = mcp.is_some() && !connection.external;
@@ -399,6 +406,8 @@ impl Session {
             events: tokio::sync::Mutex::default(),
             lifecycle: tokio::sync::Mutex::default(),
             models: Mutex::default(),
+            compaction_config: Mutex::default(),
+            output_token_max,
             clock: Mutex::new((-1, 0)),
             commands: Mutex::default(),
             receipts: Mutex::default(),
@@ -539,6 +548,10 @@ impl Session {
             "message.updated" => {
                 let message = &properties["info"];
                 if message["role"] == "assistant" {
+                    let counted = lock(&self.state).count_assistant_message(session_id, message);
+                    if let Some(turn) = counted {
+                        self.report_running_usage(turn);
+                    }
                     lock(&self.state).on_assistant_message(session_id, message, !inherited);
                 } else {
                     self.on_user_message(session_id, message).await?;
@@ -548,8 +561,10 @@ impl Session {
             "message.part.updated" => {
                 let part = &properties["part"];
                 let turn = lock(&self.state).on_part(part);
-                if let Some(turn) = turn {
-                    self.on_tool(turn, part).await?;
+                match turn {
+                    Some(turn) if part["type"] == "step-finish" => self.report_running_usage(turn),
+                    Some(turn) => self.on_tool(turn, part).await?,
+                    None => {}
                 }
             }
             "message.part.delta" => lock(&self.state).on_delta(properties),
@@ -799,7 +814,7 @@ impl Session {
         }
     }
 
-    async fn read_model(&self, model: &str) -> Option<Option<CatalogModel>> {
+    pub(super) async fn read_model(&self, model: &str) -> Option<Option<CatalogModel>> {
         let (provider, id) = server::parse_model(model)?;
         let key = format!("{provider}/{id}");
         if let Some(known) = lock(&self.models).get(&key) {
@@ -933,7 +948,7 @@ impl Session {
     }
 
     /// `makeOpenCodeMessageId`: OpenCode orders messages by id, so it sorts by time.
-    fn message_id(&self) -> String {
+    pub(super) fn message_id(&self) -> String {
         const ALPHABET: &[u8; 62] =
             b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
         let now = now_ms();
@@ -952,7 +967,7 @@ impl Session {
         format!("msg_{time:012x}{random}")
     }
 
-    async fn messages(&self, session_id: &str) -> Result<Vec<Value>, CallError> {
+    pub(super) async fn messages(&self, session_id: &str) -> Result<Vec<Value>, CallError> {
         let messages = self
             .client
             .get(&session_path(session_id, "/message"))
@@ -1808,6 +1823,10 @@ pub(super) async fn start_turn(
             .await
             .map_err(|error| failed(error.to_string()))?;
     }
+    if super::background_compaction::nothing_to_compact(providers, &start, run_id, None).await? {
+        schedule_idle_stop(&session);
+        return Ok(());
+    }
     let mut forked = None;
     let fresh = start.provider_thread["nativeThreadRef"]["nativeId"].is_null();
     if fresh && let Some(fork) = start.native_fork.clone() {
@@ -1960,6 +1979,7 @@ impl Session {
         self.apply_rules(session_id, &start.runtime_mode)
             .await
             .map_err(|error| error.to_string())?;
+        self.note_compaction_model(session_id, start.model()).await;
         let continuation = start.provider_continuation;
         let compaction = !continuation && text.trim() == "/compact" && start.attachments.is_empty();
         let parts = if continuation || compaction {

@@ -428,6 +428,9 @@ impl ClaudeSession {
             .await
             .map_err(|error| failed(error.to_string()))?;
         *live = wanted;
+        // The next usage reads the new model's point.
+        lock(&self.compaction_point.tokens).take();
+        self.compaction_point.stale.store(true, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -567,14 +570,14 @@ fn conversation_head(start: &RunStartContext) -> Option<&str> {
 const REPLACES_BACKGROUND_WORK: &str = "Claude is still running background agents or commands, and this model or setting change would end them. Wait for them to finish, or press Stop, then send the message again.";
 
 pub struct ClaudeSession {
-    client: Arc<StreamJsonClient>,
+    pub(super) client: Arc<StreamJsonClient>,
     thread_id: String,
     /// The native session the CLI is on, and the ones it was on before (`clearedNativeSessions`):
     /// /clear moves a live process to a new session id.
     native_id: Mutex<String>,
     left_native_ids: Mutex<Vec<String>>,
     /// The live selection: the API model id and the flag settings last applied.
-    selection: tokio::sync::Mutex<(String, Value)>,
+    pub(super) selection: tokio::sync::Mutex<(String, Value)>,
     /// `alwaysThinkingEnabled` as launched; only a new process changes it.
     thinking: Option<Value>,
     pinned_alias: Option<String>,
@@ -588,7 +591,7 @@ pub struct ClaudeSession {
     last_activity: Mutex<tokio::time::Instant>,
     resumed: bool,
     /// The CLI was closed (Stop closes the query); the next turn resumes in a new process.
-    process_gone: std::sync::atomic::AtomicBool,
+    pub(super) process_gone: std::sync::atomic::AtomicBool,
     /// T3 closed the CLI, so its end is no crash (`ClaudeLiveQueryContext.stopping`).
     stopping: std::sync::atomic::AtomicBool,
     /// The ledger this process's next result grows from.
@@ -626,7 +629,7 @@ pub struct ClaudeSession {
     /// or the between-turns reader.
     waits: Mutex<Vec<WaitRequest>>,
     wait_ready: tokio::sync::Notify,
-    cwd: String,
+    pub(super) cwd: String,
     /// Where the CLI's commands write their output, and the ones being read (`taskOutputTails`).
     output_root: PathBuf,
     tails: Mutex<super::claude_output_tail::Tails>,
@@ -641,9 +644,35 @@ pub struct ClaudeSession {
     mode: Mutex<Option<String>>,
     /// The title the native session last took (`appliedSessionTitles`); `claude --resume` shows it.
     applied_title: Mutex<Option<String>>,
+    pub(super) copy: super::claude_compaction::CopyLaunch,
+    pub(super) compaction_point: super::claude_compaction::Point,
+    /// The message the last turn ended on, while it is the newest and completed
+    /// (`settledTurnByNativeThread`).
+    pub(super) settled_cursor: Mutex<Option<String>>,
 }
 
 impl ClaudeSession {
+    /// The live process runs this model selection as it is.
+    pub(super) async fn runs_selection(&self, selection: &Value) -> bool {
+        let model = selection["model"].as_str().unwrap_or_default();
+        let wanted = super::claude_catalog::api_model(model, &selection["options"]);
+        *self.selection.lock().await == (wanted, flag_settings(selection))
+    }
+
+    /// Closing the process now would drop what it still owes the agent, such as an idle task
+    /// outcome waiting for its wake turn.
+    pub(super) fn owes_work(&self) -> bool {
+        lock(&self.active).is_some()
+            || self.has_pending_background_work()
+            || !lock(&self.subagents).roster.owed().is_empty()
+    }
+
+    /// `closeLiveQueryForNativeThread`; the next turn opens another session in a new process.
+    pub(super) async fn close_for_copy(&self) {
+        self.process_gone.store(true, Ordering::Relaxed);
+        self.close().await;
+    }
+
     fn native_id(&self) -> String {
         lock(&self.native_id).clone()
     }
@@ -991,6 +1020,38 @@ impl Sessions {
             .await
             .map_err(|error| failed(error.to_string()))?;
         Ok(true)
+    }
+
+    /// Whether this adapter has the session, with or without a CLI running.
+    pub(super) async fn has(&self, provider_session_id: &str) -> bool {
+        self.by_session
+            .lock()
+            .await
+            .contains_key(provider_session_id)
+    }
+
+    /// The session while its CLI is on the native session `native_id`.
+    pub(super) async fn live(
+        &self,
+        provider_session_id: &str,
+        native_id: &str,
+    ) -> Option<Arc<ClaudeSession>> {
+        let sessions = self.by_session.lock().await;
+        let session = sessions.get(provider_session_id)?;
+        (!session.process_gone.load(Ordering::Relaxed)
+            && !session.stopping.load(Ordering::Relaxed)
+            && session.native_id() == native_id)
+            .then(|| session.clone())
+    }
+
+    /// `compactionThreshold`.
+    pub(super) async fn compaction_threshold(
+        &self,
+        provider_session_id: &str,
+        native_id: &str,
+    ) -> Option<i64> {
+        let session = self.live(provider_session_id, native_id).await?;
+        *lock(&session.compaction_point.tokens)
     }
 
     /// Sessions with a live CLI.
@@ -1420,6 +1481,18 @@ async fn open_session(
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let suggests = suggestions && !start.delegated;
+    let mut copy_initialize = initialize.clone();
+    if let Some(fields) = copy_initialize.as_object_mut() {
+        fields.shift_remove("hooks");
+    }
+    copy_initialize["promptSuggestions"] = json!(false);
+    let copy = super::claude_compaction::CopyLaunch {
+        binary: base.binary.clone(),
+        args,
+        env,
+        initialize: copy_initialize,
+        servers: mcp_servers.clone(),
+    };
     initialize["promptSuggestions"] = json!(suggests);
     initialize["supportedDialogKinds"] = json!(["resume_return"]);
     let initialized =
@@ -1537,6 +1610,9 @@ async fn open_session(
         shows_apps: std::sync::atomic::AtomicBool::new(false),
         mode: Mutex::new(None),
         applied_title: Mutex::new(applied_title),
+        copy,
+        compaction_point: super::claude_compaction::Point::default(),
+        settled_cursor: Mutex::default(),
     }))
 }
 
@@ -1567,7 +1643,7 @@ fn fork_session(
         )
         .unwrap_or(cursor)
     });
-    super::claude_fork::fork_session(&config_dir, source_native, up_to.as_deref())
+    super::claude_fork::fork_session(&config_dir, source_native, up_to.as_deref(), None)
 }
 
 /// `resolveClaudeForkUpToMessageId`: the boundary turn's SDK message cursor, or the source's
@@ -1774,6 +1850,17 @@ pub(crate) async fn start_turn(
     if !open {
         shown["startupPhase"] = json!("launch");
     }
+    let attached = (!known).then(|| {
+        let record = canonical_session(payload.clone());
+        session_events(&start.thread_id, "claudeAgent", &instance_id, &record, true).remove(0)
+    });
+    if super::background_compaction::nothing_to_compact(providers, &start, run_id, attached).await?
+    {
+        if previous.is_none() {
+            lock(&providers.claude.unopened).insert(provider_session_id, payload);
+        }
+        return Ok(());
+    }
     let handoffs = providers
         .prepare_handoffs(&start, &native_id, true, false)
         .await?;
@@ -1916,6 +2003,7 @@ pub(crate) async fn start_turn(
         }
     };
     let generation = session.turns.fetch_add(1, Ordering::Relaxed) + 1;
+    session.compaction_point.stale.store(true, Ordering::SeqCst);
     session
         .apply_selection(&start.run["modelSelection"])
         .await
@@ -3116,6 +3204,9 @@ async fn run_turn(
                 writer.emit(apply_waits(&session, &mut turn));
             }
         }
+        if let Some(usage) = turn.take_usage() {
+            session.read_compaction_point(&providers, usage);
+        }
         if flush_at.is_none() && turn.has_dirty_text() {
             flush_at = Some(
                 tokio::time::Instant::now()
@@ -3262,6 +3353,10 @@ async fn run_turn(
         writer.finish(settled, checkpoint_effects(&started)).await;
     }
     turn.settled = true;
+    *lock(&session.settled_cursor) = turn
+        .native_message_cursor
+        .clone()
+        .filter(|_| status == "completed");
     *lock(&session.settled) = Some(turn);
     let exited = result.is_none() && !session.process_gone.load(Ordering::Relaxed);
     if exited || session.process_gone.load(Ordering::Relaxed) {

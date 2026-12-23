@@ -718,8 +718,12 @@ pub(crate) async fn start_turn(
         Some(session) => session,
         None => open_session(providers, &start, &provider_session_id).await?,
     };
-    let relaunched = register(providers, &session, &start, &provider_session_id).await?;
     let generation = session.turns.fetch_add(1, Ordering::SeqCst) + 1;
+    if super::background_compaction::nothing_to_compact(providers, &start, run_id, None).await? {
+        schedule_idle_stop(providers.clone(), session, provider_session_id, generation);
+        return Ok(());
+    }
+    let relaunched = register(providers, &session, &start, &provider_session_id).await?;
     let native_session_id = session.native_id();
     let handoffs = providers
         .prepare_handoffs(&start, &native_session_id, true, false)

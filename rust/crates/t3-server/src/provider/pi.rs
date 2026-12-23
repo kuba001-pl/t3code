@@ -1144,6 +1144,10 @@ pub(crate) async fn start_turn(
         }
     };
     let generation = session.turns.fetch_add(1, Ordering::SeqCst) + 1;
+    if super::background_compaction::nothing_to_compact(providers, &start, run_id, None).await? {
+        schedule_idle_stop(providers.clone(), session, generation);
+        return Ok(());
+    }
     let native_id = lock(&session.native_thread_id).clone();
     let handoffs = providers
         .prepare_handoffs(&start, &native_id, true, false)

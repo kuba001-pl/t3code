@@ -398,18 +398,21 @@ struct Usage {
 }
 
 impl Usage {
-    fn add(&mut self, id: &str, tokens: Tokens) {
+    /// False when the step was counted before.
+    fn add(&mut self, id: &str, tokens: Tokens) -> bool {
         if !self.parts.insert(id.to_owned()) {
-            return;
+            return false;
         }
         for (total, step) in self.total.iter_mut().zip(tokens) {
             *total += step;
         }
         self.last_step = Some(tokens);
+        true
     }
 
-    /// The step of an assistant message counts once its parent is known to be this turn's prompt.
-    fn assistant(&mut self, message: &Value) {
+    /// The step of an assistant message counts once its parent is known to be this turn's prompt;
+    /// true when that settled a step.
+    fn assistant(&mut self, message: &Value) -> bool {
         let id = message["id"].as_str().unwrap_or_default();
         let parent = message["parentID"].as_str().filter(|id| !id.is_empty());
         let ownership = match (self.owners.get(id), parent) {
@@ -420,21 +423,22 @@ impl Usage {
         };
         self.owners.insert(id.to_owned(), ownership);
         if ownership == Ownership::Unknown {
-            return;
+            return false;
         }
-        let steps = self.unresolved.remove(id).unwrap_or_default();
-        if ownership == Ownership::Owned {
-            for (part, tokens) in steps {
-                self.add(&part, tokens);
-            }
+        let steps = self.unresolved.remove(id);
+        let settled = ownership == Ownership::Owned && steps.is_some();
+        for (part, tokens) in steps.into_iter().flatten().filter(|_| settled) {
+            self.add(&part, tokens);
         }
+        settled
     }
 
-    fn step(&mut self, part: &Value, message_known: bool) {
+    /// True when the step counts and was not seen before.
+    fn step(&mut self, part: &Value, message_known: bool) -> bool {
         let id = part["id"].as_str().unwrap_or_default();
         let message = part["messageID"].as_str().unwrap_or_default();
         match self.owners.get(message) {
-            Some(Ownership::Owned) => self.add(id, tokens_of(part)),
+            Some(Ownership::Owned) => return self.add(id, tokens_of(part)),
             Some(Ownership::Other) => {}
             None if message_known => {}
             _ => {
@@ -443,6 +447,7 @@ impl Usage {
                 steps.push((id.to_owned(), tokens_of(part)));
             }
         }
+        false
     }
 
     fn turn_usage(&self, status: &str) -> Value {
@@ -656,6 +661,8 @@ pub(super) struct Thread {
     pub permission: Vec<Value>,
     /// Parent rules last written into this child's `permission`.
     inherited: Vec<Value>,
+    /// The model the session's last turn ran on.
+    pub compaction_model: Option<String>,
 }
 
 /// How a turn ends (`finalizeTurn`).
@@ -953,6 +960,7 @@ impl State {
             unsaved_head: false,
             permission: permission.unwrap_or_default(),
             inherited,
+            compaction_model: None,
         });
     }
 
@@ -1470,6 +1478,7 @@ impl State {
             unsaved_head: false,
             permission,
             inherited: parent_rules,
+            compaction_model: None,
         });
         if let Some(output) = self.runs.get(&run) {
             let event = output
@@ -2161,6 +2170,78 @@ impl State {
     }
 
     /// `handleMessageUpdated` for an assistant message, with `handleAssistantCompleted`.
+    /// The turn whose usage the message settled, once its steps are known to be the turn's.
+    pub fn count_assistant_message(&mut self, session_id: &str, message: &Value) -> Option<u64> {
+        let id = self.thread(session_id)?.active?;
+        self.turns
+            .get_mut(&id)?
+            .usage
+            .assistant(message)
+            .then_some(id)
+    }
+
+    /// The model of a running root turn with usage to report.
+    pub fn reportable_model(&self, id: u64) -> Option<String> {
+        let turn = self.turns.get(&id)?;
+        (turn.root && !turn.finalized && turn.usage.last_step.is_some())
+            .then(|| turn.model().to_owned())
+    }
+
+    pub fn report_usage(&mut self, id: u64, window: Option<i64>) {
+        let Some(turn) = self.turns.get_mut(&id).filter(|turn| !turn.finalized) else {
+            return;
+        };
+        let record = turn.oc.provider_turn.clone();
+        if let Some(usage) = turn.usage.context(window, &now_iso()) {
+            turn.oc.provider_turn["tokenUsage"] = usage;
+        }
+        self.emit_provider_turn(id, "running", None, window, false);
+        if let Some(turn) = self.turns.get_mut(&id) {
+            turn.oc.provider_turn = record;
+        }
+    }
+
+    /// Work that would land in this session or below it after it was left.
+    pub fn is_busy(&self, session_id: &str) -> bool {
+        self.thread(session_id)
+            .is_some_and(|thread| thread.active.is_some() || thread.wake.is_some())
+            || self.busy.iter().chain(&self.unstarted).any(|busy| {
+                self.known_owner(busy)
+                    .is_some_and(|owner| self.root_of(&owner) == session_id)
+            })
+    }
+
+    /// Registers a compacted copy in place of the session it was made from, which is returned.
+    pub fn move_thread(
+        &mut self,
+        source: &str,
+        native: &Value,
+        record: Value,
+        message_id: &str,
+        model: &str,
+    ) -> Option<Thread> {
+        let at = self
+            .threads
+            .iter()
+            .position(|thread| thread.session_id == source)?;
+        let left = self.threads.remove(at);
+        self.register(native, record);
+        let copy = native["id"].as_str().unwrap_or_default();
+        if let Some(thread) = self.thread_mut(copy) {
+            thread.app_thread = left.app_thread.clone();
+            // Its event may still be on the way; a known message starts no wake.
+            thread.user_messages.insert(message_id.to_owned());
+            thread.compaction_model = Some(model.to_owned());
+        }
+        Some(left)
+    }
+
+    /// Puts back the thread a copy took the place of.
+    pub fn replace_thread(&mut self, copy: &str, source: Thread) {
+        self.threads.retain(|thread| thread.session_id != copy);
+        self.threads.push(source);
+    }
+
     pub fn on_assistant_message(&mut self, session_id: &str, message: &Value, admits: bool) {
         let id = message["id"].as_str().unwrap_or_default();
         let Some(thread) = self.thread_mut(session_id) else {
@@ -2171,7 +2252,6 @@ impl State {
         let Some(turn) = self.turns.get_mut(&turn_id) else {
             return;
         };
-        turn.usage.assistant(message);
         if message["time"]["completed"].is_null() {
             return;
         }
@@ -2421,7 +2501,7 @@ impl State {
             return None;
         }
         match kind {
-            "step-finish" => turn.usage.step(part, role.is_some()),
+            "step-finish" => return turn.usage.step(part, role.is_some()).then_some(id),
             "tool" => {
                 let call = part["callID"].as_str().unwrap_or_default().to_owned();
                 let name = part["tool"].as_str().unwrap_or_default();
@@ -2921,7 +3001,7 @@ pub(super) fn compaction_source(messages: &[Value]) -> Option<(String, usize, St
         .iter()
         .flat_map(|entry| entry["parts"].as_array().into_iter().flatten())
         .filter(|part| part["type"] == "text" && part["synthetic"] == true)
-        .filter_map(|part| part["metadata"].get("t3CompactedFrom"))
+        .filter_map(|part| part["metadata"].get(COMPACTED_FROM))
         .next_back()?;
     let count = source["count"].as_u64().filter(|count| *count > 0)?;
     Some((
@@ -2930,6 +3010,10 @@ pub(super) fn compaction_source(messages: &[Value]) -> Option<(String, usize, St
         source["snapshot"].as_str()?.to_owned(),
     ))
 }
+
+/// Metadata on the compacted copy's tail message naming the session it was copied from; earlier
+/// turns' message ids live there, since a fork gives every message a new id.
+pub(super) const COMPACTED_FROM: &str = "t3CompactedFrom";
 
 /// `openCodeSnapshot`.
 pub(super) fn snapshot(messages: &[Value]) -> String {

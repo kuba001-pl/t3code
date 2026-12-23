@@ -2014,6 +2014,9 @@ pub(crate) async fn start_turn(
     if attached {
         session.record_attached(&engine, &start.thread_id).await?;
     }
+    if super::background_compaction::nothing_to_compact(providers, &start, run_id, None).await? {
+        return Ok(());
+    }
     // A fork's first run forks the source's OpenCode session (`loadProviderThread`).
     let mut forked = None;
     if start.provider_thread["nativeThreadRef"]["nativeId"].is_null()

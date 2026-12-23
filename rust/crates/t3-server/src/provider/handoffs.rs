@@ -276,7 +276,7 @@ impl Providers {
     }
 }
 
-fn handoff_events(
+pub(super) fn handoff_events(
     start: &RunStartContext,
     run_id: &str,
     now: &str,

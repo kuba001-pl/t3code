@@ -920,7 +920,7 @@ impl Pump {
             "message_end" if record["message"]["role"] == "assistant" => {
                 live.writer.emit(turn.on_assistant_end(&record["message"]));
                 // Some providers report usage only here, and a background compaction starts on it.
-                if pi_compaction::enabled(&self.providers) {
+                if super::background_compaction::enabled(&self.providers) {
                     live.writer
                         .emit(turn.live_usage(&record["message"]["usage"]));
                 }

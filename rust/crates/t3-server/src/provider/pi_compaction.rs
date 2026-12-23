@@ -1,31 +1,25 @@
-//! Pi's own compaction run on a copy of a session while its turn keeps working, handed to T3's
-//! extension in the live Pi, which uses it the next time Pi compacts (`BackgroundCompactionService`
-//! and `PiAdapter.prepareCompaction`). Behind the beta setting `backgroundCompactionEnabled`.
+//! Pi's side of background compaction (`PiAdapter.prepareCompaction`): a copy of the session is
+//! compacted while its turn keeps working and handed to T3's extension in the live Pi, which uses
+//! it the next time Pi compacts.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use base64::Engine as _;
-use serde_json::{Map, Value, json};
-use tokio::sync::broadcast::error::RecvError;
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
+use super::background_compaction::{Failure, enabled};
 use super::pi::{PiSession, REQUEST_TIMEOUT, resolve};
-use super::{Providers, lock, read_payload};
-use crate::SharedState;
-use crate::orchestration::engine::Published;
-use crate::orchestration::sink::Event;
+use super::{Providers, lock};
 use crate::orchestration::str_field;
-use crate::orchestration::switch::same_selection;
 
 pub(super) const POINT_STATUS: &str = "t3-compaction-point";
 const POINT_COMMAND: &str = "t3-compaction-point";
 const PREPARED_COMMAND: &str = "t3-prepared-compaction";
-/// `BACKGROUND_COMPACTION_START_RATIO`: where Codex starts its own.
-const START_RATIO: f64 = 0.65;
 /// `PI_BACKGROUND_COMPACTION_TIMEOUT_MS`.
 const COMPACT_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
@@ -74,21 +68,16 @@ impl Bridge {
         lock(&self.point).take();
     }
 
+    /// `isInstalled`.
+    pub(super) fn is_installed(&self) -> bool {
+        self.installed.load(Ordering::SeqCst)
+    }
+
     /// `compactionThreshold`.
-    fn threshold(&self) -> Option<i64> {
+    pub(super) fn threshold(&self) -> Option<i64> {
         let (model, tokens) = lock(&self.point).clone()?;
         (!lock(&self.unsupported).contains(&model)).then_some(tokens)
     }
-}
-
-pub(super) fn enabled(providers: &Providers) -> bool {
-    is_on(&crate::server_config::read_settings(
-        &providers.engine().config.settings_path(),
-    ))
-}
-
-fn is_on(settings: &Map<String, Value>) -> bool {
-    settings.get("backgroundCompactionEnabled") == Some(&Value::Bool(true))
 }
 
 fn model_key(state: &Value) -> Option<(String, String)> {
@@ -168,7 +157,7 @@ impl PiSession {
     }
 
     /// `prepareCompaction`; ends early when `dropped` resolves or the session closes.
-    async fn prepare_compaction(
+    pub(super) async fn prepare_compaction(
         &self,
         providers: &Providers,
         file: &str,
@@ -316,292 +305,4 @@ async fn cut_snapshot(file: &str, snapshot: &Path) -> std::io::Result<Option<Str
         tokio::fs::write(snapshot, bytes).await?;
     }
     Ok(leaf)
-}
-
-enum Failure {
-    /// The session moved on, so the copy is of no use.
-    Dropped,
-    Failed(String),
-}
-
-/// What a copy was made from, to tell whether the session moved on since.
-struct Source {
-    session: Arc<PiSession>,
-    native_id: String,
-    selection: Value,
-}
-
-struct Entry {
-    attempt: u64,
-    thread_id: String,
-    /// `None` until the prepare has read what it copies; any change to the thread drops it then.
-    source: Option<Source>,
-    ready: bool,
-    /// Dropping the entry ends the prepare that waits on it.
-    _alive: oneshot::Sender<()>,
-}
-
-#[derive(Default)]
-struct Board {
-    entries: HashMap<String, Entry>,
-    attempts: u64,
-    /// Provider threads whose prepare has not unwound yet.
-    preparing: HashSet<String>,
-    /// A failed prepare is not retried until the provider thread starts another run.
-    failed: HashMap<String, String>,
-}
-
-/// `invalidatesBackgroundCompaction`.
-fn invalidates(provider_thread_id: &str, entry: &Entry, event: &Event) -> bool {
-    let payload = &event.payload;
-    let same_thread = event.thread_id == entry.thread_id;
-    let same_provider_thread = payload["providerThreadId"] == provider_thread_id;
-    let moved_on = |moved: &dyn Fn(&Source) -> bool| entry.source.as_ref().is_none_or(moved);
-    match event.kind {
-        "provider-thread.updated" => {
-            payload["id"] == provider_thread_id
-                && moved_on(&|source| {
-                    payload["providerSessionId"] != source.session.id.as_str()
-                        || payload["nativeThreadRef"]["nativeId"] != source.native_id.as_str()
-                })
-        }
-        "turn-item.updated" => payload["type"] == "compaction" && same_provider_thread,
-        "run.created" => {
-            same_thread
-                && moved_on(&|source| {
-                    !same_provider_thread
-                        || !same_selection(&payload["modelSelection"], &source.selection)
-                })
-        }
-        "thread.model-selection-updated" => {
-            same_thread
-                && moved_on(&|source| {
-                    !same_selection(&payload["modelSelection"], &source.selection)
-                })
-        }
-        "provider-session.detached" => {
-            same_thread
-                && moved_on(&|source| payload["providerSessionId"] == source.session.id.as_str())
-        }
-        "provider-session.updated" => {
-            same_thread
-                && moved_on(&|source| payload["id"] == source.session.id.as_str())
-                && matches!(payload["status"].as_str(), Some("stopped" | "error"))
-        }
-        "run.updated" => same_provider_thread && payload["status"] == "interrupted",
-        "thread.archived" | "thread.deleted" | "thread.provider-switched" => same_thread,
-        _ => false,
-    }
-}
-
-struct Scheduler {
-    providers: Arc<Providers>,
-    board: Mutex<Board>,
-}
-
-pub fn start(state: &SharedState) {
-    let scheduler = Arc::new(Scheduler {
-        providers: state.orchestrator.providers.clone(),
-        board: Mutex::default(),
-    });
-    let mut published = state.orchestrator.engine.subscribe();
-    let mut settings = state.host.settings.subscribe();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                commit = published.recv() => match commit {
-                    Ok(commit) => {
-                        if let Published::Thread { events, .. } = &*commit {
-                            for stored in events {
-                                scheduler.on_event(&stored.event).await;
-                            }
-                        }
-                    }
-                    // A change that went by unseen may have outdated any of them.
-                    Err(RecvError::Lagged(_)) => scheduler.drop_where(None, |_, _| true),
-                    Err(RecvError::Closed) => return,
-                },
-                changed = settings.recv() => match changed {
-                    Ok(settings) if !is_on(&settings) => scheduler.drop_where(None, |_, _| true),
-                    Err(RecvError::Closed) => return,
-                    _ => {}
-                },
-            }
-        }
-    });
-}
-
-impl Scheduler {
-    fn drop_where(&self, event: Option<&Event>, outdated: impl Fn(&str, &Entry) -> bool) {
-        let dropped: Vec<Entry> = lock(&self.board)
-            .entries
-            .extract_if(|id, entry| outdated(id, entry))
-            .map(|(_, entry)| entry)
-            .collect();
-        // Pi consumes its own copy when it compacts. Clearing it then would race the extension.
-        let consumed = event.is_some_and(|event| event.kind == "turn-item.updated");
-        for source in dropped
-            .into_iter()
-            .filter(|entry| entry.ready && !consumed)
-            .filter_map(|entry| entry.source)
-        {
-            tokio::spawn(async move { source.session.clear_compaction().await });
-        }
-    }
-
-    async fn on_event(self: &Arc<Self>, event: &Event) {
-        if !lock(&self.board).entries.is_empty() {
-            self.drop_where(Some(event), |id, entry| invalidates(id, entry, event));
-        }
-        let turn = &event.payload;
-        if event.kind != "provider-turn.updated" || turn["status"] != "running" {
-            return;
-        }
-        let (Some(used), Some(id), Some(attempt_id), Some(run_id)) = (
-            turn["tokenUsage"]["usedTokens"].as_f64(),
-            str_field(turn, "providerThreadId"),
-            str_field(turn, "runAttemptId"),
-            event.run_id.clone(),
-        ) else {
-            return;
-        };
-        let Some(session) = self.providers.pi.of_provider_thread(id).await else {
-            return;
-        };
-        let bridge = &session.compaction;
-        if bridge
-            .threshold()
-            .is_none_or(|threshold| used < START_RATIO * threshold as f64)
-            || !enabled(&self.providers)
-        {
-            return;
-        }
-        let (alive, dropped) = oneshot::channel();
-        let attempt = {
-            let mut board = lock(&self.board);
-            if let Some(entry) = board.entries.get(id) {
-                if !entry.ready || bridge.installed.load(Ordering::SeqCst) {
-                    return;
-                }
-                board.entries.remove(id);
-            }
-            if board.preparing.contains(id)
-                || board.failed.get(id).map(String::as_str) == Some(attempt_id)
-            {
-                return;
-            }
-            board.failed.remove(id);
-            board.preparing.insert(id.to_owned());
-            board.attempts += 1;
-            let attempt = board.attempts;
-            board.entries.insert(
-                id.to_owned(),
-                Entry {
-                    attempt,
-                    thread_id: event.thread_id.clone(),
-                    source: None,
-                    ready: false,
-                    _alive: alive,
-                },
-            );
-            attempt
-        };
-        let (scheduler, id, attempt_id) = (self.clone(), id.to_owned(), attempt_id.to_owned());
-        tokio::spawn(async move {
-            scheduler
-                .prepare(&session, &id, &run_id, &attempt_id, attempt, dropped)
-                .await;
-            lock(&scheduler.board).preparing.remove(&id);
-        });
-    }
-
-    /// `prepare`: reads what the copy is made from, makes it, and keeps it while it is current.
-    async fn prepare(
-        &self,
-        session: &Arc<PiSession>,
-        id: &str,
-        run_id: &str,
-        attempt_id: &str,
-        attempt: u64,
-        dropped: oneshot::Receiver<()>,
-    ) {
-        let mine = |entry: &Entry| entry.attempt == attempt;
-        let result = match self.source(session, id, run_id, attempt_id).await {
-            Some(source) => {
-                let native_id = source.native_id.clone();
-                {
-                    let mut board = lock(&self.board);
-                    let Some(entry) = board.entries.get_mut(id).filter(|entry| mine(entry)) else {
-                        return;
-                    };
-                    entry.source = Some(source);
-                }
-                session
-                    .prepare_compaction(&self.providers, &native_id, dropped)
-                    .await
-            }
-            None => Err(Failure::Dropped),
-        };
-        if self.keep(id, attempt_id, attempt, result) {
-            session.clear_compaction().await;
-        }
-    }
-
-    /// Records how the copy went; true when it was made for work that is no longer current.
-    fn keep(&self, id: &str, attempt_id: &str, attempt: u64, result: Result<(), Failure>) -> bool {
-        let mut board = lock(&self.board);
-        let current = board.entries.get_mut(id);
-        let current = current.filter(|entry| entry.attempt == attempt);
-        match (result, current) {
-            (Ok(()), Some(entry)) => entry.ready = true,
-            (Ok(()), None) => return true,
-            (Err(failure), current) => {
-                if current.is_some() {
-                    board.entries.remove(id);
-                }
-                if let Failure::Failed(error) = failure {
-                    board.failed.insert(id.to_owned(), attempt_id.to_owned());
-                    eprintln!("provider: background compaction failed: {error}");
-                }
-            }
-        }
-        false
-    }
-
-    async fn source(
-        &self,
-        session: &Arc<PiSession>,
-        id: &str,
-        run_id: &str,
-        attempt_id: &str,
-    ) -> Option<Source> {
-        let keys = (run_id.to_owned(), id.to_owned());
-        let (run, thread) = self
-            .providers
-            .engine()
-            .read(move |connection| {
-                let (run_id, id) = &keys;
-                let read = |table, key, id: &str| read_payload(connection, table, key, id);
-                Ok((
-                    read("orchestration_v2_projection_runs", "run_id", run_id)?,
-                    read(
-                        "orchestration_v2_projection_provider_threads",
-                        "provider_thread_id",
-                        id,
-                    )?,
-                ))
-            })
-            .await
-            .ok()?;
-        let (run, thread) = (run?, thread?);
-        let current = run["status"] == "running"
-            && run["activeAttemptId"] == attempt_id
-            && run["providerThreadId"] == id
-            && thread["providerSessionId"] == session.id.as_str();
-        current.then_some(Source {
-            session: session.clone(),
-            native_id: str_field(&thread["nativeThreadRef"], "nativeId")?.to_owned(),
-            selection: run["modelSelection"].clone(),
-        })
-    }
 }

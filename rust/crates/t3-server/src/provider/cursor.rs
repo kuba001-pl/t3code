@@ -998,6 +998,9 @@ pub(crate) async fn start_turn(
             .await
             .map_err(|error| failed(error.to_string()))?;
     }
+    if super::background_compaction::nothing_to_compact(providers, &start, run_id, None).await? {
+        return Ok(());
+    }
     let native = start.provider_thread["nativeThreadRef"]["nativeId"]
         .as_str()
         .map(str::to_owned);
