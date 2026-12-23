@@ -1299,6 +1299,9 @@ fn card(
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
     let body = div()
+        .id("link-fields")
+        .min_h_0()
+        .overflow_y_scroll()
         .flex()
         .flex_col()
         .gap_4()
