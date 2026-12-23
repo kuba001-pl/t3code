@@ -18,7 +18,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 use t3_client::StreamEvent;
 use t3_client::t3_protocol::commands::WorkspaceStrategy;
-use t3_client::t3_protocol::common::ThreadId;
+use t3_client::t3_protocol::common::{ModelSelection, ThreadId};
 use t3_client::t3_protocol::serde_util::Extra;
 use t3_client::t3_protocol::shell::ServerKey;
 
@@ -855,6 +855,11 @@ impl BranchToolbar {
     /// The folder the branch and the git actions belong to.
     pub fn folder(&self) -> Option<&str> {
         self.status_cwd.as_deref()
+    }
+
+    /// The model the next send uses.
+    pub fn model(&self, cx: &App) -> Option<ModelSelection> {
+        self.composer.upgrade()?.read(cx).effective_model(cx)
     }
 
     /// Follows a branch a git action created (`branchFollower.follow`).

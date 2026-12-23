@@ -10,9 +10,11 @@ mod gauges;
 pub mod git;
 pub mod git_logic;
 pub mod items;
+mod limits;
 mod lineage;
 pub mod publish;
 pub mod pull_requests;
+mod repositories;
 pub mod rows;
 pub mod script_editor;
 mod scripts;
@@ -60,9 +62,10 @@ pub struct Placed(pub Option<(CardSpan, bool)>);
 
 /// What a row opens elsewhere in the workspace.
 pub enum Request {
-    Commit,
+    /// In this folder.
+    Commit(String),
     DefaultBranch(git::Pending),
-    Publish,
+    Publish(String),
     /// The Changes row.
     Diff,
     /// A script to edit, or `None` for a new one.
@@ -77,6 +80,7 @@ pub enum Request {
     Subagents,
     /// The scheduled tasks page, with this task's editor open.
     Automations(Option<Value>),
+    Usage,
     /// Text for the composer (Fix and Resolve).
     Compose(String),
 }
@@ -94,6 +98,10 @@ enum Menu {
     Editors,
     Scripts,
     Git,
+    /// The git menu of the unfolded repository.
+    RepositoryGit,
+    /// "Other repositories...".
+    Repositories,
     /// The checks of the pull request row at this index.
     Checks(usize),
     Lineage,
@@ -129,6 +137,7 @@ pub struct ThreadDetails {
     /// The pointer is over the header's button.
     pub over_toggle: Rc<Cell<bool>>,
     runner: Runner,
+    repositories: repositories::Repositories,
     /// `review.diffPreview` of the branch, which the Changes row counts, and what it was read for.
     preview: Option<(String, Value)>,
     preview_for: String,
@@ -142,6 +151,7 @@ pub struct ThreadDetails {
     shown_for: Option<Selection>,
     facts: u64,
     load: Option<gauges::Load>,
+    usage_tick: Option<Task<()>>,
     relations: Option<lineage::Relations>,
     servers: Option<feeds::Feed>,
     servers_shown: usize,
@@ -199,6 +209,7 @@ impl ThreadDetails {
             measured_for: String::new(),
             over_toggle: Rc::default(),
             runner: Runner::default(),
+            repositories: repositories::Repositories::default(),
             preview: None,
             preview_for: String::new(),
             file_scripts: HashMap::new(),
@@ -208,6 +219,7 @@ impl ThreadDetails {
             shown_for: None,
             facts: 0,
             load: None,
+            usage_tick: None,
             relations: None,
             servers: None,
             servers_shown: 0,
@@ -236,6 +248,7 @@ impl ThreadDetails {
             self.preview = None;
             self.preview_for.clear();
             self.servers_shown = 0;
+            self.repositories.fold();
             self.tasks_expanded = false;
             self.automations_scroll.set_offset(Point::default());
             self.tasks_scroll.set_offset(Point::default());
@@ -371,7 +384,9 @@ impl ThreadDetails {
             self.menu = Some(menu);
             self.menu_focus.focus(window, cx);
             match menu {
-                Menu::Git => self.git_menu_opened(cx),
+                Menu::Git => self.git_menu_opened(self.git_folder(cx), cx),
+                Menu::RepositoryGit => self.git_menu_opened(self.repositories.unfolded(), cx),
+                Menu::Repositories => self.load_folders(cx),
                 Menu::Scripts => self.load_file_scripts(cx),
                 _ => {}
             }
@@ -436,6 +451,7 @@ impl ThreadDetails {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.follow_task_folder(cx);
         let visible = items::visibility(cx);
         let order = items::order(cx);
         let key = format!("{visible:?}{order:?}{:?}", self.shown_for);
@@ -570,7 +586,7 @@ impl ThreadDetails {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let full = density == Density::Full;
-        if !self.shows(block, full, visible, cx) {
+        if !self.shows(block, density, visible, cx) {
             return None;
         }
         match block {
@@ -594,20 +610,36 @@ impl ThreadDetails {
                 theme,
                 cx,
             ),
+            Block::Repositories => self.repository_rows(visible.has("gitActions"), theme, cx),
             Block::Servers => self.servers(theme, cx),
             Block::Automations => self.automations(theme, cx),
             Block::Relationships => self.relationships(visible, theme, cx),
             Block::Tasks => self.tasks(!full, theme, cx),
+            Block::Usage => self.usage(theme, window, cx),
             Block::Context => self.context(theme, window, cx),
             Block::MachineLoad => self.machine_load(theme, window, cx),
         }
     }
 
     /// Whether a block below the git rows has a place now; one without it stops reading its data.
-    fn shows(&mut self, block: Block, full: bool, visible: &items::Visibility, cx: &App) -> bool {
+    fn shows(
+        &mut self,
+        block: Block,
+        density: Density,
+        visible: &items::Visibility,
+        cx: &App,
+    ) -> bool {
+        let full = density == Density::Full;
         let session = self.session.read(cx);
         let thread = matches!(session.selection, Selection::Thread(_));
         match block {
+            Block::Repositories => {
+                let shown = density != Density::Essential && visible.has("repositories");
+                if !shown {
+                    self.repositories.unfollow();
+                }
+                shown
+            }
             Block::Servers => {
                 let shown = full && thread && visible.has("servers");
                 if !shown {
@@ -630,6 +662,7 @@ impl ThreadDetails {
                 shown
             }
             Block::Tasks => visible.has("tasks"),
+            Block::Usage => visible.has("usage"),
             Block::Context => visible.has("context"),
             Block::MachineLoad => {
                 let shown = visible.has("machineLoad");
@@ -858,7 +891,7 @@ impl ThreadDetails {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let toolbar = self.toolbar.read(cx);
-        let selector = toolbar.offers_branches(cx).then(|| {
+        let selector = (toolbar.offers_branches(cx) && self.folder_is_repo(cx)).then(|| {
             let open = toolbar.picker_open && toolbar.picker_in_card;
             (toolbar.trigger_label(), open)
         });
@@ -979,7 +1012,9 @@ impl Menu {
             Self::Scripts => 3,
             Self::Git => 4,
             Self::Lineage => 5,
-            Self::Checks(index) => 6 + index,
+            Self::RepositoryGit => 6,
+            Self::Repositories => 7,
+            Self::Checks(index) => 8 + index,
         }
     }
 }
@@ -1019,6 +1054,7 @@ impl Render for ThreadDetails {
             self.relations = None;
             self.servers = None;
             self.automations = None;
+            self.repositories.unfollow();
             return root;
         }
         let inline = self.inline_height();

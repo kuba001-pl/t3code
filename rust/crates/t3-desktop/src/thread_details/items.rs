@@ -16,24 +16,26 @@ use crate::theme::{RADIUS, Theme};
 use crate::ui::{icon, theme};
 
 /// `THREAD_DETAILS_ITEMS` this client has: the id settings keep, and its label.
-pub const ITEMS: [(&str, &str); 13] = [
+pub const ITEMS: [(&str, &str); 15] = [
     ("environment", "Environment and worktree"),
     ("openIn", "Open in editor"),
     ("scripts", "Project scripts"),
     ("branch", "Branch and pull request"),
     ("gitActions", "Git actions"),
+    ("repositories", "Repositories"),
     ("changes", "Changes"),
     ("servers", "Servers"),
     ("automations", "Automations"),
     ("lineage", "Lineage"),
     ("sideChats", "Side chats"),
     ("tasks", "Agent tasks"),
+    ("usage", "Usage limits"),
     ("context", "Context window"),
     ("machineLoad", "Machine load"),
 ];
 
 /// `defaultVisible: false`.
-const HIDDEN: [&str; 3] = ["tasks", "context", "machineLoad"];
+const HIDDEN: [&str; 4] = ["tasks", "usage", "context", "machineLoad"];
 
 /// `THREAD_DETAILS_BLOCKS`: what moves as one. Neighbours of a group share a section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,24 +45,28 @@ pub enum Block {
     Scripts,
     Branch,
     Git,
+    Repositories,
     Servers,
     Automations,
     Relationships,
     Tasks,
+    Usage,
     Context,
     MachineLoad,
 }
 
-const BLOCKS: [Block; 11] = [
+const BLOCKS: [Block; 13] = [
     Block::Environment,
     Block::OpenIn,
     Block::Scripts,
     Block::Branch,
     Block::Git,
+    Block::Repositories,
     Block::Servers,
     Block::Automations,
     Block::Relationships,
     Block::Tasks,
+    Block::Usage,
     Block::Context,
     Block::MachineLoad,
 ];
@@ -73,10 +79,12 @@ impl Block {
             Self::Scripts => "scripts",
             Self::Branch => "branch",
             Self::Git => "git",
+            Self::Repositories => "repositories",
             Self::Servers => "servers",
             Self::Automations => "automations",
             Self::Relationships => "relationships",
             Self::Tasks => "tasks",
+            Self::Usage => "usage",
             Self::Context => "context",
             Self::MachineLoad => "machineLoad",
         }
@@ -89,10 +97,12 @@ impl Block {
             Self::Scripts => "Project scripts",
             Self::Branch => "Branch and pull request",
             Self::Git => "Git actions",
+            Self::Repositories => "Repositories",
             Self::Servers => "Servers",
             Self::Automations => "Automations",
             Self::Relationships => "Lineage and side chats",
             Self::Tasks => "Agent tasks",
+            Self::Usage => "Usage limits",
             Self::Context => "Context window",
             Self::MachineLoad => "Machine load",
         }
@@ -101,7 +111,7 @@ impl Block {
     pub fn group(self) -> Option<&'static str> {
         match self {
             Self::Environment | Self::OpenIn | Self::Scripts => Some("workspace"),
-            Self::Branch | Self::Git => Some("versionControl"),
+            Self::Branch | Self::Git | Self::Repositories => Some("versionControl"),
             _ => None,
         }
     }
@@ -109,7 +119,7 @@ impl Block {
     /// The height of the row its grip sits beside.
     fn grip_height(self) -> f32 {
         match self {
-            Self::Context | Self::MachineLoad => 24.,
+            Self::Usage | Self::Context | Self::MachineLoad => 24.,
             _ => 32.,
         }
     }
@@ -117,20 +127,36 @@ impl Block {
 
 /// The settings' choices that differ from the defaults.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Visibility(Map<String, Value>);
+pub struct Visibility {
+    chosen: Map<String, Value>,
+    /// `threadDetailsUsageEnabled`, the retired Labs toggle: usage and context show until chosen.
+    usage: bool,
+}
 
 impl Visibility {
     pub fn has(&self, id: &str) -> bool {
-        self.0
-            .get(id)
-            .and_then(Value::as_bool)
-            .unwrap_or(!HIDDEN.contains(&id))
+        self.chosen(id).unwrap_or_else(|| self.default(id))
+    }
+
+    fn chosen(&self, id: &str) -> Option<bool> {
+        self.chosen.get(id).and_then(Value::as_bool)
+    }
+
+    fn default(&self, id: &str) -> bool {
+        match id {
+            "usage" | "context" => self.usage,
+            "repositories" => self.chosen("gitActions").unwrap_or(true),
+            _ => !HIDDEN.contains(&id),
+        }
     }
 }
 
 pub fn visibility(cx: &mut App) -> Visibility {
     let chosen = store::client_value("threadDetailsItems", cx);
-    Visibility(chosen.as_object().cloned().unwrap_or_default())
+    Visibility {
+        chosen: chosen.as_object().cloned().unwrap_or_default(),
+        usage: store::client_value("threadDetailsUsageEnabled", cx) == true,
+    }
 }
 
 pub fn visible_count(cx: &mut App) -> usize {
@@ -182,8 +208,13 @@ fn move_block(block: Block, target: Block, cx: &mut App) {
 
 /// `setThreadDetailsItem`.
 fn set_item(id: &str, shown: bool, cx: &mut App) {
-    let mut chosen = visibility(cx).0;
-    if shown == !HIDDEN.contains(&id) {
+    let visible = visibility(cx);
+    let mut chosen = visible.chosen.clone();
+    // Repositories follow the git actions only until either is chosen.
+    if id == "gitActions" && !chosen.contains_key("repositories") {
+        chosen.insert("repositories".into(), json!(visible.has("repositories")));
+    }
+    if shown == visible.default(id) {
         chosen.remove(id);
     } else {
         chosen.insert(id.to_owned(), Value::Bool(shown));

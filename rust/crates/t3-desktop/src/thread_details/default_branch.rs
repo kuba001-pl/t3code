@@ -41,7 +41,7 @@ impl DefaultBranchDialog {
         let run = Run {
             feature_branch,
             expected_branch: Some(self.pending.branch.clone()),
-            ..Run::new(self.pending.action)
+            ..Run::new(self.pending.action, self.pending.folder.clone())
         };
         self.details
             .update(cx, |details, cx| details.start(run, cx));
@@ -53,13 +53,14 @@ impl Render for DefaultBranchDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         let Pending {
+            folder,
             action,
             branch,
             commits,
             terms,
         } = &self.pending;
         let copy = git_logic::default_branch_copy(*action, branch, *commits, *terms);
-        let status = self.details.read(cx).git_status(cx);
+        let status = self.details.read(cx).git_status(folder, cx);
         let changes = status.is_none_or(|status| status.changes);
         let blocked = git_logic::no_feature_branch(*action, branch, changes);
         let [abort, here, feature] = &self.stops;

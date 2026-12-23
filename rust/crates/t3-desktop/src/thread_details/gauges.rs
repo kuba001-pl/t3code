@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Styled,
-    Task, Window, div, px, relative,
+    AnyElement, App, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, Task, Window, div, px, relative,
 };
 use serde_json::{Value, json};
 use t3_client::store::ThreadDetail;
@@ -24,7 +24,7 @@ use crate::ui::{Tipped, text_width};
 const REFRESH: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tone {
+pub(super) enum Tone {
     Plain,
     Warning,
     Error,
@@ -49,36 +49,51 @@ impl Tone {
 }
 
 /// `UsageRow`: a label, a bar and what it stands for.
-struct Gauge {
-    label: &'static str,
+pub(super) struct Gauge {
+    pub label: gpui_kit::SharedString,
     /// From 0 to 100; without it the value takes the bar's place.
-    fill: Option<f32>,
-    tone: Tone,
+    pub fill: Option<f32>,
+    pub tone: Tone,
     /// A marker on the bar.
-    tick: Option<f32>,
-    value: String,
+    pub tick: Option<f32>,
+    pub value: String,
     /// The tooltip: its first line, and the quieter ones under it.
-    headline: String,
-    details: Vec<String>,
+    pub headline: String,
+    pub details: Vec<String>,
+    /// A limit: its bar is as dark as text, and the row opens the usage page.
+    pub opens_usage: bool,
 }
 
-fn rows(gauges: Vec<Gauge>, theme: &Theme, window: &Window) -> AnyElement {
+pub(super) type OpenUsage = std::rc::Rc<dyn Fn(&(), &mut Window, &mut App)>;
+
+pub(super) fn rows(
+    gauges: Vec<Gauge>,
+    theme: &Theme,
+    window: &Window,
+    open_usage: Option<OpenUsage>,
+) -> AnyElement {
     let widest = |text: fn(&Gauge) -> &str| {
         (gauges.iter())
             .map(|gauge| text_width(text(gauge), px(12.), window))
             .fold(px(0.), gpui_kit::Pixels::max)
     };
-    let labels = widest(|gauge| gauge.label).min(px(112.)) + px(1.);
+    let labels = widest(|gauge| &gauge.label).min(px(112.)) + px(1.);
     // Medium weight runs a little wider than what is measured.
     let values = widest(|gauge| &gauge.value) * 1.04 + px(1.);
     let fill = hover_fill(theme);
     div()
         .text_xs()
-        .children(gauges.into_iter().enumerate().map(|(index, gauge)| {
+        .children(gauges.into_iter().enumerate().map(|(index, mut gauge)| {
+            let group = gpui_kit::SharedString::from(format!("gauge-{index}"));
+            if gauge.opens_usage {
+                gauge.details.push("Open usage".into());
+            }
+            let ink = theme.foreground;
             let track = theme
                 .muted_foreground
                 .opacity(if theme.is_dark() { 0.2 } else { 0.3 });
             let color = match gauge.tone {
+                Tone::Plain if gauge.opens_usage => theme.foreground.opacity(0.8),
                 Tone::Plain => theme.muted_foreground,
                 Tone::Warning => theme.warning,
                 Tone::Error => theme.destructive,
@@ -141,10 +156,21 @@ fn rows(gauges: Vec<Gauge>, theme: &Theme, window: &Window) -> AnyElement {
                         .w(labels)
                         .truncate()
                         .text_color(theme.muted_foreground)
+                        .when(gauge.opens_usage, |label| {
+                            label.group_hover(group.clone(), move |style| style.text_color(ink))
+                        })
                         .child(gauge.label),
                 )
                 .children(bar)
                 .child(value)
+                .group(group)
+                .when_some(
+                    open_usage.clone().filter(|_| gauge.opens_usage),
+                    |row, open| {
+                        row.cursor_pointer()
+                            .on_click(move |_, window, cx| open(&(), window, cx))
+                    },
+                )
                 // Rows sit 8px inside the card; the tooltip clears its edge.
                 .tip_left(16., gauge.headline, gauge.details)
         }))
@@ -227,6 +253,7 @@ impl ThreadDetails {
             load_gauges(sample, self.session.read(cx)),
             theme,
             window,
+            None,
         ))
     }
 
@@ -238,7 +265,7 @@ impl ThreadDetails {
     ) -> Option<AnyElement> {
         let thread = self.session.read(cx).thread.read(cx);
         let usage = context_usage(thread.detail.as_ref()?)?;
-        Some(rows(vec![usage.gauge()], theme, window))
+        Some(rows(vec![usage.gauge()], theme, window, None))
     }
 }
 
@@ -255,7 +282,7 @@ fn load_gauges(sample: &Value, machine: &Machine) -> Vec<Gauge> {
     let cpus = number("cpuCount").unwrap_or_default() as i64;
     let load = number("cpuUtilization").map(|part| percent(part, 1.));
     let mut gauges = vec![Gauge {
-        label: "CPU",
+        label: "CPU".into(),
         fill: load,
         tone: worst,
         tick: None,
@@ -266,12 +293,13 @@ fn load_gauges(sample: &Value, machine: &Machine) -> Vec<Gauge> {
             "Work waits for a free CPU or for the disk, so agents run slowly.".into()
         },
         details: Vec::new(),
+        opens_usage: false,
     }];
     let total = number("totalMemoryBytes").unwrap_or_default();
     let available = number("availableMemoryBytes").unwrap_or_default();
     let tone = Tone::of_pressure(&pressure["memory"]);
     gauges.push(Gauge {
-        label: "Memory",
+        label: "Memory".into(),
         fill: (total > 0.).then(|| percent(total - available, total)),
         tone,
         tick: None,
@@ -282,6 +310,7 @@ fn load_gauges(sample: &Value, machine: &Machine) -> Vec<Gauge> {
             "Agents keep waiting while the system frees up memory.".into()
         },
         details: Vec::new(),
+        opens_usage: false,
     });
     gauges.extend(disk_gauge(sample, pressure));
     gauges
@@ -392,13 +421,14 @@ fn disk_gauge(sample: &Value, pressure: &Value) -> Option<Gauge> {
     }
     let headline = lines.remove(0);
     Some(Gauge {
-        label: "Disk",
+        label: "Disk".into(),
         fill: Some(percent(shown.used(), shown.total)),
         tone,
         tick: None,
         value: format!("{} / {}", bytes(shown.used()), bytes(shown.total)),
         headline,
         details: lines,
+        opens_usage: false,
     })
 }
 
@@ -532,7 +562,7 @@ impl ContextUsage {
                 .map(|at| format!("Compacts automatically at about {} tokens.", grouped(at))),
         );
         Gauge {
-            label: "Context",
+            label: "Context".into(),
             fill: used,
             tone: match used {
                 Some(used) if used >= 90. => Tone::Error,
@@ -551,6 +581,7 @@ impl ContextUsage {
                 None => format!("Context: {} tokens used", tokens(self.used)),
             },
             details,
+            opens_usage: false,
         }
     }
 }

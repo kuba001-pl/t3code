@@ -909,21 +909,18 @@ impl Workspace {
     /// What the details card asks of the rest of the window.
     fn details_request(&mut self, event: &Request, window: &mut Window, cx: &mut Context<Self>) {
         let details = self.details.clone();
-        let folder = self.branch_toolbar.read(cx).folder().map(str::to_owned);
         match event {
-            Request::Commit => {
-                if let Some(folder) = folder {
-                    self.show_thread_dialog(window, cx, |session, window, cx| {
-                        CommitDialog::new(session, details, folder, window, cx)
-                    });
-                }
+            Request::Commit(folder) => {
+                let folder = folder.clone();
+                self.show_thread_dialog(window, cx, |session, window, cx| {
+                    CommitDialog::new(session, details, folder, window, cx)
+                });
             }
-            Request::Publish => {
-                if let Some(folder) = folder {
-                    self.show_thread_dialog(window, cx, |session, window, cx| {
-                        PublishDialog::new(session, folder, window, cx)
-                    });
-                }
+            Request::Publish(folder) => {
+                let folder = folder.clone();
+                self.show_thread_dialog(window, cx, |session, window, cx| {
+                    PublishDialog::new(session, folder, window, cx)
+                });
             }
             Request::DefaultBranch(pending) => {
                 let pending = pending.clone();
@@ -932,6 +929,7 @@ impl Workspace {
                 });
             }
             Request::Diff => self.right_panel.update(cx, RightPanel::toggle_diff),
+            Request::Usage => self.open_usage(window, cx),
             Request::Script(script) => self.edit_script(script.as_ref(), window, cx),
             Request::RunScript(script) => self
                 .terminal

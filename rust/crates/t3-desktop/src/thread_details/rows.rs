@@ -187,15 +187,19 @@ pub fn select(
         .child(secondary((id, 1usize), false, true, theme))
 }
 
-/// `ThreadDetailsMoreButton`.
-pub fn more(id: &'static str, expanded: bool, remaining: usize, theme: &Theme) -> Stateful<Div> {
-    let ink = theme.muted_foreground;
+/// `part="row" tone="muted"`.
+pub fn muted(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
     let hover_ink = theme.foreground.opacity(0.8);
     let fill = hover_fill(theme);
     plain(id, theme)
-        .text_color(ink)
+        .text_color(theme.muted_foreground)
         .cursor_pointer()
         .hover(move |style| style.bg(fill).text_color(hover_ink))
+}
+
+/// `ThreadDetailsMoreButton`.
+pub fn more(id: &'static str, expanded: bool, remaining: usize, theme: &Theme) -> Stateful<Div> {
+    muted(id, theme)
         .child(icon(
             if expanded {
                 "chevron-up"
@@ -203,7 +207,7 @@ pub fn more(id: &'static str, expanded: bool, remaining: usize, theme: &Theme) -
                 "chevron-down"
             },
             px(16.),
-            ink,
+            theme.muted_foreground,
         ))
         .child(if expanded {
             "Show less".to_owned()

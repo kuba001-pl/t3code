@@ -975,7 +975,7 @@ impl ThreadDetails {
                 }
                 this.pulls.acting = None;
                 this.read_pull(reference, cx);
-                this.git_menu_opened(cx);
+                this.git_menu_opened(this.git_folder(cx), cx);
                 cx.notify();
             },
         );
