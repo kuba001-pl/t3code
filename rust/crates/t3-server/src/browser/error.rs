@@ -54,7 +54,7 @@ impl Error {
     }
 
     pub fn crashed() -> Self {
-        Self::new(Kind::Closed, "Target crashed")
+        Self::new(Kind::Closed, "Target crashed ")
     }
 
     /// The error as the call named `api` reports it.
