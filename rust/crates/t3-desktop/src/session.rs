@@ -37,6 +37,7 @@ mod arrange;
 mod cache;
 pub mod clones;
 pub mod diagnosis;
+pub mod grants;
 mod hosted;
 pub mod machine;
 pub mod picks;
@@ -2824,6 +2825,14 @@ impl ThreadModel {
             self.details.clear();
         }
         cx.notify();
+    }
+
+    /// Whether the machine sends a command's output while it runs, which it may say late.
+    fn stream_output(&mut self, streams: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.details.streams_output, streams) != streams {
+            self.rederive(None, false, cx);
+            cx.notify();
+        }
     }
 
     /// Something in the timeline counts seconds: the live run, or a subagent at work.

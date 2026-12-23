@@ -1010,15 +1010,22 @@ fn render_row(
         let id = text.id.clone();
         text.view(id, painting, &theme, window, cx)
     });
-    let work = model.read(cx).rows().get(ix).cloned().and_then(|row| {
-        let place = Place {
-            row: ix,
-            model: model.clone(),
-            session: session.clone(),
-            theme: theme.clone(),
+    let place = Place {
+        row: ix,
+        model: model.clone(),
+        session: session.clone(),
+        theme: theme.clone(),
+    };
+    let drawn = model.read(cx).rows().get(ix).cloned();
+    let plan = drawn.as_ref().and_then(|row| {
+        let Row::Plan { item, open } = row else {
+            return None;
         };
-        work_log::row::render(&row, &place, window, cx)
+        let item = model.read(cx).detail.as_ref()?.rows[*item].item.clone();
+        let card = crate::plan_card::render(&item, *open, painting, &place, window, cx);
+        Some(div().px_1().py_0p5().child(card).into_any_element())
     });
+    let work = drawn.and_then(|row| work_log::row::render(&row, &place, window, cx));
     let model = model.read(cx);
     let (Some(detail), Some(row)) = (&model.detail, model.rows().get(ix)) else {
         return div().into_any_element();
@@ -1128,7 +1135,7 @@ fn render_row(
                 ),
             )
         }
-        Row::Plan { .. } => (div().into_any_element(), px(0.)),
+        Row::Plan { .. } => (plan.unwrap_or_else(|| div().into_any_element()), px(16.)),
         Row::Entry { .. }
         | Row::Group { .. }
         | Row::Live { .. }
@@ -1700,7 +1707,7 @@ impl MessageText {
         cx: &mut App,
     ) -> Within {
         let (state, message) =
-            crate::find::message_text(&id, &self.markdown, &self.entry, painting, window, cx);
+            crate::find::message_text(&id, &self.markdown, &self.entry, 0, painting, window, cx);
         let view = dress(gpui_kit::base::TextView::new(&state), &self.markdown, theme);
         let view = if self.sent {
             view.markdown_extensions(crate::code_block::message_extensions())
@@ -1857,7 +1864,11 @@ pub fn chat_markdown(
     )
 }
 
-fn dress(view: gpui_kit::base::TextView, text: &str, theme: &Theme) -> gpui_kit::base::TextView {
+pub fn dress(
+    view: gpui_kit::base::TextView,
+    text: &str,
+    theme: &Theme,
+) -> gpui_kit::base::TextView {
     let first_heading = starts_with_heading(text);
     view.style(chat_markdown_style(theme))
         .inline_code_style(inline_code_style(theme))

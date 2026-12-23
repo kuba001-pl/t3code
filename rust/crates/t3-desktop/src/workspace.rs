@@ -468,6 +468,17 @@ impl Workspace {
         cx.subscribe_in(
             &session,
             window,
+            |this, _, request: &crate::plan_card::RequestSavePlan, window, cx| {
+                let request = request.clone();
+                this.show_thread_dialog(window, cx, |session, window, cx| {
+                    crate::plan_card::SaveDialog::new(session, request, window, cx)
+                });
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
             |this, _, event: &crate::session::RequestThreadMove, window, cx| {
                 let thread = event.0.clone();
                 this.show_thread_dialog(window, cx, |session, window, cx| {

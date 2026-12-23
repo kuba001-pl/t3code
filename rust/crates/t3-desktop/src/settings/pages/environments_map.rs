@@ -147,8 +147,8 @@ pub(super) fn graph(view: &SettingsView, cx: &gpui_kit::App) -> Graph {
     let mut machines: Vec<&Machine> = host.machines.iter().map(AsRef::as_ref).collect();
     machines.sort_by_key(|machine| machine.key == primary);
     let inputs = machines.into_iter().map(|machine| {
-        let outgoing = links::outgoing(view, machine, cx);
-        let manages_access = links::manages_access(view, machine, cx);
+        let outgoing = links::outgoing(view, machine);
+        let manages_access = links::manages_access(machine);
         let linking = if !machine.is_connected() {
             Linking::Disconnected
         } else if !machine.offers_linked_environments() {

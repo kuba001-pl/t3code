@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use t3_client::t3_protocol::shell::ServerKey;
 
 use crate::session::Machine;
+use crate::session::grants::Grants;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
@@ -118,136 +119,46 @@ fn base_url(view: &SettingsView, cx: &gpui_kit::App) -> String {
         .unwrap_or_default()
 }
 
-/// `GET /api/auth/session` of a machine, read again when its route changes.
-pub(super) fn session_of<'a>(
-    view: &'a SettingsView,
-    key: ServerKey,
-    cx: &gpui_kit::App,
-) -> Option<&'a Load> {
-    view.loaded(&session_key(view, key, cx)?)
-}
-
-fn session_key(view: &SettingsView, key: ServerKey, cx: &gpui_kit::App) -> Option<String> {
-    let route = view.host.read(cx).machine(key).route_in_use()?;
-    Some(format!("auth-session-{key}-{route}"))
-}
-
-/// Asks what this app's credential for a machine holds, once per route it is connected over.
-pub(super) fn load_session(
-    view: &mut SettingsView,
-    key: ServerKey,
-    cx: &mut Context<SettingsView>,
-) {
-    const RETRY: std::time::Duration = std::time::Duration::from_secs(5);
-    let Some(id) = session_key(view, key, cx).filter(|id| !view.data.contains_key(id)) else {
-        return;
-    };
-    let Some((base, token)) = view.host.read(cx).machine(key).media().cloned() else {
-        return;
-    };
-    view.data.insert(id.clone(), Load::Loading);
-    let request =
-        crate::bridge::spawn(
-            async move { t3_client::http::auth_session(&base, &token).await.ok() },
-        );
-    cx.spawn(async move |this, cx| {
-        let state = request.await.flatten();
-        let state = state.and_then(|state| serde_json::to_value(state).ok());
-        let failed = state.is_none();
-        let answer = state.map_or_else(|| Load::Failed(String::new()), Load::Ready);
-        let shown = this.update(cx, |this, cx| {
-            this.data.insert(id.clone(), answer);
-            cx.notify();
-        });
-        if failed && shown.is_ok() {
-            cx.background_executor().timer(RETRY).await;
-            let _ = this.update(cx, |this, cx| {
-                this.data.remove(&id);
-                cx.notify();
-            });
-        }
-    })
-    .detach();
-}
-
-/// `sessionGrantsScope`: servers from before the finer scopes granted them with a broader one.
-pub(super) fn grants(session: &Value, scope: &str) -> bool {
-    let has = |list: &Value, scope: &str| {
-        (list.as_array()).is_some_and(|held| held.iter().any(|held| held == scope))
-    };
-    if session["authenticated"] != Value::Bool(true) {
-        return false;
-    }
-    if session["permissions"].is_array() {
-        return has(&session["permissions"], scope);
-    }
-    if has(&session["scopes"], scope) {
-        return true;
-    }
-    if !session["auth"]["serverUpdateScope"].is_null() {
-        return false;
-    }
-    let parent = match scope {
-        "filesystem:read" | "diagnostics:read" => "orchestration:read",
-        "settings:write"
-        | "providers:manage"
-        | "environment:maintain"
-        | "preview:operate"
-        | "source-control:write"
-        | "filesystem:write" => "orchestration:operate",
-        "terminal:read" => "terminal:operate",
-        _ => return false,
-    };
-    has(&session["scopes"], parent)
-}
-
 /// The scopes this app holds on the machine the page shows, which are all it may hand out.
 pub(super) fn held_scopes(view: &SettingsView, cx: &gpui_kit::App) -> Vec<String> {
-    let Some(Load::Ready(session)) = session_of(view, view.session.read(cx).key, cx) else {
-        return Vec::new();
-    };
-    let held = SCOPES.iter().filter(|(scope, ..)| grants(session, scope));
+    let session = view.session.read(cx);
+    let held = SCOPES.iter().filter(|(scope, ..)| session.may(scope));
     held.map(|(scope, ..)| (*scope).to_owned()).collect()
 }
 
 /// `SessionPermissions`: what this app may do on a machine.
 pub(super) fn permissions(
-    view: &mut SettingsView,
+    view: &SettingsView,
     key: ServerKey,
     route_context: bool,
     theme: &Theme,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
-    load_session(view, key, cx);
     let muted = theme.muted_foreground;
-    let connected = view.host.read(cx).machine(key).is_connected();
-    let session = session_of(view, key, cx).filter(|_| connected);
+    let machine = view.host.read(cx).machine(key);
     let panel = div().py_3().text_xs().line_height(px(16.));
-    let session = match session {
-        Some(Load::Ready(session)) if session["authenticated"] == Value::Bool(true) => session,
-        state => {
-            let message = match state {
-                _ if !connected => {
-                    "Connect to this environment to view this session’s permissions."
-                }
-                Some(Load::Ready(_)) => {
-                    "This environment did not accept your session. Reconnect to try again."
-                }
-                Some(Load::Failed(_)) => {
-                    "Could not verify your permissions. Retrying automatically."
-                }
-                _ => "Checking permissions…",
-            };
-            return panel.text_color(muted).child(message).into_any_element();
+    let refusal = if !machine.is_connected() {
+        Some("Connect to this environment to view this session’s permissions.")
+    } else {
+        match &machine.grants {
+            grants if grants.is_signed_in() => None,
+            Grants::Known(_) => {
+                Some("This environment did not accept your session. Reconnect to try again.")
+            }
+            Grants::Failed => Some("Could not verify your permissions. Retrying automatically."),
+            Grants::Unknown => Some("Checking permissions…"),
         }
     };
+    if let Some(message) = refusal {
+        return panel.text_color(muted).child(message).into_any_element();
+    }
     let note = if route_context {
         "These permissions apply to your active route. Other routes may have different permissions."
     } else {
         "These permissions apply to this client’s current connection."
     };
     let scopes = SCOPES.iter().map(|(scope, title, _)| {
-        let state = if grants(session, scope) {
+        let state = if machine.may(scope) {
             "Allowed"
         } else {
             "Not granted"
@@ -326,12 +237,9 @@ pub fn access(
     let own = key == session.primary().key && machine.is_local();
     let version = machine.server_version().unwrap_or_default().to_owned();
     let base = base_url(view, cx);
-    let auth = match session_of(view, key, cx).filter(|_| machine.is_connected()) {
-        Some(Load::Ready(session)) => session.clone(),
-        _ => Value::Null,
-    };
-    let (can_read, can_write) = (grants(&auth, "access:read"), grants(&auth, "access:write"));
-    let maintains = own && grants(&auth, "environment:maintain");
+    let granted = |scope: &str| machine.is_connected() && machine.may(scope);
+    let (can_read, can_write) = (granted("access:read"), granted("access:write"));
+    let maintains = own && granted("environment:maintain");
     // `localEnvironmentMcpUrl`: agents only sign in over https or loopback.
     let mcp_url = format!("{base}mcp");
     let mcp_url = url::Url::parse(&mcp_url)
@@ -349,7 +257,10 @@ pub fn access(
     };
     let open = view.unfolded.contains("access-permissions");
     let permissions = open.then(|| permissions(view, key, false, theme, cx));
-    let policy = auth["auth"]["policy"].as_str().unwrap_or_default();
+    let policy = match &machine.grants {
+        Grants::Known(session) if machine.is_connected() => session.auth.policy.as_str(),
+        _ => "",
+    };
     let network = match policy {
         "remote-reachable" => {
             "Remote access is already configured. Change network exposure where the server starts."

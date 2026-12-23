@@ -49,6 +49,7 @@ mod open_vsx;
 mod palette;
 mod peer_links;
 mod permissions;
+mod plan_card;
 mod pr_detail;
 mod preview;
 mod project_groups;

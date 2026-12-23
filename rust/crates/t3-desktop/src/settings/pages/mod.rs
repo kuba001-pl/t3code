@@ -111,15 +111,6 @@ pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
                 serde_json::json!({}),
                 cx,
             );
-            let key = view.session.read(cx).key;
-            connections::load_session(view, key, cx);
-        }
-        Page::Connections => {
-            let machines = &view.host.read(cx).machines;
-            let keys: Vec<_> = machines.iter().map(|machine| machine.key).collect();
-            for key in keys {
-                connections::load_session(view, key, cx);
-            }
         }
         Page::ScheduledTasks => view.load_stream(
             "scheduled-tasks",

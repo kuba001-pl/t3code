@@ -17,8 +17,8 @@ use crate::menu::{self, HasSubmenus, Submenus};
 use crate::session::Session;
 use crate::session::diagnosis::{Diagnosis, Hop};
 use crate::session::machine::{MACHINE_KINDS, Machine, kind_icon};
+use crate::settings::SettingsView;
 use crate::settings::widgets;
-use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
 use crate::toast::{Kind, Toast, show as toast};
 use crate::ui::{Tipped, icon};
@@ -631,10 +631,11 @@ fn menu_popup(
 
 /// Why this app cannot change a machine's own settings now.
 fn locked(view: &SettingsView, key: ServerKey, cx: &gpui_kit::App) -> bool {
-    match super::connections::session_of(view, key, cx) {
-        Some(Load::Ready(session)) => !super::connections::grants(session, "settings:write"),
-        _ => false,
-    }
+    view.host
+        .read(cx)
+        .machine(key)
+        .grants
+        .deny("settings:write")
 }
 
 /// `EnvironmentIconMenu`.

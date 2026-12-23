@@ -16,6 +16,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::common::ThreadId;
+use t3_client::t3_protocol::plan;
 use t3_client::t3_protocol::thread::{ProjectedTurnItem, TurnItem, TurnItemBody};
 
 use paint::Spot;
@@ -378,19 +379,14 @@ impl ThreadFind {
             .and_then(|found| found.selected.as_ref());
         self.painting = self.painting.take().map(|painting| {
             Rc::new(match selected {
-                Some(at) => painting.with(
-                    Query::new(&self.query),
-                    at.entry.clone(),
-                    at.occurrence,
-                    self.dark,
-                ),
+                Some(at) => painting.with(Query::new(&self.query), at.entry.clone(), at.occurrence),
                 None => painting.cleared(),
             })
         });
         let selected = selected.cloned();
         if reveal && let Some(at) = selected {
             self.revealing = REVEAL_FRAMES;
-            self.unfold(&at.entry, cx);
+            self.unfold(&at, cx);
         }
         cx.notify();
     }
@@ -407,16 +403,25 @@ impl ThreadFind {
         let model = self.model.read(cx);
         let detail = model.detail.as_ref()?;
         model.rows().iter().position(|row| match row {
-            Row::User(item) | Row::Assistant(item) => entry_id(&detail.rows[*item].item) == entry,
+            Row::User(item) | Row::Assistant(item) | Row::Plan { item, .. } => {
+                entry_id(&detail.rows[*item].item) == entry
+            }
             _ => false,
         })
     }
 
-    fn unfold(&self, entry: &str, cx: &mut Context<Self>) {
-        if self.row_of(entry, cx).is_some() {
-            return;
-        }
+    /// Opens what hides the selected match: its turn's fold, and the plan it is in.
+    fn unfold(&self, at: &Match, cx: &mut Context<Self>) {
+        let entry = at.entry.as_str();
+        let is_shown = self.row_of(entry, cx).is_some();
+        let title = self.painting.as_ref();
         self.model.update(cx, |model, cx| {
+            if let Some(key) = title.and_then(|title| closed_plan(model, at, title)) {
+                model.toggle(key, cx);
+            }
+            if is_shown {
+                return;
+            }
             let place = model.detail.as_ref().and_then(|detail| {
                 let is_entry = |row: &ProjectedTurnItem| entry_id(&row.item) == entry;
                 detail.rows.iter().position(is_entry)
@@ -437,7 +442,7 @@ impl ThreadFind {
             .iter()
             .enumerate()
             .find_map(|(at, row)| match row {
-                Row::User(item) | Row::Assistant(item) => {
+                Row::User(item) | Row::Assistant(item) | Row::Plan { item, .. } => {
                     Some((entry_id(&detail.rows[*item].item).to_owned(), at == 0))
                 }
                 Row::Fold {
@@ -591,6 +596,21 @@ impl ThreadFind {
             )
             .into_any_element()
     }
+}
+
+/// The key that opens the plan `at` is in, when its text is cut short.
+fn closed_plan(model: &ThreadModel, at: &Match, painting: &Painting) -> Option<String> {
+    let detail = model.detail.as_ref()?;
+    let row = detail
+        .rows
+        .iter()
+        .find(|row| entry_id(&row.item) == at.entry)?;
+    let key = crate::timeline::plan_key(&row.item);
+    if crate::work_log::kind(&row.item) != "proposed_plan" || model.expanded.contains(&key) {
+        return None;
+    }
+    let title = plan::title(crate::plan_card::markdown(&row.item)).unwrap_or_default();
+    (at.occurrence >= painting.in_line(&at.entry, &title).1).then_some(key)
 }
 
 impl Render for ThreadFind {

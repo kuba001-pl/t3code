@@ -7,8 +7,9 @@ use std::rc::Rc;
 
 use gpui_kit::base::text::{CaretAffinity, RangeHighlight, RenderedText, TextViewState as State};
 use gpui_kit::{
-    AnyElement, App, Bounds, Element, ElementId, Entity, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, Pixels, Point, ScrollHandle, SharedString, WeakEntity, Window, rgb,
+    AnyElement, App, Bounds, Element, ElementId, Entity, GlobalElementId, HighlightStyle,
+    InspectorElementId, IntoElement, LayoutId, Pixels, Point, ScrollHandle, SharedString,
+    WeakEntity, Window, rgb,
 };
 
 use super::query::Query;
@@ -36,7 +37,6 @@ pub struct Painting {
     query: Option<Query>,
     entry: String,
     occurrence: usize,
-    dark: bool,
     seat: RefCell<Option<Seat>>,
     texts: Texts,
 }
@@ -47,19 +47,17 @@ impl Painting {
             query: None,
             entry: String::new(),
             occurrence: 0,
-            dark: false,
             seat: RefCell::default(),
             texts: Texts::default(),
         }
     }
 
     /// Paints `query` in the rows of `self`, with one match selected.
-    pub fn with(&self, query: Query, entry: String, occurrence: usize, dark: bool) -> Self {
+    pub fn with(&self, query: Query, entry: String, occurrence: usize) -> Self {
         Self {
             query: Some(query),
             entry,
             occurrence,
-            dark,
             seat: RefCell::default(),
             texts: self.texts.clone(),
         }
@@ -105,13 +103,31 @@ impl Painting {
         hits(query, &text).partition_point(|hit| hit.end <= below.start)
     }
 
-    fn colors(&self, selected: bool) -> (gpui_kit::Hsla, gpui_kit::Hsla) {
-        let (background, ink) = match (selected, self.dark) {
-            (true, _) => (0xee_a5_2b, 0x21_18_0a),
-            (false, true) => (0x8c_6c_1f, 0xf5_f5_f5),
-            (false, false) => (0xff_de_8b, 0x21_18_0a),
-        };
-        (rgb(background).into(), rgb(ink).into())
+    fn colors(selected: bool) -> (gpui_kit::Hsla, gpui_kit::Hsla) {
+        let background = if selected { 0xee_a5_2b } else { 0xff_de_8b };
+        (rgb(background).into(), rgb(0x21_18_0a).into())
+    }
+
+    /// How a line of `entry` above its text view is marked, and how many of its matches it has.
+    pub fn in_line(&self, entry: &str, line: &str) -> (Vec<(Range<usize>, HighlightStyle)>, usize) {
+        let hits = self.query.as_ref().map(|query| query.hits(line));
+        let marks: Vec<_> = hits
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .map(|(index, range)| {
+                let (background, ink) =
+                    Self::colors(entry == self.entry && index == self.occurrence);
+                let style = HighlightStyle {
+                    color: Some(ink),
+                    background_color: Some(background),
+                    ..HighlightStyle::default()
+                };
+                (range, style)
+            })
+            .collect();
+        let count = marks.len();
+        (marks, count)
     }
 }
 
@@ -191,7 +207,7 @@ fn paint(
             .map_or_else(Vec::new, |query| hits(query, &text))
             .into();
         let highlights = found.iter().enumerate().map(|(index, range)| {
-            let (background, ink) = painting.colors(selected == Some(index));
+            let (background, ink) = Painting::colors(selected == Some(index));
             RangeHighlight::new(range.clone(), background).ink(ink)
         });
         state.update(cx, |state, cx| {
@@ -249,6 +265,8 @@ pub fn message_text(
     id: &str,
     source: &str,
     entry: &str,
+    // How many of the entry's matches are above this text.
+    before: usize,
     painting: Option<&Rc<Painting>>,
     window: &mut Window,
     cx: &mut App,
@@ -262,7 +280,9 @@ pub fn message_text(
         .texts
         .borrow_mut()
         .insert(entry.to_owned(), state.downgrade());
-    let selected = (entry == painting.entry).then_some(painting.occurrence);
+    let selected = (entry == painting.entry)
+        .then(|| painting.occurrence.checked_sub(before))
+        .flatten();
     let within = paint(id, &state, painting, selected, None, window, cx);
     (state, Some(within))
 }
