@@ -236,7 +236,7 @@ fn scopes(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
         | "provider.mcpSignIn.start"
         | "provider.consumeResetCredit"
         | "provider.mcpSignIn.complete" => vec![PROVIDERS_MANAGE],
-        "server.prepareTriage" => vec![OPERATE],
+        "server.prepareTriage" | "provider.uploadFeedback" => vec![OPERATE],
         "cloud.getRelayClientStatus" => vec!["relay:read"],
         "server.updateSettings" => settings_update_scopes(payload),
         "subscribeAuthAccess" => vec!["access:read"],
@@ -403,6 +403,7 @@ async fn handle(
         "provider.mcpSignIn.start" | "provider.mcpSignIn.complete" => {
             mcp_gateway::provider_sign_in(state, tag, payload).await
         }
+        "provider.uploadFeedback" => crate::provider::feedback_upload::upload(state, payload).await,
         "mcpGateway.signIn.start" | "mcpGateway.signIn.complete" | "mcpGateway.signOut" => {
             mcp_gateway::sign_in(state, tag, payload).await
         }

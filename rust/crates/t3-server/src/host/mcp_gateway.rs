@@ -559,7 +559,7 @@ async fn reconnect_offering(state: &SharedState, name: &str) {
                 server: name.to_owned(),
                 callback_url: None,
             };
-            connect_signed_in(state, &input).await;
+            let _ = connect_signed_in(state, &input).await;
         }
     }
 }
