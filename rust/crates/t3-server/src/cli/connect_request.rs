@@ -91,10 +91,7 @@ pub async fn create(cloud: &Cloud, args: &Args, address: &str) -> Outcome {
     let relay_url = public_config::relay_url()
         .ok_or_else(|| user("T3 Connect is unavailable in this build."))?;
     let reported = host_request::reported(crate::server_version());
-    let record = cloud
-        .host()?
-        .create(&relay_url, address, &reported)
-        .await?;
+    let record = cloud.host()?.create(&relay_url, address, &reported).await?;
     let service = background_server(cloud, base_dir);
     if json {
         let mut shown = to_json(&record);
@@ -119,7 +116,10 @@ fn saved(cloud: &Cloud) -> Result<HostRequest, Failure> {
 }
 
 fn describe(record: &HostRequest) -> String {
-    let error = record.last_error.as_deref().filter(|error| !error.is_empty());
+    let error = record
+        .last_error
+        .as_deref()
+        .filter(|error| !error.is_empty());
     match (record.status.as_str(), error) {
         ("pending", Some(error)) => format!("Waiting for approval. Last check: {error}"),
         ("pending", None) => "Waiting for approval.".into(),

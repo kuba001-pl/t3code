@@ -137,7 +137,9 @@ impl Drop for ServerClient<'_> {
 /// The failure in one line, for the log.
 pub fn describe(error: &CallError) -> String {
     match error {
-        CallError::NotConnected | CallError::Unanswered => "HttpClientError: Transport error".into(),
+        CallError::NotConnected | CallError::Unanswered => {
+            "HttpClientError: Transport error".into()
+        }
         CallError::Refused { status, body } => match refusal(*status, body) {
             Failure::Error { tag, message } => format!("{tag}: {message}"),
             _ => format!("HTTP {status}"),

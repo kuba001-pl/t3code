@@ -63,7 +63,9 @@ fn failure(error: &ConnectError) -> Response {
             eprintln!("{error} {}", cause.as_deref().unwrap_or_default());
             (StatusCode::INTERNAL_SERVER_ERROR, "InternalServer")
         }
-        ConnectError::Token(_) | ConnectError::Secret(_) => (StatusCode::INTERNAL_SERVER_ERROR, "InternalServer"),
+        ConnectError::Token(_) | ConnectError::Secret(_) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, "InternalServer")
+        }
     };
     json_response(
         status,

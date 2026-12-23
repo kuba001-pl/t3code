@@ -4,7 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::observability::Observability;
+use crate::bootstrap::{BootstrapError, DesktopLaunch};
+use crate::observability::{DesktopUrls, Observability};
 
 pub const DEFAULT_PORT: u16 = 3773;
 
@@ -45,6 +46,10 @@ pub struct ServerConfig {
     pub auto_bootstrap_project: bool,
     /// The tailnet HTTPS port to publish this server on.
     pub tailscale_serve_port: Option<u16>,
+    /// The desktop app's credentials, when it started this server.
+    pub desktop: Option<DesktopLaunch>,
+    /// `logWebSocketEvents`: whether every answered HTTP request is logged.
+    pub log_requests: bool,
 }
 
 /// The server flags as given; everything unset falls back to the environment.
@@ -61,6 +66,8 @@ pub struct ServeFlags {
     pub tailscale_serve: Option<bool>,
     pub tailscale_serve_port: Option<u16>,
     pub lan: Option<bool>,
+    pub bootstrap_fd: Option<i64>,
+    pub log_requests: Option<bool>,
     pub startup: StartupPresentation,
 }
 
@@ -69,6 +76,8 @@ pub enum ConfigError {
     /// An environment variable that does not hold what it should, in Effect's words.
     #[error("SchemaError({expected}\n  at [\"{name}\"])")]
     Variable { name: String, expected: String },
+    #[error(transparent)]
+    Bootstrap(#[from] BootstrapError),
     #[error("cannot determine the home directory; pass --base-dir")]
     NoHome,
 }
@@ -165,17 +174,32 @@ impl ServerConfig {
                 .map_err(|_| "Expected a valid URL string".to_owned())
         })?;
         let no_browser = variable("T3CODE_NO_BROWSER", boolean)?;
+        let bootstrap_fd = variable("T3CODE_BOOTSTRAP_FD", |text| {
+            crate::cli::values::integer(text).map_err(str::to_owned)
+        })?;
         let auto_bootstrap = variable("T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD", boolean)?;
-        variable("T3CODE_LOG_WS_EVENTS", boolean)?;
+        let log_requests = variable("T3CODE_LOG_WS_EVENTS", boolean)?;
         let tailscale = variable("T3CODE_TAILSCALE_SERVE", boolean)?;
         let tailscale_port = variable("T3CODE_TAILSCALE_SERVE_PORT", port)?;
         let lan = variable("T3CODE_LAN", boolean)?;
 
-        let mode = flags.mode.or(variable_mode).unwrap_or(Mode::Web);
+        let bootstrap = match flags.bootstrap_fd.or(bootstrap_fd) {
+            Some(fd) => crate::bootstrap::read(fd)?,
+            None => None,
+        };
+        let bootstrap = bootstrap.as_ref();
+
+        let mode = flags
+            .mode
+            .or(variable_mode)
+            .or(bootstrap.map(|_| Mode::Desktop))
+            .unwrap_or(Mode::Web);
         let dev_url = flags.dev_url.or(variable_dev_url);
         let explicit_base = non_blank(flags.base_dir.or_else(|| text_variable("T3CODE_HOME")));
         let base_dir_is_explicit = explicit_base.is_some();
-        let base_dir = match explicit_base {
+        let given_base =
+            explicit_base.or_else(|| non_blank(bootstrap.and_then(|b| b.t3_home.clone())));
+        let base_dir = match given_base {
             Some(dir) => absolute(&expand_home(&dir)?),
             None => home_dir().ok_or(ConfigError::NoHome)?.join(".t3"),
         };
@@ -192,6 +216,7 @@ impl ServerConfig {
         let host = flags
             .host
             .or_else(|| text_variable("T3CODE_HOST"))
+            .or_else(|| bootstrap.map(|b| b.host.clone()))
             .map(|host| normalize_host(&host));
         let private_network_only =
             host.is_none() && mode == Mode::Web && flags.lan.or(lan).unwrap_or(false);
@@ -205,6 +230,7 @@ impl ServerConfig {
         let port = flags
             .port
             .or(variable_port)
+            .or(bootstrap.map(|b| b.port.get()))
             .or_else(|| (mode == Mode::Desktop).then_some(DEFAULT_PORT));
         let dev_allowed_origins = text_variable("T3CODE_DEV_ALLOWED_ORIGINS")
             .map(|list| {
@@ -215,8 +241,20 @@ impl ServerConfig {
                     .collect()
             })
             .unwrap_or_default();
-        let observability =
-            Observability::resolve(&state_dir.join("logs"), &state_dir.join("settings.json"))?;
+        let urls = bootstrap.map_or_else(DesktopUrls::default, |b| DesktopUrls {
+            traces: b.otlp_traces_url.clone(),
+            metrics: b.otlp_metrics_url.clone(),
+            logs: b.otlp_logs_url.clone(),
+        });
+        let log_requests = flags
+            .log_requests
+            .or(log_requests)
+            .unwrap_or(dev_url.is_some());
+        let observability = Observability::resolve(
+            &state_dir.join("logs"),
+            &state_dir.join("settings.json"),
+            urls,
+        )?;
         Ok(Self {
             mode,
             port,
@@ -233,6 +271,7 @@ impl ServerConfig {
                 || flags
                     .no_browser
                     .or(no_browser)
+                    .or(bootstrap.map(|b| b.no_browser))
                     .unwrap_or(mode == Mode::Desktop),
             auto_bootstrap_project: !headless
                 && flags
@@ -242,8 +281,17 @@ impl ServerConfig {
             tailscale_serve_port: flags
                 .tailscale_serve
                 .or(tailscale)
+                .or(bootstrap.map(|b| b.tailscale_serve_enabled))
                 .unwrap_or(false)
-                .then(|| flags.tailscale_serve_port.or(tailscale_port).unwrap_or(443)),
+                .then(|| {
+                    flags
+                        .tailscale_serve_port
+                        .or(tailscale_port)
+                        .or(bootstrap.map(|b| b.tailscale_serve_port.get()))
+                        .unwrap_or(443)
+                }),
+            desktop: bootstrap.map(crate::bootstrap::Bootstrap::launch),
+            log_requests,
         })
     }
 
@@ -272,8 +320,11 @@ impl ServerConfig {
     /// The config of an installed app's home that nobody serves from here, for its paths.
     pub fn of_home(base_dir: &Path) -> Result<Self, ConfigError> {
         let state_dir = base_dir.join("userdata");
-        let observability =
-            Observability::resolve(&state_dir.join("logs"), &state_dir.join("settings.json"))?;
+        let observability = Observability::resolve(
+            &state_dir.join("logs"),
+            &state_dir.join("settings.json"),
+            DesktopUrls::default(),
+        )?;
         Ok(Self {
             mode: Mode::Web,
             port: None,
@@ -289,6 +340,8 @@ impl ServerConfig {
             no_browser: true,
             auto_bootstrap_project: false,
             tailscale_serve_port: None,
+            desktop: None,
+            log_requests: false,
         })
     }
 

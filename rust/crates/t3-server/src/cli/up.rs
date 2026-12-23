@@ -245,12 +245,13 @@ pub(super) async fn set_up(args: &Args, access: &Access) -> Outcome {
         println!("✓ Signed in to T3 Connect{identity}");
     }
     // A running server unlinks at once; when that fails, only a restart stops its tunnel.
-    let unlink_failed = !routes.connect
-        && (on || before.connect_revoked)
-        && cloud.disconnect(false).await?;
+    let unlink_failed =
+        !routes.connect && (on || before.connect_revoked) && cloud.disconnect(false).await?;
     let undo = Undo {
         cloud: &cloud,
-        lan: ServiceEnv::read(&home.base_dir)?.get(LAN).map(str::to_owned),
+        lan: ServiceEnv::read(&home.base_dir)?
+            .get(LAN)
+            .map(str::to_owned),
         linked: routes.connect && !on,
         published_only,
     };
@@ -272,7 +273,11 @@ pub(super) async fn set_up(args: &Args, access: &Access) -> Outcome {
         if update && !interactive {
             println!("Updating T3 Code. Running agent turns will stop.");
         }
-        let failed = match if newer { Ok(()) } else { reconcile(&service, home) } {
+        let failed = match if newer {
+            Ok(())
+        } else {
+            reconcile(&service, home)
+        } {
             Ok(()) => None,
             Err(Failure::User(message)) => Some(message),
             Err(error) => return Err(error),

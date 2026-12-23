@@ -74,7 +74,11 @@ impl Failure {
 
 impl From<crate::config::ConfigError> for Failure {
     fn from(error: crate::config::ConfigError) -> Self {
-        Self::error("ConfigError", error)
+        let tag = match &error {
+            crate::config::ConfigError::Bootstrap(error) => error.tag(),
+            _ => "ConfigError",
+        };
+        Self::error(tag, error)
     }
 }
 

@@ -250,9 +250,7 @@ fn install(args: &Args, host: &Host, deprecated: bool) -> Outcome {
 fn refuse_downgrade(status: &Status, allowed: bool) -> Outcome {
     let version = crate::server_version();
     match &status.installed_version {
-        Some(installed)
-            if !allowed && manager::compare_versions(version, installed).is_lt() =>
-        {
+        Some(installed) if !allowed && manager::compare_versions(version, installed).is_lt() => {
             Err(Failure::error(
                 "BootServiceDowngradeRefusedError",
                 format!(

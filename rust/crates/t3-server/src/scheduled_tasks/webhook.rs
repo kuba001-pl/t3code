@@ -177,7 +177,7 @@ fn webhooks(state: &SharedState) -> &WebhookState {
 }
 
 /// `constantTimeEquals`: compares hashes, so neither length leaks.
-fn constant_time_equals(a: &str, b: &str) -> bool {
+pub(crate) fn constant_time_equals(a: &str, b: &str) -> bool {
     Sha256::digest(a)
         .iter()
         .zip(Sha256::digest(b))

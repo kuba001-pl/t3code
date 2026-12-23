@@ -3,6 +3,7 @@
 //! metrics or logs of its own yet.
 
 mod config;
+pub mod event_loop;
 mod otlp;
 pub(crate) mod sink;
 
@@ -14,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use serde_json::Value;
 
-pub use config::{Endpoint, Observability, Protocol};
+pub use config::{DesktopUrls, Endpoint, Observability, Protocol};
 use sink::TraceSink;
 
 use crate::SharedState;

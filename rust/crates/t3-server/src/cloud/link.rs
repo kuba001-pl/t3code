@@ -14,7 +14,7 @@ use super::config::{
 };
 use super::host_request::{self, Host, HostRequest};
 use super::jwt::{self, normalize_issuer};
-use super::relay::{self, RelayError, Rejection};
+use super::relay::{self, Rejection, RelayError};
 use super::runtime::RuntimeStatus;
 use super::{Connect, ConnectError, ok_response, public_config, sleep_jitter};
 use crate::mcp::tools::threads::uri_component;
@@ -897,7 +897,8 @@ impl Connect {
         }
         let installed = self.secrets.text(RELAY_URL)?;
         let installed = installed.and_then(|url| public_config::secure_relay_origin(&url));
-        let Some(relay_url) = public_config::relay_url().filter(|url| Some(url) == installed.as_ref())
+        let Some(relay_url) =
+            public_config::relay_url().filter(|url| Some(url) == installed.as_ref())
         else {
             return Ok(false);
         };
@@ -1254,7 +1255,9 @@ fn is_request_of(claims: &Map<String, Value>, kind: Signed, scope: &str, now: i6
     };
     let common = ["iss", "sub", "jti", "environmentId", "nonce"];
     let shaped = common.iter().all(|name| filled(name).is_some())
-        && claims.get("aud").is_some_and(|audience| text(audience).is_some())
+        && claims
+            .get("aud")
+            .is_some_and(|audience| text(audience).is_some())
         && claims.get("scope") == Some(&json!([scope]))
         && match kind {
             Signed::Health => true,

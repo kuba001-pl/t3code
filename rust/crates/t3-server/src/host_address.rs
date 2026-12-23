@@ -163,10 +163,12 @@ fn connection_host(
         // A user-made bridge may be a container network, so it comes last.
         interfaces.sort_by_key(|interface| interface.name.starts_with("br-"));
     }
-    let v4 = interfaces.iter().filter_map(|interface| match &interface.address {
-        IpAddr::V4(address) => Some(*address),
-        IpAddr::V6(_) => None,
-    });
+    let v4 = interfaces
+        .iter()
+        .filter_map(|interface| match &interface.address {
+            IpAddr::V4(address) => Some(*address),
+            IpAddr::V6(_) => None,
+        });
     if private_network_only {
         let mut v4 = v4.filter(|address| {
             is_private_network_address(IpAddr::V4(*address)) && !address.is_link_local()

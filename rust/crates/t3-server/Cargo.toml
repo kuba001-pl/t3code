@@ -38,6 +38,7 @@ rustix = { version = "1", features = ["process", "fs", "termios", "event", "stdi
 serde.workspace = true
 # float_roundtrip: stored doubles (e.g. thread `opens.score`) must re-encode bit-exactly.
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+socket2 = "0.6"
 sha2 = "0.10"
 similar = "2"
 t3-devices = { path = "../t3-devices" }

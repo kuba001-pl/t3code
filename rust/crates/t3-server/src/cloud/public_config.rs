@@ -68,9 +68,8 @@ pub fn oauth() -> Result<OAuth, String> {
         "T3CODE_CLERK_CLI_OAUTH_CLIENT_ID",
         CLERK_CLI_OAUTH_CLIENT_ID,
     )?;
-    let frontend = clerk_frontend_url(&key).ok_or(
-        "Failed to derive Clerk Frontend API URL from the publishable key.",
-    )?;
+    let frontend = clerk_frontend_url(&key)
+        .ok_or("Failed to derive Clerk Frontend API URL from the publishable key.")?;
     Ok(OAuth {
         token_endpoint: format!("{frontend}/oauth/token"),
         device_authorization_endpoint: format!("{frontend}/oauth/device_authorization"),

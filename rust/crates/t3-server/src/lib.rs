@@ -7,6 +7,7 @@
 //! interrupt) and ACP providers.
 
 pub mod auth;
+pub mod bootstrap;
 pub mod browser;
 pub mod cli;
 pub mod cloud;
@@ -24,6 +25,7 @@ mod html_render;
 pub mod http;
 pub mod http_client;
 pub mod http_compression;
+mod lan;
 pub mod mcp;
 pub mod mcp_oauth;
 pub mod node_runtime;
@@ -93,6 +95,7 @@ pub struct AppState {
     pub traces: observability::Traces,
     pub connect: Arc<cloud::Connect>,
     pub discovery: Arc<discovery::Discovery>,
+    pub event_loop: Arc<observability::event_loop::EventLoopMonitor>,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -120,6 +123,7 @@ impl AppState {
             upload_route: session.upload_route,
             scratch_root: workspace::projects::scratch_root(&self.db),
             found,
+            last_stall: self.event_loop.latest_noticeable_stall(),
         }
     }
 

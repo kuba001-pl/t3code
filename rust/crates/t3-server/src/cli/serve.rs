@@ -24,6 +24,8 @@ fn flags(args: &Args, startup: StartupPresentation) -> ServeFlags {
         tailscale_serve: args.given_flag("tailscale-serve"),
         tailscale_serve_port: args.port("tailscale-serve-port"),
         lan: args.given_flag("lan"),
+        bootstrap_fd: args.int("bootstrap-fd"),
+        log_requests: args.given_flag("log-websocket-events"),
         startup,
     }
 }

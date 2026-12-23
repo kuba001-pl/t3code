@@ -340,7 +340,11 @@ impl Runtime {
     async fn close(&self, connector: Option<Arc<Connector>>) {
         if let Some(connector) = connector {
             connector.close().await;
-            self.log("INFO", "Relay client stopped", json!({"pid": connector.pid}));
+            self.log(
+                "INFO",
+                "Relay client stopped",
+                json!({"pid": connector.pid}),
+            );
         }
     }
 
@@ -593,7 +597,8 @@ impl Runtime {
                 continue;
             }
             not_ready = 0;
-            self.state().not_ready_checks_before_restart = (threshold * 2).min(NOT_READY_CHECKS_MAX);
+            self.state().not_ready_checks_before_restart =
+                (threshold * 2).min(NOT_READY_CHECKS_MAX);
             self.log_connector(
                 "WARN",
                 "Relay client has no tunnel connection; restarting it",
@@ -1042,12 +1047,15 @@ impl Runtime {
         };
         let (ready, config) = tokio::join!(read("ready"), read("config"));
         facts.ready_connections = ready.and_then(|ready| ready["readyConnections"].as_f64());
-        let rules = config.as_ref().and_then(|it| it["config"]["ingress"].as_array());
+        let rules = config
+            .as_ref()
+            .and_then(|it| it["config"]["ingress"].as_array());
         let text = |rule: &Value, name: &str| rule[name].as_str().map(str::to_owned);
-        let rule = rules
-            .into_iter()
-            .flatten()
-            .find(|rule| rule["hostname"].as_str().is_some_and(|name| !name.is_empty()));
+        let rule = rules.into_iter().flatten().find(|rule| {
+            rule["hostname"]
+                .as_str()
+                .is_some_and(|name| !name.is_empty())
+        });
         if let Some(rule) = rule {
             facts.hostname = text(rule, "hostname");
             facts.origin = text(rule, "service");
@@ -1125,8 +1133,16 @@ mod tests {
 
     /// A home whose managed `cloudflared` is a script.
     fn runtime(home: &std::path::Path, script: &str) -> Runtime {
-        let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
-        let system = if cfg!(target_os = "macos") { "darwin" } else { "linux" };
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x64"
+        };
+        let system = if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            "linux"
+        };
         let binary = home
             .join("tools/cloudflared")
             .join(CLOUDFLARED_VERSION)
@@ -1161,9 +1177,17 @@ mod tests {
         assert_eq!(runtime.apply(None).await, RuntimeStatus::Disabled);
         assert!(!crate::ownership::is_pid_alive(u64::from(pid)));
         let state = home.path().join("userdata");
-        assert_eq!(std::fs::read_dir(state.join("relay-clients")).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_dir(state.join("relay-clients"))
+                .unwrap()
+                .count(),
+            0
+        );
         let log = std::fs::read_to_string(state.join("logs/relay-client.ndjson")).unwrap();
-        assert!(log.contains("<redacted>") && !log.contains("hunter2"), "{log}");
+        assert!(
+            log.contains("<redacted>") && !log.contains("hunter2"),
+            "{log}"
+        );
     }
 
     #[tokio::test]

@@ -113,7 +113,10 @@ mod tests {
         let now = 3 * day * SLOT_MS;
         assert_eq!(history((0..3 * day).collect()).classify(now), Some(true));
         assert_eq!(history((day..3 * day).collect()).classify(now), Some(true));
-        assert_eq!(history((2 * day..3 * day).collect()).classify(now), Some(false));
+        assert_eq!(
+            history((2 * day..3 * day).collect()).classify(now),
+            Some(false)
+        );
         let young = History {
             since: 2 * day - 1,
             slots: Vec::new(),

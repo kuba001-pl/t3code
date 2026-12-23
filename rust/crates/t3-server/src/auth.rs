@@ -26,6 +26,8 @@ pub const SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// `RENEWABLE_ACCESS_TOKEN_TTL`: a stolen key-bound token is short-lived, and its session renews.
 const DPOP_TOKEN_TTL_MS: i64 = 60 * 60 * 1000;
 /// `PAIRING_LINK_SUBJECT`.
+/// The subject of sessions the desktop app opened on the server it started.
+const DESKTOP_SUBJECT: &str = "desktop-bootstrap";
 pub const PAIRING_LINK_SUBJECT: &str = "one-time-token";
 pub const CLOUD_CONNECT_SUBJECT: &str = "cloud-connect";
 pub const WEBSOCKET_TICKET_TTL_MS: i64 = 5 * 60 * 1000;
@@ -279,6 +281,8 @@ pub struct PairingGrant {
     pub scopes: Vec<String>,
     pub subject: String,
     pub label: Option<String>,
+    /// From the desktop app that started this server: its new session replaces its old ones.
+    pub desktop: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -286,7 +290,9 @@ pub enum ConsumeFailure {
     Invalid,
     ScopeNotGranted,
     /// A T3 Connect credential whose device this environment has not approved yet.
-    ApprovalPending { pairing_link_id: String },
+    ApprovalPending {
+        pairing_link_id: String,
+    },
 }
 
 /// What [`Auth::issue`] puts in a session.
@@ -308,6 +314,7 @@ pub struct Auth {
     legacy_cookie_name: Option<&'static str>,
     pub descriptor: Value,
     trusted_origins: Vec<String>,
+    desktop: Option<crate::bootstrap::DesktopLaunch>,
     /// `McpSessionRegistry`: launched agents' thread-bound `/mcp` credentials.
     pub thread_credentials: std::sync::Arc<crate::mcp::registry::Registry>,
     /// Bumped when pairing links or sessions change, for `subscribeAuthAccess`.
@@ -335,9 +342,11 @@ impl Auth {
             (false, Mode::Desktop) => "desktop-managed-local",
             (false, Mode::Web) => "loopback-browser",
         };
-        // No desktop bootstrap credential is accepted yet, so none is advertised; desktop
-        // clients pair with a one-time token like any other.
-        let bootstrap_methods = json!(["one-time-token"]);
+        let bootstrap_methods = match (config.mode, remote) {
+            (Mode::Desktop, false) => json!(["desktop-bootstrap"]),
+            (Mode::Desktop, true) => json!(["desktop-bootstrap", "one-time-token"]),
+            (Mode::Web, _) => json!(["one-time-token"]),
+        };
         // `auth/utils.ts:23-59`.
         let (cookie_name, legacy_cookie_name) = match config.mode {
             Mode::Desktop => (format!("t3_session_{port}"), None),
@@ -375,6 +384,7 @@ impl Auth {
             legacy_cookie_name,
             descriptor,
             trusted_origins,
+            desktop: config.desktop.clone(),
             thread_credentials: std::sync::Arc::default(),
             access_changes: tokio::sync::watch::Sender::new(0),
             secrets: SecretStore::new(config.secrets_dir()),
@@ -958,8 +968,9 @@ impl Auth {
         ttl_ms: i64,
         proof_key: Option<&str>,
     ) -> rusqlite::Result<PairingLink> {
-        let link =
-            insert_pairing_link(connection, scopes, subject, label, ttl_ms, None, proof_key, false)?;
+        let link = insert_pairing_link(
+            connection, scopes, subject, label, ttl_ms, None, proof_key, false,
+        )?;
         self.notify_access_changed();
         Ok(link)
     }
@@ -1064,6 +1075,15 @@ impl Auth {
         requested_scopes: Option<&[String]>,
         proof_key: Option<&str>,
     ) -> Result<PairingGrant, ConsumeFailure> {
+        let desktop = self.desktop.as_ref();
+        if desktop.is_some_and(|desktop| desktop.accepts(credential, time::now_ms())) {
+            return Ok(PairingGrant {
+                scopes: grant(administrative_scopes(), requested_scopes)?,
+                subject: DESKTOP_SUBJECT.to_owned(),
+                label: None,
+                desktop: true,
+            });
+        }
         let normalized: String = credential
             .chars()
             .filter(|c| !c.is_whitespace() && *c != '-')
@@ -1133,27 +1153,36 @@ impl Auth {
         self.notify_access_changed();
         let grant_scopes: Vec<String> =
             serde_json::from_str(&scopes).map_err(|_| ConsumeFailure::Invalid)?;
-        let scopes = match requested_scopes {
-            None => grant_scopes,
-            Some(requested) => {
-                let mut granted = Vec::new();
-                for scope in requested {
-                    if grant_scopes.contains(scope) && !granted.contains(scope) {
-                        granted.push(scope.clone());
-                    }
-                }
-                granted
-            }
-        };
-        if scopes.is_empty() {
-            return Err(ConsumeFailure::ScopeNotGranted);
-        }
         Ok(PairingGrant {
-            scopes,
+            scopes: grant(grant_scopes, requested_scopes)?,
             subject,
             label,
+            desktop: false,
         })
     }
+}
+
+/// What a credential for `allowed` gives a client that asked for `requested`.
+fn grant(
+    allowed: Vec<String>,
+    requested: Option<&[String]>,
+) -> Result<Vec<String>, ConsumeFailure> {
+    let scopes = match requested {
+        None => allowed,
+        Some(requested) => {
+            let mut granted = Vec::new();
+            for scope in requested {
+                if allowed.contains(scope) && !granted.contains(scope) {
+                    granted.push(scope.clone());
+                }
+            }
+            granted
+        }
+    };
+    if scopes.is_empty() {
+        return Err(ConsumeFailure::ScopeNotGranted);
+    }
+    Ok(scopes)
 }
 
 struct SessionRow {
@@ -1182,7 +1211,9 @@ pub fn create_pairing_link(
     label: Option<&str>,
     ttl_ms: i64,
 ) -> rusqlite::Result<PairingLink> {
-    insert_pairing_link(connection, scopes, subject, label, ttl_ms, None, None, false)
+    insert_pairing_link(
+        connection, scopes, subject, label, ttl_ms, None, None, false,
+    )
 }
 
 /// `revokePairedClientsThePolicyDisallows`: ends sessions and unused codes whose way of pairing a

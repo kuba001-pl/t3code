@@ -258,7 +258,10 @@ impl Cloud {
             return LiveUnlink::NotRunning;
         };
         // Another process may own the port of a killed server by now.
-        if !running["pid"].as_u64().is_some_and(crate::ownership::is_pid_alive) {
+        if !running["pid"]
+            .as_u64()
+            .is_some_and(crate::ownership::is_pid_alive)
+        {
             return LiveUnlink::Gone;
         }
         let origin = running["origin"].as_str().unwrap_or_default();
@@ -270,9 +273,7 @@ impl Cloud {
         match tokio::time::timeout(LIVE_UNLINK_TIMEOUT, call).await {
             Ok(Ok(_)) => LiveUnlink::Done,
             Ok(Err(error)) => LiveUnlink::Failed(super::running_server::describe(&error)),
-            Err(_) => LiveUnlink::Failed(
-                "TimeoutError: Operation timed out after '5s'".into(),
-            ),
+            Err(_) => LiveUnlink::Failed("TimeoutError: Operation timed out after '5s'".into()),
         }
     }
 
@@ -351,7 +352,10 @@ impl Cloud {
         let mut last = None;
         loop {
             last = self.check_live().await.or(last);
-            if last.as_ref().is_some_and(|last| last["status"] == "reachable") {
+            if last
+                .as_ref()
+                .is_some_and(|last| last["status"] == "reachable")
+            {
                 println!("✓ T3 Connect is reachable.");
                 return Ok(());
             }
@@ -374,8 +378,8 @@ impl Cloud {
 fn alert_box(text: &str) -> String {
     let width = |line: &str| line.encode_utf16().count();
     let widest = text.split('\n').map(width).max().unwrap_or(0);
-    let color = std::io::stdout().is_terminal()
-        && std::env::var("NO_COLOR").unwrap_or_default().is_empty();
+    let color =
+        std::io::stdout().is_terminal() && std::env::var("NO_COLOR").unwrap_or_default().is_empty();
     let bar = "─".repeat(widest + 2);
     std::iter::once(format!("┌{bar}┐"))
         .chain(text.split('\n').map(|line| {
@@ -452,7 +456,9 @@ async fn link(cloud: &Cloud, args: &Args) -> Outcome {
     } else {
         LinkMode::Managed
     };
-    let linked = cloud.link(args.flag("headless"), mode, Install::Ask).await?;
+    let linked = cloud
+        .link(args.flag("headless"), mode, Install::Ask)
+        .await?;
     let Some(identity) = linked else {
         return Ok(());
     };
@@ -630,7 +636,11 @@ impl Overview {
             format!("  Exposure: {exposure}"),
             format!(
                 "  Authorization: {}",
-                if self.authenticated { "stored credential" } else { "missing" }
+                if self.authenticated {
+                    "stored credential"
+                } else {
+                    "missing"
+                }
             ),
             format!("  Environment link: {provisioned}"),
             format!(
@@ -639,7 +649,11 @@ impl Overview {
             ),
             format!(
                 "  Publish agent activity: {}",
-                if self.publishes { "enabled" } else { "disabled" }
+                if self.publishes {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
             ),
             self.describe_client(),
         ];
@@ -669,9 +683,7 @@ impl Overview {
         } else if publish_only {
             Some("Start T3 to provision the environment link.".into())
         } else {
-            Some(
-                "Start T3 to provision the environment link and launch its managed tunnel.".into(),
-            )
+            Some("Start T3 to provision the environment link and launch its managed tunnel.".into())
         };
         lines.extend(next.map(|next| format!("\nNext: {next}")));
         lines.join("\n")

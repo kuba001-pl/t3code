@@ -543,8 +543,7 @@ impl InstallLock {
             .prefix(".lock-")
             .tempdir_in(directory)
             .map_err(wrap("write_failed", message))?;
-        std::fs::write(candidate.path().join(&owner), "")
-            .map_err(wrap("write_failed", message))?;
+        std::fs::write(candidate.path().join(&owner), "").map_err(wrap("write_failed", message))?;
         for _ in 0..LOCK_RETRIES {
             match std::fs::rename(candidate.path(), &path) {
                 Ok(()) => return Ok(Self { path, owner }),

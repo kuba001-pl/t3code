@@ -179,7 +179,8 @@ pub async fn reap_orphans(state_dir: &Path) {
             .unwrap_or_default();
         let owner = Identity::decode(&entry["owner"]);
         let client = Identity::decode(&entry["client"]);
-        if let (1, Some(owner), Some(client)) = (entry["version"].as_i64().unwrap_or(0), owner, client)
+        if let (1, Some(owner), Some(client)) =
+            (entry["version"].as_i64().unwrap_or(0), owner, client)
             && (owner.fate() != Fate::Gone || !client.stop().await)
         {
             continue;
@@ -197,7 +198,10 @@ mod tests {
     #[tokio::test]
     async fn only_a_client_whose_server_is_gone_is_stopped() {
         let home = tempfile::tempdir().unwrap();
-        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         let path = track(home.path(), child.id()).unwrap();
         reap_orphans(home.path()).await;
         assert!(child.try_wait().unwrap().is_none(), "its server still runs");
@@ -208,7 +212,10 @@ mod tests {
         entry["client"]["startTime"] = json!("2");
         std::fs::write(&path, entry.to_string()).unwrap();
         reap_orphans(home.path()).await;
-        assert!(child.try_wait().unwrap().is_none(), "another process has the pid");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "another process has the pid"
+        );
         assert!(!path.exists());
 
         entry["client"]["startTime"] = recorded;

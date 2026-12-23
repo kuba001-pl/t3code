@@ -82,13 +82,12 @@ impl Discovery {
     pub async fn available_endpoints(&self) -> Vec<Value> {
         let on_cloud_vm = self.on_cloud_vm().await;
         let interfaces = host_address::interfaces();
-        let isolated = if cfg!(target_os = "linux")
-            && self.host.as_deref().is_some_and(is_wildcard_host)
-        {
-            isolated_bridges(&interfaces, Path::new(SYSFS_NET))
-        } else {
-            HashSet::new()
-        };
+        let isolated =
+            if cfg!(target_os = "linux") && self.host.as_deref().is_some_and(is_wildcard_host) {
+                isolated_bridges(&interfaces, Path::new(SYSFS_NET))
+            } else {
+                HashSet::new()
+            };
         let mut endpoints = bound_endpoints(
             self.host.as_deref(),
             self.port,
@@ -258,7 +257,12 @@ fn isolated_bridges(interfaces: &[Interface], root: &Path) -> HashSet<String> {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect()
     };
-    fn reaches_hardware(root: &Path, name: &str, depth: u8, list: &dyn Fn(&Path) -> Vec<String>) -> bool {
+    fn reaches_hardware(
+        root: &Path,
+        name: &str,
+        depth: u8,
+        list: &dyn Fn(&Path) -> Vec<String>,
+    ) -> bool {
         let interface = root.join(name);
         interface.join("device").exists()
             || (depth > 0
@@ -314,7 +318,12 @@ async fn open_targets() -> Vec<Value> {
         .iter()
         .flat_map(|status| status.tailnet_ipv4_addresses.iter().cloned())
         .collect();
-    tailnet.extend(addresses.iter().filter(|address| is_tailnet(address)).cloned());
+    tailnet.extend(
+        addresses
+            .iter()
+            .filter(|address| is_tailnet(address))
+            .cloned(),
+    );
 
     let mut targets = Vec::new();
     // `sshd` may listen on one of these networks only, and Tailscale SSH needs no `sshd`.
@@ -458,8 +467,7 @@ mod tests {
         make("veth1");
         make("mynet/bridge");
         make("mynet/brif/veth1");
-        let interfaces =
-            ["eth0", "br0", "mynet"].map(|name| interface(name, "10.0.0.1"));
+        let interfaces = ["eth0", "br0", "mynet"].map(|name| interface(name, "10.0.0.1"));
         assert_eq!(
             isolated_bridges(&interfaces, root.path()),
             HashSet::from(["mynet".to_owned()])

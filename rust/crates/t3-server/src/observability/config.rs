@@ -323,12 +323,35 @@ fn saved_urls(settings_path: &Path) -> Value {
         .map_or(Value::Null, |mut settings| settings["observability"].take())
 }
 
+/// The endpoints the desktop app hands over with its launch.
+#[derive(Default)]
+pub struct DesktopUrls {
+    pub traces: Option<String>,
+    pub metrics: Option<String>,
+    pub logs: Option<String>,
+}
+
+impl DesktopUrls {
+    fn get(&self, signal: &str) -> Option<&str> {
+        match signal {
+            "traces" => self.traces.as_deref(),
+            "metrics" => self.metrics.as_deref(),
+            _ => self.logs.as_deref(),
+        }
+    }
+}
+
 impl Observability {
-    pub fn resolve(logs_dir: &Path, settings_path: &Path) -> Result<Self, ConfigError> {
+    pub fn resolve(
+        logs_dir: &Path,
+        settings_path: &Path,
+        desktop: DesktopUrls,
+    ) -> Result<Self, ConfigError> {
         Self::from(
             &|name| std::env::var(name).ok(),
             logs_dir,
             &saved_urls(settings_path),
+            &desktop,
         )
     }
 
@@ -336,6 +359,7 @@ impl Observability {
         read: &dyn Fn(&str) -> Option<String>,
         logs_dir: &Path,
         saved: &Value,
+        desktop: &DesktopUrls,
     ) -> Result<Self, ConfigError> {
         let env = Env(read);
         let bad = |name: &str, expected: &str| ConfigError::Variable {
@@ -404,14 +428,24 @@ impl Observability {
                 Signal::Off => None,
                 Signal::Unset => {
                     let key = format!("otlp{}{}Url", name[..1].to_uppercase(), &name[1..]);
-                    let url = saved[&key].as_str().map(str::trim)?;
-                    // A saved endpoint is not the operator's, so it does not get their headers.
-                    (!url.is_empty()).then(|| Endpoint {
-                        url: url.to_owned(),
-                        source: "settings",
+                    let given = |url: Option<&str>| {
+                        let url = url.map(str::trim).filter(|url| !url.is_empty())?;
+                        Some(url.to_owned())
+                    };
+                    let saved = given(saved[&key].as_str());
+                    // The desktop app passes the saved setting on, so only another one is its own.
+                    let own = given(desktop.get(name)).filter(|url| Some(url) != saved.as_ref());
+                    let (url, source, headers) = match own {
+                        Some(url) => (url, "bootstrap", headers.clone()),
+                        // A saved endpoint is not the operator's, so it does not get their headers.
+                        None => (saved?, "settings", Vec::new()),
+                    };
+                    Some(Endpoint {
+                        url,
+                        source,
                         variable: None,
                         protocol,
-                        headers: Vec::new(),
+                        headers,
                     })
                 }
             }
@@ -521,6 +555,7 @@ mod tests {
             },
             Path::new("/logs"),
             &saved,
+            &DesktopUrls::default(),
         )
         .unwrap()
     }

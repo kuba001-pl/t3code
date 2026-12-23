@@ -179,9 +179,15 @@ fn parse_exit_node(text: &str) -> Option<ExitNode> {
     status.get("ExitNodeStatus")?.as_object()?;
     // The status names no node; the peer that is it does. Its DNS label follows a rename, which
     // the host name does not.
-    let mut peers = status["Peer"].as_object().into_iter().flat_map(|all| all.values());
+    let mut peers = status["Peer"]
+        .as_object()
+        .into_iter()
+        .flat_map(|all| all.values());
     let peer = peers.find(|peer| peer["ExitNode"] == true);
-    let field = |name: &str| peer.and_then(|peer| peer[name].as_str()).unwrap_or_default();
+    let field = |name: &str| {
+        peer.and_then(|peer| peer[name].as_str())
+            .unwrap_or_default()
+    };
     let label = field("DNSName").split('.').next().unwrap_or_default();
     let name = if label.is_empty() {
         field("HostName").trim()

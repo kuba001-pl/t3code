@@ -46,7 +46,9 @@ fn from_pem(text: &str, label: &str) -> Option<Vec<u8>> {
     let body = body
         .strip_prefix("\r\n")
         .or_else(|| body.strip_prefix('\n'))?;
-    STANDARD.decode(body.replace("\r\n", "").replace('\n', "")).ok()
+    STANDARD
+        .decode(body.replace("\r\n", "").replace('\n', ""))
+        .ok()
 }
 
 fn to_pem(der: &[u8], label: &str) -> String {
@@ -267,8 +269,13 @@ mod tests {
         let signed = |claims: Value| key.sign(MINT_REQUEST, &claims);
 
         assert!(accepts(&signed(claims())));
-        assert!(accepts(&key.sign("application/T3-Cloud-Mint+jwt", &claims())));
-        assert!(accepts(&signed(with("aud", json!(["other", "t3-env:one"])))));
+        assert!(accepts(
+            &key.sign("application/T3-Cloud-Mint+jwt", &claims())
+        ));
+        assert!(accepts(&signed(with(
+            "aud",
+            json!(["other", "t3-env:one"])
+        ))));
         assert!(accepts(&signed(with("exp", json!(NOW_S - 59)))));
         assert!(accepts(&signed(with("iat", json!(NOW_S - 360)))));
 
@@ -284,7 +291,10 @@ mod tests {
             ("nbf", json!(NOW_S + 61)),
             ("sub", json!(1)),
         ] {
-            assert!(!accepts(&signed(with(name, value.clone()))), "{name} {value}");
+            assert!(
+                !accepts(&signed(with(name, value.clone()))),
+                "{name} {value}"
+            );
         }
         assert!(!accepts(&key.sign(HEALTH_REQUEST, &claims())));
 
@@ -301,7 +311,9 @@ mod tests {
             let signature = URL_SAFE_NO_PAD.encode(key.0.sign(input.as_bytes()).as_ref());
             format!("{input}.{signature}")
         };
-        assert!(accepts(&resign(r#"{"alg":"EdDSA","typ":"t3-cloud-mint+jwt"}"#)));
+        assert!(accepts(&resign(
+            r#"{"alg":"EdDSA","typ":"t3-cloud-mint+jwt"}"#
+        )));
         for header in [
             r#"{"alg":"none","typ":"t3-cloud-mint+jwt"}"#,
             r#"{"alg":"EdDSA"}"#,

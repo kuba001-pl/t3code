@@ -41,7 +41,9 @@ enum Probe {
         cloudflare_error: Option<String>,
     },
     /// Whether public DNS has the name, if that could be asked.
-    DnsFailed { exists_publicly: Option<bool> },
+    DnsFailed {
+        exists_publicly: Option<bool>,
+    },
     Timeout,
     NetworkError,
 }
@@ -544,9 +546,7 @@ async fn gather(connect: &Connect) -> Facts {
 }
 
 /// Runs a check now. Boxed, as a dead relay client has it run again.
-pub fn check(
-    connect: &Arc<Connect>,
-) -> std::pin::Pin<Box<dyn Future<Output = Value> + Send + '_>> {
+pub fn check(connect: &Arc<Connect>) -> std::pin::Pin<Box<dyn Future<Output = Value> + Send + '_>> {
     Box::pin(async move {
         let reachability = &connect.reachability;
         let order = {
@@ -674,11 +674,23 @@ mod tests {
         assert_eq!(cause(Some(4.0), status(200, None), None), "reachable");
         assert_eq!(cause(Some(0.0), None, Some(true)), "connector_not_ready");
         assert_eq!(cause(Some(0.0), None, Some(false)), "edge_unreachable");
-        assert_eq!(cause(None, status(502, None), Some(false)), "origin_unreachable");
+        assert_eq!(
+            cause(None, status(502, None), Some(false)),
+            "origin_unreachable"
+        );
         assert_eq!(cause(Some(4.0), status(530, None), None), "no_connector");
-        assert_eq!(cause(Some(4.0), status(530, Some("1016")), None), "dns_failed");
-        assert_eq!(cause(Some(4.0), status(530, Some("1020")), None), "unexpected_response");
+        assert_eq!(
+            cause(Some(4.0), status(530, Some("1016")), None),
+            "dns_failed"
+        );
+        assert_eq!(
+            cause(Some(4.0), status(530, Some("1020")), None),
+            "unexpected_response"
+        );
         assert_eq!(cause(None, gone(Some(false)), Some(false)), "dns_failed");
-        assert_eq!(cause(Some(4.0), Some(Probe::Timeout), Some(false)), "timeout");
+        assert_eq!(
+            cause(Some(4.0), Some(Probe::Timeout), Some(false)),
+            "timeout"
+        );
     }
 }

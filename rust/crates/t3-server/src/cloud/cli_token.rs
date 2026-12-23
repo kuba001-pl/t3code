@@ -78,7 +78,9 @@ impl Token {
         let id_token = optional("id_token")?;
         Some(Self {
             access_token: body["access_token"].as_str()?.to_owned(),
-            refresh_token: optional("refresh_token")?.unwrap_or(refresh_token).to_owned(),
+            refresh_token: optional("refresh_token")?
+                .unwrap_or(refresh_token)
+                .to_owned(),
             expires_at_ms: time::now_ms() as f64 + body["expires_in"].as_f64()? * 1000.0,
             identity: id_token.and_then(identity_of),
         })
@@ -354,7 +356,10 @@ impl TokenManager {
         let _ = stop.send(());
         // The page the browser is still loading may finish; its open connection may not hold this up.
         let abort = server.abort_handle();
-        if tokio::time::timeout(Duration::from_secs(1), server).await.is_err() {
+        if tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .is_err()
+        {
             abort.abort();
         }
         let Some(code) = outcome? else {
@@ -381,14 +386,12 @@ impl TokenManager {
             ("scope", OAUTH_SCOPES),
         ];
         let endpoint = &oauth.device_authorization_endpoint;
-        let (status, body) = tokio::time::timeout(
-            REQUEST_TIMEOUT,
-            post_form(&self.http, endpoint, &request),
-        )
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| TokenError::authorization("The sign-in server did not answer."))?;
+        let (status, body) =
+            tokio::time::timeout(REQUEST_TIMEOUT, post_form(&self.http, endpoint, &request))
+                .await
+                .ok()
+                .flatten()
+                .ok_or_else(|| TokenError::authorization("The sign-in server did not answer."))?;
         if !(200..300).contains(&status) {
             return Err(TokenError::authorization(format!(
                 "The sign-in server answered HTTP {status}."
@@ -528,11 +531,16 @@ async fn exchange(
 ) -> Result<Token, ExchangeError> {
     let answer = post_form(http, &oauth.token_endpoint, params);
     match tokio::time::timeout(REQUEST_TIMEOUT, answer).await {
-        Err(_) => Err(ExchangeError::Failed("The sign-in server did not answer in time.")),
-        Ok(None) => Err(ExchangeError::Failed("The sign-in server could not be reached.")),
+        Err(_) => Err(ExchangeError::Failed(
+            "The sign-in server did not answer in time.",
+        )),
+        Ok(None) => Err(ExchangeError::Failed(
+            "The sign-in server could not be reached.",
+        )),
         Ok(Some((status, body))) if (200..300).contains(&status) => {
-            Token::from_response(&body, refresh_token)
-                .ok_or(ExchangeError::Failed("The sign-in server's token is not one."))
+            Token::from_response(&body, refresh_token).ok_or(ExchangeError::Failed(
+                "The sign-in server's token is not one.",
+            ))
         }
         Ok(Some((status, body))) => Err(ExchangeError::Status(status, body)),
     }

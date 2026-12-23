@@ -43,9 +43,7 @@ static REJECTION: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 static QUIC_TIMEOUT: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(
-        r"\btimeout: (?:no recent network activity|handshake did not complete in time)\b",
-    )
+    pattern(r"\btimeout: (?:no recent network activity|handshake did not complete in time)\b")
 });
 static QUIC_REGISTRATION: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"context deadline exceeded|rpc: connection closed"));
@@ -61,10 +59,14 @@ fn first(pattern: &Regex, line: &str) -> Option<String> {
 /// What a line of output means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
-    Registered { protocol: Option<String> },
+    Registered {
+        protocol: Option<String>,
+    },
     Unregistered,
     /// QUIC idle and handshake timeouts; an unreachable network is another matter.
-    QuicTimeout { index: Option<String> },
+    QuicTimeout {
+        index: Option<String>,
+    },
     QuicRegistrationTimeout,
     Rejected,
     Warning,
@@ -125,12 +127,20 @@ impl Connector {
         config: RuntimeConfig,
         http2: bool,
         state_dir: &std::path::Path,
-    ) -> std::io::Result<(Arc<Self>, tokio::process::ChildStdout, tokio::process::ChildStderr)> {
+    ) -> std::io::Result<(
+        Arc<Self>,
+        tokio::process::ChildStdout,
+        tokio::process::ChildStderr,
+    )> {
         let mut command = Command::new(&client.path);
         command
             .args(["tunnel", "--no-autoupdate", "--loglevel", "info"])
             .args(["--output", "default", "--metrics", "127.0.0.1:0"])
-            .args(if http2 { &["--protocol", "http2"][..] } else { &[] })
+            .args(if http2 {
+                &["--protocol", "http2"][..]
+            } else {
+                &[]
+            })
             .arg("run")
             .env("TUNNEL_TOKEN", &config.connector_token)
             .stdin(Stdio::null())

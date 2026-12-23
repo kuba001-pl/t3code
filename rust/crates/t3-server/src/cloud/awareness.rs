@@ -366,8 +366,10 @@ async fn active_threads(state: &SharedState) -> rusqlite::Result<Vec<String>> {
                     !is_terminal(&activity) || ended_since(shell, started_at_ms)
                 })
             };
-            let (children, listed): (Vec<_>, Vec<_>) =
-                shells.iter().filter(wanted).partition(|shell| is_child(shell));
+            let (children, listed): (Vec<_>, Vec<_>) = shells
+                .iter()
+                .filter(wanted)
+                .partition(|shell| is_child(shell));
             Ok(listed
                 .into_iter()
                 .chain(children)
@@ -934,9 +936,8 @@ async fn publish_thread(state: &SharedState, thread_id: &str) -> Result<(), Publ
         } else {
             shared.forget_confirmation(thread_id);
         }
-        let completes_held = now.activity.is_none()
-            && shared.held_completions.contains(thread_id)
-            && settled;
+        let completes_held =
+            now.activity.is_none() && shared.held_completions.contains(thread_id) && settled;
         (heartbeat_due, completes_held)
     };
     // Settled during the hold rather than resumed: its completion alerts, then its card is cleared.

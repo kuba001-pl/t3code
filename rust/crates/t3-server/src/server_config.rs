@@ -350,6 +350,7 @@ pub struct ConfigInputs<'a> {
     /// `ManagedProjectFolders.scratchRoot`, absent while threads without a project are off.
     pub scratch_root: Option<String>,
     pub found: crate::discovery::Found,
+    pub last_stall: Option<Value>,
 }
 
 /// `FeatureFlags` from `T3CODE_FEATURE_FLAGS` (`name[=value],...`; a bare name is on).
@@ -508,6 +509,9 @@ pub fn build_config(inputs: &ConfigInputs<'_>, compact: bool) -> Value {
         "newProjectsRoot".into(),
         json!(config.base_dir.join("projects").display().to_string()),
     );
+    if let Some(stall) = &inputs.last_stall {
+        object.insert("lastEventLoopStall".into(), stall.clone());
+    }
     object.insert("serverTime".into(), json!(time::now_iso()));
     Value::Object(object)
 }

@@ -408,9 +408,7 @@ async fn handle(
             Ok(result) => success(result),
             Err(error) => fail(error),
         },
-        "cloud.getRelayClientStatus" => {
-            success(state.connect.client.resolve().await.encode())
-        }
+        "cloud.getRelayClientStatus" => success(state.connect.client.resolve().await.encode()),
         "cloud.installRelayClient" => relay_client::install_with_progress(state),
         "mcpGateway.servers" => success(mcp_gateway::servers(state).await),
         "mcpGateway.serverIcons" => success(mcp_gateway::server_icons(state).await),

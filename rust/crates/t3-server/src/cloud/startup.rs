@@ -388,7 +388,9 @@ async fn restore_link(state: SharedState) {
             None if !started => {
                 start_confirmed(connect).await;
             }
-            Some(Registration::RecoveryRequired(config)) => connect.runtime.request_recovery(config),
+            Some(Registration::RecoveryRequired(config)) => {
+                connect.runtime.request_recovery(config)
+            }
             Some(Registration::NotLinked) if desired.is_some() => {
                 if reconcile(&state).await == Some(LinkMode::Managed) {
                     register_after_link(&state, started).await;
@@ -496,7 +498,10 @@ mod tests {
         let mut retry = WindowedRetry::default();
         assert!(matches!(retry.next(&error, true, false), Next::Wait(_)));
         retry.started = Instant::now().checked_sub(REGISTRATION_WINDOW);
-        assert!(matches!(retry.next(&error, true, true), Next::WindowClosed(_)));
+        assert!(matches!(
+            retry.next(&error, true, true),
+            Next::WindowClosed(_)
+        ));
         assert!(matches!(retry.next(&error, false, true), Next::Wait(_)));
         assert!(matches!(retry.next(&error, true, false), Next::GiveUp));
     }
@@ -506,7 +511,10 @@ mod tests {
         let soon = Some(Duration::from_secs(5));
         let doubled = next_cooldown(RECOVERY_COOLDOWN, soon);
         assert_eq!(doubled, RECOVERY_COOLDOWN * 2);
-        assert_eq!(next_cooldown(RECOVERY_COOLDOWN_MAX, soon), RECOVERY_COOLDOWN_MAX);
+        assert_eq!(
+            next_cooldown(RECOVERY_COOLDOWN_MAX, soon),
+            RECOVERY_COOLDOWN_MAX
+        );
         let settled = Some(doubled + RECOVERY_SETTLED);
         assert_eq!(next_cooldown(doubled, settled), RECOVERY_COOLDOWN);
     }
