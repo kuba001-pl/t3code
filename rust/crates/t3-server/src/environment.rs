@@ -162,7 +162,7 @@ fn machine_kind() -> Option<&'static str> {
 
 /// Capabilities this server implements, in Node's order. Keep this list honest: each one changes
 /// client behavior. Left out because the feature is missing: hostPressure off Linux, providerWorkspaceSnapshotsOnDemand,
-/// modelCatalogRefresh, serverBrowser, voice, mcpHostedApproval.
+/// modelCatalogRefresh, voice, mcpHostedApproval.
 fn capabilities() -> Value {
     let mut capabilities = Map::new();
     for name in [
@@ -240,6 +240,7 @@ fn capabilities() -> Value {
         "npmReleaseLookup",
         "previewTunnelSetting",
         "environmentName",
+        "serverBrowser",
         "peerLinks",
         "threadGroups",
         "mcpModeLimitHeader",
@@ -256,7 +257,11 @@ fn capabilities() -> Value {
         "htmlPreviewTheme",
         "agentFeedback",
     ];
-    capabilities.extend(names.map(|name| (name.to_owned(), json!(true))));
+    // The browser cannot be started on Windows yet.
+    let supported = names
+        .into_iter()
+        .filter(|name| cfg!(unix) || *name != "serverBrowser");
+    capabilities.extend(supported.map(|name| (name.to_owned(), json!(true))));
     if cfg!(target_os = "linux") {
         capabilities.insert("hostPressure".into(), json!(true));
     }

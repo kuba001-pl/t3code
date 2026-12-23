@@ -527,20 +527,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_archive_that_would_write_elsewhere_installs_nothing() {
-        for (name, mode) in [
-            ("elsewhere/chrome-headless-shell", 0o100_755),
-            (SHELL, 0o120_777),
+    async fn an_archive_that_is_not_the_browser_installs_nothing() {
+        const UNSAFE: &str = "The archive contains an unexpected or unsafe entry.";
+        let shell = (SHELL, 0o100_755, &b"x"[..]);
+        for (files, sent, detail) in [
+            (vec![("elsewhere/shell", 0o100_755, &b"x"[..])], 0, UNSAFE),
+            (vec![(SHELL, 0o120_777, b"x")], 0, UNSAFE),
+            (
+                vec![("chrome-headless-shell-linux64/en.pak", 0o100_644, b"x")],
+                0,
+                "The archive does not contain chrome-headless-shell.",
+            ),
+            (
+                vec![shell],
+                1,
+                "The download size did not match the pinned release.",
+            ),
         ] {
             let home = tempfile::tempdir().unwrap();
-            let release = release(zip(&[(name, mode, b"x")])).await;
+            let mut release = release(zip(&files)).await;
+            release.bytes += sent;
             let installer = Installer::with(home.path(), Some(release), WAIT);
             assert_eq!(
                 installer.executable().await.unwrap_err().message(),
-                "T3 could not install its headless browser: The archive contains an unexpected or \
-                 unsafe entry. Try again."
+                format!("T3 could not install its headless browser: {detail} Try again.")
             );
             assert!(installer.installed().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn a_caller_hears_of_progress_while_the_install_goes_on() {
+        let home = tempfile::tempdir().unwrap();
+        let release = release(zip(&[(SHELL, 0o100_755, b"shell")])).await;
+        let installer = Installer::with(home.path(), Some(release), Duration::ZERO);
+        assert_eq!(
+            installer.executable().await.unwrap_err().message(),
+            "T3 is installing its headless browser (0 of 0 MB downloaded). Try again in a minute."
+        );
+        let done = async {
+            while installer.installed().is_none() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), done)
+            .await
+            .unwrap();
     }
 }
