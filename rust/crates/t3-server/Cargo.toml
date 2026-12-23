@@ -46,6 +46,8 @@ tempfile = "3"
 # Codex config.toml for tools.agentMcpServers, in file order.
 toml = { version = "0.8", features = ["preserve_order"] }
 thiserror.workspace = true
+# DevTools connections to a desktop tab.
+tokio-tungstenite.workspace = true
 unicode-segmentation = "1"
 tokio = { workspace = true, features = ["signal", "io-util", "io-std", "fs", "process"] }
 uuid.workspace = true

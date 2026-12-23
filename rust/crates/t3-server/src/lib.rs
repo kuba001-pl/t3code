@@ -7,6 +7,7 @@
 //! interrupt) and ACP providers.
 
 pub mod auth;
+pub mod browser;
 pub mod config;
 pub mod device;
 mod dpop;
