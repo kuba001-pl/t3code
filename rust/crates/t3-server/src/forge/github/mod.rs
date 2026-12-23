@@ -700,7 +700,7 @@ async fn http_client() -> &'static (reqwest::Client, bool) {
             .await
             .map(|output| output.stdout.trim().to_owned())
             .unwrap_or_default();
-            let builder = reqwest::Client::builder().timeout(DEFAULT_TIMEOUT);
+            let builder = crate::http_client::builder().timeout(DEFAULT_TIMEOUT);
             if socket.is_empty() {
                 return (builder.build().expect("http client"), false);
             }

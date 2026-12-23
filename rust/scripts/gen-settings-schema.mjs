@@ -1,11 +1,11 @@
 // node rust/scripts/gen-settings-schema.mjs [checkout] > rust/crates/t3-server/src/host/settings_schema.json
-// Describes the encoded form of every setting and of a client's `server.updateSettings` request,
-// from the contracts, so the Rust server checks them as Node's schemas do.
+// Describes the encoded form of every setting, of a client's `server.updateSettings` request and of
+// `ProjectMutation`, from the contracts, so the Rust server checks them as Node's schemas do.
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 const root = resolve(process.argv[2] ?? ".");
 const contracts = `${root}/packages/contracts`;
-const { DEFAULT_SERVER_SETTINGS, ProjectSettingsOverrides, ServerSettings, WS_METHODS, WsRpcGroup } = await import(`${contracts}/src/index.ts`);
+const { DEFAULT_SERVER_SETTINGS, ProjectMutation, ProjectSettingsOverrides, ServerSettings, WS_METHODS, WsRpcGroup } = await import(`${contracts}/src/index.ts`);
 const require = createRequire(`${contracts}/package.json`);
 const Schema = await import(require.resolve("effect/Schema"));
 const { toEncoded } = await import(require.resolve("effect/SchemaAST"));
@@ -130,8 +130,9 @@ for (const owner of [fields, fields.find(({ name }) => name === "projectSettings
   type.says = (type.says ?? 'Expected "turn" | "paragraph"').replace('"paragraph"', '"paragraph" | "token"');
 }
 const update = describe(WsRpcGroup.requests.get(WS_METHODS.serverUpdateSettings).payloadSchema.ast, "update");
+const projectMutation = describe(ProjectMutation.ast, "projectMutation");
 for (const note of unknown) console.error(note);
 const builtIn = Schema.encodeSync(ServerSettings)(DEFAULT_SERVER_SETTINGS);
 for (const field of fields) if (builtIn[field.name] !== undefined) field.default = builtIn[field.name];
 const projectKeys = Object.keys(ProjectSettingsOverrides.fields);
-process.stdout.write(`${JSON.stringify({ is: "object", projectKeys, fields, update })}\n`);
+process.stdout.write(`${JSON.stringify({ is: "object", projectKeys, fields, update, projectMutation })}\n`);

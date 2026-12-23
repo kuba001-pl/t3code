@@ -1,0 +1,2972 @@
+{
+ "globals": [
+  {
+   "kind": "flag",
+   "name": "help",
+   "aliases": [
+    "h"
+   ],
+   "type": "Boolean",
+   "shown": "boolean",
+   "description": "Show help information",
+   "negation": "no-help"
+  },
+  {
+   "kind": "flag",
+   "name": "version",
+   "aliases": [
+    "v"
+   ],
+   "type": "Boolean",
+   "shown": "boolean",
+   "description": "Show version information",
+   "negation": "no-version"
+  },
+  {
+   "kind": "flag",
+   "name": "wizard",
+   "type": "Boolean",
+   "shown": "boolean",
+   "description": "Start wizard mode for a command",
+   "negation": "no-wizard"
+  },
+  {
+   "kind": "flag",
+   "name": "completions",
+   "type": "Choice",
+   "values": [
+    "bash",
+    "zsh",
+    "fish",
+    "powershell",
+    "sh",
+    "pwsh"
+   ],
+   "shown": "<bash|zsh|fish|powershell|sh|pwsh>",
+   "description": "Print shell completion script"
+  },
+  {
+   "kind": "flag",
+   "name": "log-level",
+   "type": "Choice",
+   "values": [
+    "all",
+    "trace",
+    "debug",
+    "info",
+    "warn",
+    "warning",
+    "error",
+    "fatal",
+    "none"
+   ],
+   "shown": "<all|trace|debug|info|warn|warning|error|fatal|none>",
+   "description": "Sets the minimum log level"
+  }
+ ],
+ "tree": {
+  "name": "t3",
+  "description": "Run T3 Code in this terminal and open it in your browser. To use it from your other devices, run `t3 up`.",
+  "params": [
+   {
+    "kind": "flag",
+    "name": "mode",
+    "type": "Choice",
+    "values": [
+     "web",
+     "desktop"
+    ],
+    "shown": "choice",
+    "description": "Runtime mode. `desktop` keeps loopback defaults unless overridden."
+   },
+   {
+    "kind": "flag",
+    "name": "port",
+    "type": "Int",
+    "shown": "integer",
+    "description": "Port for the HTTP/WebSocket server.",
+    "check": "port"
+   },
+   {
+    "kind": "flag",
+    "name": "host",
+    "type": "String",
+    "shown": "string",
+    "description": "Host/interface to bind (for example 127.0.0.1, 0.0.0.0, or a Tailnet IP)."
+   },
+   {
+    "kind": "flag",
+    "name": "base-dir",
+    "type": "String",
+    "shown": "string",
+    "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+   },
+   {
+    "kind": "argument",
+    "name": "cwd",
+    "type": "String",
+    "shown": "string",
+    "description": "Working directory for provider sessions (defaults to the current directory)."
+   },
+   {
+    "kind": "flag",
+    "name": "dev-url",
+    "type": "String",
+    "shown": "string",
+    "description": "Dev web URL to proxy/redirect to (equivalent to VITE_DEV_SERVER_URL).",
+    "check": "url"
+   },
+   {
+    "kind": "flag",
+    "name": "no-browser",
+    "type": "Boolean",
+    "shown": "boolean",
+    "description": "Disable automatic browser opening.",
+    "negation": "no-no-browser"
+   },
+   {
+    "kind": "flag",
+    "name": "bootstrap-fd",
+    "type": "Int",
+    "shown": "integer",
+    "description": "Read one-time bootstrap secrets from the given file descriptor."
+   },
+   {
+    "kind": "flag",
+    "name": "auto-bootstrap-project-from-cwd",
+    "type": "Boolean",
+    "shown": "boolean",
+    "description": "Create a project for the current working directory on startup when missing.",
+    "negation": "no-auto-bootstrap-project-from-cwd"
+   },
+   {
+    "kind": "flag",
+    "name": "log-websocket-events",
+    "aliases": [
+     "log-ws-events"
+    ],
+    "type": "Boolean",
+    "shown": "boolean",
+    "description": "Emit server-side logs for outbound WebSocket push traffic (equivalent to T3CODE_LOG_WS_EVENTS).",
+    "negation": "no-log-websocket-events"
+   },
+   {
+    "kind": "flag",
+    "name": "tailscale-serve",
+    "type": "Boolean",
+    "shown": "boolean",
+    "description": "Configure Tailscale Serve to expose this backend over HTTPS on the Tailnet.",
+    "negation": "no-tailscale-serve"
+   },
+   {
+    "kind": "flag",
+    "name": "tailscale-serve-port",
+    "type": "Int",
+    "shown": "integer",
+    "description": "HTTPS port for Tailscale Serve when --tailscale-serve is enabled.",
+    "check": "port"
+   },
+   {
+    "kind": "flag",
+    "name": "lan",
+    "type": "Boolean",
+    "shown": "boolean",
+    "description": "Accept connections from your local network and tailnet, not only this machine (equivalent to T3CODE_LAN).",
+    "negation": "no-lan"
+   }
+  ],
+  "subcommands": [
+   {
+    "name": "help",
+    "description": "Show command help."
+   },
+   {
+    "name": "acp-mcp-bridge",
+    "description": "Bridge T3 Code's MCP endpoint to stdio for ACP agents.",
+    "unlisted": true
+   },
+   {
+    "name": "acp-mcp-call",
+    "description": "Call one T3 Code MCP tool from an ACP agent terminal.",
+    "unlisted": true,
+    "params": [
+     {
+      "kind": "argument",
+      "name": "tool",
+      "type": "String",
+      "shown": "string",
+      "required": true
+     },
+     {
+      "kind": "argument",
+      "name": "arguments-json",
+      "type": "String",
+      "shown": "string",
+      "required": true
+     }
+    ]
+   },
+   {
+    "name": "start",
+    "description": "Same as `t3`.",
+    "unlisted": true,
+    "params": [
+     {
+      "kind": "flag",
+      "name": "mode",
+      "type": "Choice",
+      "values": [
+       "web",
+       "desktop"
+      ],
+      "shown": "choice",
+      "description": "Runtime mode. `desktop` keeps loopback defaults unless overridden."
+     },
+     {
+      "kind": "flag",
+      "name": "port",
+      "type": "Int",
+      "shown": "integer",
+      "description": "Port for the HTTP/WebSocket server.",
+      "check": "port"
+     },
+     {
+      "kind": "flag",
+      "name": "host",
+      "type": "String",
+      "shown": "string",
+      "description": "Host/interface to bind (for example 127.0.0.1, 0.0.0.0, or a Tailnet IP)."
+     },
+     {
+      "kind": "flag",
+      "name": "base-dir",
+      "type": "String",
+      "shown": "string",
+      "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+     },
+     {
+      "kind": "argument",
+      "name": "cwd",
+      "type": "String",
+      "shown": "string",
+      "description": "Working directory for provider sessions (defaults to the current directory)."
+     },
+     {
+      "kind": "flag",
+      "name": "dev-url",
+      "type": "String",
+      "shown": "string",
+      "description": "Dev web URL to proxy/redirect to (equivalent to VITE_DEV_SERVER_URL).",
+      "check": "url"
+     },
+     {
+      "kind": "flag",
+      "name": "no-browser",
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Disable automatic browser opening.",
+      "negation": "no-no-browser"
+     },
+     {
+      "kind": "flag",
+      "name": "bootstrap-fd",
+      "type": "Int",
+      "shown": "integer",
+      "description": "Read one-time bootstrap secrets from the given file descriptor."
+     },
+     {
+      "kind": "flag",
+      "name": "auto-bootstrap-project-from-cwd",
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Create a project for the current working directory on startup when missing.",
+      "negation": "no-auto-bootstrap-project-from-cwd"
+     },
+     {
+      "kind": "flag",
+      "name": "log-websocket-events",
+      "aliases": [
+       "log-ws-events"
+      ],
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Emit server-side logs for outbound WebSocket push traffic (equivalent to T3CODE_LOG_WS_EVENTS).",
+      "negation": "no-log-websocket-events"
+     },
+     {
+      "kind": "flag",
+      "name": "tailscale-serve",
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Configure Tailscale Serve to expose this backend over HTTPS on the Tailnet.",
+      "negation": "no-tailscale-serve"
+     },
+     {
+      "kind": "flag",
+      "name": "tailscale-serve-port",
+      "type": "Int",
+      "shown": "integer",
+      "description": "HTTPS port for Tailscale Serve when --tailscale-serve is enabled.",
+      "check": "port"
+     },
+     {
+      "kind": "flag",
+      "name": "lan",
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Accept connections from your local network and tailnet, not only this machine (equivalent to T3CODE_LAN).",
+      "negation": "no-lan"
+     }
+    ]
+   },
+   {
+    "name": "serve",
+    "description": "Run T3 Code in this terminal without opening a browser, and print pairing details. The background service runs this too, without printing them: pair with `t3 pair`. To set up access from your other devices, run `t3 up`.",
+    "shortDescription": "Run T3 Code in this terminal, with no browser.",
+    "params": [
+     {
+      "kind": "flag",
+      "name": "mode",
+      "type": "Choice",
+      "values": [
+       "web",
+       "desktop"
+      ],
+      "shown": "choice",
+      "description": "Runtime mode. `desktop` keeps loopback defaults unless overridden."
+     },
+     {
+      "kind": "flag",
+      "name": "port",
+      "type": "Int",
+      "shown": "integer",
+      "description": "Port for the HTTP/WebSocket server.",
+      "check": "port"
+     },
+     {
+      "kind": "flag",
+      "name": "host",
+      "type": "String",
+      "shown": "string",
+      "description": "Host/interface to bind (for example 127.0.0.1, 0.0.0.0, or a Tailnet IP)."
+     },
+     {
+      "kind": "flag",
+      "name": "base-dir",
+      "type": "String",
+      "shown": "string",
+      "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+     },
+     {
+      "kind": "argument",
+      "name": "cwd",
+      "type": "String",
+      "shown": "string",
+      "description": "Working directory for provider sessions (defaults to the current directory)."
+     },
+     {
+      "kind": "flag",
+      "name": "dev-url",
+      "type": "String",
+      "shown": "string",
+      "description": "Dev web URL to proxy/redirect to (equivalent to VITE_DEV_SERVER_URL).",
+      "check": "url"
+     },
+     {
+      "kind": "flag",
+      "name": "no-browser",
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Disable automatic browser opening.",
+      "negation": "no-no-browser"
+     },
+     {
+      "kind": "flag",
+      "name": "bootstrap-fd",
+      "type": "Int",
+      "shown": "integer",
+      "description": "Read one-time bootstrap secrets from the given file descriptor."
+     },
+     {
+      "kind": "flag",
+      "name": "log-websocket-events",
+      "aliases": [
+       "log-ws-events"
+      ],
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Emit server-side logs for outbound WebSocket push traffic (equivalent to T3CODE_LOG_WS_EVENTS).",
+      "negation": "no-log-websocket-events"
+     },
+     {
+      "kind": "flag",
+      "name": "tailscale-serve",
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Configure Tailscale Serve to expose this backend over HTTPS on the Tailnet.",
+      "negation": "no-tailscale-serve"
+     },
+     {
+      "kind": "flag",
+      "name": "tailscale-serve-port",
+      "type": "Int",
+      "shown": "integer",
+      "description": "HTTPS port for Tailscale Serve when --tailscale-serve is enabled.",
+      "check": "port"
+     },
+     {
+      "kind": "flag",
+      "name": "lan",
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Accept connections from your local network and tailnet, not only this machine (equivalent to T3CODE_LAN).",
+      "negation": "no-lan"
+     }
+    ]
+   },
+   {
+    "name": "app",
+    "description": "Open a project in the running T3 Code desktop app.",
+    "params": [
+     {
+      "kind": "flag",
+      "name": "base-dir",
+      "type": "String",
+      "shown": "string",
+      "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+     },
+     {
+      "kind": "argument",
+      "name": "path",
+      "type": "String",
+      "shown": "string",
+      "description": "Project directory. Default: current directory."
+     }
+    ]
+   },
+   {
+    "name": "pair",
+    "description": "Mint a pairing token for a running T3 Code server and print it as a QR code.",
+    "params": [
+     {
+      "kind": "flag",
+      "name": "base-dir",
+      "type": "String",
+      "shown": "string",
+      "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+     },
+     {
+      "kind": "flag",
+      "name": "scope",
+      "type": "Choice",
+      "values": [
+       "orchestration:read",
+       "orchestration:operate",
+       "settings:write",
+       "providers:manage",
+       "environment:maintain",
+       "preview:operate",
+       "diagnostics:read",
+       "terminal:read",
+       "terminal:operate",
+       "filesystem:read",
+       "filesystem:write",
+       "source-control:write",
+       "access:read",
+       "access:write",
+       "relay:read",
+       "relay:write",
+       "relay:configure"
+      ],
+      "shown": "choice",
+      "description": "Authorization scope to grant. Repeat for multiple scopes; replaces the default set: orchestration:read, orchestration:operate, settings:write, providers:manage, environment:maintain, preview:operate, diagnostics:read, terminal:read, terminal:operate, source-control:write, filesystem:read, filesystem:write, relay:read, access:read, access:write, relay:write.",
+      "variadic": {
+       "many": true,
+       "min": 0
+      }
+     },
+     {
+      "kind": "flag",
+      "name": "ttl",
+      "type": "String",
+      "shown": "string",
+      "description": "Token TTL, for example `5m`, `1h`, or `15 minutes`. Defaults to 5 minutes.",
+      "check": "duration"
+     },
+     {
+      "kind": "flag",
+      "name": "label",
+      "type": "String",
+      "shown": "string",
+      "description": "Optional label shown in the server's connections list."
+     },
+     {
+      "kind": "flag",
+      "name": "tailscale",
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Publish the server over Tailscale Serve HTTPS and pair through the tailnet URL.",
+      "negation": "no-tailscale"
+     },
+     {
+      "kind": "flag",
+      "name": "tailscale-serve-port",
+      "type": "Int",
+      "shown": "integer",
+      "description": "HTTPS port for Tailscale Serve when --tailscale is enabled.",
+      "check": "port"
+     }
+    ]
+   },
+   {
+    "name": "auth",
+    "description": "Manage the local auth control plane for headless deployments.",
+    "subcommands": [
+     {
+      "name": "pairing",
+      "description": "Manage one-time client pairing tokens.",
+      "subcommands": [
+       {
+        "name": "create",
+        "description": "Issue a new client pairing token.",
+        "params": [
+         {
+          "kind": "flag",
+          "name": "base-dir",
+          "type": "String",
+          "shown": "string",
+          "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+         },
+         {
+          "kind": "flag",
+          "name": "dev-url",
+          "type": "String",
+          "shown": "string",
+          "description": "Dev web URL to proxy/redirect to (equivalent to VITE_DEV_SERVER_URL).",
+          "check": "url"
+         },
+         {
+          "kind": "flag",
+          "name": "scope",
+          "type": "Choice",
+          "values": [
+           "orchestration:read",
+           "orchestration:operate",
+           "settings:write",
+           "providers:manage",
+           "environment:maintain",
+           "preview:operate",
+           "diagnostics:read",
+           "terminal:read",
+           "terminal:operate",
+           "filesystem:read",
+           "filesystem:write",
+           "source-control:write",
+           "access:read",
+           "access:write",
+           "relay:read",
+           "relay:write",
+           "relay:configure"
+          ],
+          "shown": "choice",
+          "description": "Authorization scope to grant. Repeat for multiple scopes; replaces the default set: orchestration:read, orchestration:operate, settings:write, providers:manage, environment:maintain, preview:operate, diagnostics:read, terminal:read, terminal:operate, source-control:write, filesystem:read, filesystem:write, relay:read, access:read, access:write, relay:write.",
+          "variadic": {
+           "many": true,
+           "min": 0
+          }
+         },
+         {
+          "kind": "flag",
+          "name": "ttl",
+          "type": "String",
+          "shown": "string",
+          "description": "TTL, for example `5m`, `1h`, `30d`, or `15 minutes`.",
+          "check": "duration"
+         },
+         {
+          "kind": "flag",
+          "name": "label",
+          "type": "String",
+          "shown": "string",
+          "description": "Optional human-readable label."
+         },
+         {
+          "kind": "flag",
+          "name": "base-url",
+          "type": "String",
+          "shown": "string",
+          "description": "Optional public base URL used to print a ready `/pair#token=...` link.",
+          "check": "httpUrl"
+         },
+         {
+          "kind": "flag",
+          "name": "json",
+          "type": "Boolean",
+          "shown": "boolean",
+          "description": "Emit JSON instead of human-readable output.",
+          "negation": "no-json"
+         }
+        ]
+       },
+       {
+        "name": "list",
+        "description": "List active client pairing tokens without revealing their secrets.",
+        "params": [
+         {
+          "kind": "flag",
+          "name": "base-dir",
+          "type": "String",
+          "shown": "string",
+          "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+         },
+         {
+          "kind": "flag",
+          "name": "dev-url",
+          "type": "String",
+          "shown": "string",
+          "description": "Dev web URL to proxy/redirect to (equivalent to VITE_DEV_SERVER_URL).",
+          "check": "url"
+         },
+         {
+          "kind": "flag",
+          "name": "json",
+          "type": "Boolean",
+          "shown": "boolean",
+          "description": "Emit JSON instead of human-readable output.",
+          "negation": "no-json"
+         }
+        ]
+       },
+       {
+        "name": "revoke",
+        "description": "Revoke an active client pairing token.",
+        "params": [
+         {
+          "kind": "flag",
+          "name": "base-dir",
+          "type": "String",
+          "shown": "string",
+          "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+         },
+         {
+          "kind": "flag",
+          "name": "dev-url",
+          "type": "String",
+          "shown": "string",
+          "description": "Dev web URL to proxy/redirect to (equivalent to VITE_DEV_SERVER_URL).",
+          "check": "url"
+         },
+         {
+          "kind": "argument",
+          "name": "id",
+          "type": "String",
+          "shown": "string",
+          "description": "Pairing credential id to revoke.",
+          "required": true,
+          "check": "nonBlank"
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "name": "session",
+      "description": "Manage bearer sessions.",
+      "subcommands": [
+       {
+        "name": "issue",
+        "description": "Issue a scoped bearer access token for headless or remote clients.",
+        "params": [
+         {
+          "kind": "flag",
+          "name": "base-dir",
+          "type": "String",
+          "shown": "string",
+          "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+         },
+         {
+          "kind": "flag",
+          "name": "dev-url",
+          "type": "String",
+          "shown": "string",
+          "description": "Dev web URL to proxy/redirect to (equivalent to VITE_DEV_SERVER_URL).",
+          "check": "url"
+         },
+         {
+          "kind": "flag",
+          "name": "scope",
+          "type": "Choice",
+          "values": [
+           "orchestration:read",
+           "orchestration:operate",
+           "settings:write",
+           "providers:manage",
+           "environment:maintain",
+           "preview:operate",
+           "diagnostics:read",
+           "terminal:read",
+           "terminal:operate",
+           "filesystem:read",
+           "filesystem:write",
+           "source-control:write",
+           "access:read",
+           "access:write",
+           "relay:read",
+           "relay:write",
+           "relay:configure"
+          ],
+          "shown": "choice",
+          "description": "Authorization scope to grant. Repeat for multiple scopes; replaces the default set: orchestration:read, orchestration:operate, settings:write, providers:manage, environment:maintain, preview:operate, diagnostics:read, terminal:read, terminal:operate, source-control:write, filesystem:read, filesystem:write, relay:read, access:read, access:write, relay:write.",
+          "variadic": {
+           "many": true,
+           "min": 0
+          }
+         },
+         {
+          "kind": "flag",
+          "name": "ttl",
+          "type": "String",
+          "shown": "string",
+          "description": "TTL, for example `5m`, `1h`, `30d`, or `15 minutes`.",
+          "check": "duration"
+         },
+         {
+          "kind": "flag",
+          "name": "label",
+          "type": "String",
+          "shown": "string",
+          "description": "Optional human-readable label."
+         },
+         {
+          "kind": "flag",
+          "name": "subject",
+          "type": "String",
+          "shown": "string",
+          "description": "Optional session subject."
+         },
+         {
+          "kind": "flag",
+          "name": "token-only",
+          "type": "Boolean",
+          "shown": "boolean",
+          "description": "Print only the issued bearer token.",
+          "negation": "no-token-only"
+         },
+         {
+          "kind": "flag",
+          "name": "json",
+          "type": "Boolean",
+          "shown": "boolean",
+          "description": "Emit JSON instead of human-readable output.",
+          "negation": "no-json"
+         }
+        ]
+       },
+       {
+        "name": "list",
+        "description": "List active sessions without revealing bearer tokens.",
+        "params": [
+         {
+          "kind": "flag",
+          "name": "base-dir",
+          "type": "String",
+          "shown": "string",
+          "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+         },
+         {
+          "kind": "flag",
+          "name": "dev-url",
+          "type": "String",
+          "shown": "string",
+          "description": "Dev web URL to proxy/redirect to (equivalent to VITE_DEV_SERVER_URL).",
+          "check": "url"
+         },
+         {
+          "kind": "flag",
+          "name": "json",
+          "type": "Boolean",
+          "shown": "boolean",
+          "description": "Emit JSON instead of human-readable output.",
+          "negation": "no-json"
+         }
+        ]
+       },
+       {
+        "name": "revoke",
+        "description": "Revoke an active session. A T3 Connect device's session takes the device's trust and other sessions with it; if approval for new devices is off, the device can connect again on its own.",
+        "params": [
+         {
+          "kind": "flag",
+          "name": "base-dir",
+          "type": "String",
+          "shown": "string",
+          "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+         },
+         {
+          "kind": "flag",
+          "name": "dev-url",
+          "type": "String",
+          "shown": "string",
+          "description": "Dev web URL to proxy/redirect to (equivalent to VITE_DEV_SERVER_URL).",
+          "check": "url"
+         },
+         {
+          "kind": "argument",
+          "name": "session-id",
+          "type": "String",
+          "shown": "string",
+          "description": "Session id to revoke.",
+          "required": true,
+          "check": "nonBlank"
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "name": "connect-device",
+      "description": "Approve and revoke devices that reach this host through T3 Connect.",
+      "subcommands": [
+       {
+        "name": "list",
+        "description": "List T3 Connect devices waiting for approval and those already trusted.",
+        "params": [
+         {
+          "kind": "flag",
+          "name": "base-dir",
+          "type": "String",
+          "shown": "string",
+          "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+         },
+         {
+          "kind": "flag",
+          "name": "dev-url",
+          "type": "String",
+          "shown": "string",
+          "description": "Dev web URL to proxy/redirect to (equivalent to VITE_DEV_SERVER_URL).",
+          "check": "url"
+         },
+         {
+          "kind": "flag",
+          "name": "json",
+          "type": "Boolean",
+          "shown": "boolean",
+          "description": "Emit JSON instead of human-readable output.",
+          "negation": "no-json"
+         }
+        ]
+       },
+       {
+        "name": "approve",
+        "description": "Approve the waiting T3 Connect device that shows this code.",
+        "params": [
+         {
+          "kind": "flag",
+          "name": "base-dir",
+          "type": "String",
+          "shown": "string",
+          "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+         },
+         {
+          "kind": "flag",
+          "name": "dev-url",
+          "type": "String",
+          "shown": "string",
+          "description": "Dev web URL to proxy/redirect to (equivalent to VITE_DEV_SERVER_URL).",
+          "check": "url"
+         },
+         {
+          "kind": "argument",
+          "name": "code",
+          "type": "String",
+          "shown": "string",
+          "description": "The code the device shows, such as `K7QM-2XFD`.",
+          "required": true
+         }
+        ]
+       },
+       {
+        "name": "revoke",
+        "description": "Stop trusting a T3 Connect device and end its sessions.",
+        "params": [
+         {
+          "kind": "flag",
+          "name": "base-dir",
+          "type": "String",
+          "shown": "string",
+          "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+         },
+         {
+          "kind": "flag",
+          "name": "dev-url",
+          "type": "String",
+          "shown": "string",
+          "description": "Dev web URL to proxy/redirect to (equivalent to VITE_DEV_SERVER_URL).",
+          "check": "url"
+         },
+         {
+          "kind": "argument",
+          "name": "code",
+          "type": "String",
+          "shown": "string",
+          "description": "The code the device shows, such as `K7QM-2XFD`.",
+          "required": true
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "environment",
+    "description": "Name this environment, or link other T3 Code environments so agents here can work there.",
+    "subcommands": [
+     {
+      "name": "name",
+      "description": "Show or change this environment's name on every device.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "flag",
+        "name": "reset",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Use the machine's name again.",
+        "negation": "no-reset"
+       },
+       {
+        "kind": "argument",
+        "name": "name",
+        "type": "String",
+        "shown": "string",
+        "description": "The new name. Leave it out to show the current one."
+       }
+      ]
+     },
+     {
+      "name": "link",
+      "description": "Link another T3 Code environment, so agents here can work there. It shows up there under Authorized clients in Settings → Sharing & access, where it can be revoked.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "flag",
+        "name": "dev-url",
+        "type": "String",
+        "shown": "string",
+        "description": "Dev web URL to proxy/redirect to (equivalent to VITE_DEV_SERVER_URL).",
+        "check": "url"
+       },
+       {
+        "kind": "argument",
+        "name": "url",
+        "type": "String",
+        "shown": "string",
+        "description": "Where the other environment answers: its T3 Connect, Tailscale, LAN or loopback address."
+       },
+       {
+        "kind": "flag",
+        "name": "url",
+        "type": "String",
+        "shown": "string",
+        "description": "Another address for the same environment, tried after the first.",
+        "variadic": {
+         "many": true,
+         "min": 0
+        }
+       },
+       {
+        "kind": "flag",
+        "name": "pairing-code",
+        "type": "String",
+        "shown": "string",
+        "description": "A pairing code from the other environment (`t3 pair` there)."
+       },
+       {
+        "kind": "flag",
+        "name": "from",
+        "type": "String",
+        "shown": "string",
+        "description": "Link several environments: a file with one `<url> <pairing-code>` per line, or - for stdin. Environments already linked are left as they are."
+       },
+       {
+        "kind": "flag",
+        "name": "access",
+        "type": "Choice",
+        "values": [
+         "read-only",
+         "approval-required",
+         "auto-accept-edits",
+         "auto",
+         "full-access"
+        ],
+        "shown": "choice",
+        "description": "What this environment's agents may do there: read-only, or the broadest runtime mode."
+       }
+      ]
+     },
+     {
+      "name": "list",
+      "description": "List linked environments and whether each answers now.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "flag",
+        "name": "dev-url",
+        "type": "String",
+        "shown": "string",
+        "description": "Dev web URL to proxy/redirect to (equivalent to VITE_DEV_SERVER_URL).",
+        "check": "url"
+       },
+       {
+        "kind": "flag",
+        "name": "json",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Emit JSON instead of human-readable output.",
+        "negation": "no-json"
+       }
+      ]
+     },
+     {
+      "name": "unlink",
+      "description": "Forget a linked environment here, and end its session there when that environment answers.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "flag",
+        "name": "dev-url",
+        "type": "String",
+        "shown": "string",
+        "description": "Dev web URL to proxy/redirect to (equivalent to VITE_DEV_SERVER_URL).",
+        "check": "url"
+       },
+       {
+        "kind": "argument",
+        "name": "environment-id",
+        "type": "String",
+        "shown": "string",
+        "description": "The linked environment's id, from `t3 environment list`.",
+        "required": true,
+        "check": "nonBlank"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "browser",
+    "description": "Manage T3's headless browser on this host.",
+    "subcommands": [
+     {
+      "name": "setup",
+      "description": "Set up this Linux host for T3's browser: allow Chrome's sandbox and install its libraries and fonts.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "project",
+    "description": "Manage projects.",
+    "subcommands": [
+     {
+      "name": "add",
+      "description": "Add a project.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "argument",
+        "name": "path",
+        "type": "String",
+        "shown": "string",
+        "description": "Workspace root to add as a project.",
+        "required": true
+       },
+       {
+        "kind": "flag",
+        "name": "title",
+        "type": "String",
+        "shown": "string",
+        "description": "Optional project title."
+       },
+       {
+        "kind": "flag",
+        "name": "track",
+        "type": "String",
+        "shown": "string",
+        "description": "A folder outside the path that the project also works in. Repositories inside the path are found on their own. Repeat for more.",
+        "variadic": {
+         "many": true,
+         "min": 0
+        }
+       }
+      ]
+     },
+     {
+      "name": "remove",
+      "description": "Remove a project.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "argument",
+        "name": "project",
+        "type": "String",
+        "shown": "string",
+        "description": "Project id or workspace root to remove.",
+        "required": true
+       },
+       {
+        "kind": "flag",
+        "name": "force",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Delete the project and all of its threads.",
+        "negation": "no-force"
+       }
+      ]
+     },
+     {
+      "name": "rename",
+      "description": "Rename a project.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "argument",
+        "name": "project",
+        "type": "String",
+        "shown": "string",
+        "description": "Project id or workspace root to rename.",
+        "required": true
+       },
+       {
+        "kind": "argument",
+        "name": "title",
+        "type": "String",
+        "shown": "string",
+        "description": "New project title.",
+        "required": true
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "thread",
+    "description": "Start, message, and read threads on the running server.",
+    "subcommands": [
+     {
+      "name": "list",
+      "description": "List a project's threads, newest first.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "flag",
+        "name": "project",
+        "type": "String",
+        "shown": "string",
+        "description": "Project id or a path inside the project. Defaults to this directory."
+       },
+       {
+        "kind": "flag",
+        "name": "json",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Print JSON instead of text.",
+        "negation": "no-json"
+       }
+      ]
+     },
+     {
+      "name": "start",
+      "description": "Start a thread in a project and print its id.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "argument",
+        "name": "project",
+        "type": "String",
+        "shown": "string",
+        "description": "Project id or a path inside the project, such as .",
+        "required": true
+       },
+       {
+        "kind": "argument",
+        "name": "message",
+        "type": "String",
+        "shown": "string",
+        "description": "Message for the agent, or - to read it from stdin.",
+        "required": true
+       },
+       {
+        "kind": "flag",
+        "name": "title",
+        "type": "String",
+        "shown": "string",
+        "description": "Thread title. Defaults to the message's first line."
+       },
+       {
+        "kind": "flag",
+        "name": "generate-title",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Generate the thread's title from the message. Until it's ready, the thread shows --title or the first line.",
+        "negation": "no-generate-title"
+       },
+       {
+        "kind": "flag",
+        "name": "provider",
+        "type": "String",
+        "shown": "string",
+        "description": "Provider instance id. Pass with --model."
+       },
+       {
+        "kind": "flag",
+        "name": "model",
+        "type": "String",
+        "shown": "string",
+        "description": "Model slug. Defaults to the project's default model."
+       },
+       {
+        "kind": "flag",
+        "name": "option",
+        "type": "String",
+        "shown": "string",
+        "description": "Model option as id=value (Codex: reasoningEffort=high; Claude: effort=high). Ids depend on the model. Repeat for more. Needs --provider and --model.",
+        "variadic": {
+         "many": true,
+         "min": 0
+        }
+       },
+       {
+        "kind": "flag",
+        "name": "worktree",
+        "type": "String",
+        "shown": "string",
+        "description": "Run in a new git worktree based on this branch, tag, or commit, instead of the project folder."
+       },
+       {
+        "kind": "flag",
+        "name": "branch",
+        "type": "String",
+        "shown": "string",
+        "description": "Branch name for the new worktree."
+       },
+       {
+        "kind": "flag",
+        "name": "output-schema",
+        "type": "String",
+        "shown": "string",
+        "description": "File holding a JSON Schema. The agent must return data matching it; --wait --json prints it as `output`."
+       },
+       {
+        "kind": "flag",
+        "name": "wait",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Wait for the agent to finish and print its reply. Exits 1 if the run fails and 2 if it waits for an answer.",
+        "negation": "no-wait"
+       },
+       {
+        "kind": "flag",
+        "name": "json",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Print JSON instead of text.",
+        "negation": "no-json"
+       }
+      ]
+     },
+     {
+      "name": "send",
+      "description": "Send a message to a thread. A busy thread gets it as its next turn; nothing is interrupted. A thread waiting on a question gets it as the answer.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "argument",
+        "name": "thread",
+        "type": "String",
+        "shown": "string",
+        "description": "Thread id.",
+        "required": true
+       },
+       {
+        "kind": "argument",
+        "name": "message",
+        "type": "String",
+        "shown": "string",
+        "description": "Message for the agent, or - to read it from stdin.",
+        "required": true
+       },
+       {
+        "kind": "flag",
+        "name": "output-schema",
+        "type": "String",
+        "shown": "string",
+        "description": "File holding a JSON Schema. The agent must return data matching it; --wait --json prints it as `output`."
+       },
+       {
+        "kind": "flag",
+        "name": "wait",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Wait for the agent to finish and print its reply. Exits 1 if the run fails and 2 if it waits for an answer.",
+        "negation": "no-wait"
+       },
+       {
+        "kind": "flag",
+        "name": "json",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Print JSON instead of text.",
+        "negation": "no-json"
+       }
+      ]
+     },
+     {
+      "name": "show",
+      "description": "Show a thread's state and its latest messages.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "argument",
+        "name": "thread",
+        "type": "String",
+        "shown": "string",
+        "description": "Thread id.",
+        "required": true
+       },
+       {
+        "kind": "flag",
+        "name": "messages",
+        "type": "Int",
+        "shown": "integer",
+        "description": "How many of the latest messages to print.",
+        "check": "nonNegative"
+       },
+       {
+        "kind": "flag",
+        "name": "json",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Print JSON instead of text.",
+        "negation": "no-json"
+       }
+      ]
+     },
+     {
+      "name": "configure",
+      "description": "Show a thread's provider, model, and options, or change them with --provider and --model.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "argument",
+        "name": "thread",
+        "type": "String",
+        "shown": "string",
+        "description": "Thread id.",
+        "required": true
+       },
+       {
+        "kind": "flag",
+        "name": "provider",
+        "type": "String",
+        "shown": "string",
+        "description": "Provider instance id. Pass with --model."
+       },
+       {
+        "kind": "flag",
+        "name": "model",
+        "type": "String",
+        "shown": "string",
+        "description": "Model slug. Pass with --provider."
+       },
+       {
+        "kind": "flag",
+        "name": "option",
+        "type": "String",
+        "shown": "string",
+        "description": "Model option as id=value (Codex: reasoningEffort=high; Claude: effort=high). Ids depend on the model. Repeat for more. Needs --provider and --model.",
+        "variadic": {
+         "many": true,
+         "min": 0
+        }
+       },
+       {
+        "kind": "flag",
+        "name": "json",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Print JSON instead of text.",
+        "negation": "no-json"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "feedback",
+    "description": "Send feedback about T3 Code to the T3 team. Needs Agent feedback set to Automatic in Settings > Labs; to approve a report first, ask your agent in a thread.",
+    "params": [
+     {
+      "kind": "flag",
+      "name": "base-dir",
+      "type": "String",
+      "shown": "string",
+      "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+     },
+     {
+      "kind": "flag",
+      "name": "kind",
+      "type": "Choice",
+      "values": [
+       "bug",
+       "confusing",
+       "missing_capability",
+       "wrong_docs",
+       "other"
+      ],
+      "shown": "choice",
+      "description": "What went wrong.",
+      "required": true
+     },
+     {
+      "kind": "flag",
+      "name": "subject",
+      "type": "String",
+      "shown": "string",
+      "description": "The T3 tool name, t3 command such as `t3 thread send`, or `general`.",
+      "required": true
+     },
+     {
+      "kind": "flag",
+      "name": "expected",
+      "type": "String",
+      "shown": "string",
+      "description": "What you expected.",
+      "required": true
+     },
+     {
+      "kind": "flag",
+      "name": "actual",
+      "type": "String",
+      "shown": "string",
+      "description": "What happened instead.",
+      "required": true
+     },
+     {
+      "kind": "flag",
+      "name": "workaround",
+      "type": "String",
+      "shown": "string",
+      "description": "What you did instead."
+     }
+    ],
+    "subcommands": [
+     {
+      "name": "list",
+      "description": "List recent feedback reports saved on this machine, newest first.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "flag",
+        "name": "dev-url",
+        "type": "String",
+        "shown": "string",
+        "description": "Dev web URL to proxy/redirect to (equivalent to VITE_DEV_SERVER_URL).",
+        "check": "url"
+       },
+       {
+        "kind": "flag",
+        "name": "json",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Print JSON instead of text.",
+        "negation": "no-json"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "workflow",
+    "description": "Start, inspect and steer durable workflow runs on the running server.",
+    "subcommands": [
+     {
+      "name": "start",
+      "description": "Start a workflow run and print it.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "argument",
+        "name": "workflow",
+        "type": "String",
+        "shown": "string",
+        "description": "Workflow name.",
+        "required": true
+       },
+       {
+        "kind": "flag",
+        "name": "input",
+        "type": "String",
+        "shown": "string",
+        "description": "The run's payload, as JSON. Defaults to {}."
+       },
+       {
+        "kind": "flag",
+        "name": "key",
+        "type": "String",
+        "shown": "string",
+        "description": "Required. Names this run: starting again with the same key is the same run, not a second one.",
+        "required": true
+       },
+       {
+        "kind": "flag",
+        "name": "json",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Print JSON instead of text.",
+        "negation": "no-json"
+       }
+      ]
+     },
+     {
+      "name": "list",
+      "description": "List workflow runs, newest first.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "flag",
+        "name": "status",
+        "type": "Choice",
+        "values": [
+         "running",
+         "waiting",
+         "paused",
+         "completed",
+         "stopped",
+         "skipped",
+         "cancelled"
+        ],
+        "shown": "choice",
+        "description": "Only runs in this state. A skipped run is listed only with `skipped`, unless another run invoked it."
+       },
+       {
+        "kind": "flag",
+        "name": "tag",
+        "type": "String",
+        "shown": "string",
+        "description": "Only runs their workflow tagged with this."
+       },
+       {
+        "kind": "flag",
+        "name": "subject",
+        "type": "String",
+        "shown": "string",
+        "description": "Only runs about this: the web address of their subject, or a thread id."
+       },
+       {
+        "kind": "flag",
+        "name": "limit",
+        "type": "Int",
+        "shown": "integer",
+        "description": "List at most this many runs, 1 to 500. Says on stderr when more follow.",
+        "check": "upTo500"
+       },
+       {
+        "kind": "flag",
+        "name": "before",
+        "type": "String",
+        "shown": "string",
+        "description": "Only runs listed after this run id: pass the last run of a page."
+       },
+       {
+        "kind": "flag",
+        "name": "json",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Print JSON instead of text.",
+        "negation": "no-json"
+       }
+      ]
+     },
+     {
+      "name": "show",
+      "description": "Show a run and its steps.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "argument",
+        "name": "run",
+        "type": "String",
+        "shown": "string",
+        "description": "Run id.",
+        "required": true
+       },
+       {
+        "kind": "flag",
+        "name": "json",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Print JSON instead of text.",
+        "negation": "no-json"
+       }
+      ]
+     },
+     {
+      "name": "resume",
+      "description": "Run a paused run's failed step again.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "argument",
+        "name": "run",
+        "type": "String",
+        "shown": "string",
+        "description": "Run id.",
+        "required": true
+       },
+       {
+        "kind": "flag",
+        "name": "json",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Print JSON instead of text.",
+        "negation": "no-json"
+       }
+      ]
+     },
+     {
+      "name": "cancel",
+      "description": "Cancel a run.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "argument",
+        "name": "run",
+        "type": "String",
+        "shown": "string",
+        "description": "Run id.",
+        "required": true
+       },
+       {
+        "kind": "flag",
+        "name": "reason",
+        "type": "String",
+        "shown": "string",
+        "description": "Why, kept as the run's detail."
+       },
+       {
+        "kind": "flag",
+        "name": "json",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Print JSON instead of text.",
+        "negation": "no-json"
+       }
+      ]
+     },
+     {
+      "name": "signal",
+      "description": "Wake a waiting run, or answer its question.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "argument",
+        "name": "value",
+        "type": "String",
+        "shown": "string",
+        "description": "What the wait receives, as JSON. A question takes {\"choice\": ...}.",
+        "required": true
+       },
+       {
+        "kind": "flag",
+        "name": "run",
+        "type": "String",
+        "shown": "string",
+        "description": "Run id. Pass with --wait, not with --workflow and --channel."
+       },
+       {
+        "kind": "flag",
+        "name": "wait",
+        "type": "String",
+        "shown": "string",
+        "description": "The wait's or question's name in that run."
+       },
+       {
+        "kind": "flag",
+        "name": "workflow",
+        "type": "String",
+        "shown": "string",
+        "description": "Workflow name. Pass with --channel when the run is not known."
+       },
+       {
+        "kind": "flag",
+        "name": "channel",
+        "type": "String",
+        "shown": "string",
+        "description": "The channel the wait opened with."
+       },
+       {
+        "kind": "flag",
+        "name": "id",
+        "type": "String",
+        "shown": "string",
+        "description": "Names this signal: sending it again with the same id is the same signal."
+       }
+      ]
+     },
+     {
+      "name": "withdraw",
+      "description": "End a run's open question unanswered. The run goes on as if the question timed out.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "flag",
+        "name": "run",
+        "type": "String",
+        "shown": "string",
+        "description": "Run id.",
+        "required": true
+       },
+       {
+        "kind": "flag",
+        "name": "wait",
+        "type": "String",
+        "shown": "string",
+        "description": "The question's name in that run.",
+        "required": true
+       },
+       {
+        "kind": "flag",
+        "name": "reason",
+        "type": "String",
+        "shown": "string",
+        "description": "Why, kept on the question's step."
+       },
+       {
+        "kind": "flag",
+        "name": "json",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Print JSON instead of text.",
+        "negation": "no-json"
+       }
+      ]
+     },
+     {
+      "name": "questions",
+      "description": "List the questions runs are waiting on a person to answer.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "flag",
+        "name": "kind",
+        "type": "String",
+        "shown": "string",
+        "description": "Only questions of this kind, as their workflow's `asks` names it."
+       },
+       {
+        "kind": "flag",
+        "name": "json",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Print JSON instead of text.",
+        "negation": "no-json"
+       }
+      ]
+     },
+     {
+      "name": "hooks",
+      "description": "List the URL paths that start runs. Each holds its hook's secret; add the server's origin.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "flag",
+        "name": "json",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Print JSON instead of text.",
+        "negation": "no-json"
+       }
+      ]
+     },
+     {
+      "name": "store",
+      "description": "See and change what workflows keep between runs.",
+      "subcommands": [
+       {
+        "name": "list",
+        "description": "List what workflows keep in the store.",
+        "params": [
+         {
+          "kind": "flag",
+          "name": "base-dir",
+          "type": "String",
+          "shown": "string",
+          "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+         },
+         {
+          "kind": "argument",
+          "name": "prefix",
+          "type": "String",
+          "shown": "string",
+          "description": "Only keys that start with this."
+         },
+         {
+          "kind": "flag",
+          "name": "json",
+          "type": "Boolean",
+          "shown": "boolean",
+          "description": "Print JSON instead of text.",
+          "negation": "no-json"
+         }
+        ]
+       },
+       {
+        "name": "set",
+        "description": "Set a key of the store, as a person flipping a switch does.",
+        "params": [
+         {
+          "kind": "flag",
+          "name": "base-dir",
+          "type": "String",
+          "shown": "string",
+          "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+         },
+         {
+          "kind": "argument",
+          "name": "key",
+          "type": "String",
+          "shown": "string",
+          "description": "The key in the store.",
+          "required": true
+         },
+         {
+          "kind": "argument",
+          "name": "value",
+          "type": "String",
+          "shown": "string",
+          "description": "The value, as JSON.",
+          "required": true
+         }
+        ]
+       },
+       {
+        "name": "delete",
+        "description": "Delete a key of the store.",
+        "params": [
+         {
+          "kind": "flag",
+          "name": "base-dir",
+          "type": "String",
+          "shown": "string",
+          "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+         },
+         {
+          "kind": "argument",
+          "name": "key",
+          "type": "String",
+          "shown": "string",
+          "description": "The key in the store.",
+          "required": true
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "up",
+    "description": "Set up remote access and the T3 Code background service. Access flags skip the question, and routes not named keep their settings. Without a terminal, a needed restart runs without asking and stops running agent turns.",
+    "shortDescription": "Set up remote access and the T3 Code background service.",
+    "examples": [
+     {
+      "command": "t3 up",
+      "description": "Choose remote access."
+     },
+     {
+      "command": "t3 up --connect",
+      "description": "Turn on T3 Connect. Keep other settings."
+     },
+     {
+      "command": "t3 up --lan",
+      "description": "Allow LAN access with pairing codes."
+     },
+     {
+      "command": "t3 up --no-lan",
+      "description": "Stop LAN access."
+     },
+     {
+      "command": "t3 up --yes",
+      "description": "Take the defaults with no questions."
+     },
+     {
+      "command": "t3 status --json",
+      "description": "Read the settings from a script."
+     }
+    ],
+    "params": [
+     {
+      "kind": "flag",
+      "name": "base-dir",
+      "type": "String",
+      "shown": "string",
+      "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+     },
+     {
+      "kind": "flag",
+      "name": "connect",
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Allow access through T3 Connect with your T3 account. Turn off with --no-connect.",
+      "negation": "no-connect"
+     },
+     {
+      "kind": "flag",
+      "name": "lan",
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Allow LAN and tailnet connections. Anyone there can reach the port; a pairing code is the only lock. Turn off with --no-lan.",
+      "negation": "no-lan"
+     },
+     {
+      "kind": "flag",
+      "name": "yes",
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Ask nothing. Keep the access settings; a new machine gets T3 Connect. A restart stops running agent turns.",
+      "negation": "no-yes"
+     },
+     {
+      "kind": "flag",
+      "name": "headless",
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Sign in with a URL and code on any device. Automatic without a terminal or over SSH.",
+      "negation": "no-headless"
+     }
+    ]
+   },
+   {
+    "name": "status",
+    "description": "Show service setup and remote access settings.",
+    "examples": [
+     {
+      "command": "t3 status",
+      "description": "Show the settings."
+     },
+     {
+      "command": "t3 status --json",
+      "description": "Print them for scripts and agents."
+     }
+    ],
+    "params": [
+     {
+      "kind": "flag",
+      "name": "base-dir",
+      "type": "String",
+      "shown": "string",
+      "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+     },
+     {
+      "kind": "flag",
+      "name": "json",
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Print the settings as JSON. Does not test connections.",
+      "negation": "no-json"
+     }
+    ]
+   },
+   {
+    "name": "service",
+    "description": "Manage the T3 Code background service.",
+    "subcommands": [
+     {
+      "name": "install",
+      "description": "Install T3 Code as a background service for this user. `t3 up` also chooses how your other devices reach it.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "flag",
+        "name": "allow-downgrade",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Allow replacing a newer installed service with this older CLI version.",
+        "negation": "no-allow-downgrade"
+       }
+      ]
+     },
+     {
+      "name": "restart",
+      "description": "Restart the background service. Picks up a version installed by `t3 update` that was not restarted at the time.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       }
+      ]
+     },
+     {
+      "name": "uninstall",
+      "description": "Stop and remove the T3 Code background service.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       }
+      ]
+     },
+     {
+      "name": "status",
+      "description": "Show whether the T3 Code background service is installed.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       }
+      ]
+     },
+     {
+      "name": "protect",
+      "description": "Protect the T3 Code server from agents under memory pressure (Linux with systemd). Asks for sudo.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "flag",
+        "name": "undo",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Remove the protection this command set up.",
+        "negation": "no-undo"
+       },
+       {
+        "kind": "flag",
+        "name": "yes",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Answer yes to every question, including SSH and Tailscale.",
+        "negation": "no-yes"
+       }
+      ]
+     },
+     {
+      "name": "update",
+      "description": "Deprecated. Run `t3 update` to move to a newer release.",
+      "unlisted": true,
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "flag",
+        "name": "allow-downgrade",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Allow replacing a newer installed service with this older CLI version.",
+        "negation": "no-allow-downgrade"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "update",
+    "description": "Download a newer t3 and switch this machine to it, including the background service when one is installed.",
+    "params": [
+     {
+      "kind": "flag",
+      "name": "base-dir",
+      "type": "String",
+      "shown": "string",
+      "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+     },
+     {
+      "kind": "flag",
+      "name": "channel",
+      "type": "Choice",
+      "values": [
+       "stable",
+       "nightly",
+       "preview"
+      ],
+      "shown": "choice",
+      "description": "Release channel to follow. Defaults to the channel this t3 was published on."
+     },
+     {
+      "kind": "flag",
+      "name": "allow-downgrade",
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Allow moving to an older version than the one running.",
+      "negation": "no-allow-downgrade"
+     },
+     {
+      "kind": "flag",
+      "name": "yes",
+      "aliases": [
+       "y"
+      ],
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Restart the background service without asking. Required to restart it from a script, where there is no prompt.",
+      "negation": "no-yes"
+     },
+     {
+      "kind": "flag",
+      "name": "github-token",
+      "type": "String",
+      "shown": "string",
+      "description": "GitHub token for listing and downloading unlisted preview releases. Defaults to GH_TOKEN or GITHUB_TOKEN."
+     },
+     {
+      "kind": "argument",
+      "name": "version",
+      "type": "String",
+      "shown": "string",
+      "description": "Exact version to install. Defaults to the newest release on the channel."
+     }
+    ]
+   },
+   {
+    "name": "install",
+    "description": "Install this version as the `t3` command."
+   },
+   {
+    "name": "uninstall",
+    "description": "Remove t3 from this machine: the background service, the launcher, and every downloaded version. Your projects and threads are kept.",
+    "params": [
+     {
+      "kind": "flag",
+      "name": "base-dir",
+      "type": "String",
+      "shown": "string",
+      "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+     },
+     {
+      "kind": "flag",
+      "name": "yes",
+      "aliases": [
+       "y"
+      ],
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Remove everything without asking. Required from a script, where there is no prompt.",
+      "negation": "no-yes"
+     }
+    ]
+   },
+   {
+    "name": "__service-launcher",
+    "unlisted": true
+   },
+   {
+    "name": "__claude-history",
+    "unlisted": true,
+    "params": [
+     {
+      "kind": "argument",
+      "name": "method",
+      "type": "String",
+      "shown": "string",
+      "required": true
+     },
+     {
+      "kind": "argument",
+      "name": "session-id",
+      "type": "String",
+      "shown": "string",
+      "required": true
+     },
+     {
+      "kind": "argument",
+      "name": "options",
+      "type": "String",
+      "shown": "string"
+     }
+    ]
+   },
+   {
+    "name": "__speech-worker",
+    "unlisted": true,
+    "params": [
+     {
+      "kind": "argument",
+      "name": "mode",
+      "type": "Choice",
+      "values": [
+       "discover",
+       "model",
+       "synthesis"
+      ],
+      "shown": "choice",
+      "required": true
+     },
+     {
+      "kind": "argument",
+      "name": "module-url",
+      "type": "String",
+      "shown": "string"
+     }
+    ]
+   },
+   {
+    "name": "__ssh-helper",
+    "unlisted": true,
+    "subcommands": [
+     {
+      "name": "pick-port",
+      "params": [
+       {
+        "kind": "argument",
+        "name": "port-file",
+        "type": "String",
+        "shown": "string",
+        "required": true
+       },
+       {
+        "kind": "argument",
+        "name": "default-port",
+        "type": "Int",
+        "shown": "integer",
+        "required": true
+       },
+       {
+        "kind": "argument",
+        "name": "scan-window",
+        "type": "Int",
+        "shown": "integer",
+        "required": true
+       }
+      ]
+     },
+     {
+      "name": "wait-ready",
+      "params": [
+       {
+        "kind": "argument",
+        "name": "port",
+        "type": "Int",
+        "shown": "integer",
+        "required": true
+       },
+       {
+        "kind": "argument",
+        "name": "timeout-ms",
+        "type": "Int",
+        "shown": "integer",
+        "required": true
+       },
+       {
+        "kind": "argument",
+        "name": "probe-timeout-ms",
+        "type": "Int",
+        "shown": "integer",
+        "required": true
+       },
+       {
+        "kind": "argument",
+        "name": "host",
+        "type": "Choice",
+        "values": [
+         "127.0.0.1",
+         "::1"
+        ],
+        "shown": "choice"
+       }
+      ]
+     },
+     {
+      "name": "runtime-port",
+      "params": [
+       {
+        "kind": "argument",
+        "name": "runtime-file",
+        "type": "String",
+        "shown": "string",
+        "required": true
+       }
+      ]
+     },
+     {
+      "name": "update-remaining",
+      "params": [
+       {
+        "kind": "argument",
+        "name": "marker-file",
+        "type": "String",
+        "shown": "string",
+        "required": true
+       }
+      ]
+     },
+     {
+      "name": "home-owned",
+      "params": [
+       {
+        "kind": "argument",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "required": true
+       }
+      ]
+     },
+     {
+      "name": "keep-server",
+      "params": [
+       {
+        "kind": "argument",
+        "name": "runtime-file",
+        "type": "String",
+        "shown": "string",
+        "required": true
+       },
+       {
+        "kind": "argument",
+        "name": "pid",
+        "type": "Int",
+        "shown": "integer",
+        "required": true
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "__service-preflight",
+    "unlisted": true,
+    "params": [
+     {
+      "kind": "flag",
+      "name": "database-path",
+      "type": "String",
+      "shown": "string",
+      "required": true
+     },
+     {
+      "kind": "flag",
+      "name": "launcher-protocol",
+      "type": "Int",
+      "shown": "integer",
+      "required": true
+     }
+    ]
+   },
+   {
+    "name": "theme",
+    "description": "Inspect and set environment-wide theme defaults.",
+    "subcommands": [
+     {
+      "name": "set",
+      "description": "Set the environment's theme. The web app this server serves and the desktop app on this machine switch to it; a desktop app connected from another machine does not.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "flag",
+        "name": "id",
+        "type": "String",
+        "shown": "string",
+        "description": "Theme id to publish a file under, instead of its filename."
+       },
+       {
+        "kind": "argument",
+        "name": "theme",
+        "type": "String",
+        "shown": "string",
+        "description": "A theme id (a built-in, or one this machine publishes, where themes/nightfall.json is \"nightfall\"), or a path to a theme JSON file to publish and set in one step.",
+        "required": true
+       }
+      ]
+     },
+     {
+      "name": "clear",
+      "description": "Remove the environment's theme; clients keep what they have.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       }
+      ]
+     },
+     {
+      "name": "show",
+      "description": "Show the environment's theme and its published themes.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "trace",
+    "description": "Inspect the local server trace file.",
+    "subcommands": [
+     {
+      "name": "summary",
+      "description": "Summarize the local server trace file: counts, rates, and latency.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "flag",
+        "name": "since",
+        "type": "String",
+        "shown": "string",
+        "description": "Only count spans that ended in this window, for example 30m or 2h.",
+        "check": "duration"
+       },
+       {
+        "kind": "flag",
+        "name": "limit",
+        "type": "Int",
+        "shown": "integer",
+        "description": "Number of span names to show, busiest first.",
+        "check": "positive"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "doctor",
+    "description": "Inspect this T3 Code data directory and repair it. Pauses and restarts the background service as needed.",
+    "params": [
+     {
+      "kind": "flag",
+      "name": "base-dir",
+      "type": "String",
+      "shown": "string",
+      "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+     },
+     {
+      "kind": "flag",
+      "name": "fix",
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Apply the recommended repairs without prompting.",
+      "negation": "no-fix"
+     },
+     {
+      "kind": "flag",
+      "name": "dry-run",
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Show the repairs without changing anything, even with --fix.",
+      "negation": "no-dry-run"
+     }
+    ]
+   },
+   {
+    "name": "policy",
+    "description": "Inspect the administrator's managed policy.",
+    "subcommands": [
+     {
+      "name": "show",
+      "description": "Show the policy installed on this machine, and whether the running server loaded it.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       }
+      ]
+     },
+     {
+      "name": "check",
+      "description": "Validate a policy file before deploying it.",
+      "params": [
+       {
+        "kind": "argument",
+        "name": "file",
+        "type": "String",
+        "shown": "string",
+        "description": "Policy file to validate.",
+        "required": true
+       }
+      ]
+     },
+     {
+      "name": "settings",
+      "description": "List the settings a policy can manage, with their defaults."
+     },
+     {
+      "name": "templates",
+      "description": "Write the Windows Group Policy template and a macOS configuration profile.",
+      "params": [
+       {
+        "kind": "argument",
+        "name": "directory",
+        "type": "String",
+        "shown": "string",
+        "description": "Directory to write the templates to.",
+        "required": true
+       },
+       {
+        "kind": "flag",
+        "name": "policy",
+        "type": "String",
+        "shown": "string",
+        "description": "Policy file to put in the macOS profile. Default: a small sample."
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "name": "triage",
+    "description": "Investigate a T3 Code problem on this machine with Claude Code, Codex, or Antigravity, and help file a good issue.",
+    "params": [
+     {
+      "kind": "flag",
+      "name": "base-dir",
+      "type": "String",
+      "shown": "string",
+      "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+     },
+     {
+      "kind": "flag",
+      "name": "agent",
+      "type": "Choice",
+      "values": [
+       "claude",
+       "codex",
+       "antigravity"
+      ],
+      "shown": "choice",
+      "description": "Agent CLI to use. Default: ask when multiple are installed."
+     },
+     {
+      "kind": "flag",
+      "name": "model",
+      "type": "String",
+      "shown": "string",
+      "description": "Model passed through to the agent CLI. Default: the agent's default."
+     }
+    ]
+   },
+   {
+    "name": "connect",
+    "description": "Set up T3 Connect for this machine. Same as `t3 up --connect`. With --for, ask a signed-in device to add it instead of signing in here.",
+    "examples": [
+     {
+      "command": "t3 connect",
+      "description": "Sign in here and turn on T3 Connect."
+     },
+     {
+      "command": "t3 connect --for you@example.com --json",
+      "description": "Ask to join that account. Approve from a signed-in device, even hours later."
+     },
+     {
+      "command": "t3 connect request status",
+      "description": "Check that request."
+     }
+    ],
+    "params": [
+     {
+      "kind": "flag",
+      "name": "base-dir",
+      "type": "String",
+      "shown": "string",
+      "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+     },
+     {
+      "kind": "flag",
+      "name": "headless",
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Sign in with a URL and code on any device. Automatic without a terminal or over SSH.",
+      "negation": "no-headless"
+     },
+     {
+      "kind": "flag",
+      "name": "for",
+      "type": "String",
+      "shown": "string",
+      "description": "Ask to add this machine to the T3 account with this verified email. Someone signed in to that account approves it from another device. This machine never receives the account's sign-in."
+     },
+     {
+      "kind": "flag",
+      "name": "json",
+      "type": "Boolean",
+      "shown": "boolean",
+      "description": "Print one JSON object for scripts and agents.",
+      "negation": "no-json"
+     }
+    ],
+    "subcommands": [
+     {
+      "name": "login",
+      "description": "Authorize the T3 Connect CLI without enabling remote access.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "flag",
+        "name": "headless",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Sign in with a URL and code on any device. Automatic without a terminal or over SSH.",
+        "negation": "no-headless"
+       }
+      ]
+     },
+     {
+      "name": "link",
+      "description": "Authorize this environment for T3 Connect on next start.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "flag",
+        "name": "headless",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Sign in with a URL and code on any device. Automatic without a terminal or over SSH.",
+        "negation": "no-headless"
+       },
+       {
+        "kind": "flag",
+        "name": "publish-only",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Link to publish agent activity only, with no managed tunnel. Reach this environment out of band (e.g. Tailscale).",
+        "negation": "no-publish-only"
+       }
+      ]
+     },
+     {
+      "name": "publish",
+      "description": "Toggle publishing agent activity (push notifications and Live Activities) to your mobile clients.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "flag",
+        "name": "disable",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Stop publishing agent activity to your mobile clients.",
+        "negation": "no-disable"
+       }
+      ]
+     },
+     {
+      "name": "status",
+      "description": "Show T3 Connect setup and check that other devices can reach this machine.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       },
+       {
+        "kind": "flag",
+        "name": "json",
+        "type": "Boolean",
+        "shown": "boolean",
+        "description": "Emit JSON instead of human-readable output.",
+        "negation": "no-json"
+       }
+      ]
+     },
+     {
+      "name": "unlink",
+      "description": "Disable T3 Connect while retaining the stored authorization.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       }
+      ]
+     },
+     {
+      "name": "logout",
+      "description": "Disable T3 Connect and clear the stored CLI authorization.",
+      "params": [
+       {
+        "kind": "flag",
+        "name": "base-dir",
+        "type": "String",
+        "shown": "string",
+        "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+       }
+      ]
+     },
+     {
+      "name": "request",
+      "description": "Check or cancel a request made with `t3 connect --for`.",
+      "subcommands": [
+       {
+        "name": "status",
+        "description": "Show this machine's T3 Connect request.",
+        "params": [
+         {
+          "kind": "flag",
+          "name": "base-dir",
+          "type": "String",
+          "shown": "string",
+          "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+         },
+         {
+          "kind": "flag",
+          "name": "json",
+          "type": "Boolean",
+          "shown": "boolean",
+          "description": "Print one JSON object for scripts and agents.",
+          "negation": "no-json"
+         }
+        ]
+       },
+       {
+        "name": "cancel",
+        "description": "Cancel this machine's T3 Connect request.",
+        "params": [
+         {
+          "kind": "flag",
+          "name": "base-dir",
+          "type": "String",
+          "shown": "string",
+          "description": "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."
+         },
+         {
+          "kind": "flag",
+          "name": "json",
+          "type": "Boolean",
+          "shown": "boolean",
+          "description": "Print one JSON object for scripts and agents.",
+          "negation": "no-json"
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "connectUnavailable": {
+  "name": "connect",
+  "description": "T3 Connect is unavailable in builds without public configuration.",
+  "unlisted": true,
+  "params": [
+   {
+    "kind": "argument",
+    "name": "command",
+    "type": "String",
+    "shown": "string",
+    "variadic": {
+     "many": true
+    }
+   }
+  ]
+ }
+}

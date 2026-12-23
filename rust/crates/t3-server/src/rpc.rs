@@ -172,6 +172,31 @@ fn payload_scopes(tag: &str, payload: &Value) -> &'static [&'static str] {
     &[]
 }
 
+/// `mutateProjectWithClone`.
+pub(crate) async fn run_project_mutation(
+    state: &SharedState,
+    input: &serde_json::Map<String, Value>,
+) -> Result<Value, ProjectFailure> {
+    let text = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
+    let project_id = text("projectId");
+    if project_id.is_empty() || text("commandId").is_empty() {
+        return Err(ProjectFailure::Failed);
+    }
+    match text("type") {
+        "project.create" => project_write::create_project(state, input).await,
+        "project.update" => project_write::update_project(state, input).await,
+        "project.delete" => {
+            let force = input.get("force") == Some(&Value::Bool(true));
+            let project =
+                project_write::delete_project(state, project_id, text("commandId"), force).await?;
+            // A deleted project's clone record and unfinished checkout go with it.
+            crate::forge::project_clone::discard(project_id).await;
+            Ok(project)
+        }
+        _ => Err(ProjectFailure::Failed),
+    }
+}
+
 /// `projects.mutate`.
 async fn mutate_project(state: &SharedState, payload: Value) -> Reply {
     let Value::Object(mut input) = payload else {
@@ -184,36 +209,16 @@ async fn mutate_project(state: &SharedState, payload: Value) -> Reply {
     }
     // Not in the contract: only the server's own workspace recovery asks for this check.
     input.remove("expectedMissingWorkspaceRoot");
-    let text = |key: &str| {
-        let value = input.get(key).and_then(Value::as_str);
-        value.unwrap_or_default().to_owned()
-    };
-    let (project_id, command_id) = (text("projectId"), text("commandId"));
-    let outcome = match text("type").as_str() {
-        _ if project_id.is_empty() || command_id.is_empty() => Err(ProjectFailure::Failed),
-        "project.create" => project_write::create_project(state, &input).await,
-        "project.update" => project_write::update_project(state, &input).await,
-        "project.delete" => {
-            let force = input.get("force") == Some(&Value::Bool(true));
-            project_write::delete_project(state, &project_id, &command_id, force).await
-        }
-        _ => Err(ProjectFailure::Failed),
-    };
-    match outcome {
-        Ok(project) => {
-            if input["type"] == "project.delete" {
-                // A deleted project's clone record and unfinished checkout go with it.
-                crate::forge::project_clone::discard(&project_id).await;
-            }
-            success(project)
-        }
+    match run_project_mutation(state, &input).await {
+        Ok(project) => success(project),
         Err(failure) => {
+            let text = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
             let mut error = json!({
                 "_tag": "ProjectMutationError",
-                "commandId": command_id,
+                "commandId": text("commandId"),
                 "message": failure.message(),
             });
-            if let Some(cause) = failure.cause(&project_id) {
+            if let Some(cause) = failure.cause(text("projectId")) {
                 error["cause"] = cause;
             }
             Reply::Exit(fail(error))

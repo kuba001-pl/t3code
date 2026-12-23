@@ -6,6 +6,8 @@
 //! `baseline_schema.sql`, a dump of a database the Node server created (see
 //! `scripts/dump-baseline-schema.sh`).
 
+pub mod offline;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -45,6 +47,8 @@ pub enum DbError {
 pub struct Db {
     path: PathBuf,
     writer: Mutex<Connection>,
+    /// The writer keeps every other connection out, so it also reads.
+    exclusive: bool,
     readers: Mutex<Vec<Connection>>,
 }
 
@@ -84,8 +88,31 @@ impl Db {
         Ok(Self {
             path: path.to_path_buf(),
             writer: Mutex::new(writer),
+            exclusive: false,
             readers: Mutex::new(readers),
         })
+    }
+
+    /// Opens an existing database for an offline repair. In WAL mode this is refused with
+    /// SQLITE_BUSY while any other connection has the file open, even an idle one.
+    pub fn open_exclusive(path: &Path) -> Result<Self, DbError> {
+        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        lock_exclusively(&connection)?;
+        check_ledger(&connection, path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            writer: Mutex::new(connection),
+            exclusive: true,
+            readers: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Runs `work`, which cannot be part of a transaction, on the writer connection.
+    pub fn maintain<T>(
+        &self,
+        work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        work(&lock(&self.writer))
     }
 
     pub fn path(&self) -> &Path {
@@ -97,6 +124,9 @@ impl Db {
         &self,
         read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> rusqlite::Result<T> {
+        if self.exclusive {
+            return read(&lock(&self.writer));
+        }
         let pooled = lock(&self.readers).pop();
         let connection = match pooled {
             Some(connection) => connection,
@@ -134,6 +164,35 @@ impl Db {
         transaction.commit()?;
         Ok(value)
     }
+}
+
+/// Takes the database's lock for as long as `connection` lives (`lockExclusively`).
+pub fn lock_exclusively(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(
+        "PRAGMA busy_timeout = 0; PRAGMA main.locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;",
+    )
+}
+
+/// `rebuildMessageSearch`: indexes every message again, as VACUUM may renumber the rows the index
+/// names. What belongs in the index is read from the trigger that adds a thread's messages.
+pub fn rebuild_message_search(db: &Db) -> rusqlite::Result<()> {
+    let one_thread = "WHERE messages.thread_id = new.thread_id";
+    let refill = BASELINE_SCHEMA
+        .split_once("CREATE TRIGGER orchestration_v2_message_search_thread_include")
+        .and_then(|(_, trigger)| {
+            let insert = trigger.find("INSERT INTO orchestration_v2_message_search")?;
+            trigger[insert..].split_once(';')
+        })
+        .map(|(insert, _)| insert.replace(one_thread, "WHERE TRUE"))
+        .filter(|insert| !insert.contains("new."))
+        .expect("the baseline schema fills the search index");
+    db.write(|connection| {
+        connection.execute_batch(
+            "INSERT INTO orchestration_v2_message_search (orchestration_v2_message_search)
+             VALUES ('delete-all')",
+        )?;
+        connection.execute_batch(&refill)
+    })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

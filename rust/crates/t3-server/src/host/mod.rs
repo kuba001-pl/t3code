@@ -10,6 +10,7 @@ pub mod assets;
 pub mod background;
 pub mod checks;
 pub mod cleanup;
+pub mod connect_config;
 pub mod connect_tunnel;
 pub mod host_resources;
 pub mod keybindings;
@@ -32,7 +33,7 @@ pub mod settings;
 pub mod settings_file;
 mod settings_migration;
 pub mod settings_patch;
-mod settings_schema;
+pub(crate) mod settings_schema;
 pub mod settings_secrets;
 pub mod source_control_discovery;
 pub mod storage;
@@ -77,13 +78,14 @@ pub struct HostState {
     agent_sessions: agent_sessions::Cache,
     /// Browser tabs the clients show.
     pub previews: Arc<preview::Previews>,
+    /// What startup opened for the folder it runs in, for the welcome event.
+    pub bootstrap_targets: std::sync::OnceLock<Map<String, Value>>,
     pub browser_profiles: Arc<preview::Profiles>,
     pub browser: Arc<server_browser::ServerBrowser>,
 }
 
 impl HostState {
     pub fn new(config: &crate::config::ServerConfig, environment: &Value) -> Self {
-        keybindings::sync_defaults_on_startup(&config.keybindings_path());
         let previews = Arc::new(preview::Previews::default());
         let profiles = Arc::new(preview::Profiles::new(&config.state_dir));
         Self {
@@ -101,6 +103,7 @@ impl HostState {
             browser: server_browser::ServerBrowser::new(config, previews.clone(), profiles.clone()),
             previews,
             browser_profiles: profiles,
+            bootstrap_targets: Default::default(),
         }
     }
 
@@ -320,7 +323,10 @@ async fn handle(
             }
         }
         "subscribeServerConfig" => subscribe_server_config(state, session, payload),
-        "subscribeServerLifecycle" => Reply::Stream(host.lifecycle.clone()),
+        "subscribeServerLifecycle" => Reply::Stream(lifecycle::with_targets(
+            &host.lifecycle,
+            host.bootstrap_targets.get(),
+        )),
         "subscribeAuthAccess" => access::subscribe(state, &session.session_id).await,
         "server.reportClientActivity" => {
             background::get().report(&session.session_id, session.rpc_client_id, payload);
@@ -862,7 +868,15 @@ async fn answer_secret_request(state: &SharedState, payload: &Value) -> Reply {
             }
         }
     };
-    fail(json!({"_tag": error_tag, "reason": reason}))
+    let mut error = json!({"_tag": error_tag, "reason": reason});
+    if reason == "reference_unreadable" {
+        let provider = payload["answer"]["reference"]["provider"].as_str();
+        error["provider"] = json!(checks::secret_provider_label(
+            &state.host.settings.get(),
+            provider.unwrap_or_default(),
+        ));
+    }
+    fail(error)
 }
 
 /// A pending card's answer, while the run that asked is still live.

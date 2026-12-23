@@ -228,7 +228,7 @@ fn secrets(state: &SharedState) -> SecretStore {
 pub fn http() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+        crate::http_client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("http client")
