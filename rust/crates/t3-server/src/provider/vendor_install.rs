@@ -172,7 +172,7 @@ impl VendorInstall {
         if let Some(managed) = managed {
             let found = tokio::select! {
                 found = managed.compatible_path(env) => found,
-                _ = stop.wait_for(|stop| *stop) => return Err(Stop::Cancelled),
+                () = asked(stop) => return Err(Stop::Cancelled),
             };
             let found =
                 found.ok_or_else(|| failed("verify", "No compatible Antigravity CLI is on PATH."))?;
@@ -255,7 +255,7 @@ impl VendorInstall {
         loop {
             let change = tokio::select! {
                 change = changes.recv() => change,
-                _ = stop.wait_for(|stop| *stop) => {
+                () = asked(stop) => {
                     let _ = managed.cancel(id.as_str().unwrap_or_default()).await;
                     return Err(Stop::Cancelled);
                 }
@@ -435,6 +435,13 @@ impl VendorInstall {
     }
 }
 
+/// Waits until the user cancels.
+async fn asked(stop: &mut watch::Receiver<bool>) {
+    if stop.wait_for(|stop| *stop).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 enum Ran {
     /// Its exit code, and the start of what it printed.
     Ended(i32, String),
@@ -477,7 +484,7 @@ async fn run(
         };
         tokio::select! {
             ended = work => ended,
-            _ = stop.wait_for(|stop| *stop) => Ran::Stopped,
+            () = asked(stop) => Ran::Stopped,
             () = tokio::time::sleep(limit) => Ran::TimedOut,
         }
     };

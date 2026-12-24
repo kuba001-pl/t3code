@@ -403,11 +403,10 @@ impl SignIn {
                 flow.submit = Some(submit);
             }
             let on_link = |link: &str| {
-                let link = profile::authorization(link, LinkKind::Code);
-                match link {
-                    Some(link) if self.receive(flow_id, link, LinkKind::Code) => Ok(()),
-                    _ => Err(StartError::setup("start", "")),
-                }
+                profile::authorization(link, LinkKind::Code)
+                    .is_some_and(|link| self.receive(flow_id, link, LinkKind::Code))
+                    .then_some(())
+                    .ok_or_else(|| StartError::setup("start", ""))
             };
             code_login(instance, on_link, code).await?;
         }

@@ -97,7 +97,7 @@ pub(crate) struct Instance {
     config: ServerConfig,
     status: Weak<Status>,
     pub(super) installation: Arc<Installation>,
-    pub(super) binary: String,
+    pub(crate) binary: String,
     pub(super) auth: Auth,
     pub(super) env: Env,
     pub(super) user_home: PathBuf,
@@ -187,9 +187,10 @@ impl Instance {
             &cached,
         );
         let binary = entry["config"]["binaryPath"].as_str().unwrap_or_default();
+        let binary = binary.trim().to_owned();
         let instance = Arc::new_cyclic(|me| Self {
             id: id.to_owned(),
-            binary: binary.trim().to_owned(),
+            binary,
             sign_in: SignIn::new(me.clone(), id, auth.uses_browser()),
             enabled,
             config: config.clone(),

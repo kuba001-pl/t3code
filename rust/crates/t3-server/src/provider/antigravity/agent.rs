@@ -298,7 +298,7 @@ impl Instance {
     }
 
     /// `publishCatalog`: a new session's account, models with their thinking levels, and commands.
-    pub(super) async fn publish_catalog(&self, session: &mut Helper) {
+    pub(super) async fn publish_catalog(self: &Arc<Self>, session: &mut Helper) {
         self.session_started(&session.initialize, &session.setup, None, card::Seen::Fresh)
             .await;
         self.sign_in.signed_in_elsewhere();
