@@ -204,6 +204,95 @@ impl Providers {
         }
     }
 
+    /// The native turns of earlier stops nobody settled ([`Records::cut_turns`]), the latest first.
+    pub(super) async fn cut_turns(
+        &self,
+        start: &RunStartContext,
+    ) -> Result<Vec<String>, ProviderError> {
+        let thread_id = start.thread_id.clone();
+        let ordinal = start.run["ordinal"].as_i64().unwrap_or_default();
+        let provider_thread = start.provider_thread.clone();
+        let read = move |connection: &rusqlite::Connection| {
+            let records = Records::load(connection, &thread_id)?;
+            let cut = records.cut_turns(ordinal, &provider_thread);
+            let native = |turn: &Value| turn["nativeTurnRef"]["nativeId"].as_str().map(str::to_owned);
+            Ok(cut.iter().filter_map(|(_, turn)| native(turn)).collect())
+        };
+        Ok(self.engine.read(read).await?)
+    }
+
+    /// Settles the first `count` of [`Self::cut_turns`] as their stop would have: each request is
+    /// marked dropped, and the context it was sent inline is taken back, so this turn sends all of
+    /// it again.
+    pub(super) async fn drop_cut_turns(
+        &self,
+        start: &RunStartContext,
+        count: usize,
+    ) -> Result<(), ProviderError> {
+        let thread_id = start.thread_id.clone();
+        let records = self
+            .engine
+            .read(move |connection| Records::load(connection, &thread_id))
+            .await?;
+        let ordinal = start.run["ordinal"].as_i64().unwrap_or_default();
+        let mut dropped = records.cut_turns(ordinal, &start.provider_thread);
+        dropped.truncate(count);
+        let Some((earliest, _)) = dropped.last() else {
+            return Ok(());
+        };
+        let now = now_iso();
+        let event = |kind, run: &Value, node: Option<&str>, payload| {
+            Event::new(&start.thread_id, kind, &now, payload)
+                .run(str_field(run, "id"))
+                .node(node)
+                .instance(str_field(run, "providerInstanceId"))
+        };
+        let mut events: Vec<Event> = dropped
+            .iter()
+            .map(|(run, turn)| {
+                let mut settled = (*turn).clone();
+                settled["promptDropped"] = Value::Bool(true);
+                let node = str_field(turn, "nodeId");
+                event("provider-turn.updated", run, node, settled)
+            })
+            .collect();
+        // Its attempt starts before it delivers anything, so later inline deliveries are its own.
+        let attempt = records
+            .attempts
+            .iter()
+            .find(|attempt| attempt["id"] == earliest["activeAttemptId"]);
+        let started = attempt
+            .and_then(|attempt| str_field(attempt, "startedAt"))
+            .or(str_field(earliest, "startedAt"))
+            .and_then(crate::time::parse_iso);
+        for handoff in &records.handoffs {
+            let owner = dropped
+                .iter()
+                .find(|(run, _)| handoff["targetRunId"] == run["id"])
+                .map(|(run, _)| *run);
+            let updated = str_field(handoff, "updatedAt").and_then(crate::time::parse_iso);
+            let delivery = &handoff["delivery"];
+            if delivery["status"] != "inline"
+                || delivery["nativeThreadId"] != start.provider_thread["nativeThreadRef"]["nativeId"]
+                || !(owner.is_some() || started.is_some() && updated >= started)
+            {
+                continue;
+            }
+            let mut undelivered = handoff.clone();
+            if let Some(fields) = undelivered.as_object_mut() {
+                fields.shift_remove("delivery");
+            }
+            undelivered["updatedAt"] = Value::from(now.clone());
+            let run = owner.unwrap_or(earliest);
+            events.push(event("context-handoff.updated", run, None, undelivered));
+        }
+        self.engine
+            .write(events, Vec::new())
+            .await
+            .map(drop)
+            .map_err(|error| failed(error.to_string()))
+    }
+
     /// Plans this turn's handoffs to the native thread `native`, writing the recovery records
     /// first when the rollback left a fresh session holding none of the kept turns.
     /// `truncates`: the provider rolls conversations back natively (Codex, Claude).

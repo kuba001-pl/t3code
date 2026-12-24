@@ -83,7 +83,7 @@ pub(super) fn select_options(option: &Value) -> Vec<&Value> {
         .collect()
 }
 
-fn thinking_option(options: &[Value]) -> Option<&Value> {
+pub(super) fn thinking_option(options: &[Value]) -> Option<&Value> {
     options
         .iter()
         .find(|option| option["category"] == "thought_level")

@@ -2865,7 +2865,7 @@ const MCP_APP_CAPTURE: Duration = Duration::from_secs(20);
 /// `CLAUDE_WAKE_TURN_START_DEADLINE`.
 const WAKE_TURN_START_DEADLINE: Duration = Duration::from_secs(120);
 
-/// `interruptTurn`: asks Claude to stop, then closes the query; its last frames still count.
+/// `interruptTurn`: asks Claude to stop, then closes the query, which ends its frames.
 fn stop_process(session: &Arc<ClaudeSession>) {
     session.process_gone.store(true, Ordering::Relaxed);
     let session = session.clone();

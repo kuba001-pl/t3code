@@ -40,6 +40,8 @@ pub struct StreamJsonClient {
     stderr_tail: Arc<std::sync::Mutex<String>>,
     /// Adds a frame to what the reader reads; gone once the CLI's stdout ends.
     pub frames: mpsc::WeakUnboundedSender<Value>,
+    /// Ends the frames; what the CLI still sends while it exits is not read.
+    closed: tokio::sync::watch::Sender<bool>,
 }
 
 /// The SDK's `Math.random().toString(36).substring(2, 15)`: up to 13 base-36 digits.
@@ -135,10 +137,19 @@ impl StreamJsonClient {
         let (tx, rx) = mpsc::unbounded_channel();
         let frames = tx.downgrade();
         let reader_waiters = waiters.clone();
+        let (closed, mut closing) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut buffer = Vec::new();
-            while let Some(line) = next_line(&mut reader, &mut buffer).await {
+            loop {
+                let line = tokio::select! {
+                    biased;
+                    Ok(_) = closing.wait_for(|closed| *closed) => break,
+                    line = next_line(&mut reader, &mut buffer) => line,
+                };
+                let Some(line) = line else {
+                    break;
+                };
                 let Ok(message) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
@@ -166,10 +177,12 @@ impl StreamJsonClient {
                 }
                 let _ = tx.send(message);
             }
+            drop(tx);
             reader_waiters
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
+            let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
         });
         Ok((
             Arc::new(Self {
@@ -178,6 +191,7 @@ impl StreamJsonClient {
                 waiters,
                 stderr_tail,
                 frames,
+                closed,
             }),
             rx,
         ))
@@ -215,15 +229,14 @@ impl StreamJsonClient {
             .await
     }
 
-    /// Ends input and lets the CLI exit on its own, killing it after a grace period; its
-    /// process group goes with it (`spawnClaudeProcessGroup`).
+    /// Ends input and lets the CLI exit on its own; the SDK sends SIGTERM after two seconds and
+    /// SIGKILL five later. Its process group goes with it (`spawnClaudeProcessGroup`).
     pub async fn close(&self) {
+        self.closed.send_replace(true);
         self.stdin.lock().await.take();
-        self.child
-            .lock()
-            .await
-            .stop(false, Duration::from_secs(5))
-            .await;
+        let mut child = self.child.lock().await;
+        let exited = tokio::time::timeout(Duration::from_secs(2), child.inner().wait()).await;
+        child.stop(exited.is_err(), Duration::from_secs(5)).await;
     }
 
     /// Why a stream that ended on its own ended (`finalizeActiveTurnAfterQueryExit`).

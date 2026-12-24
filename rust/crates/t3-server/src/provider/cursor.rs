@@ -682,6 +682,7 @@ async fn open_agent(
     start: &RunStartContext,
     agent_id: Option<&str>,
     store_cwd: Option<String>,
+    reports_launch: bool,
     emitted: &mut Vec<Event>,
 ) -> Result<Arc<LiveAgent>, String> {
     let operation = if agent_id.is_some() {
@@ -709,7 +710,9 @@ async fn open_agent(
         close_agent(&providers.cursor.pool, &live).await;
         lock(&session.live).take();
     }
-    emitted.extend(session.startup_phase_event(Some("launch")));
+    if reports_launch {
+        emitted.extend(session.startup_phase_event(Some("launch")));
+    }
     let opened = async {
         let key = api_key(providers, start.instance_id())?;
         let options = agent_options(
@@ -1027,6 +1030,19 @@ pub(crate) async fn start_turn(
     let store_cwd = start.provider_thread["nativeMetadata"]["cursorStoreCwd"]
         .as_str()
         .map(str::to_owned);
+    // The session still holding a stopped request replays it on this turn itself.
+    let holds = |turn: &str| {
+        lock(&session.interrupted)
+            .as_ref()
+            .is_some_and(|held| held.run_id == turn && Some(held.agent.as_str()) == native.as_deref())
+    };
+    let mut cut_turns = match &native {
+        Some(_) => providers.cut_turns(&start).await?,
+        None => Vec::new(),
+    };
+    if cut_turns.first().is_some_and(|turn| holds(turn)) {
+        cut_turns.clear();
+    }
     let mut emitted = Vec::new();
     let agent = open_agent(
         providers,
@@ -1034,6 +1050,8 @@ pub(crate) async fn start_turn(
         &start,
         native.as_deref(),
         store_cwd,
+        // Asking whether Cursor kept a stopped request opens the agent without saying so.
+        cut_turns.is_empty(),
         &mut emitted,
     )
     .await
@@ -1052,6 +1070,26 @@ pub(crate) async fn start_turn(
         .write(emitted, Vec::new())
         .await
         .map_err(|error| failed(error.to_string()))?;
+    let checkpointed = async |run_id: Option<&str>| {
+        let mut frame = json!({"type": "runCheckpointed"});
+        if let Some(run_id) = run_id {
+            frame["runId"] = json!(run_id);
+        }
+        agent
+            .request(frame, "agent.run.get")
+            .await
+            .is_ok_and(|result| result == true)
+    };
+    let mut lost = 0;
+    for turn in &cut_turns {
+        if holds(turn) || checkpointed(Some(turn)).await {
+            break;
+        }
+        lost += 1;
+    }
+    if lost > 0 {
+        providers.drop_cut_turns(&start, lost).await?;
+    }
     let handoffs = providers
         .prepare_handoffs(&start, &agent.agent_id, true, false)
         .await?;
@@ -1101,16 +1139,6 @@ pub(crate) async fn start_turn(
     let interrupted = lock(&session.interrupted)
         .clone()
         .filter(|previous| previous.agent == agent.agent_id);
-    let checkpointed = async |run_id: Option<&str>| {
-        let mut frame = json!({"type": "runCheckpointed"});
-        if let Some(run_id) = run_id {
-            frame["runId"] = json!(run_id);
-        }
-        agent
-            .request(frame, "agent.run.get")
-            .await
-            .is_ok_and(|result| result == true)
-    };
     let dropped = match interrupted.clone() {
         Some(previous) if !checkpointed(Some(&previous.run_id)).await => Some(previous),
         _ => None,

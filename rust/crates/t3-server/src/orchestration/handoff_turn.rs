@@ -143,6 +143,44 @@ impl Records {
             .collect()
     }
 
+    /// The runs and provider turns of the stops before `ordinal` whose request the provider may not
+    /// have kept, the latest first. Each counts only if the provider dropped the one after it, since
+    /// a session carries a stopped request into its next turn.
+    pub fn cut_turns(&self, ordinal: i64, provider_thread: &Value) -> Vec<(&Value, &Value)> {
+        std::iter::successors(self.cut_turn(ordinal, provider_thread), |(run, _)| {
+            self.cut_turn(run["ordinal"].as_i64()?, provider_thread)
+        })
+        .collect()
+    }
+
+    /// `unsettledStoppedProviderTurn`: the latest stop before `ordinal` when no adapter said
+    /// whether the provider kept its request.
+    fn cut_turn(&self, ordinal: i64, provider_thread: &Value) -> Option<(&Value, &Value)> {
+        let stopped = |record: &Value| {
+            matches!(str_field(record, "status"), Some("cancelled" | "interrupted"))
+        };
+        let earlier = self.runs.iter().rev().filter(|run| {
+            run["ordinal"].as_i64() < Some(ordinal)
+                && run["providerThreadId"] == provider_thread["id"]
+                && !run["startedAt"].is_null()
+        });
+        let (run, turn) = earlier
+            .filter(|run| !run["activeAttemptId"].is_null())
+            .find_map(|run| {
+                let turn = self.provider_turns.iter().rev().find(|turn| {
+                    turn["runAttemptId"] == run["activeAttemptId"]
+                        && turn["providerThreadId"] == provider_thread["id"]
+                })?;
+                (turn["promptDropped"] != json!(true)).then_some((run, turn))
+            })?;
+        let native = &provider_thread["nativeThreadRef"]["nativeId"];
+        let elsewhere = turn
+            .get("nativeThreadRef")
+            .is_some_and(|thread| thread["nativeId"] != *native);
+        let known = turn["nativeTurnRef"]["nativeId"].is_string();
+        (stopped(run) && stopped(turn) && known && !elsewhere).then_some((run, turn))
+    }
+
     /// Why the run must leave its native session for a fresh one, though a resume would succeed:
     /// history may have reached it twice, or Codex refuses every turn over the history it kept.
     pub fn abandons_native_session(

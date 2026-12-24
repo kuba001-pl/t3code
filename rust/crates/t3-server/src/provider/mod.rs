@@ -1691,7 +1691,7 @@ impl Providers {
             .iter()
             .position(|event: &Event| event.kind == "provider-session.attached")
             .map(|at| events[at].clone());
-        if background_compaction::nothing_to_compact(self, &start, run_id, attached).await? {
+        if background_compaction::nothing_to_compact(self, &start, run_id, attached.clone()).await? {
             return Ok(());
         }
         // A fork's first run forks the source's session (`loadProviderThread`).
@@ -1732,9 +1732,20 @@ impl Providers {
         }
 
         // ACP agents cannot truncate: a rollback left a fresh session the summary must refill.
-        let handoffs = self
+        let handoffs = match self
             .prepare_handoffs(&start, &session.native_id(), false, false)
-            .await?;
+            .await
+        {
+            Ok(handoffs) => handoffs,
+            // The session is open whether or not the turn starts.
+            Err(error) => {
+                self.engine
+                    .write(attached.into_iter().collect(), Vec::new())
+                    .await
+                    .map_err(|error| failed(error.to_string()))?;
+                return Err(error);
+            }
+        };
         let (started, mut begun) = begin_run(
             &start,
             run_id,
