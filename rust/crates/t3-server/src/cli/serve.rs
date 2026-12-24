@@ -94,7 +94,7 @@ fn run(config: ServerConfig) -> Outcome {
     let result = runtime.block_on(crate::server::run(config));
     // Open WebSocket subscriptions may still hold runtime tasks; do not wait for them.
     runtime.shutdown_background();
-    result.map_err(|error| {
+    let stopped = result.map_err(|error| {
         let tag = match &error {
             ServeError::Ownership(OwnershipError::AlreadyRunning(_)) => "ServerAlreadyRunningError",
             ServeError::Ownership(OwnershipError::Failed { .. }) => "ServerOwnershipError",
@@ -104,7 +104,9 @@ fn run(config: ServerConfig) -> Outcome {
             ServeError::Io { .. } => "ServeError",
         };
         Failure::error(tag, error)
-    })
+    });
+    // A server ends when it is told to, which Node reports as an interrupted process.
+    stopped.and(Err(Failure::Exit(130)))
 }
 
 /// `--flag value` pairs of the commands this build adds to Node's.

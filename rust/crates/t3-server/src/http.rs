@@ -25,7 +25,8 @@ use crate::{SharedState, time};
 pub fn router(state: SharedState) -> Router {
     // Node's router knows a path only under its own methods, and names none of them. Axum adds
     // `allow` outside every layer of the inner router.
-    Router::new()
+    let log_requests = state.config.log_requests;
+    let router = Router::new()
         .fallback_service(api(state))
         .layer(middleware::map_response(|mut response: Response| async {
             if response.status() != StatusCode::METHOD_NOT_ALLOWED {
@@ -34,7 +35,12 @@ pub fn router(state: SharedState) -> Router {
             response
         }))
         .layer(middleware::from_fn(loose_path))
-        .layer(middleware::from_fn(crate::dpop::stamp_target))
+        .layer(middleware::from_fn(crate::dpop::stamp_target));
+    if log_requests {
+        router.layer(middleware::from_fn(crate::request_log::log))
+    } else {
+        router
+    }
 }
 
 /// Effect's router reads `/api/projects/` and `//api/projects` as `/api/projects`. What the app's

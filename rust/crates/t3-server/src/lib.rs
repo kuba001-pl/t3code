@@ -37,6 +37,7 @@ pub mod persistence;
 mod project_http;
 pub mod provider;
 pub mod review;
+mod request_log;
 pub mod rpc;
 pub mod scheduled_tasks;
 pub mod schema;
