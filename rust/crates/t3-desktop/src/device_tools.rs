@@ -293,7 +293,7 @@ impl DevicePanel {
             loop {
                 let (url, token) = (url.clone(), token.clone());
                 let read = bridge::spawn(async move {
-                    let response = reqwest::Client::new()
+                    let response = t3_client::http::client()
                         .get(url)
                         .bearer_auth(token)
                         .send()

@@ -239,22 +239,42 @@ fn install(args: &Args, host: &Host, deprecated: bool) -> Outcome {
             );
             return Ok(());
         }
-        if let Some(installed) = &status.installed_version
-            && !args.flag("allow-downgrade")
-            && manager::compare_versions(version, installed).is_lt()
-        {
-            return Err(Failure::error(
-                "BootServiceDowngradeRefusedError",
-                format!(
-                    "Refusing to replace t3@{installed} with older t3@{version}. Run the command again with --allow-downgrade to continue."
-                ),
-            ));
-        }
+        refuse_downgrade(&status, args.flag("allow-downgrade"))?;
         service.require_supported()?;
         Err(Failure::User(format!(
             "{CANNOT_INSTALL} Nothing was changed."
         )))
     })
+}
+
+fn refuse_downgrade(status: &Status, allowed: bool) -> Outcome {
+    let version = crate::server_version();
+    match &status.installed_version {
+        Some(installed) if !allowed && manager::compare_versions(version, installed).is_lt() => {
+            Err(Failure::error(
+                "BootServiceDowngradeRefusedError",
+                format!(
+                    "Refusing to replace t3@{installed} with older t3@{version}. Run the command again with --allow-downgrade to continue."
+                ),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `reconcileService`: fine when this version is installed and current. Otherwise it would
+/// install the service, which this build cannot.
+pub fn reconcile(service: &Service, config: &ServerConfig) -> Outcome {
+    let status = service.status();
+    if let Some(other) = &status.other_base_dir {
+        return Err(serves_other_home(other, config));
+    }
+    if status.installed && status.current {
+        return Ok(());
+    }
+    refuse_downgrade(&status, false)?;
+    service.require_supported()?;
+    Err(Failure::User(CANNOT_INSTALL.into()))
 }
 
 /// Asks unless `yes`; leaving the question ends the command.

@@ -3,6 +3,8 @@
 
 mod app;
 mod auth;
+mod connect;
+mod connect_request;
 mod doctor;
 mod environment;
 mod feedback;
@@ -18,7 +20,7 @@ mod project;
 mod prompt;
 mod running_server;
 mod serve;
-mod service;
+pub(crate) mod service;
 mod settings;
 mod setup;
 mod spec;
@@ -72,7 +74,11 @@ impl Failure {
 
 impl From<crate::config::ConfigError> for Failure {
     fn from(error: crate::config::ConfigError) -> Self {
-        Self::error("ConfigError", error)
+        let tag = match &error {
+            crate::config::ConfigError::Bootstrap(error) => error.tag(),
+            _ => "ConfigError",
+        };
+        Self::error(tag, error)
     }
 }
 
@@ -86,7 +92,7 @@ type Outcome = Result<(), Failure>;
 
 /// Whether this build can link T3 Connect.
 pub fn has_connect() -> bool {
-    crate::host::connect_config::configured()
+    crate::cloud::public_config::configured()
 }
 
 pub(crate) fn log(level: &str, message: &str) -> String {
@@ -212,7 +218,37 @@ fn wait<T>(command: impl Future<Output = Result<T, Failure>>) -> Result<T, Failu
     result
 }
 
+/// A command that is interrupted ends with 130, whichever signal it was. The servers and `triage`
+/// clean up after themselves first.
+fn exit_when_interrupted() {
+    std::thread::spawn(|| {
+        let interrupted = wait(async {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                let failed = |error| Failure::error("PlatformError", error);
+                let mut terminate = signal(SignalKind::terminate()).map_err(failed)?;
+                tokio::select! {
+                    _ = terminate.recv() => {}
+                    done = tokio::signal::ctrl_c() => done.map_err(failed)?,
+                }
+            }
+            #[cfg(not(unix))]
+            tokio::signal::ctrl_c()
+                .await
+                .map_err(|error| Failure::error("PlatformError", error))?;
+            Ok(())
+        });
+        if interrupted.is_ok() {
+            std::process::exit(130);
+        }
+    });
+}
+
 fn run_command(path: &[&str], args: &Args) -> Outcome {
+    if !matches!(path, [] | ["start" | "serve" | "triage"]) {
+        exit_when_interrupted();
+    }
     match path {
         [] => serve::default(args),
         ["start"] => serve::start(args),
@@ -232,7 +268,7 @@ fn run_command(path: &[&str], args: &Args) -> Outcome {
         ["policy", command] => policy::run(command, args),
         ["feedback"] => wait(feedback::submit(args)),
         ["feedback", "list"] => feedback::list(args),
-        ["up"] => up::run(args),
+        ["up"] => wait(up::run(args)),
         ["update"] => update::run(args),
         ["status"] => setup::status(args),
         ["service", command] => service::run(command, args),
@@ -246,6 +282,7 @@ fn run_command(path: &[&str], args: &Args) -> Outcome {
         ["connect", ..] if !has_connect() => Err(Failure::Help(vec![CliError::user(
             "T3 Connect commands are unavailable: this build is missing T3 Connect public configuration.",
         )])),
+        ["connect", rest @ ..] => wait(connect::run(rest, args)),
         _ => Err(Failure::User(format!(
             "`t3 {}` is not part of this build.",
             path.join(" ")

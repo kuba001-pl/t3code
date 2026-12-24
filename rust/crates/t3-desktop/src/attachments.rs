@@ -449,7 +449,7 @@ async fn send(
             }
         }
     });
-    let request = reqwest::Client::new()
+    let request = t3_client::http::client()
         .post(url)
         .header(reqwest::header::CONTENT_TYPE, &attachment.mime)
         .header(reqwest::header::CONTENT_LENGTH, attachment.size)

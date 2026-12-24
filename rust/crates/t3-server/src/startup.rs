@@ -157,7 +157,7 @@ pub async fn announce(state: &SharedState, tailscale: bool) -> rusqlite::Result<
     let headless = config.startup == StartupPresentation::Headless;
     let base = if headless {
         let served = if tailscale {
-            tailnet_url(config.tailscale_serve_port).await
+            tailnet_url(state).await
         } else {
             None
         };
@@ -207,11 +207,18 @@ pub async fn announce(state: &SharedState, tailscale: bool) -> rusqlite::Result<
     Ok(())
 }
 
-/// The Tailscale Serve address, once this machine has a name on the tailnet.
-async fn tailnet_url(serve_port: Option<u16>) -> Option<String> {
-    let name = crate::tailscale::status().await.ok()?.magic_dns_name?;
-    let url = crate::tailscale::https_base_url(&name, serve_port?);
-    Some(url.trim_end_matches('/').to_owned())
+/// `resolveTailscaleServeConnectionString`: the Tailscale Serve address once it answers. Its first
+/// HTTPS request may take seconds, for the certificate.
+async fn tailnet_url(state: &SharedState) -> Option<String> {
+    for attempt in 0..5 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        if let Some(url) = state.discovery.served_address().await {
+            return Some(url.trim_end_matches('/').to_owned());
+        }
+    }
+    None
 }
 
 /// `formatHeadlessServeOutput`.
@@ -259,11 +266,8 @@ pub fn terminal_qr_code(text: &str) -> String {
     rows.join("\n")
 }
 
-/// `maybeOpenBrowser`.
-fn open_browser(state: &SharedState, target: &str) {
-    if state.config.no_browser {
-        return;
-    }
+/// `launchBrowser`: whether something took the address.
+pub fn launch_browser(target: &str) -> bool {
     let (command, args): (&str, Vec<&str>) = if cfg!(target_os = "macos") {
         ("open", vec![target])
     } else if cfg!(windows) {
@@ -277,13 +281,17 @@ fn open_browser(state: &SharedState, target: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
-    match started {
-        // Reaped off the runtime: the opener may live as long as the browser it started.
-        Ok(mut child) => {
-            std::thread::spawn(move || child.wait());
-        }
-        Err(_) => info(
+    // Reaped off the runtime: the opener may live as long as the browser it started.
+    started
+        .map(|mut child| std::thread::spawn(move || child.wait()))
+        .is_ok()
+}
+
+/// `maybeOpenBrowser`.
+fn open_browser(state: &SharedState, target: &str) {
+    if !state.config.no_browser && !launch_browser(target) {
+        info(
             "browser auto-open unavailable { hint: 'Open the pairing URL above in your browser.' }",
-        ),
+        );
     }
 }

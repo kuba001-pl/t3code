@@ -861,7 +861,7 @@ impl DevicePanel {
         let name = format!("{}-{millis}.png", download_stem(&device.name));
         let call = bridge::spawn(async move {
             let url = url.map_err(|e| e.to_string())?;
-            let response = reqwest::Client::new()
+            let response = t3_client::http::client()
                 .post(url)
                 .bearer_auth(token)
                 .send()

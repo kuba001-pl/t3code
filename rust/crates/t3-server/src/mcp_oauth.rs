@@ -238,7 +238,7 @@ async fn dispatch(State(state): State<SharedState>, request: axum::extract::Requ
         .map(|info| info.0);
     let (parts, body) = request.into_parts();
     if path == "/oauth/mcp/authorize" {
-        return authorize(&state, &parts.headers, &parts.uri);
+        return authorize(&state, &parts.headers, &parts.uri).await;
     }
     let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BYTES).await else {
         return schema_error();
@@ -784,7 +784,42 @@ fn redirect(location: &str) -> Response {
     response
 }
 
-fn authorize(state: &SharedState, headers: &HeaderMap, uri: &Uri) -> Response {
+/// `hostedApprovalUrl`: where the owner can approve by signing in, when the request came through
+/// this environment's T3 Connect address.
+async fn hosted_approval_url(
+    state: &SharedState,
+    issuer: &str,
+    request: &url::Url,
+) -> Option<String> {
+    let link = state.connect.link_state().await.ok()?;
+    let issuer = url::Url::parse(issuer).ok()?;
+    if link["linked"] != true
+        || link["linkRevoked"] == true
+        || link["tunnelHostname"].as_str() != issuer.host_str()
+    {
+        return None;
+    }
+    let app = crate::cloud::public_config::agent_approval_app_url()
+        .unwrap_or_else(|_| "https://app.t3.codes".into());
+    let mut url = url::Url::parse(&app).ok()?.join("/approve-agent").ok()?;
+    let mut added = false;
+    {
+        let mut query = url.query_pairs_mut();
+        for (name, value) in request.query_pairs() {
+            if name != "environment" {
+                query.append_pair(&name, &value);
+            } else if !std::mem::replace(&mut added, true) {
+                query.append_pair("environment", &state.environment_id);
+            }
+        }
+        if !added {
+            query.append_pair("environment", &state.environment_id);
+        }
+    }
+    Some(url.into())
+}
+
+async fn authorize(state: &SharedState, headers: &HeaderMap, uri: &Uri) -> Response {
     let urls = request_urls(headers);
     let path_and_query = uri.path_and_query().map_or("/", |p| p.as_str());
     let url = url::Url::parse(&format!("{}{path_and_query}", urls.issuer))
@@ -795,8 +830,15 @@ fn authorize(state: &SharedState, headers: &HeaderMap, uri: &Uri) -> Response {
     // `Object.fromEntries(url.searchParams)`: the last of a repeated name wins.
     let request: HashMap<String, String> = url.query_pairs().into_owned().collect();
     match validate(&state.mcp_oauth, &urls, &request) {
-        // T3 Connect's hosted approval isn't served here, so approval is always this page.
-        Ok(_) => redirect(&format!("{APPROVAL_PAGE_PATH}{}", search(&url))),
+        Ok(authorization) => {
+            // A link needs a plain pairing code, so it stays on this environment's own page.
+            let hosted = if authorization.client.peer_link {
+                None
+            } else {
+                hosted_approval_url(state, &urls.issuer, &url).await
+            };
+            redirect(&hosted.unwrap_or_else(|| format!("{APPROVAL_PAGE_PATH}{}", search(&url))))
+        }
         Err(AuthorizationError::Page(description)) => {
             let mut response = (
                 StatusCode::BAD_REQUEST,

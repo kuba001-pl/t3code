@@ -56,7 +56,7 @@ async fn bind(config: &ServerConfig) -> Result<tokio::net::TcpListener, ServeErr
 /// The state a server works on, with nothing of it running yet.
 fn assemble(
     config: ServerConfig,
-    port: u16,
+    address: SocketAddr,
     db: Arc<Db>,
     auth: Auth,
     environment_id: String,
@@ -68,7 +68,13 @@ fn assemble(
         environment::descriptor(&environment_id, &environment::machine_label(&config.cwd));
     let named = environment::named(&machine_descriptor, &settings);
     Arc::new(AppState {
-        port,
+        port: address.port(),
+        connect: Arc::new(crate::cloud::Connect::new(&config, address)),
+        discovery: Arc::new(crate::discovery::Discovery::new(
+            &config,
+            address.port(),
+            &environment_id,
+        )),
         db,
         auth,
         environment_id,
@@ -85,6 +91,9 @@ fn assemble(
         finder: Default::default(),
         settle_scripts: Default::default(),
         traces: crate::observability::Traces::start(&config.observability),
+        event_loop: crate::observability::event_loop::EventLoopMonitor::new(
+            &config.observability.trace_path,
+        ),
         config,
     })
 }
@@ -100,7 +109,7 @@ pub fn offline_state(
     let orchestrator = Orchestrator::new(db.clone(), config.clone());
     let state = assemble(
         config,
-        0,
+        SocketAddr::from(([127, 0, 0, 1], 0)),
         db,
         auth,
         environment_id,
@@ -112,6 +121,7 @@ pub fn offline_state(
 }
 
 pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
+    let launcher = config.desktop.as_ref().and_then(|_| parent());
     // A policy this server cannot fully enforce stops it rather than leave it looking managed.
     let policy =
         managed_policy::load(&managed_policy::path()).map_err(ServeError::ManagedPolicy)?;
@@ -177,7 +187,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     crate::host::keybindings::sync_defaults_on_startup(&config.keybindings_path());
     let state = assemble(
         config.clone(),
-        port,
+        address,
         db,
         auth,
         environment_id,
@@ -185,6 +195,10 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         orchestrator.clone(),
     );
     orchestrator.attach(&state);
+    state
+        .connect
+        .key()
+        .map_err(io("read secrets/cloud-link-ed25519-key-pair.bin"))?;
     if let Some(policy) = managed_policy::current() {
         let remote = managed_policy::allows_remote_clients(&policy.document);
         let connect = managed_policy::allows_connect(&policy.document);
@@ -199,6 +213,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     state.host.browser.start(&config.base_dir);
     crate::host::telemetry::start(&state);
     crate::workspace::folder_sync::sync_all(&state).await;
+    state.event_loop.start();
     crate::dpop::start_marker_sweep(config.secrets_dir());
     crate::host::cleanup::start(&state);
     crate::host::storage::start(&state);
@@ -211,30 +226,10 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     crate::workflows::start(&state);
     crate::host::mcp_relay::watch_policy(&state);
     crate::device::follow_x86sim_setting(&state);
-    {
-        // `loopbackUrlHostForAddress`: an unspecified bind address reads as 127.0.0.1.
-        let host = if address.ip().is_unspecified() {
-            "127.0.0.1".to_owned()
-        } else {
-            address.ip().to_string()
-        };
-        let (base_dir, secrets_dir) = (config.base_dir.clone(), config.secrets_dir());
-        // A policy that turns T3 Connect off keeps its tunnel down.
-        let connect = managed_policy::current()
-            .is_none_or(|policy| managed_policy::allows_connect(&policy.document));
-        tokio::spawn(async move {
-            if !connect {
-                return;
-            }
-            crate::host::connect_tunnel::start_if_origin_confirmed(
-                &base_dir,
-                &secrets_dir,
-                &host,
-                port,
-            )
-            .await;
-        });
-    }
+    let discovery = state.discovery.clone();
+    // Checked now, so that the first client does not wait for its timeout.
+    tokio::spawn(async move { discovery.on_cloud_vm().await });
+    let connect = crate::cloud::startup::start(&state).await;
     crate::orchestration::settlement::start(&state);
     state.orchestrator.start_run_end_reactions();
     state.orchestrator.start_question_reactions();
@@ -256,8 +251,14 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     let stop = Arc::new(tokio::sync::Notify::new());
     let stopped = stop.clone();
     // Live stream frames are small; Nagle would hold each one for the peer's delayed ACK.
-    let listener = axum::serve::ListenerExt::tap_io(listener, |stream| {
+    let private_only = config
+        .private_network_only
+        .then(crate::lan::PrivateOnly::default);
+    let listener = axum::serve::ListenerExt::tap_io(listener, move |stream| {
         let _ = stream.set_nodelay(true);
+        if let Some(private_only) = &private_only {
+            private_only.check(stream);
+        }
     });
     let tailscale = match config.tailscale_serve_port {
         Some(serve_port) => {
@@ -281,7 +282,13 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         result = &mut server => {
             result.expect("server task panicked").map_err(io("serve"))?;
         }
-        () = shutdown_signal() => {
+        () = async {
+            tokio::select! {
+                () = shutdown_signal() => {}
+                () = launcher_loss(launcher) => {}
+            }
+        } => {
+            serving.connect.runtime.begin_shutdown();
             stop.notify_one();
             // Open subscriptions never end on their own; give requests a moment, then exit.
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server).await;
@@ -290,7 +297,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     if let Some(tailscale) = tailscale {
         tailscale.stop().await;
     }
-    crate::host::connect_tunnel::stop().await;
+    connect.stop().await;
     // Before the orchestrator, which the engine's steps still call into.
     serving.workflows.shutdown().await;
     orchestrator.shutdown().await;
@@ -298,6 +305,37 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     serving.traces.flush();
     drop(ownership);
     Ok(())
+}
+
+/// Whoever started this process, if that was not the system.
+#[cfg(unix)]
+fn parent() -> Option<i32> {
+    let parent = rustix::process::getppid()?.as_raw_nonzero().get();
+    (parent > 1).then_some(parent)
+}
+
+/// Windows keeps the id of a parent that is gone.
+#[cfg(not(unix))]
+fn parent() -> Option<i32> {
+    None
+}
+
+/// `launcherWatch.ts`: ends once the desktop app that started this server is gone, whoever took
+/// this process over. An orphan would keep the home's lock and block the next launch.
+async fn launcher_loss(launcher: Option<i32>) {
+    let Some(launcher) = launcher else {
+        return std::future::pending().await;
+    };
+    while parent() == Some(launcher) {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    eprintln!("desktop launcher is gone; shutting down the backend");
+    // A step of the shutdown that hangs would hold the lock as well.
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        eprintln!("backend shutdown timed out after launcher loss");
+        std::process::exit(1);
+    });
 }
 
 async fn shutdown_signal() {

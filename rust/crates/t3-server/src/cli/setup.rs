@@ -18,7 +18,7 @@ pub(super) struct Setup {
     /// `None` in builds without T3 Connect. Off when T3 Connect revoked the link.
     pub connect: Option<bool>,
     /// T3 Connect revoked the link; `t3 connect` links again.
-    connect_revoked: bool,
+    pub connect_revoked: bool,
     pub lan: bool,
     /// A service from before `t3 up` keeps the local network open without saying so.
     lan_from_old_default: bool,
