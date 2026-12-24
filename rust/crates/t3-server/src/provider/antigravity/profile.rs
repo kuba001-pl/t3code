@@ -270,10 +270,6 @@ impl Profile {
     }
 }
 
-pub(crate) fn token_path(profile: &Path) -> PathBuf {
-    profile.join("antigravity-acp").join("acp_token.json")
-}
-
 /// `antigravityUserSkillDirectories`, and the user's own rules and servers.
 const USER_CONFIG: [(&[&str], bool); 6] = [
     (&["config", "skills"], true),

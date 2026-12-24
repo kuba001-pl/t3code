@@ -71,7 +71,7 @@ pub(super) enum Seen {
     Chosen,
 }
 
-fn select_options(option: &Value) -> Vec<&Value> {
+pub(super) fn select_options(option: &Value) -> Vec<&Value> {
     option["options"]
         .as_array()
         .into_iter()

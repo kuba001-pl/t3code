@@ -533,7 +533,7 @@ fn usage_from_response(response: &Value, checked_at: &str) -> Value {
     json!({"checkedAt": checked_at, "windows": windows})
 }
 
-fn clamp_percent(value: f64) -> Value {
+pub(super) fn clamp_percent(value: f64) -> Value {
     let clamped = value.clamp(0.0, 100.0);
     if clamped.fract() == 0.0 {
         json!(clamped as i64)

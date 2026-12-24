@@ -841,7 +841,12 @@ impl Configurer<'_> {
     }
 
     /// `setConfigOption`: skipped when the option already holds the value.
-    async fn set_option(&self, id: &str, value: Value, resend: bool) -> Result<(), AcpError> {
+    pub(super) async fn set_option(
+        &self,
+        id: &str,
+        value: Value,
+        resend: bool,
+    ) -> Result<(), AcpError> {
         if !resend
             && self
                 .snapshot()
@@ -881,7 +886,7 @@ impl Configurer<'_> {
     }
 
     /// `runtime.setMode`.
-    async fn set_mode(&self, mode: &str) -> Result<(), AcpError> {
+    pub(super) async fn set_mode(&self, mode: &str) -> Result<(), AcpError> {
         let state = self.snapshot();
         if state
             .mode_state()
