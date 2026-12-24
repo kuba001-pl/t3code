@@ -135,6 +135,8 @@ pub struct PermissionsMenu {
     provider: Option<String>,
     /// Hover or the arrow keys preview a mode's name and description before a pick.
     preview: Option<RuntimeMode>,
+    /// The arrow keys chose the preview, which shows the focus ring.
+    by_key: bool,
     /// `server.getProviderRuntimeModeLimits` for the provider in the thread's folder.
     limits: Vec<Value>,
     focus: FocusHandle,
@@ -149,6 +151,7 @@ impl PermissionsMenu {
             open: false,
             provider: None,
             preview: None,
+            by_key: false,
             limits: Vec::new(),
             focus: cx.focus_handle(),
             over_trigger: false,
@@ -169,6 +172,7 @@ impl PermissionsMenu {
     ) {
         self.open = !self.open;
         self.preview = None;
+        self.by_key = false;
         self.provider = provider;
         self.limits.clear();
         if self.open {
@@ -229,9 +233,13 @@ impl PermissionsMenu {
             .unwrap_or(0);
         match event.keystroke.key.as_str() {
             "left" | "up" => {
+                self.by_key = true;
                 self.preview = modes.get((at + modes.len() - 1) % modes.len()).copied();
             }
-            "right" | "down" => self.preview = modes.get((at + 1) % modes.len()).copied(),
+            "right" | "down" => {
+                self.by_key = true;
+                self.preview = modes.get((at + 1) % modes.len()).copied();
+            }
             "enter" | "space" => {
                 let mode = self.preview.unwrap_or(current);
                 self.pick(mode, cx);
@@ -297,10 +305,22 @@ impl Render for PermissionsMenu {
                     .aria_label(label)
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         this.preview = hovered.then_some(mode);
+                        this.by_key = false;
                         cx.notify();
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| this.pick(mode, cx)))
                     .child(icon(glyph, dp(14.), ink))
+                    .when(self.by_key && self.preview == Some(mode), |item| {
+                        item.relative().child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .when(index == 0, |ring| ring.rounded_l(dp(6.)))
+                                .when(index == last, |ring| ring.rounded_r(dp(6.)))
+                                .border_2()
+                                .border_color(theme.ring),
+                        )
+                    })
             })
             .collect();
         popup(&theme)

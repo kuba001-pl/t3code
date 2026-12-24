@@ -121,7 +121,11 @@ impl Sign {
                 .items_center()
                 .h_full()
                 .child(
+                    // On the baseline of the words around it, like inline code of the browser.
                     div()
+                        .relative()
+                        .top(dp(2.3))
+                        .pt(px(1.))
                         .px(dp(3.2))
                         .rounded(dp(3.9))
                         .bg(theme.muted_foreground.opacity(0.12))

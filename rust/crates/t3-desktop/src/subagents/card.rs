@@ -41,9 +41,19 @@ fn elapsed(ms: i64) -> String {
     let seconds = ms.max(0) / 1000;
     let (minutes, hours) = (seconds / 60, seconds / 3600);
     match (hours, minutes) {
-        (0, 0) => format!("{seconds}s"),
-        (0, _) => format!("{minutes}m {:02}s", seconds % 60),
-        _ => format!("{hours}h {:02}m", minutes % 60),
+        (0, 0) => meant!(0x4ece_402a_b422_12cd, "{seconds}s", seconds),
+        (0, _) => meant!(
+            0x8e4c_1631_604e_90ae,
+            "{minutes}m {seconds}s",
+            minutes,
+            seconds = format!("{:02}", seconds % 60)
+        ),
+        _ => meant!(
+            0xbd43_ef78_050f_c7b2,
+            "{hours}h {minutes}m",
+            hours,
+            minutes = format!("{:02}", minutes % 60)
+        ),
     }
 }
 

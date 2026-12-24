@@ -500,7 +500,10 @@ impl Drag {
             (_, Section::Settled) => ("circle-check", t("Settle")),
             (Section::Pinned, _) => ("pin-off", t("Unpin")),
             (Section::Settled, _) => ("undo-2", t("Un-settle")),
-            _ => ("alarm-clock-off", t("Wake")),
+            _ => (
+                "alarm-clock-off",
+                crate::i18n::meaning(0x7e90_2de2_e09b_5afc, "Wake"),
+            ),
         })
     }
 }
@@ -1151,9 +1154,11 @@ impl Sidebar {
             let row = match shown {
                 Shown::Gap => div().flex_none().h(px(height)).into_any_element(),
                 Shown::Item(Item::Marker(marker)) => match marker {
-                    Marker::PinnedLabel if labels => {
-                        boundary(t("Pinned"), to == Section::Pinned, theme)
-                    }
+                    Marker::PinnedLabel if labels => boundary(
+                        crate::i18n::meaning(0x1c82_02dc_72ed_807c, "Pinned"),
+                        to == Section::Pinned,
+                        theme,
+                    ),
                     Marker::ActiveLabel if labels => boundary(
                         crate::i18n::meaning(0x3b92_53ca_a570_fffe, "Active"),
                         to == Section::Active,
@@ -1164,9 +1169,11 @@ impl Sidebar {
                         false,
                         theme,
                     ),
-                    Marker::SettledHint if height > 0. => {
-                        hint(t("Settled"), to == Section::Settled && from != to, theme)
-                    }
+                    Marker::SettledHint if height > 0. => hint(
+                        crate::i18n::meaning(0x663f_4b25_5cfd_45d7, "Settled"),
+                        to == Section::Settled && from != to,
+                        theme,
+                    ),
                     Marker::Shelf(section) => {
                         let lit = labels && *section == Section::Settled;
                         let ink = if lit && to == Section::Settled && from != to {

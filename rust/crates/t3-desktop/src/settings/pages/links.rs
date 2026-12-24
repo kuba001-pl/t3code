@@ -162,14 +162,19 @@ fn list(view: &mut SettingsView, key: ServerKey, cx: &mut Context<SettingsView>)
 
 /// `size="xs" variant="default"` with a plus: starts a link from one machine.
 pub(super) fn link_button(id: impl Into<SharedString>, theme: &Theme) -> Stateful<Div> {
-    wizard::primary_button(id, t("Link"), false, theme)
-        .h(dp(24.))
-        .px(dp(8.))
-        .gap_1()
-        .text_xs()
-        .line_height(dp(16.))
-        .flex_row_reverse()
-        .child(icon("plus", dp(12.), theme.primary_foreground))
+    wizard::primary_button(
+        id,
+        crate::i18n::meaning(0xa840_7ad2_baaf_4575, "Link"),
+        false,
+        theme,
+    )
+    .h(dp(24.))
+    .px(dp(8.))
+    .gap_1()
+    .text_xs()
+    .line_height(dp(16.))
+    .flex_row_reverse()
+    .child(icon("plus", dp(12.), theme.primary_foreground))
 }
 
 /// The links of every machine that offers them, one section each.
@@ -203,7 +208,7 @@ pub(super) fn sections(
                     widgets::outline_button(
                         SharedString::from(format!("link-several-{key}")),
                         None,
-                        t("Link several…"),
+                        crate::i18n::meaning(0x8e33_78b5_26d6_15f4, "Link several…"),
                         true,
                         theme,
                     )
@@ -1287,7 +1292,11 @@ fn one_dialog(
         cancel_button(t("Cancel"), busy, theme, cx),
         dialogs::button(
             "link-submit",
-            if busy { t("Linking…") } else { t("Link") },
+            if busy {
+                t("Linking…")
+            } else {
+                crate::i18n::meaning(0xa840_7ad2_baaf_4575, "Link")
+            },
             true,
             !ready,
             theme,
@@ -1797,9 +1806,9 @@ fn several_dialog(
                     None,
                     Some(
                         if all {
-                            t("Select none")
+                            crate::i18n::meaning(0x7a06_c344_a44a_1337, "Select none")
                         } else {
-                            t("Select all")
+                            crate::i18n::meaning(0x9dd2_13c5_175c_8eca, "Select all")
                         }
                         .into(),
                     ),

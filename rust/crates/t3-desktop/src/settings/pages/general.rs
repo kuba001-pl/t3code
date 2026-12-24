@@ -50,7 +50,7 @@ pub fn render(
             t("System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while T3 Code is open."),
             "notificationMode",
             choices(&[
-                ("off", crate::i18n::meaning(0x3b24_0ec4_e6df_5717, "Off")),
+                ("off", crate::i18n::meaning(0x353b_3edc_e762_f5cc, "Off")),
                 ("notifications", t("Notifications only")),
                 ("sound", t("Sound only")),
                 ("notifications-and-sound", t("Notifications with sound")),
@@ -109,7 +109,7 @@ pub fn render(
             choices(&[
                 ("updated_at", t("Last user message")),
                 ("created_at", t("Created at")),
-                ("manual", t("Manual")),
+                ("manual", crate::i18n::meaning(0xa0d2_35e2_e38f_9a13, "Manual")),
             ]),
             176.,
             theme,

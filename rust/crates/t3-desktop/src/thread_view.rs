@@ -2227,7 +2227,7 @@ pub fn chat_markdown_style(theme: &Theme) -> gpui_kit::base::TextViewStyle {
     // Header cells pad 8.8px vertically, body cells 7.2px; the collapsed rule under the header
     // takes half its width from each side, so the header row is 0.5px shorter.
     let table_head = StyleRefinement::default()
-        .py(px(1.35))
+        .py(px(2.35))
         .bg(gpui_kit::transparent_black())
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(reading_ink(theme));
@@ -2276,7 +2276,12 @@ pub fn chat_markdown_style(theme: &Theme) -> gpui_kit::base::TextViewStyle {
                 .text_color(if level >= 6 { muted } else { heading_color })
         })
         .with_code_block(code_block)
-        .with_list_style(StyleRefinement::default().text_color(reading_ink(theme)))
+        .with_list_style(
+            StyleRefinement::default()
+                .text_color(reading_ink(theme))
+                // `::marker` in the browser's own style sheet.
+                .font_features(crate::prefs::font_features(&[("tnum", 1)])),
+        )
         .with_table(table)
         .with_table_head(table_head)
         .with_table_cell(table_cell)
@@ -2300,8 +2305,9 @@ pub fn inline_code_style(theme: &Theme) -> StyleRefinement {
     StyleRefinement::default()
         .bg(theme.foreground.opacity(0.1))
         .rounded(dp(4.))
-        .px(dp(4.165))
-        .py(px(1.19))
+        // `padding: 0.1em 0.35em` inside a clear 1px border the fill lies under.
+        .px(dp(4.165) + px(1.))
+        .py(px(2.19))
         .text_size(dp(11.9))
         .font_family(mono_font())
 }
@@ -2314,10 +2320,26 @@ fn assistant_message(
     theme: &Theme,
     cx: &App,
 ) -> AnyElement {
+    // A table keeps its margin at either end of a message, where other blocks drop theirs.
+    let margin = |line: Option<&str>| match line {
+        Some(line) if line.trim_start().starts_with('|') => PARAGRAPH_GAP,
+        _ => 0.,
+    };
+    let (above, below) = match &item.body {
+        TurnItemBody::AssistantMessage { text, .. } => {
+            let text = text.trim();
+            (
+                margin(text.lines().next()),
+                margin(text.lines().next_back()),
+            )
+        }
+        _ => (0., 0.),
+    };
     div()
         .group(crate::message_footer::GROUP)
         .px_1()
-        .py(dp(2.))
+        .pt(dp(2. + above))
+        .pb(dp(if terminal { 2. } else { 2. + below }))
         .text_sm()
         .line_height(body_line())
         .text_color(reading_ink(theme))
@@ -2325,7 +2347,7 @@ fn assistant_message(
         .when(terminal, |message| {
             message.child(
                 crate::message_footer::assistant(item, session, theme, cx)
-                    .mt(dp(6.))
+                    .mt(dp(below.max(6.)))
                     .opacity(0.)
                     .group_hover(crate::message_footer::GROUP, |style| style.opacity(1.)),
             )

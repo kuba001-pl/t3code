@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Div, ElementId, FontWeight, Hsla, InteractiveElement, ParentElement, Pixels, SharedString,
-    Stateful, Styled, Svg, div, px, svg,
+    App, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
+    SharedString, Stateful, Styled, Svg, div, px, svg,
 };
 use t3_client::status::ThreadIndicator;
 
@@ -24,6 +24,14 @@ pub fn icon(name: &str, size: Pixels, color: Hsla) -> Svg {
         .size(size)
         .flex_none()
         .text_color(color)
+}
+
+/// The icon of a `SidebarMenuButton`, which lights up while its row, the group `row`, is under the
+/// pointer or open.
+pub fn nav_icon(name: &str, row: impl Into<SharedString>, lit: bool, theme: &Theme) -> Svg {
+    let bright = theme.sidebar_foreground;
+    let rest = if lit { bright } else { theme.sidebar_icon };
+    icon(name, dp(16.), rest).group_hover(row, move |style| style.text_color(bright))
 }
 
 /// The mark of a git host or issue tracker (`sourceControlIcon`, `issueTrackerPresentation`):
@@ -302,12 +310,22 @@ pub fn provider_icon(
 /// `ProviderInstanceIcon` by driver: the bundled marks, then the provider packages' own icons
 /// (`ProviderPackageIcon`, drawn in their colours per theme), else a bot.
 pub fn driver_icon(driver: &str, size: Pixels, theme: &Theme) -> gpui_kit::AnyElement {
-    driver_icon_with(driver, size, theme, false)
+    driver_icon_with(driver, size, theme, theme.foreground, false)
+}
+
+/// `driver_icon` with the logos that are drawn in the text colour in `ink`.
+pub fn driver_icon_in(
+    driver: &str,
+    size: Pixels,
+    theme: &Theme,
+    ink: Hsla,
+) -> gpui_kit::AnyElement {
+    driver_icon_with(driver, size, theme, ink, false)
 }
 
 /// `driver_icon` under CSS `grayscale` (the Welcome page's agent strip).
 pub fn driver_icon_gray(driver: &str, size: Pixels, theme: &Theme) -> gpui_kit::AnyElement {
-    driver_icon_with(driver, size, theme, true)
+    driver_icon_with(driver, size, theme, theme.foreground, true)
 }
 
 /// `providerTextColor`: a provider's name in its own colour. The package icons' colours are in
@@ -337,14 +355,18 @@ pub fn grayscale(color: Hsla) -> Hsla {
     .into()
 }
 
-fn driver_icon_with(driver: &str, size: Pixels, theme: &Theme, gray: bool) -> gpui_kit::AnyElement {
+fn driver_icon_with(
+    driver: &str,
+    size: Pixels,
+    theme: &Theme,
+    ink: Hsla,
+    gray: bool,
+) -> gpui_kit::AnyElement {
     use gpui_kit::IntoElement as _;
     use gpui_kit::StyledImage as _;
     let tone = |color: Hsla| if gray { grayscale(color) } else { color };
     match driver {
-        "codex" | "openai" => {
-            icon("provider-openai", size, tone(theme.foreground)).into_any_element()
-        }
+        "codex" | "openai" => icon("provider-openai", size, tone(ink)).into_any_element(),
         "claudeAgent" => icon(
             "provider-claude",
             size,
@@ -378,7 +400,7 @@ fn driver_icon_with(driver: &str, size: Pixels, theme: &Theme, gray: bool) -> gp
                     .path("icons/provider-replay.svg")
                     .w(size)
                     .h(size * (220. / 576.))
-                    .text_color(tone(theme.foreground)),
+                    .text_color(tone(ink)),
             )
             .into_any_element(),
         _ => icon("bot", size, tone(theme.muted_foreground)).into_any_element(),
@@ -418,7 +440,7 @@ impl gpui_kit::Render for Tip {
         &mut self,
         _: &mut gpui_kit::Window,
         cx: &mut gpui_kit::Context<Self>,
-    ) -> impl gpui_kit::IntoElement {
+    ) -> impl IntoElement {
         // `side="top"`, centred, and below the control where there is no room above it.
         let (at, corner, offset) = match self.content.as_ref().and_then(|content| content.left) {
             Some(gap) => (
@@ -657,6 +679,35 @@ pub fn popup(theme: &Theme) -> Div {
         .shadow(vec![shadow])
         .overflow_hidden()
         .occlude()
+}
+
+/// `scrollIntoView({ block: "nearest" })`, once: laid over the element to be shown while `owed`.
+pub fn reveal(
+    scroll: &gpui_kit::ScrollHandle,
+    owed: Rc<std::cell::Cell<bool>>,
+) -> impl IntoElement {
+    let scroll = scroll.clone();
+    gpui_kit::canvas(
+        move |place, window, cx| {
+            let view = scroll.bounds();
+            if view.size.height <= px(0.) || !owed.replace(false) {
+                return;
+            }
+            let by = if place.top() < view.top() {
+                view.top() - place.top()
+            } else {
+                (view.bottom() - place.bottom()).min(px(0.))
+            };
+            if by != px(0.) {
+                let offset = scroll.offset();
+                scroll.set_offset(gpui_kit::point(offset.x, offset.y + by));
+                window.defer(cx, |window, _| window.refresh());
+            }
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// `scrollFade`: rows fade over `size` at each edge the area can still scroll past, painted in the

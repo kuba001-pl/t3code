@@ -82,15 +82,14 @@ fn status_text(status: Option<&str>, seconds: Option<i64>) -> String {
         "cancelled" | "rolled_back" => t("Cancelled"),
         _ => t("Working"),
     };
-    let joint = match status {
-        "completed" => " in ",
-        _ if is_active(status) => " ",
-        _ => return label.into(),
-    };
     #[allow(clippy::cast_precision_loss)]
-    match seconds {
-        Some(seconds) => format!("{label}{joint}{}", format_duration(seconds.max(1) as f64)),
-        None => label.into(),
+    let elapsed = seconds.map(|seconds| format_duration(seconds.max(1) as f64));
+    match elapsed {
+        Some(elapsed) if status == "completed" => {
+            tr!("{label} in {elapsed}", label, elapsed)
+        }
+        Some(elapsed) if is_active(status) => tr!("{label} {elapsed}", label, elapsed),
+        _ => label.into(),
     }
 }
 

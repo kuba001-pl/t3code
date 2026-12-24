@@ -167,7 +167,7 @@ pub(super) fn permissions(
     };
     let scopes = SCOPES.iter().map(|(scope, title, _)| {
         let state = if machine.may(scope) {
-            t("Allowed")
+            crate::i18n::meaning(0x1c68_3ad0_ce11_16f0, "Allowed")
         } else {
             t("Not granted")
         };
@@ -884,7 +884,7 @@ fn pairing_link_row(
             if revoking {
                 t("Revoking…")
             } else {
-                t("Revoke")
+                crate::i18n::meaning(0xc363_4a39_f8c0_33a6, "Revoke")
             },
             true,
             theme,
@@ -1049,8 +1049,8 @@ fn access_rows(
         let meta = &client["client"];
         let text = |key: &str| meta[key].as_str().filter(|value| !value.is_empty());
         let device = match text("deviceType") {
-            Some("desktop") => Some(t("Desktop")),
-            Some("mobile") => Some(t("Mobile")),
+            Some("desktop") => Some(crate::i18n::meaning(0x6926_af8e_f81a_a40a, "Desktop")),
+            Some("mobile") => Some(crate::i18n::meaning(0xe291_3823_3134_f2b1, "Mobile")),
             Some("tablet") => Some(t("Tablet")),
             Some("bot") => Some(t("Bot")),
             _ => None,
@@ -1111,7 +1111,7 @@ fn access_rows(
                     if revoking {
                         t("Revoking…")
                     } else {
-                        t("Revoke")
+                        crate::i18n::meaning(0xc363_4a39_f8c0_33a6, "Revoke")
                     },
                     true,
                     theme,

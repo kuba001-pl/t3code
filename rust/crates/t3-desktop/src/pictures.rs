@@ -12,7 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Asset, Div, Global, ImageCacheError, ImageSource, InteractiveElement as _,
     IntoElement, ObjectFit, ParentElement, Pixels, RenderImage, SharedString,
-    StatefulInteractiveElement as _, Styled, StyledImage as _, SvgRenderer, Window, div, img,
+    StatefulInteractiveElement as _, Styled, StyledImage as _, SvgRenderer, Window, div, img, px,
 };
 use serde_json::{Value, json};
 use t3_client::Client;
@@ -358,15 +358,20 @@ pub fn framed(
     if let Some(Ok(Decoded { image, natural })) = &loaded {
         let [width, height] = natural.map(|side| side.max(1.));
         let fit = (480. / width).min(most_high / height).min(1.);
-        return img(ImageSource::Render(image.clone()))
+        // The frame's line takes its room from the picture.
+        let picture = img(ImageSource::Render(image.clone()))
+            .size_full()
+            .object_fit(ObjectFit::Contain)
+            .rounded(crate::theme::radius() - px(1.));
+        return div()
             .id(id)
             .w(dp(width * fit))
             .h(dp(height * fit))
             .max_w_full()
-            .object_fit(ObjectFit::Contain)
             .rounded(crate::theme::radius())
             .border_1()
             .border_color(edge)
+            .child(picture)
             .cursor_pointer()
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();

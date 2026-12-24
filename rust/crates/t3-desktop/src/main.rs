@@ -48,6 +48,7 @@ mod keybindings;
 mod linked_items;
 mod list_states;
 mod locale;
+mod lucide;
 mod math;
 mod mcp_sign_in;
 mod mentions;

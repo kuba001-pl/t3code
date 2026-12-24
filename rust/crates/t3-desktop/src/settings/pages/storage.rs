@@ -268,7 +268,7 @@ fn retention(
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(t("Off")),
+                    .child(crate::i18n::meaning(0x8e73_b883_d41d_4102, "Off")),
             )
         })
         .child(switch)

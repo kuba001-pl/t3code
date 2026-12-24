@@ -78,9 +78,15 @@ pub fn duration(ms: i64) -> String {
     let minutes = ms.max(0) / MINUTE;
     let (days, hours) = (minutes / 1_440, minutes / 60 % 24);
     match (days, hours) {
-        (1.., _) => format!("{days}d {hours}h"),
-        (_, 1..) => format!("{hours}h {}m", minutes % 60),
-        _ => format!("{}m", if ms > 0 { minutes.max(1) } else { 0 }),
+        (1.., _) => tr!("{days}d {hours}h", days, hours),
+        (_, 1..) => {
+            let minutes = minutes % 60;
+            meant!(0x87bf_9917_a934_9f91, "{hours}h {minutes}m", hours, minutes)
+        }
+        _ => {
+            let minutes = if ms > 0 { minutes.max(1) } else { 0 };
+            meant!(0x8d96_2e28_492f_3fd6, "{minutes}m", minutes)
+        }
     }
 }
 
@@ -218,14 +224,20 @@ impl ThreadDetails {
 /// `UsageAccessRow`: limits that need the agent's sign-in, which nobody has allowed yet.
 fn set_up(prompt: Prompt, theme: &Theme, cx: &Context<ThreadDetails>) -> AnyElement {
     let ring = crate::dialog::focus_ring(theme);
-    let button = widgets::outline_button("usage-set-up", None, t("Set up"), true, theme)
-        .h(dp(20.))
-        .px(dp(5.))
-        .rounded(dp(4.))
-        .text_size(dp(11.))
-        .tab_index(0)
-        .focus_visible(move |style| style.shadow(vec![ring]))
-        .on_click(cx.listener(move |_, _, _, cx| cx.emit(Request::UsageAccess(prompt.clone()))));
+    let button = widgets::outline_button(
+        "usage-set-up",
+        None,
+        crate::i18n::meaning(0x4dd4_656e_cbf1_e048, "Set up"),
+        true,
+        theme,
+    )
+    .h(dp(20.))
+    .px(dp(5.))
+    .rounded(dp(4.))
+    .text_size(dp(11.))
+    .tab_index(0)
+    .focus_visible(move |style| style.shadow(vec![ring]))
+    .on_click(cx.listener(move |_, _, _, cx| cx.emit(Request::UsageAccess(prompt.clone()))));
     div()
         .flex()
         .h_6()

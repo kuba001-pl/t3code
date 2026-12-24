@@ -255,7 +255,10 @@ fn auth_label(provider: &ServerProvider) -> Option<String> {
 /// `getProviderSummary`: headline and detail.
 fn summary(provider: Option<&ServerProvider>, enabled: bool) -> (String, Option<String>) {
     if !enabled {
-        return (t("Disabled").into(), None);
+        return (
+            crate::i18n::meaning(0x9c87_9fc1_e772_51e8, "Disabled").into(),
+            None,
+        );
     }
     let Some(provider) = provider else {
         return (
@@ -269,7 +272,7 @@ fn summary(provider: Option<&ServerProvider>, enabled: bool) -> (String, Option<
     let message = provider.message.clone();
     if !provider.enabled || provider.status == ProviderStatus::Disabled {
         return (
-            t("Disabled").into(),
+            crate::i18n::meaning(0x9c87_9fc1_e772_51e8, "Disabled").into(),
             Some(message.unwrap_or_else(|| {
                 t("This provider is installed but disabled for new sessions in T3 Code.").into()
             })),
@@ -301,7 +304,7 @@ fn summary(provider: Option<&ServerProvider>, enabled: bool) -> (String, Option<
             })),
         ),
         ProviderStatus::Error => (
-            t("Unavailable").into(),
+            crate::i18n::meaning(0x9319_5db6_f630_12c0, "Unavailable").into(),
             Some(message.unwrap_or_else(|| t("The provider failed its startup checks.").into())),
         ),
         _ if provider.auth.status == "authenticated" => (
@@ -311,7 +314,10 @@ fn summary(provider: Option<&ServerProvider>, enabled: bool) -> (String, Option<
             ),
             message,
         ),
-        _ => (t("Available").into(), message),
+        _ => (
+            crate::i18n::meaning(0xc3d8_eeb0_eb52_e4da, "Available").into(),
+            message,
+        ),
     }
 }
 
@@ -889,7 +895,12 @@ fn instance_icon(
         .items_center()
         .justify_center()
         .size(px(box_size))
-        .child(crate::ui::driver_icon(driver, px(size), theme))
+        .child(crate::ui::driver_icon_in(
+            driver,
+            px(size),
+            theme,
+            theme.foreground.opacity(0.8),
+        ))
         .children(accent.map(|accent| {
             div()
                 .absolute()

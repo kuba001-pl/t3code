@@ -225,7 +225,7 @@ fn scope_label(panel: &DiffPanel, cx: &gpui_kit::App) -> SharedString {
                 .source()
                 .filter(|source| source.head_ref.as_deref() == Some(sha.as_str()))
                 .and_then(|source| source.commit_subject.clone())
-                .unwrap_or_else(|| t("Commit").into())
+                .unwrap_or_else(|| crate::i18n::meaning(0x08ee_131f_304c_3cfa, "Commit").into())
                 .into()
         }
         Resolved::Git {

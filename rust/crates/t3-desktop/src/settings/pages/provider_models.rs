@@ -635,7 +635,7 @@ pub fn models(
         if starts {
             let label = match group {
                 0 if favorite_count > 0 => Some(t("Favorites")),
-                1 if favorite_count > 0 => Some(t("All")),
+                1 if favorite_count > 0 => Some(crate::i18n::meaning(0x3771_eea5_f094_8aef, "All")),
                 2 => Some(t("Hidden from picker")),
                 _ => None,
             };
@@ -897,7 +897,7 @@ fn model_row(
             .tip(if direction < 0 {
                 t("Move up")
             } else {
-                t("Move down")
+                crate::i18n::meaning(0xf320_8165_e06e_fd92, "Move down")
             })
             .when(!enabled, |button| button.opacity(0.64).cursor_default())
             .when(enabled, |button| {

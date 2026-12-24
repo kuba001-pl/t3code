@@ -722,8 +722,12 @@ impl Element for InlineFlow {
                     // wrapped, so this leaf must not wrap independently.
                     let mut fragment_style = text_style.clone();
                     fragment_style.font_size = font_size.into();
-                    fragment_style.line_height =
-                        (fragment_size.height - insets.top - insets.bottom).into();
+                    // GPUI rounds the height and centers the glyphs in the
+                    // result; `rounding` keeps the baseline where it was.
+                    let height = fragment_size.height - insets.top - insets.bottom;
+                    let rounded = window.pixel_snap(height);
+                    let rounding = point(px(0.), (height - rounded) / 2.);
+                    fragment_style.line_height = rounded.into();
                     fragment_style.white_space = WhiteSpace::Nowrap;
                     fragment_style.text_align = TextAlign::Left;
                     let element = Inline::new(
@@ -757,7 +761,9 @@ impl Element for InlineFlow {
                             size(bounds.size.width, selection_bounds.size.height),
                         ))
                         .paragraph_rows(paragraph_rows)
-                        .paint_origin(flow_origin + origin + point(insets.left, insets.top))
+                        .paint_origin(
+                            flow_origin + origin + rounding + point(insets.left, insets.top),
+                        )
                         .into_any_element();
                     // The `Inline` is its own layout root, with no box around
                     // it: its text measures with the window's text style, so
@@ -767,7 +773,10 @@ impl Element for InlineFlow {
                             Some(fragment_style.subtract(&Default::default())),
                             |window| {
                                 element.prepaint_as_root(
-                                    flow_origin + origin + point(insets.left, insets.top),
+                                    flow_origin
+                                        + origin
+                                        + rounding
+                                        + point(insets.left, insets.top),
                                     size(
                                         AvailableSpace::Definite(
                                             fragment_size.width - insets.left - insets.right,
@@ -1120,7 +1129,7 @@ fn layout_measured_flow(
     #[cfg(test)]
     FLOW_LAYOUTS.with(|layouts| layouts.set(layouts.get() + 1));
     let rem_size = window.rem_size();
-    let line_height = plain_line_height(text_style, rem_size, window);
+    let line_height = plain_line_height(text_style, rem_size);
     let font_size = text_style.font_size.to_pixels(rem_size);
     let flow = FlowItems::new(items, font_size, rem_size);
     if flow.len() == 0 {
@@ -1244,6 +1253,14 @@ fn layout_measured_flow(
                         line_ascent = line_ascent.max(baseline - body_overflow_above);
                         line_descent =
                             line_descent.max(glyph_size.height - baseline - body_overflow_below);
+                        // A code span inherits the unitless line height, and its
+                        // own font sits lower in it: the line grows by the rest.
+                        if is_code {
+                            let line_height = line_height * *scale;
+                            let code_baseline = centered_baseline(&shaped_line, line_height);
+                            line_ascent = line_ascent.max(code_baseline);
+                            line_descent = line_descent.max(line_height - code_baseline);
+                        }
                         let trailing = subtext.len() - subtext.trim_end_matches(' ').len();
                         line_width += if trailing > 0 && item_start + end == line_range.end {
                             shaped_line.x_for_index(subtext.len() - trailing)
@@ -1431,7 +1448,7 @@ fn code_background(
     }
     let insets = code_insets(highlights, font_size, window.rem_size());
     let top = if style.padding.top.is_some() {
-        shaped_line.ascent - cap_height + insets.top
+        shaped_line.ascent.round() - cap_height + insets.top
     } else {
         vertical_padding
             + style
@@ -1441,7 +1458,7 @@ fn code_background(
                 .unwrap_or_default()
     };
     let bottom = if style.padding.bottom.is_some() {
-        shaped_line.descent + insets.bottom
+        shaped_line.descent.round() + insets.bottom
     } else {
         vertical_padding
             + style
@@ -2513,22 +2530,29 @@ fn shape_line(
 }
 
 /// The line height GPUI's text layout gives a plain line in `text_style`.
-/// Unlike `Window::line_height`, it is not first rounded to a whole logical
-/// pixel, which would make a flow line taller than a plain one.
-fn plain_line_height(text_style: &TextStyle, rem_size: Pixels, window: &Window) -> Pixels {
-    window.pixel_snap(
-        text_style
-            .line_height
-            .to_pixels(text_style.font_size, rem_size),
-    )
+/// Not rounded, as in a browser: the lines of a 22.75px line height are 23px
+/// apart only every fourth time.
+fn plain_line_height(text_style: &TextStyle, rem_size: Pixels) -> Pixels {
+    text_style
+        .line_height
+        .to_pixels(text_style.font_size, rem_size)
 }
 
-/// Returns where GPUI text painting puts the baseline of `shaped_line` in a
-/// box `line_height` tall: centered, even when the glyphs overflow the box.
+/// Whether GPUI's own text layout would round the line height of `text_style`,
+/// so that a long paragraph drifts away from its place on a web page.
+pub(super) fn has_fractional_lines(text_style: &TextStyle, window: &Window) -> bool {
+    let line_height = plain_line_height(text_style, window.rem_size());
+    (window.pixel_snap(line_height) - line_height).abs() > px(0.01)
+}
+
+/// Returns where a browser puts the baseline of `shaped_line` in a box
+/// `line_height` tall: centered, even when the glyphs overflow the box, with
+/// the ascent and descent in whole pixels.
 /// `ShapedLine::descent` is positive; do not substitute the signed
 /// `FontMetrics::descent` exposed by `TextSystem::baseline_offset` here.
 fn centered_baseline(shaped_line: &ShapedLine, line_height: Pixels) -> Pixels {
-    (line_height - shaped_line.ascent - shaped_line.descent) / 2. + shaped_line.ascent
+    let (ascent, descent) = (shaped_line.ascent.round(), shaped_line.descent.round());
+    (line_height - ascent - descent) / 2. + ascent
 }
 
 pub(super) fn slice_ranges<T, U>(
@@ -3813,7 +3837,7 @@ mod tests {
                 // whose FontMetrics descent is intentionally signed.
                 let body_runs = text_runs(1, &style, &[]);
                 let body_line = shape_line("a".into(), px(body_size), &body_runs, window);
-                let body_line_height = plain_line_height(&style, window.rem_size(), window);
+                let body_line_height = plain_line_height(&style, window.rem_size());
                 let plain_body_baseline = (body_line_height - body_line.ascent - body_line.descent)
                     / 2.
                     + body_line.ascent;
@@ -3919,7 +3943,7 @@ mod tests {
                         highlights: Arc::from([(script_range.clone(), highlight.clone())]),
                     }];
                     let layout = layout_flow(&items, &[None], &style, None, window, cx);
-                    let body_line_height = plain_line_height(&style, window.rem_size(), window);
+                    let body_line_height = plain_line_height(&style, window.rem_size());
                     assert_eq!(layout.size.height, body_line_height);
                     let body_runs = text_runs(1, &style, &[]);
                     let body_line = shape_line("m".into(), px(body_size), &body_runs, window);
@@ -4079,7 +4103,7 @@ mod tests {
         };
         window.update(|_, window, cx| {
             let superscript = mark_highlight(&TextMark::default().superscript(), &node_cx, cx);
-            let body_line_height = plain_line_height(&style, window.rem_size(), window);
+            let body_line_height = plain_line_height(&style, window.rem_size());
             let body_line = shape_line(
                 "x".into(),
                 font_size,

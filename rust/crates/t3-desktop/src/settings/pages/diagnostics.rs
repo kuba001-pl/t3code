@@ -150,15 +150,18 @@ fn cpu_time(seconds: f64) -> String {
     let digits = if seconds >= 10. { 1 } else { 2 };
     let short = round_to(seconds, digits);
     if short < 60. {
-        return format!("{}s", short_number(short, digits as usize));
+        let value = short_number(short, digits as usize);
+        return meant!(0x5316_e9d9_a5da_0eb9, "{value}s", value);
     }
     let minutes = seconds / 60.;
     let digits = if minutes >= 10. { 1 } else { 2 };
     let short = round_to(minutes, digits);
     if short < 60. {
-        return format!("{}m", short_number(short, digits as usize));
+        let value = short_number(short, digits as usize);
+        return meant!(0x0c53_d0b5_7b21_7d4b, "{value}m", value);
     }
-    format!("{}h", short_number(round_to(seconds / 3600., 2), 2))
+    let value = short_number(round_to(seconds / 3600., 2), 2);
+    meant!(0x23fe_7d8d_ce85_d3f8, "{value}h", value)
 }
 
 fn duration_seconds(value: f64) -> String {
@@ -190,9 +193,10 @@ fn diagnostics_duration(value: f64) -> String {
 fn window_label(window: i64) -> String {
     let minutes = (window as f64 / 60_000.).round() as i64;
     if minutes < 60 {
-        format!("{minutes}m")
+        meant!(0x2c50_aed5_9a4f_08c7, "{value}m", value = minutes)
     } else {
-        format!("{}h", (minutes as f64 / 60.).round() as i64)
+        let hours = (minutes as f64 / 60.).round();
+        meant!(0x7fd6_e543_b3d4_75d1, "{value}h", value = hours)
     }
 }
 
@@ -1265,7 +1269,11 @@ fn resource_telemetry(
                 t("Idle"),
                 format!(
                     "{}{}",
-                    bool_label("idle", t("Idle"), t("Active")),
+                    bool_label(
+                        "idle",
+                        crate::i18n::meaning(0x8d60_a0a2_7c14_6cab, "Idle"),
+                        crate::i18n::meaning(0x2cca_418a_60f6_3106, "Active")
+                    ),
                     idle_seconds.map_or(String::new(), |seconds| format!(
                         " · {}s",
                         seconds.round() as i64
@@ -3107,7 +3115,7 @@ fn telemetry_export(
         let status: Option<(String, Hsla)> = can_check.then(|| {
             if url.is_empty() {
                 return (
-                    crate::i18n::meaning(0x3b24_0ec4_e6df_5717, "Off").to_owned(),
+                    crate::i18n::meaning(0xaf08_2143_2672_6066, "Off").to_owned(),
                     gray,
                 );
             }

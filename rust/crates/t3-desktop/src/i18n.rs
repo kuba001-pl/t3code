@@ -354,6 +354,12 @@ impl Writer<'_> {
     }
 }
 
+/// [`meaning`] of a text with values.
+pub fn meant(id: u64, english: &str, values: &[(&str, String)]) -> String {
+    let found = catalog().get(&id);
+    found.map_or_else(|| plain(english, values), |text| written(text, values))
+}
+
 /// The message `english` names with these values, where the files have it.
 fn find(english: &str, values: &[(&str, String)]) -> Option<&'static str> {
     let mut names: Vec<&str> = values.iter().map(|(name, _)| *name).collect();
@@ -480,6 +486,14 @@ macro_rules! values {
 macro_rules! tr {
     ($english:literal $(, $($values:tt)*)?) => {
         $crate::i18n::format($english, $crate::values!(@each [] 0usize; $($($values)*)?))
+    };
+}
+
+/// `tr!` for one of several messages with the same English, by its id.
+#[macro_export]
+macro_rules! meant {
+    ($id:literal, $english:literal, $($values:tt)*) => {
+        $crate::i18n::meant($id, $english, $crate::values!(@each [] 0usize; $($values)*))
     };
 }
 

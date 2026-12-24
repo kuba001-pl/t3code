@@ -16,3 +16,5 @@ Patched third-party crates, wired in through `[patch.crates-io]` in `rust/Cargo.
   colour in the web app and never cross a paragraph or table cell.
   A text input can draw ranges in another font family (`set_font_families`), wrapped as drawn: the
   composer shows code as it is typed.
+  Lines of text are as far apart as the line height says, not a rounded one, and a line with
+  inline code is taller by as much as in a browser.

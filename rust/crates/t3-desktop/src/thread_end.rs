@@ -299,7 +299,7 @@ impl End<'_> {
             let label = if stopping {
                 t("Stopping...")
             } else {
-                t("Stop")
+                crate::i18n::meaning(0x4bf9_3278_18b5_8241, "Stop")
             };
             link("background-stop", label, false, theme)
                 .when(locked, |link| link.opacity(0.64))
@@ -683,7 +683,12 @@ impl End<'_> {
             .flex()
             .invisible()
             .group_hover(GROUP, Styled::visible)
-            .child(button("queue-up", "chevron-up", t("Move up"), up))
+            .child(button(
+                "queue-up",
+                "chevron-up",
+                crate::i18n::meaning(0xd01c_bbcb_bb35_45c6, "Move up"),
+                up,
+            ))
             .child(button("queue-down", "chevron-down", t("Move down"), down))
     }
 

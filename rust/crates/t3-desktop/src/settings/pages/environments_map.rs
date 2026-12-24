@@ -939,7 +939,7 @@ fn dropped_notice(
             )
             .child(
                 widgets::ghost_button("environments-map-dismiss", Some("x"), None, 24., theme)
-                    .tip(t("Dismiss"))
+                    .tip(crate::i18n::meaning(0xa9c0_09dd_c444_e832, "Dismiss"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.map.dropped = None;
                         cx.notify();
@@ -2325,6 +2325,8 @@ fn footer(
         .h(px(39.))
         .px_3()
         .bg(widgets::fade(theme.background, 0.5))
+        .border_t_1()
+        .border_color(widgets::fade(theme.border, 0.6))
         .child(
             div()
                 .flex()

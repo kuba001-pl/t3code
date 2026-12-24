@@ -744,8 +744,13 @@ fn task_row(
                         ))
                     })
                     .child(div().mx_1().my_1().h(px(1.)).bg(theme.border))
-                    .child(item("delete", "trash-2", t("Delete")).on_click(cx.listener(
-                        move |this, _, _, cx| {
+                    .child(
+                        item(
+                            "delete",
+                            "trash-2",
+                            crate::i18n::meaning(0xfdf2_73ca_647a_967f, "Delete"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_menu = None;
                             let id = delete_id.clone();
                             this.confirm(
@@ -756,8 +761,8 @@ fn task_row(
                                 },
                                 cx,
                             );
-                        },
-                    ))),
+                        })),
+                    ),
             ),
         )
         .with_priority(1)

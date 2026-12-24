@@ -970,7 +970,7 @@ fn builder(
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
-                .child(t("When")),
+                .child(crate::i18n::meaning(0xa871_9ef2_8bc7_0f35, "When")),
         )
         .child(
             div()

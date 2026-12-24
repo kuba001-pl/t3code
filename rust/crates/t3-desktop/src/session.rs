@@ -1935,7 +1935,9 @@ impl Session {
             .or_else(|| payload["sourceThreadId"].as_str());
         let machine = thread.map_or(&**self, |id| self.machine_of_thread(id));
         let Some((client, epoch)) = machine.commands() else {
-            on_done(self, Some(t("Not connected yet.").into()), cx);
+            self.later(cx, |this, cx| {
+                on_done(this, Some(t("Not connected yet.").into()), cx);
+            });
             return;
         };
         let request = bridge::spawn(resend_after_socket_loss(client, epoch, move |client| {
@@ -2137,6 +2139,18 @@ impl Session {
         self.open_on_host(payload, t("Unable to open path"), cx);
     }
 
+    /// Answers a call that failed at once after its caller is done: the caller is still borrowed.
+    fn later(
+        &self,
+        cx: &mut Context<Self>,
+        answer: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let this = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = this.update(cx, answer);
+        });
+    }
+
     /// The first item of a machine's stream (a subscription's snapshot), then unsubscribes.
     pub fn stream_first_on(
         &mut self,
@@ -2147,7 +2161,9 @@ impl Session {
         on_done: impl FnOnce(&mut Self, Result<Value, String>, &mut Context<Self>) + 'static,
     ) {
         let Some(client) = self.machine(server).client().cloned() else {
-            on_done(self, Err(t("Not connected yet.").into()), cx);
+            self.later(cx, |this, cx| {
+                on_done(this, Err(t("Not connected yet.").into()), cx);
+            });
             return;
         };
         let request = bridge::spawn(async move {
@@ -2427,6 +2443,29 @@ impl Session {
                 (project.server, key, json!({ "resource": resource }))
             })
             .collect();
+        self.fetch_favicons(wanted, cx);
+    }
+
+    /// Images of a project's folder, small, for the picker of its icon.
+    pub fn load_pictures(
+        &mut self,
+        server: ServerKey,
+        cwd: &str,
+        paths: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let wanted = paths
+            .into_iter()
+            .filter(|(key, _)| !self.favicon_loading.contains(key))
+            .map(|(key, path)| {
+                let resource = json!({"_tag": "draft-workspace-file", "cwd": cwd, "path": path});
+                (server, key, json!({ "resource": resource }))
+            })
+            .collect();
+        self.fetch_favicons(wanted, cx);
+    }
+
+    fn fetch_favicons(&mut self, wanted: Vec<(ServerKey, String, Value)>, cx: &mut Context<Self>) {
         for (server, key, payload) in wanted {
             let Some((base, token)) = self.machine(server).media().cloned() else {
                 continue;

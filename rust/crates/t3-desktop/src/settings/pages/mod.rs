@@ -31,6 +31,7 @@ mod scheduled_deliveries;
 mod scheduled_editor;
 pub mod scheduled_tasks;
 pub use more::LICENSES_SEARCH_OPEN;
+mod project;
 mod provider_models;
 mod provider_sections;
 mod provider_setup;
@@ -689,6 +690,24 @@ impl SettingsView {
     ) -> super::lock::Saved {
         let default = store::default_of(key);
         let locked = self.lock(key, cx);
+        let scope = self.project_scope(cx);
+        if !scope.is_empty() && !store::is_client_key(key) {
+            let own = (scope.iter()).any(|(at, _)| self.projects_own(*at, key, cx).is_some());
+            let reset = (own && locked.is_none()).then(|| {
+                widgets::reset_button(SharedString::from(format!("{id}-reset")), theme)
+                    .tip(t("Reset to inherited value"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.update_project(&serde_json::Map::new(), &[key], cx);
+                    }))
+            });
+            let source = self.value_source(id, key, theme, cx);
+            let marks = (reset.is_some() || source.is_some()).then(|| {
+                let marks = div().flex().gap(dp(6.));
+                marks.children(reset).children(source).into_any_element()
+            });
+            return super::lock::Saved { marks, locked };
+        }
         let resets = locked.is_none()
             && !WITHOUT_RESET.contains(&key)
             && (self.mixed(key, cx) || self.value(key, cx) != default);

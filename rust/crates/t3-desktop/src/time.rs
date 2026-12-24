@@ -118,35 +118,42 @@ pub fn format_duration(seconds: f64) -> String {
     }
     if seconds < 10. {
         let tenths = (seconds * 10.).round() / 10.;
-        return if tenths.fract() == 0. {
-            format!("{}s", tenths as i64)
-        } else {
-            format!("{tenths:.1}s")
-        };
+        return meant!(0x714f_c585_94f9_60e9, "{seconds}s", seconds = tenths);
     }
     if seconds < 59.5 {
-        return format!("{}s", seconds.round() as i64);
+        return meant!(
+            0x714f_c585_94f9_60e9,
+            "{seconds}s",
+            seconds = seconds.round()
+        );
     }
     let total = seconds.round() as i64;
     let (hours, minutes, secs) = (total / 3600, (total % 3600) / 60, total % 60);
     if hours == 0 {
-        return format!("{minutes}m {secs}s");
+        return meant!(
+            0xe52d_745d_b2bf_c09c,
+            "{minutes}m {seconds}s",
+            minutes,
+            seconds = secs
+        );
     }
-    let mut parts = vec![format!("{hours}h")];
-    if minutes > 0 {
-        parts.push(format!("{minutes}m"));
+    match (minutes, secs) {
+        (0, 0) => meant!(0x410d_2daf_a1c2_4692, "{hours}h", hours),
+        (0, _) => tr!("{hours}h {seconds}s", hours, seconds = secs),
+        _ => tr!(
+            "{hours}h {minutes}m {seconds}s",
+            hours,
+            minutes,
+            seconds = secs
+        ),
     }
-    if secs > 0 || minutes > 0 {
-        parts.push(format!("{secs}s"));
-    }
-    parts.join(" ")
 }
 
 /// The live "Working for" timer: whole seconds, then `format_duration` from a minute.
 pub fn format_timer(elapsed_ms: i64) -> String {
     let seconds = elapsed_ms.max(0) / 1000;
     if seconds < 60 {
-        format!("{seconds}s")
+        meant!(0x714f_c585_94f9_60e9, "{seconds}s", seconds)
     } else {
         format_duration(seconds as f64)
     }
@@ -338,18 +345,17 @@ pub fn now() -> i64 {
         .map_or(0, |elapsed| elapsed.as_secs() as i64)
 }
 
-/// The web sidebar's compact age: "now", "5m", "2h", "3d", "6w".
+/// The web sidebar's compact age: "now", "5m", "2h", "30d".
 pub fn relative(iso: &str, now: i64) -> String {
     let Some(at) = parse_iso(iso) else {
         return String::new();
     };
     let seconds = (now - at).max(0);
     match seconds {
-        0..60 => "now".into(),
-        60..3_600 => format!("{}m", seconds / 60),
-        3_600..86_400 => format!("{}h", seconds / 3_600),
-        86_400..604_800 => format!("{}d", seconds / 86_400),
-        _ => format!("{}w", seconds / 604_800),
+        0..60 => crate::i18n::meaning(0xe919_52ce_5869_d80c, "now").into(),
+        60..3_600 => meant!(0xa97d_902d_2ae1_5d65, "{count}m", count = seconds / 60),
+        3_600..86_400 => meant!(0x0cb3_ef0a_31d3_78bd, "{count}h", count = seconds / 3_600),
+        _ => meant!(0x1c5b_bc27_975d_e5fd, "{count}d", count = seconds / 86_400),
     }
 }
 
@@ -406,5 +412,6 @@ mod tests {
         assert_eq!(relative("2026-12-12T12:00:00Z", at + 300), "5m");
         assert_eq!(relative("2026-12-12T12:00:00Z", at + 7_200), "2h");
         assert_eq!(relative("2026-12-12T12:00:00Z", at + 3 * 86_400), "3d");
+        assert_eq!(relative("2026-12-12T12:00:00Z", at + 45 * 86_400), "45d");
     }
 }

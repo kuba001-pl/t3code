@@ -1869,7 +1869,7 @@ fn endpoint_field(
                     widgets::outline_button(
                         "sched-webhook-rotate",
                         None,
-                        t("Rotate"),
+                        crate::i18n::meaning(0x6402_ef27_1989_506f, "Rotate"),
                         false,
                         theme,
                     )
@@ -2355,7 +2355,10 @@ fn base_branch(
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
                     .child(icon("refresh-cw", dp(12.), theme.muted_foreground))
-                    .child(t("Start from remote")),
+                    .child(crate::i18n::meaning(
+                        0x24f2_07ab_3dee_1a15,
+                        "Start from remote",
+                    )),
             )
             .child(
                 div()
@@ -2544,7 +2547,10 @@ fn schedule_section(
             .flex()
             .items_center()
             .gap_2()
-            .child(label(t("Run on"), theme))
+            .child(label(
+                crate::i18n::meaning(0xb2c8_55fe_7aff_25cf, "Run on"),
+                theme,
+            ))
             .child(div().w(dp(224.)).child(dialogs::input(
                 view,
                 RUN_AT,
@@ -2713,7 +2719,12 @@ fn webhook_fields(
                     .flex()
                     .gap_3()
                     .child(cell(select_field(t("Encoding"), encoding_select, theme)))
-                    .child(cell(field(t("Secret"), None, secret, theme))),
+                    .child(cell(field(
+                        crate::i18n::meaning(0xd850_6254_b2ca_66a2, "Secret"),
+                        None,
+                        secret,
+                        theme,
+                    ))),
             )
     });
     div()

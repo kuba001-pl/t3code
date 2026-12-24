@@ -1010,11 +1010,12 @@ pub fn one_line(text: &str) -> String {
 /// `workflowStepTime`: 0.3s, 9.7s, 12s, then minutes.
 pub fn step_time(ms: i64) -> String {
     if ms < 9_950 && ms % 1000 != 0 {
-        return format!("{:.1}s", ms.max(100) as f64 / 1000.);
+        let seconds = format!("{:.1}", ms.max(100) as f64 / 1000.);
+        return meant!(0x714f_c585_94f9_60e9, "{seconds}s", seconds);
     }
     let seconds = (ms as f64 / 1000.).round() as i64;
     if seconds < 60 {
-        return format!("{seconds}s");
+        return meant!(0x714f_c585_94f9_60e9, "{seconds}s", seconds);
     }
     format_duration(ms as f64 / 1000.)
 }

@@ -154,7 +154,6 @@ impl Workspace {
         }
         self.branch_toolbar.update(cx, |strip, cx| match command {
             "composer.host" => strip.toggle_run_on(window, cx),
-            "composer.mode" => strip.toggle_permissions(window, cx),
             "composer.workspace" if strip.offers_workspaces(cx) => strip.toggle_menu(window, cx),
             "composer.previousWorktree" => {
                 if strip.use_previous_worktree(cx) {
@@ -1404,6 +1403,22 @@ impl Workspace {
                 SettingsEvent::EditScript { project, script } => {
                     this.edit_project_script(project.clone(), script.as_ref(), window, cx);
                 }
+                SettingsEvent::PickIconFile {
+                    server,
+                    cwd,
+                    project,
+                } => {
+                    if this.palette.is_none() {
+                        this.toggle_palette(window, cx);
+                    }
+                    if let Some(palette) = this.palette.clone() {
+                        let elsewhere = this.session.read(cx).primary().key == *server;
+                        let target = (*server, cwd.clone(), project.clone());
+                        palette.update(cx, |palette, cx| {
+                            palette.open_icon_files(target, elsewhere, window, cx);
+                        });
+                    }
+                }
                 SettingsEvent::OpenWelcome => {
                     this.close_settings(window, cx);
                     this.welcome_open = true;
@@ -1581,6 +1596,32 @@ impl Workspace {
                     this.close_palette(false, window, cx);
                     this.toggle_theme_editor(window, cx);
                 }
+                PaletteEvent::PickIcon(path) => {
+                    this.close_palette(false, window, cx);
+                    this.set_project_icon(path, cx);
+                }
+                PaletteEvent::BrowseIcon => {
+                    let picked = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+                        files: true,
+                        directories: false,
+                        multiple: false,
+                        prompt: Some(t("Choose project icon").into()),
+                    });
+                    cx.spawn_in(window, async move |this, cx| {
+                        let Ok(Ok(Some(paths))) = picked.await else {
+                            return;
+                        };
+                        let Some(path) = paths.first().map(|path| path.display().to_string())
+                        else {
+                            return;
+                        };
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.close_palette(false, window, cx);
+                            this.set_project_icon(&path, cx);
+                        });
+                    })
+                    .detach();
+                }
                 PaletteEvent::LinkPullRequest(thread) => {
                     this.link_pull_request(thread.clone(), window, cx);
                 }
@@ -1588,6 +1629,12 @@ impl Workspace {
         ));
         self.palette = Some(palette);
         cx.notify();
+    }
+
+    fn set_project_icon(&self, path: &str, cx: &mut Context<Self>) {
+        if let Some(settings) = &self.settings {
+            settings.update(cx, |settings, cx| settings.set_project_file(path, cx));
+        }
     }
 
     /// `filePicker.toggle` and `projectSearch.toggle`.

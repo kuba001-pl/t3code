@@ -184,9 +184,9 @@ impl Composer {
             "composer.decreaseEffort" => self.step_effort(false, window, cx),
             "modelPicker.toggle" => self.set_picker_open(!self.picker_open, window, cx),
             "composer.effort" => self.show_effort(window, cx),
-            "composer.mode" if !draft => {
+            "composer.mode" => {
                 let (mode, default) = self.runtime_modes(cx);
-                let menu = if mode == default {
+                let menu = if draft || mode == default {
                     if !self.picker_open {
                         self.set_picker_open(true, window, cx);
                     }

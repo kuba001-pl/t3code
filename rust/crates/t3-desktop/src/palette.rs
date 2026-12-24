@@ -153,6 +153,8 @@ enum ItemIcon {
     /// A source control host's mark.
     Host(String),
     File(String),
+    /// An image of the project, by its key and path.
+    Picture(String, String),
     Project(ProjectId),
     /// Submenu options draw no icon.
     None,
@@ -268,6 +270,10 @@ pub enum PaletteEvent {
     },
     ToggleThemeEditor,
     LinkPullRequest(ThreadId),
+    /// Close, then make this file the icon of the project the settings are about.
+    PickIcon(String),
+    /// The same with a file from anywhere on this computer.
+    BrowseIcon,
 }
 
 /// The folder listing for the typed directory (`filesystem.browse`).
@@ -288,6 +294,8 @@ pub struct Palette {
     stack: Vec<(View, String)>,
     browse: BrowseState,
     finder: finder::Finder,
+    /// Set while the palette only picks a project's icon.
+    icon_target: Option<finder::Target>,
     /// The machine picked for a project to add.
     on: Option<ServerKey>,
     /// What Copy thread copies, as the workspace was when the palette opened.
@@ -376,6 +384,7 @@ impl Palette {
             stack: Vec::new(),
             browse: BrowseState::default(),
             finder: finder::Finder::default(),
+            icon_target: None,
             on: None,
             creating: false,
             hosts: None,
@@ -432,6 +441,12 @@ impl Palette {
 
     /// Back to the view under this one (`popView`).
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picking_icon().is_some() {
+            cx.emit(PaletteEvent::Close {
+                focus_composer: false,
+            });
+            return;
+        }
         let (view, query) = self.stack.pop().unwrap_or((View::Root, String::new()));
         self.show(view, query, window, cx);
     }
@@ -1924,7 +1939,7 @@ impl Palette {
                 items: Self::appearance_items(cx),
             }],
             View::Snooze => vec![Group {
-                label: t("Snooze"),
+                label: crate::i18n::meaning(0x05c1_a270_adf3_cba8, "Snooze"),
                 items: self.thread_submenu_items(View::Snooze, session, cx),
             }],
             View::AutoSettle => vec![Group {
@@ -1975,7 +1990,7 @@ impl Palette {
                 (t("Change theme"), self.theme_items()),
                 (t("Change appearance"), Self::appearance_items(cx)),
                 (
-                    t("Snooze"),
+                    crate::i18n::meaning(0x05c1_a270_adf3_cba8, "Snooze"),
                     self.thread_submenu_items(View::Snooze, session, cx),
                 ),
                 (
@@ -2235,6 +2250,12 @@ impl Palette {
             }
             Act::LinkPullRequest(thread) => {
                 cx.emit(PaletteEvent::LinkPullRequest(thread));
+                return;
+            }
+            Act::OpenFile(path) if self.picking_icon().is_some() => {
+                if !self.finder_waits() {
+                    cx.emit(PaletteEvent::PickIcon(path));
+                }
                 return;
             }
             Act::OpenFile(path) => {
@@ -3068,10 +3089,30 @@ impl Palette {
                 project_icon(project, &item.title, dp(16.), theme)
             }
             ItemIcon::File(path) => crate::file_icons::entry_icon(path, dp(16.), theme),
+            ItemIcon::Picture(key, path) => {
+                let picture = crate::project_icon::picture(key).map(|image| {
+                    gpui_kit::img(gpui_kit::ImageSource::Image(image))
+                        .max_w(dp(32.))
+                        .max_h(dp(32.))
+                        .rounded(dp(4.))
+                        .into_any_element()
+                });
+                div()
+                    .flex()
+                    .size(dp(32.))
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        picture
+                            .unwrap_or_else(|| crate::file_icons::entry_icon(path, dp(16.), theme)),
+                    )
+                    .into_any_element()
+            }
             ItemIcon::Host(kind) => crate::ui::host_mark(kind, dp(16.), theme.muted_foreground),
             ItemIcon::None => div().into_any_element(),
         };
         let has_icon = !matches!(item.icon, ItemIcon::None);
+        let pictured = matches!(item.icon, ItemIcon::Picture(..));
         let inline = match &item.detail {
             Detail::Theme { at, .. } => match self.themes[*at].modes()[..] {
                 [Appearance::Light] => Some(t("For light mode").to_owned()),
@@ -3151,8 +3192,12 @@ impl Palette {
                     .line_height(dp(16.))
                     .text_color(meta)
                     .when(*current, |row| {
-                        row.child(div().flex_none().child(t("Current")))
-                            .child(meta_dot(theme))
+                        row.child(
+                            div()
+                                .flex_none()
+                                .child(crate::i18n::meaning(0xf844_c41f_ac2d_339c, "Current")),
+                        )
+                        .child(meta_dot(theme))
                     })
                     .children(place.0.map(|name| icon(name, dp(12.), meta)))
                     .child(div().flex_none().child(place.1))
@@ -3214,6 +3259,7 @@ impl Palette {
                     .flex_1()
                     .min_w_0()
                     .gap_2()
+                    .when(pictured, Styled::items_center)
                     // The empty icon column keeps its gap.
                     .when(!has_icon, Styled::pl_2)
                     .when(has_icon, |row| {
@@ -3222,7 +3268,7 @@ impl Palette {
                                 .flex()
                                 .flex_none()
                                 .items_center()
-                                .h(dp(20.))
+                                .h(dp(if pictured { 32. } else { 20. }))
                                 .child(item_icon),
                         )
                     })
@@ -3309,12 +3355,14 @@ impl Palette {
                             .gap_2()
                             .text_xs()
                             .text_color(meta)
-                            .when(current, |end| end.child(t("Current")))
-                            .child(div().flex().items_center().gap_1().children(
-                                card.modes().into_iter().map(|mode| {
-                                    card.drawing(mode).size(dp(12.)).flex_none().rounded_full()
-                                }),
-                            )),
+                            .when(current, |end| {
+                                end.child(crate::i18n::meaning(0x02c3_40f8_d0bb_7649, "Current"))
+                            })
+                            .child(
+                                div().flex().items_center().gap_1().children(
+                                    card.modes().into_iter().map(|mode| card.dot(mode, cx)),
+                                ),
+                            ),
                     )
                 },
             )
@@ -3324,7 +3372,7 @@ impl Palette {
                         .flex_none()
                         .text_xs()
                         .text_color(meta)
-                        .child(t("Current")),
+                        .child(crate::i18n::meaning(0x02c3_40f8_d0bb_7649, "Current")),
                 )
             })
             .children(trailing)
@@ -3373,7 +3421,28 @@ impl Palette {
             .into_any_element()
     }
 
-    fn footer(&self, action: Option<&'static str>, theme: &Theme) -> impl IntoElement + use<> {
+    fn footer(
+        &self,
+        action: Option<&'static str>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let foreground = theme.foreground;
+        let elsewhere = (self.picking_icon() == Some(true)).then(|| {
+            let manager = if cfg!(target_os = "macos") {
+                "Finder"
+            } else {
+                crate::i18n::meaning(0x3a04_6338_454e_5d36, "Files")
+            };
+            div()
+                .id("palette-elsewhere")
+                .px_2()
+                .text_xs()
+                .cursor_pointer()
+                .hover(move |style| style.text_color(foreground))
+                .child(tr!("Open in {fileManager}", fileManager = manager))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(PaletteEvent::BrowseIcon)))
+        });
         let key_bg = theme.foreground.opacity(0.08);
         let hint = |keys: Vec<AnyElement>, label: &'static str| {
             div()
@@ -3426,13 +3495,14 @@ impl Palette {
                     })
                     .child(hint(
                         vec![text_key("Esc")],
-                        if self.finding() {
+                        if self.finding() && self.picking_icon().is_none() {
                             t("Back")
                         } else {
                             t("Close")
                         },
                     )),
             )
+            .children(elsewhere)
             .when(self.messages.pending(), |footer| {
                 footer.child(
                     div()
@@ -3520,15 +3590,16 @@ impl Render for Palette {
                 0..count
             };
             if shown.start > 0 {
-                rows.push(Self::file_spacer(shown.start));
+                rows.push(self.file_spacer(shown.start));
             }
+            self.load_pictures(&group.items[shown.clone()], cx);
             for item in &group.items[shown.clone()] {
                 let at = index + shown.start;
                 rows.push(self.row(item, at, active == Some(at), &theme, cx));
                 index += 1;
             }
             if shown.end < count {
-                rows.push(Self::file_spacer(count - shown.end));
+                rows.push(self.file_spacer(count - shown.end));
             }
         }
         let browsing = self.browsing(cx);
@@ -3770,7 +3841,9 @@ impl Render for Palette {
         });
         let options = (self.view == View::Contents).then(|| self.search_options(&theme, cx));
         let contents = (self.view == View::Contents).then(|| self.contents(&theme, cx));
-        let footer_action = if self.finding() {
+        let footer_action = if self.picking_icon().is_some() {
+            Some(t("Select icon"))
+        } else if self.finding() {
             Some(t("Open file"))
         } else if self.view == View::NewProject {
             Some(if active.is_none() {
@@ -3836,7 +3909,7 @@ impl Render for Palette {
                             div()
                                 .relative()
                                 .h(dp(36.))
-                                .pl(dp(32.))
+                                .pl(dp(33.))
                                 .when(accessory.is_some(), |row| {
                                     row.pr(dp(if will_create || browse_highlighted {
                                         152.
@@ -3850,15 +3923,18 @@ impl Render for Palette {
                                         .absolute()
                                         .left(dp(10.))
                                         .top(dp(10.))
+                                        .opacity(0.8)
                                         .child(search_icon),
                                 )
                                 .child(
-                                    Input::new(&self.input)
-                                        .appearance(false)
-                                        .disabled(self.finding() && !self.has_target())
-                                        .px_0()
-                                        .h(dp(36.))
-                                        .text_sm(),
+                                    div().relative().top(px(1.5)).child(
+                                        Input::new(&self.input)
+                                            .appearance(false)
+                                            .disabled(self.finding() && !self.has_target())
+                                            .px_0()
+                                            .h(dp(36.))
+                                            .text_sm(),
+                                    ),
                                 )
                                 .children(accessory)
                                 .children(options),
@@ -3917,6 +3993,7 @@ impl Render for Palette {
                                     .rounded_t(dp(12.))
                                     .children(rows),
                             )
+                            .child(crate::ui::scroll_fades(&self.scroll, 24., theme.background))
                             .child(
                                 crate::ui::scrollbar(
                                     &self.scroll,
@@ -3927,7 +4004,7 @@ impl Render for Palette {
                             )
                             .into_any_element()
                     })
-                    .child(self.footer(footer_action, &theme)),
+                    .child(self.footer(footer_action, &theme, cx)),
             )
             .with_animation(
                 if self.leaving {

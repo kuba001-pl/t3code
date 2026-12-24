@@ -1074,8 +1074,8 @@ impl Render for UsageView {
                     .flex()
                     .flex_col()
                     .size_full()
-                    .max_w(px(1280.))
-                    .max_h(px(960.))
+                    .max_w(dp(1280.))
+                    .max_h(dp(960.))
                     .overflow_hidden()
                     .rounded(if inset > px(0.) { dp(16.) } else { px(0.) })
                     .when(inset > px(0.), |popup| {

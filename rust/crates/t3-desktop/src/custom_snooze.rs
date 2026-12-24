@@ -743,7 +743,7 @@ impl CustomSnooze {
                     }])
                     .text_color(theme.primary_foreground)
                     .hover(move |style| style.bg(primary_hover))
-                    .child(t("Snooze"))
+                    .child(crate::i18n::meaning(0x8637_f525_04a3_e1d3, "Snooze"))
                     .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
             )
             .into_any_element()

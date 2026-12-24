@@ -1509,8 +1509,9 @@ impl BranchToolbar {
                     .cursor_pointer()
                     .text_sm()
                     .text_color(theme.foreground)
-                    .when(selected, |row| row.bg(theme.foreground.opacity(0.08)))
+                    // `SelectItem`: the picked one keeps its fill when it is highlighted.
                     .when(highlighted, |row| row.bg(theme.accent))
+                    .when(selected, |row| row.bg(theme.foreground.opacity(0.08)))
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered {
                             this.menu_highlight = Some(index);
@@ -1808,7 +1809,10 @@ impl BranchToolbar {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
                     .child(icon("refresh-cw", dp(12.), theme.muted_foreground))
-                    .child(t("Start from remote")),
+                    .child(crate::i18n::meaning(
+                        0x24f2_07ab_3dee_1a15,
+                        "Start from remote",
+                    )),
             )
             .child(
                 div()

@@ -54,7 +54,10 @@ impl Machine {
             t("Next retry"),
             retry_at.map(|at| crate::time::iso_from_ms(crate::time::unix_ms(at))),
         );
-        fact(t("Route"), Some(t("Direct").into()));
+        fact(
+            t("Route"),
+            Some(crate::i18n::meaning(0xbb65_b41e_1b95_fb8b, "Direct").into()),
+        );
         fact(t("App version"), Some(env!("CARGO_PKG_VERSION").into()));
         fact(t("Host version"), self.server_version().map(str::to_owned));
         fact(t("Error"), Some(failure.detail.clone()));

@@ -284,7 +284,7 @@ fn load_gauges(sample: &Value, machine: &Machine) -> Vec<Gauge> {
     let cpus = number("cpuCount").unwrap_or_default() as usize;
     let load = number("cpuUtilization").map(|part| percent(part, 1.));
     let mut gauges = vec![Gauge {
-        label: t("CPU").into(),
+        label: crate::i18n::meaning(0xa249_c54a_2e2d_e3b4, "CPU").into(),
         fill: load,
         tone: worst,
         tick: None,

@@ -574,21 +574,27 @@ impl Render for ScriptEditor {
         let footer = dialog::bare_footer()
             .when(self.editing, |footer| {
                 footer.child(
-                    dialog::outline_button(false, "script-delete", t("Delete"), delete, &theme)
-                        .mr_auto()
-                        .text_color(theme.destructive)
-                        .when(saving, |button| button.opacity(0.64))
-                        .when(!saving, |button| {
-                            button.on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(id) = this.id.clone() {
-                                    cx.emit(DeleteScript {
-                                        project: this.project.clone(),
-                                        name: this.name.read(cx).value().to_string(),
-                                        id,
-                                    });
-                                }
-                            }))
-                        }),
+                    dialog::outline_button(
+                        false,
+                        "script-delete",
+                        crate::i18n::meaning(0xf02c_b349_294e_714e, "Delete"),
+                        delete,
+                        &theme,
+                    )
+                    .mr_auto()
+                    .text_color(theme.destructive)
+                    .when(saving, |button| button.opacity(0.64))
+                    .when(!saving, |button| {
+                        button.on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(id) = this.id.clone() {
+                                cx.emit(DeleteScript {
+                                    project: this.project.clone(),
+                                    name: this.name.read(cx).value().to_string(),
+                                    id,
+                                });
+                            }
+                        }))
+                    }),
                 )
             })
             .child(

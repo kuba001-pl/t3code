@@ -160,8 +160,8 @@ pub fn browser(
         .as_f64()
         .unwrap_or(1.);
     let appearance = match view.str("browserDefaultAppearance", cx).as_str() {
-        "light" => t("Light"),
-        "dark" => t("Dark"),
+        "light" => crate::i18n::meaning(0xa5e2_0701_f9d2_dcdd, "Light"),
+        "dark" => crate::i18n::meaning(0xaf21_5abf_c06b_0968, "Dark"),
         _ => crate::i18n::meaning(0x8001_5361_e96c_9fa9, "System"),
     };
     let advanced = vec![unavailable(
@@ -172,7 +172,7 @@ pub fn browser(
                     t("Tab size for you and agents. Fill fits the panel; other sizes show the device toolbar."),
                 )
                 .control(inert_select(
-                    if viewport["_tag"] == "fill" { "Fill" } else { t("Custom") },
+                    if viewport["_tag"] == "fill" { "Fill" } else { crate::i18n::meaning(0x3513_55c7_f622_7ad5, "Custom") },
                     160.,
                     theme,
                 ))
@@ -210,7 +210,10 @@ pub fn browser(
                 ("brave", "Brave Search"),
                 ("kagi", "Kagi"),
                 ("ecosia", "Ecosia"),
-                ("custom", t("Custom")),
+                (
+                    "custom",
+                    crate::i18n::meaning(0x3513_55c7_f622_7ad5, "Custom"),
+                ),
             ]),
             160.,
             theme,

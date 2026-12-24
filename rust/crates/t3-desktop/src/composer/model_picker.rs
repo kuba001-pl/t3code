@@ -1122,7 +1122,7 @@ impl Composer {
                             )
                             .child(div().mt_1().text_xs().text_color(muted).child(
                                 unusable.map_or_else(
-                                    || counted(models, "{count} model", "{count} models"),
+                                    || counted(models, "{n} model", "{n} models"),
                                     str::to_owned,
                                 ),
                             )),

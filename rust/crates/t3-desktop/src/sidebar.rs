@@ -58,7 +58,7 @@ pub struct Sidebar {
     /// The listed threads by shelf, sorted; rebuilt when the shell, the settings or the search
     /// change, or a snooze wakes.
     shelves: Shelves,
-    shelves_for: Option<(u64, u64, Grouping, Option<String>, Arrangement)>,
+    shelves_for: Option<(u64, u64, (Grouping, Value), Option<String>, Arrangement)>,
     arrangement: Arrangement,
     /// The project folders, while the setting asks for them.
     folders: Vec<folders::Folder>,
@@ -106,6 +106,9 @@ pub struct Sidebar {
     /// The session state cards show (shell, providers, selection); other changes don't redraw.
     seen: (u64, u64, Selection, crate::session::Page),
     scroll: gpui_kit::ScrollHandle,
+    /// The open thread, and whether the list still has to scroll to it (`useActiveRowReveal`).
+    shown: Option<ThreadId>,
+    reveal: Rc<std::cell::Cell<bool>>,
     gesture: Option<drag::Gesture>,
     probes: drag::Probes,
     /// The header's toggle, focused when the mobile sheet opens (the sheet's first tab stop).
@@ -368,6 +371,8 @@ impl Sidebar {
             hold: None,
             seen,
             scroll: gpui_kit::ScrollHandle::new(),
+            shown: None,
+            reveal: Rc::default(),
             gesture: None,
             probes: drag::Probes::default(),
             _subscriptions: subscriptions,
@@ -918,6 +923,10 @@ impl Sidebar {
         div()
             .id(SharedString::from(format!("thread-{}", thread.id)))
             .relative()
+            .when(
+                self.reveal.get() && self.shown.as_ref() == Some(&thread.id),
+                |row| row.child(crate::ui::reveal(&self.scroll, self.reveal.clone())),
+            )
             .children(self.row_card(thread, cx))
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,
@@ -1443,7 +1452,7 @@ impl Sidebar {
             ),
             _ => (
                 "settled-shelf",
-                t("Settled"),
+                crate::i18n::meaning(0x663f_4b25_5cfd_45d7, "Settled"),
                 shelves.settled.len(),
                 self.settled_open,
             ),
@@ -1583,6 +1592,7 @@ impl Sidebar {
 
     fn footer(&self, issues: bool, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
         let hover = theme.sidebar_row_hover;
+        let lit = theme.sidebar_foreground;
         let item = |name: &'static str, label: &'static str| {
             div()
                 .id(label)
@@ -1593,9 +1603,10 @@ impl Sidebar {
                 .size(dp(32.))
                 .rounded(dp(6.))
                 .cursor_pointer()
+                .group(label)
                 .hover(move |style| style.bg(hover))
                 .tip(label)
-                .child(icon(name, dp(16.), theme.sidebar_icon))
+                .child(crate::ui::nav_icon(name, label, false, theme))
         };
         let session = self.session.read(cx);
         let undo = session.undo.as_ref().map(|notice| {
@@ -1644,23 +1655,25 @@ impl Sidebar {
                 .child(
                     div()
                         .id("sidebar-back")
+                        .group("back")
                         .flex()
                         .flex_1()
                         .items_center()
                         .gap_2()
                         .h(dp(32.))
-                        .px_2()
+                        .px(dp(10.))
                         .rounded(dp(6.))
                         .cursor_pointer()
-                        .hover(move |style| style.bg(hover))
+                        .hover(move |style| style.bg(hover).text_color(lit))
                         .text_sm()
-                        .text_color(theme.sidebar_foreground)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.sidebar_muted_foreground.opacity(0.8))
                         .on_click(move |_, _, cx| {
                             session.update(cx, |session, cx| {
                                 session.open_page(crate::session::Page::Chat, cx);
                             });
                         })
-                        .child(icon("arrow-left", dp(16.), theme.sidebar_icon))
+                        .child(crate::ui::nav_icon("arrow-left", "back", false, theme))
                         .child(t("Back")),
                 );
         }
@@ -1693,11 +1706,17 @@ impl Sidebar {
             // Issues only when the server advertises them (`useIssuesSupported`).
             .when(issues && !hides("issues"), |row| {
                 let session = self.session.clone();
-                row.child(item("circle-dot", t("Issues")).on_click(move |_, _, cx| {
-                    session.update(cx, |session, cx| {
-                        session.open_page(crate::session::Page::Issues, cx);
-                    });
-                }))
+                row.child(
+                    item(
+                        "circle-dot",
+                        crate::i18n::meaning(0xb1b6_544a_2908_aef6, "Issues"),
+                    )
+                    .on_click(move |_, _, cx| {
+                        session.update(cx, |session, cx| {
+                            session.open_page(crate::session::Page::Issues, cx);
+                        });
+                    }),
+                )
             })
             .when(!hides("usage"), |row| {
                 let session = self.session.clone();
@@ -1719,7 +1738,10 @@ impl Sidebar {
         let key = (
             session.shell_version,
             session.config_version,
-            Grouping::current(cx),
+            (
+                Grouping::current(cx),
+                crate::settings::store::client_read(crate::project_groups::RULES, cx),
+            ),
             order.as_str().map(str::to_owned),
             arrangement.clone(),
         );
@@ -1812,6 +1834,15 @@ impl Render for Sidebar {
         let theme = theme(cx).clone();
         self.refresh_shelves(cx);
         self.refresh_search(cx);
+        let open = match &self.session.read(cx).selection {
+            Selection::Thread(id) => Some(id.clone()),
+            _ => None,
+        };
+        if open.is_some() && self.shown != open {
+            // A row under the pointer was just clicked, so it is in view.
+            self.reveal.set(self.hovered != open);
+            self.shown = open;
+        }
         let toggled = crate::thread_groups::toggled(cx);
         let pressure = self.pressure_notice(&theme, cx);
         let header = self.header(&theme, crate::theme::is_mobile(window), cx);

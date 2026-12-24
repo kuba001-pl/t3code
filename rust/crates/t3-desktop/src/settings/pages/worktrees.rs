@@ -23,7 +23,7 @@ pub fn render(
         let field = view.text_field(
             "worktrees-directory",
             &directory,
-            crate::i18n::meaning(0x32cf_7644_d9c2_ba41, "Default"),
+            t("Default"),
             Some(234.),
             window,
             cx,
@@ -41,7 +41,10 @@ pub fn render(
     }
     creation.push(view.switch_row(
         "start-from-origin",
-        t("Uses the latest commit of the base branch’s tracked remote branch, even if its name differs. Otherwise uses the same-named branch on origin. Uses your local branch if that remote branch is missing."),
+        crate::i18n::meaning(
+            0xcddc_988a_3dec_56bf,
+            "Uses the latest commit of the base branch’s tracked remote branch, even if its name differs. Otherwise uses the same-named branch on origin. Uses your local branch if that remote branch is missing.",
+        ),
         "newWorktreesStartFromOrigin",
         theme,
         cx,

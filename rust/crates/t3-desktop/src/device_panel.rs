@@ -1516,7 +1516,7 @@ impl DevicePanel {
                             if device.booted {
                                 crate::i18n::meaning(0x115c_69de_3202_f664, "Open")
                             } else {
-                                t("Start")
+                                crate::i18n::meaning(0x1062_57ae_43a8_93f4, "Start")
                             },
                             ButtonKind::Outline,
                             theme,
@@ -1759,8 +1759,13 @@ impl DevicePanel {
             .shadow_sm()
             .map(crate::ui::css_blur)
             .child(
-                rail_button("rail-home", "house", t("Home"), input)
-                    .on_click(cx.listener(|this, _, _, cx| this.press("home", cx))),
+                rail_button(
+                    "rail-home",
+                    "house",
+                    crate::i18n::meaning(0x3195_1cb0_a848_89e1, "Home"),
+                    input,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.press("home", cx))),
             );
         let keyboard_attached = self
             .phone

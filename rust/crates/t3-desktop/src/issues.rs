@@ -1732,7 +1732,7 @@ impl IssuesView {
             .items_center()
             .h(TOPBAR_HEIGHT)
             .pl(crate::theme::gutter_start())
-            .pr(dp(20.))
+            .pr(dp(13.))
             .bg(theme.background)
             .child(
                 div()
@@ -1774,7 +1774,7 @@ impl IssuesView {
                             if available {
                                 theme.muted_foreground
                             } else {
-                                theme.muted_foreground.opacity(0.5)
+                                theme.muted_foreground.opacity(0.64)
                             },
                         )),
                 )
@@ -1855,7 +1855,10 @@ impl IssuesView {
                     .with_priority(1)
                 }))
         };
-        let host_label = self.host.clone().unwrap_or_else(|| t("All").into());
+        let host_label = self
+            .host
+            .clone()
+            .unwrap_or_else(|| crate::i18n::meaning(0x8093_4a4c_6acd_ae70, "All").into());
         let has_hosts =
             self.host.is_some() || (!self.every_project_hidden(cx) && !self.trackers().is_empty());
         let refresh = page_button("issues-refresh", "refresh-cw", None, theme)
@@ -1865,7 +1868,7 @@ impl IssuesView {
             .flex()
             .items_center()
             .h(dp(34.))
-            .pl(dp(12.))
+            .pl(dp(9.))
             .rounded(radius())
             .border_1()
             .border_color(if search_focused {
@@ -1882,7 +1885,7 @@ impl IssuesView {
                     Input::new(&self.search)
                         .appearance(false)
                         .h(dp(32.))
-                        .pl(dp(4.))
+                        .pl(dp(5.))
                         .pr(dp(11.)),
                 ),
             )
@@ -1904,7 +1907,7 @@ impl IssuesView {
                 Menu::Sort,
                 "issues-sort",
                 "arrow-down-up",
-                t("Sort").into(),
+                crate::i18n::meaning(0x690e_dedd_fdb2_26e2, "Sort").into(),
                 false,
                 cx,
             ))
@@ -1978,7 +1981,10 @@ impl IssuesView {
                         unavailable: None,
                     }
                 });
-                let all = menu::PickRow::all(t("All"), "plug-2");
+                let all = menu::PickRow::all(
+                    crate::i18n::meaning(0x8093_4a4c_6acd_ae70, "All"),
+                    "plug-2",
+                );
                 let options = std::iter::once(all).chain(trackers).collect();
                 let pick = |this: &mut Self, host, cx: &mut Context<Self>| {
                     this.host = host;
@@ -2667,7 +2673,10 @@ impl IssuesView {
                         let thread = self.beside_thread(cx);
                         let (glyph, label) = match &thread {
                             None => ("link-2", t("Link to thread")),
-                            Some((_, false)) => ("link-2", t("Link to this thread")),
+                            Some((_, false)) => (
+                                "link-2",
+                                crate::i18n::meaning(0x882a_7614_e3ca_a566, "Link to this thread"),
+                            ),
                             Some((_, true)) => ("link-2-off", t("Unlink from this thread")),
                         };
                         icon_button("issue-link-thread", glyph, label, theme).on_click(cx.listener(
@@ -2749,7 +2758,11 @@ impl IssuesView {
                     .items_center()
                     .gap_1()
                     .when(labels.is_empty(), |row| {
-                        row.child(div().text_color(theme.muted_foreground).child(t("None")))
+                        row.child(
+                            div()
+                                .text_color(theme.muted_foreground)
+                                .child(crate::i18n::meaning(0xb6a2_9fff_7c7c_0808, "None")),
+                        )
                     })
                     .children(
                         labels
@@ -2770,7 +2783,11 @@ impl IssuesView {
                     .items_center()
                     .gap(dp(6.))
                     .when(assignees.is_empty(), |row| {
-                        row.child(div().text_color(theme.muted_foreground).child(t("None")))
+                        row.child(
+                            div()
+                                .text_color(theme.muted_foreground)
+                                .child(crate::i18n::meaning(0xb6a2_9fff_7c7c_0808, "None")),
+                        )
                     })
                     .children(assignees.iter().map(|login| actor(login, theme)))
                     .when(detail["capabilities"]["assignees"] == true, |row| {
@@ -4266,7 +4283,7 @@ impl IssuesView {
             menu::radio_sub(
                 "state",
                 &self.submenus,
-                t("State"),
+                crate::i18n::meaning(0x7267_6bb6_ee02_59c2, "State"),
                 &STATE_OPTIONS,
                 self.state,
                 theme,
@@ -4460,7 +4477,10 @@ impl IssuesView {
 
     /// `AssigneeChoices`.
     fn assignee_submenu(&self, theme: &Theme, focused: bool, cx: &mut Context<Self>) -> AnyElement {
-        let trailing = self.assignee.clone().unwrap_or_else(|| t("Anyone").into());
+        let trailing = self
+            .assignee
+            .clone()
+            .unwrap_or_else(|| crate::i18n::meaning(0x309a_68dc_21af_399d, "Anyone").into());
         menu::sub(
             "assignee",
             &self.submenus,
@@ -4505,7 +4525,9 @@ impl IssuesView {
                             row.bg(theme.foreground.opacity(0.08))
                         })
                         .child(menu::glyph("layers", theme.foreground))
-                        .child(menu::Name(t("Anyone").into()))
+                        .child(menu::Name(
+                            crate::i18n::meaning(0x309a_68dc_21af_399d, "Anyone").into(),
+                        ))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if this.assignee.take().is_some() {
                                 this.load(cx);
@@ -4702,6 +4724,9 @@ impl Render for IssuesView {
                         div()
                             .flex()
                             .flex_col()
+                            .w_full()
+                            .max_w(dp(1164.))
+                            .mx_auto()
                             .min_h_full()
                             .gap_4()
                             .px(dp(30.))

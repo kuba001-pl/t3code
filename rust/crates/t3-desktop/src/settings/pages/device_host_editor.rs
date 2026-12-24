@@ -349,7 +349,7 @@ pub fn ssh(
         let port = input(
             view,
             "dialog-port",
-            t("Default"),
+            crate::i18n::meaning(0xe16c_2dd3_9013_fc32, "Default"),
             false,
             false,
             theme,

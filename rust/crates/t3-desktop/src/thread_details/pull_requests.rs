@@ -841,7 +841,7 @@ impl ThreadDetails {
                 if preparing {
                     t("Preparing...")
                 } else {
-                    t("Resolve")
+                    crate::i18n::meaning(0x6bc1_bca9_1978_38d8, "Resolve")
                 },
                 if here {
                     t("Resolve the conflicts in this thread").to_owned()
@@ -861,7 +861,7 @@ impl ThreadDetails {
                 ),
             ),
             Action::Fix => (
-                t("Fix"),
+                crate::i18n::meaning(0xd493_b422_8536_7fe2, "Fix"),
                 if here {
                     t("Fix the failing checks in this thread").to_owned()
                 } else {
@@ -869,7 +869,11 @@ impl ThreadDetails {
                 },
             ),
             Action::Merge => (
-                if acting { t("Merging...") } else { t("Merge") },
+                if acting {
+                    t("Merging...")
+                } else {
+                    crate::i18n::meaning(0x1cbc_8b5d_b51b_4c77, "Merge")
+                },
                 tr!(
                     "Merge this pull request (merge)",
                     term = terms.term,
@@ -1188,7 +1192,7 @@ impl gpui_kit::Render for PrTip {
         };
         let (glyph, tone) = crate::branch_toolbar::pr_state_glyph(state, theme);
         let label = match state {
-            "draft" => t("Draft"),
+            "draft" => crate::i18n::meaning(0x5fff_6973_7b24_d87d, "Draft"),
             "merged" => t("Merged"),
             "closed" => crate::i18n::meaning(0xbcdb_d67c_1aa3_3eca, "Closed"),
             _ => crate::i18n::meaning(0xc25a_f012_d8b6_0677, "Open"),

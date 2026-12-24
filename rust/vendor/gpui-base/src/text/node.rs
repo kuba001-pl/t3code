@@ -9,7 +9,7 @@ use gpui::{
     AnyElement, App, Axis, Bounds, DefiniteLength, Div, Element, ElementId, FontStyle, FontWeight,
     GlobalElementId, HighlightStyle, Hsla, Image, ImageFormat, ImageSource, InspectorElementId,
     InteractiveElement as _, IntoElement, IsZero as _, LayoutId, ObjectFit, Overflow,
-    ParentElement, Pixels, Point, Refineable as _, Rems, ScrollHandle, SharedString, SharedUri,
+    Length, ParentElement, Pixels, Point, Refineable as _, Rems, ScrollHandle, SharedString, SharedUri,
     StatefulInteractiveElement, StyleRefinement, Styled, StyledImage as _, TextAlign,
     TextStyleRefinement, WhiteSpace, Window, div, img, prelude::FluentBuilder as _, px, relative,
     rems, rgb,
@@ -3210,14 +3210,23 @@ impl Paragraph {
         &self,
         fade_key: Option<TextLeafKey>,
         node_cx: &NodeContext,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
+        // Past this length a paragraph is laid out in one piece, whole pixels
+        // apart: the flow paints every line on its own.
+        const FLOW_MAX_LEN: usize = 8 * 1024;
         let children = &self.children;
         let fades = node_cx.stream_fades(fade_key);
         let backgrounds = node_cx.range_backgrounds(fade_key);
 
-        if self.should_render_inline_flow() {
+        if self.should_render_inline_flow()
+            || (self.leaf_key().is_none()
+                && children.iter().all(|child| child.image.is_none())
+                && (1..FLOW_MAX_LEN)
+                    .contains(&children.iter().map(|child| child.text.len()).sum::<usize>())
+                && super::inline_flow::has_fractional_lines(&window.text_style(), window))
+        {
             return InlineFlow::new(
                 self.element_id(fade_key),
                 self.inline_flow_items(fade_key, fades, backgrounds, node_cx, cx),
@@ -3746,7 +3755,8 @@ fn table_cell_padding_x(style: &TextViewStyle, rem_size: Pixels) -> f32 {
     let padding = &style.table_cell().padding;
     let side = |length: Option<DefiniteLength>| match length {
         Some(DefiniteLength::Absolute(length)) => f32::from(length.to_pixels(rem_size)),
-        _ => CELL_PAD_PX / 2.,
+        // The cell's own `px_3`, which grows with the root font size.
+        _ => f32::from(rems(0.75).to_pixels(rem_size)),
     };
     side(padding.left) + side(padding.right)
 }
@@ -4586,7 +4596,24 @@ impl BlockNode {
 
         let style = &node_cx.style;
         let col_count = columns.len();
-        let total_w = columns.iter().map(|column| column.max).sum::<f32>().max(1.);
+        // A table that hangs out of its column by its outer padding has cells
+        // that sit flush with the text (`th:first-child { padding: 0 }`): that
+        // padding is no part of the width the spare room is shared by.
+        let rem_size = window.rem_size();
+        let hang = |margin: Option<Length>| match margin {
+            Some(Length::Definite(DefiniteLength::Absolute(length))) => {
+                (-f32::from(length.to_pixels(rem_size))).max(0.)
+            }
+            _ => 0.,
+        };
+        let margin = &style.table().margin;
+        let (hang_left, hang_right) = (hang(margin.left), hang(margin.right));
+        let share = |ix: usize| {
+            let left = if ix == 0 { hang_left } else { 0. };
+            let right = if ix + 1 == col_count { hang_right } else { 0. };
+            (columns[ix].max - left - right).max(0.)
+        };
+        let total_w = (0..col_count).map(share).sum::<f32>().max(1.);
         // The slack is part of the column, so it carries the cell's fill and
         // the column divider in the cell's border color.
         let mut slack_style = StyleRefinement::default();
@@ -4619,7 +4646,7 @@ impl BlockNode {
                     cell.children.render(fade_key, node_cx, window, cx)
                 });
 
-                let grow = SLACK_GROW * column.max / total_w;
+                let grow = SLACK_GROW * share(ix) / total_w;
                 let (lead, trail) = match align {
                     ColumnumnAlign::None | ColumnumnAlign::Left => (0., grow),
                     ColumnumnAlign::Center => (grow / 2., grow / 2.),

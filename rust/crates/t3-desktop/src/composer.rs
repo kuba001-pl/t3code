@@ -2187,7 +2187,10 @@ impl Composer {
         let mut notices = Vec::new();
         let mut attach = |row: gpui_kit::Div, tint: Tint| {
             if detached {
-                let card = banner(tint.edge, tint.surface).mx_0().mb_0().pb(dp(5.));
+                let card = banner(tint.edge, tint.surface)
+                    .mx_0()
+                    .mb_0()
+                    .pb(dp(5.) - px(1.));
                 notices.push(card.rounded(dp(16.)).child(row));
                 return;
             }
@@ -2468,9 +2471,10 @@ fn banner(border: gpui_kit::Hsla, surface: gpui_kit::Hsla) -> gpui_kit::Div {
         .relative()
         .mx(dp(22.))
         .mb(dp(-17.))
-        .px_1()
-        .pt(dp(5.))
-        .pb(dp(5. + 17.))
+        // The web's border lies over the padding (`before:inset-0`).
+        .px(dp(4.) - px(1.))
+        .pt(dp(5.) - px(1.))
+        .pb(dp(5. + 17.) - px(1.))
         .rounded_t(dp(16.))
         .border_1()
         .border_color(border)
@@ -2784,7 +2788,7 @@ impl Render for Composer {
             } else if last {
                 t("Submit")
             } else {
-                t("Next")
+                crate::i18n::meaning(0x41f8_0cd5_e5ee_9ff2, "Next")
             };
             let hover = theme.primary_hover;
             // `disabled:opacity-64` fades the pill as one picture.
@@ -3024,6 +3028,8 @@ impl Render for Composer {
                     .child(
                         div()
                             .relative()
+                            // Its lines are 22.75px on the web, whose baseline is a pixel higher.
+                            .top(px(-1.))
                             .when(self.input.read(cx).value().is_empty(), |editor| {
                                 editor.child(
                                     div()

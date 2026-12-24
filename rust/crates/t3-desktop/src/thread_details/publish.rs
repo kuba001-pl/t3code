@@ -452,7 +452,7 @@ impl PublishDialog {
                             dp(14.),
                             muted,
                         ))
-                        .child(t("Advanced"))
+                        .child(crate::i18n::meaning(0x18c4_c0ec_6803_e392, "Advanced"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.advanced = !this.advanced;
                             cx.notify();
@@ -491,7 +491,7 @@ impl PublishDialog {
                         .gap_3()
                         .child(
                             self::section(
-                                t("Remote"),
+                                crate::i18n::meaning(0x3c6d_1cae_f66f_3135, "Remote"),
                                 div()
                                     .flex()
                                     .child(input_box(&self.remote, window, theme, cx)),

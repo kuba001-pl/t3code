@@ -36,7 +36,7 @@ use crate::session::Session;
 use crate::session::machine::Machine;
 use crate::theme::{Theme, radius, radius_2xl};
 use crate::ui::Tipped as _;
-use crate::ui::{icon, theme};
+use crate::ui::{icon, nav_icon, theme};
 use widgets::{fade, nav_bg};
 
 /// `AppRouteModal`'s popup transition (`duration-150`).
@@ -140,6 +140,16 @@ impl Page {
             "/settings/storage" => Some(Page::Maintenance),
             "/settings/integrations" => Some(Page::Browser),
             _ => Page::ALL.into_iter().find(|page| page.path() == path),
+        }
+    }
+
+    /// `SETTINGS_NAV_LABELS`.
+    fn nav_label(self) -> &'static str {
+        use crate::i18n::meaning;
+        match self {
+            Page::SourceControl => meaning(0xb9bb_3d50_5fb6_423f, "Source control & issues"),
+            Page::Access => meaning(0xb583_3e5a_a46f_8faa, "Sharing & access"),
+            _ => self.label(),
         }
     }
 
@@ -451,6 +461,12 @@ pub enum SettingsEvent {
         project: String,
         script: Option<Value>,
     },
+    /// The finder of the project's own images, for its icon.
+    PickIconFile {
+        server: ServerKey,
+        cwd: String,
+        project: String,
+    },
 }
 
 /// The machine a page shows (`useSettingsScope`): the picked one; else this computer's while it is
@@ -547,6 +563,8 @@ pub struct SettingsView {
     search_index: usize,
     pub scroll: ScrollHandle,
     nav_scroll: ScrollHandle,
+    /// The keyboard went to a page whose row may be out of view.
+    nav_reveal: Rc<Cell<bool>>,
     /// The open select or menu, by its id.
     pub open_menu: Option<SharedString>,
     /// The menu a press outside just closed, so its own trigger does not open it again.
@@ -645,6 +663,7 @@ impl SettingsView {
             search_index: 0,
             scroll: ScrollHandle::new(),
             nav_scroll: ScrollHandle::new(),
+            nav_reveal: Rc::default(),
             open_menu: None,
             shut: None,
             menu_at: Default::default(),
@@ -765,6 +784,9 @@ impl SettingsView {
         if store::is_client_key(key) {
             return store::client_value(key, cx);
         }
+        if let Some((server, _)) = self.project_scope(cx).first() {
+            return self.value_on(*server, key, cx);
+        }
         let value = &self.session.read(cx).server_settings[key];
         if value.is_null() {
             store::default_of(key)
@@ -805,11 +827,89 @@ impl SettingsView {
         for (key, value) in server {
             object.insert(key.to_owned(), value);
         }
+        if self.projects_open() {
+            self.update_project(&object, &[], cx);
+            return;
+        }
         self.update_server(Value::Object(object), cx);
+    }
+
+    fn projects_open(&self) -> bool {
+        self.page == Page::Projects && self.selected_project.is_some()
+    }
+
+    /// The connected checkouts of the project the page is about, the picked one first: its
+    /// settings are kept per checkout, over the machine's.
+    pub(crate) fn project_scope(&self, cx: &gpui_kit::App) -> Vec<(ServerKey, String)> {
+        let Some(id) = self
+            .selected_project
+            .as_ref()
+            .filter(|_| self.projects_open())
+        else {
+            return Vec::new();
+        };
+        let host = self.host.read(cx);
+        let group = crate::project_groups::groups(host, cx)
+            .into_iter()
+            .find(|group| group.contains(id));
+        let mut members: Vec<(ServerKey, String)> = (group.iter())
+            .flat_map(|group| &group.members)
+            .filter(|member| self.scope.is_none_or(|scope| member.server == scope))
+            .filter(|member| host.machine(member.server).is_connected())
+            .map(|member| (member.server, member.id.clone()))
+            .collect();
+        members.sort_by_key(|(_, member)| member != id);
+        members
+    }
+
+    /// Writes or clears settings of the project itself (`clearProjectSettingsOverrides`): each
+    /// checkout's own entry is sent whole.
+    pub(crate) fn update_project(
+        &mut self,
+        set: &serde_json::Map<String, Value>,
+        cleared: &[&str],
+        cx: &mut Context<Self>,
+    ) {
+        let mut patches: Vec<(ServerKey, serde_json::Map<String, Value>)> = Vec::new();
+        for (server, id) in self.project_scope(cx) {
+            let settings = &self.host.read(cx).machine(server).server_settings;
+            let own = settings["projectSettingsOverrides"][&id].as_object();
+            let mut own = own.cloned().unwrap_or_default();
+            own.extend(set.clone());
+            own.retain(|key, _| !cleared.contains(&key.as_str()));
+            let entry = if own.is_empty() {
+                Value::Null
+            } else {
+                Value::Object(own)
+            };
+            match patches.iter_mut().find(|(known, _)| *known == server) {
+                Some((_, entries)) => {
+                    entries.insert(id, entry);
+                }
+                None => patches.push((server, serde_json::Map::from_iter([(id, entry)]))),
+            }
+        }
+        if patches.is_empty() {
+            self.update_server(Value::Object(set.clone()), cx);
+            return;
+        }
+        for (server, entries) in patches {
+            let patch = json!({ "projectSettingsOverrides": entries });
+            self.save_on(vec![server], patch, cx, |_, _, _| {});
+        }
     }
 
     /// The machines a change on this page is written to.
     pub fn targets(&self, cx: &gpui_kit::App) -> Vec<ServerKey> {
+        if self.projects_open() {
+            let mut servers: Vec<ServerKey> = Vec::new();
+            for (server, _) in self.project_scope(cx) {
+                if !servers.contains(&server) {
+                    servers.push(server);
+                }
+            }
+            return servers;
+        }
         let host = self.host.read(cx);
         let shown = self.session.read(cx).key;
         let one = self.scope.is_some() || self.page.single_environment();
@@ -890,6 +990,13 @@ impl SettingsView {
                             {
                                 held.extend(rule.clone());
                             }
+                            // An entry replaces the project's own, and none takes it away.
+                            (Some(Value::Object(held)), Value::Object(entries))
+                                if key == "projectSettingsOverrides" =>
+                            {
+                                held.extend(entries.clone());
+                                held.retain(|_, entry| !entry.is_null());
+                            }
                             _ => {
                                 settings.insert(key.clone(), value.clone());
                             }
@@ -955,6 +1062,31 @@ impl SettingsView {
                 });
             });
         });
+    }
+
+    /// `reload` of a read from one machine, whichever the page shows.
+    pub fn reload_on(
+        &mut self,
+        server: ServerKey,
+        key: &str,
+        method: &'static str,
+        payload: Value,
+        cx: &mut Context<Self>,
+    ) {
+        self.data.entry(key.to_owned()).or_insert(Load::Loading);
+        let key = key.to_owned();
+        let answer = self.host.read(cx).call_on(server, method, payload);
+        cx.spawn(async move |this, cx| {
+            let answer = match answer.await {
+                Ok(value) => Load::Ready(value),
+                Err(error) => Load::Failed(error.message),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.data.insert(key, answer);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// `load` for a stream's first item (`subscribe*` snapshots).
@@ -1241,6 +1373,7 @@ impl SettingsView {
                     at.saturating_sub(1)
                 };
                 self.navigate(pages[next], cx);
+                self.nav_reveal.set(true);
                 cx.stop_propagation();
             }
             _ => {}
@@ -1303,7 +1436,8 @@ impl SettingsView {
                 fade(theme.sidebar_muted_foreground, 0.8),
             ))
             .child(
-                div().flex_1().min_w_0().child(
+                // 21px centred in 32px: Chromium rounds the half pixel down the page.
+                div().flex_1().min_w_0().relative().top(px(0.5)).child(
                     Input::new(&self.search)
                         .appearance(false)
                         .px_0()
@@ -1344,8 +1478,9 @@ impl SettingsView {
                 .mb_2()
                 .rounded(radius())
                 .cursor_pointer()
+                .group("settings-search-open")
                 .hover(move |style| style.bg(row_hover))
-                .child(icon("search", dp(16.), theme.sidebar_icon))
+                .child(nav_icon("search", "settings-search-open", false, theme))
                 .on_click(cx.listener(|this, _, window, cx| this.focus_search(window, cx)))
                 .into_any_element()
         } else {
@@ -1391,7 +1526,15 @@ impl SettingsView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_result(item_ref, window, cx);
                     }))
-                    .child(icon(page.icon(), dp(16.), theme.sidebar_icon))
+                    .child(icon(
+                        page.icon(),
+                        dp(16.),
+                        if index == selected {
+                            theme.sidebar_foreground
+                        } else {
+                            theme.sidebar_icon
+                        },
+                    ))
                     .child(
                         div()
                             .flex()
@@ -1416,7 +1559,7 @@ impl SettingsView {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .child(page.label()),
+                                    .child(page.nav_label()),
                             ),
                     )
                     .into_any_element()
@@ -1461,6 +1604,11 @@ impl SettingsView {
                             .when(is_active, |row| {
                                 row.bg(theme.sidebar_row_selected)
                                     .text_color(theme.sidebar_foreground)
+                                    .when(self.nav_reveal.get(), |row| {
+                                        let owed = self.nav_reveal.clone();
+                                        row.relative()
+                                            .child(crate::ui::reveal(&self.nav_scroll, owed))
+                                    })
                             })
                             .when(!is_active, |row| {
                                 row.text_color(muted)
@@ -1471,14 +1619,15 @@ impl SettingsView {
                                 jump::clear();
                                 this.navigate(page, cx);
                             }))
-                            .child(icon(page.icon(), dp(16.), theme.sidebar_icon))
+                            .group(page.path())
+                            .child(nav_icon(page.icon(), page.path(), is_active, theme))
                             .when(!rail, |row| {
                                 row.child(
                                     div()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
-                                        .child(page.label()),
+                                        .child(page.nav_label()),
                                 )
                             }),
                     );
@@ -1642,7 +1791,7 @@ impl SettingsView {
             .and_then(|selected| projects.iter().find(|(id, _)| id == selected))
             .map(|(_, title)| title.clone());
         let muted = theme.muted_foreground;
-        let word = |text: &'static str| {
+        let word = |text: String| {
             div()
                 .flex_none()
                 .text_sm()
@@ -1715,6 +1864,32 @@ impl SettingsView {
             let selected = self.selected_project.as_ref() == Some(&id);
             (title, selected, on_projects)
         }));
+        // Each language puts the two menus where its sentence has them.
+        const MENUS: [char; 2] = ['\u{e000}', '\u{e001}'];
+        let sentence = if on {
+            tr!("Applying settings for{}on{}", _ = MENUS[0], _ = MENUS[1])
+        } else {
+            tr!(
+                "Applying settings for{}across{}",
+                _ = MENUS[0],
+                _ = MENUS[1]
+            )
+        };
+        let mut parts: Vec<AnyElement> = Vec::new();
+        for piece in sentence.split_inclusive(MENUS) {
+            let words = piece.trim_end_matches(MENUS).trim();
+            if !words.is_empty() {
+                parts.push(word(words.to_owned()).into_any_element());
+            }
+            if piece.ends_with(MENUS[0]) {
+                let label = selected_project.clone();
+                let label = label.unwrap_or_else(|| t("All projects").into());
+                let options = project_options.clone();
+                parts.push(menu(self, "scope-project", label, options, cx).into_any_element());
+            } else if piece.ends_with(MENUS[1]) {
+                parts.push(self.scope_environments(theme, cx));
+            }
+        }
         div()
             .flex()
             .flex_wrap()
@@ -1722,16 +1897,7 @@ impl SettingsView {
             .gap_x(dp(6.))
             .gap_y_1()
             .px_4()
-            .child(word("Applying settings for"))
-            .child(menu(
-                self,
-                "scope-project",
-                selected_project.unwrap_or_else(|| t("All projects").into()),
-                project_options,
-                cx,
-            ))
-            .child(word(if on { "on" } else { "across" }))
-            .child(self.scope_environments(theme, cx))
+            .children(parts)
             .into_any_element()
     }
 
@@ -1943,7 +2109,7 @@ impl Render for SettingsView {
         let mut nav = Some(self.nav(&theme, window, cx));
         let over = narrow(window) && self.wide_nav;
         let header = self.header(&theme, cx);
-        let popup = (viewport.width - inset * 2.).min(px(1280.)) - px(2.);
+        let popup = (viewport.width - inset * 2.).min(dp(1280.)) - px(2.);
         let rail = dp(if narrow(window) { 56. } else { 240. });
         let column = (popup - rail - dp(60.)).min(dp(848.)) - px(2.);
         widgets::set_place(column / dp(1.));
@@ -1977,8 +2143,8 @@ impl Render for SettingsView {
                     .relative()
                     .flex()
                     .size_full()
-                    .max_w(px(1280.))
-                    .max_h(px(960.))
+                    .max_w(dp(1280.))
+                    .max_h(dp(960.))
                     .overflow_hidden()
                     .rounded(if inset > px(0.) { radius_2xl() } else { px(0.) })
                     .when(inset > px(0.), |popup| {

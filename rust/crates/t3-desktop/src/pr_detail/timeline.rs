@@ -702,7 +702,7 @@ impl PrDetail {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(success)
                                 .child(icon("circle-check", dp(12.), success))
-                                .child(t("Resolved")),
+                                .child(crate::i18n::meaning(0x3781_9cf9_b549_b56b, "Resolved")),
                         )
                     })
                     .when(dismissed, |row| {

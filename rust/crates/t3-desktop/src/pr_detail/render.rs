@@ -429,7 +429,7 @@ impl PrDetail {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(tone)
                     .child(icon("check", dp(14.), tone))
-                    .child(t("Approved"))
+                    .child(crate::i18n::meaning(0x4440_97f1_4feb_63c5, "Approved"))
                     .into_any_element()
             } else {
                 let armed = self.armed == Some("approve");
@@ -438,7 +438,7 @@ impl PrDetail {
                 } else if armed {
                     t("Confirm approve?")
                 } else {
-                    t("Approve")
+                    crate::i18n::meaning(0x1549_a5d9_6bbb_3b25, "Approve")
                 };
                 xs_button(
                     "pr-approve",
@@ -1621,7 +1621,7 @@ impl PrDetail {
             div()
                 .child(self.section_heading(
                     "pr-checks",
-                    t("Checks").into(),
+                    crate::i18n::meaning(0xc4fb_cbd6_1e1e_6c38, "Checks").into(),
                     self.checks_open,
                     theme,
                     |this| this.checks_open = !this.checks_open,
@@ -2030,7 +2030,7 @@ impl PrDetail {
             let open = self.expanded.contains(&key);
             let reply_count = item.replies.len();
             let label = if thread.is_some_and(|t| t["isResolved"] == true) {
-                t("Resolved")
+                crate::i18n::meaning(0x3781_9cf9_b549_b56b, "Resolved")
             } else {
                 t("Review dismissed")
             };
@@ -2437,7 +2437,7 @@ impl PrDetail {
                 ))
                 .child(toggle(
                     "pr-composer-review",
-                    t("Review"),
+                    crate::i18n::meaning(0xd502_8d0a_8289_8ae7, "Review"),
                     ComposerMode::Review,
                 ))
         });
@@ -2722,9 +2722,15 @@ impl PrDetail {
 
 fn verdict_presentation(verdict: &str) -> (&'static str, &'static str) {
     match verdict {
-        "approve" => ("check", t("Approve")),
+        "approve" => (
+            "check",
+            crate::i18n::meaning(0x1549_a5d9_6bbb_3b25, "Approve"),
+        ),
         "request-changes" => ("circle-x", t("Request changes")),
-        _ => ("message-square", t("Comment")),
+        _ => (
+            "message-square",
+            crate::i18n::meaning(0x0bfe_ccb3_889f_efd7, "Comment"),
+        ),
     }
 }
 

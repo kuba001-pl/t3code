@@ -655,7 +655,10 @@ pub fn render(
         *title = shown(title);
     }
     titles.push(("scripts".into(), t("Project scripts").into()));
-    titles.push(("other".into(), t("Other").into()));
+    titles.push((
+        "other".into(),
+        crate::i18n::meaning(0x4b28_6598_d9c5_58e5, "Other").into(),
+    ));
     let mut any = false;
     for (group, heading) in titles {
         let group_rows: Vec<KbRow> = all
@@ -969,7 +972,7 @@ fn new_row(
                                 .text_xs()
                                 .line_height(dp(12.))
                                 .text_color(widgets::fade(theme.muted_foreground, 0.7))
-                                .child(t("When")),
+                                .child(crate::i18n::meaning(0xa871_9ef2_8bc7_0f35, "When")),
                         )
                         .child(when_control),
                 )
@@ -1066,7 +1069,7 @@ fn keybinding_row(
                     .text_xs()
                     .line_height(dp(12.))
                     .text_color(widgets::fade(theme.muted_foreground, 0.7))
-                    .child(t("When")),
+                    .child(crate::i18n::meaning(0xa871_9ef2_8bc7_0f35, "When")),
             )
             .child(control)
             .into_any_element()
@@ -1097,7 +1100,7 @@ fn keybinding_row(
             actions.push(menu_action(
                 &id,
                 "reset",
-                t("Reset to default"),
+                crate::i18n::meaning(0xe373_8ef0_423d_dfe7, "Reset to default"),
                 false,
                 theme,
                 cx,

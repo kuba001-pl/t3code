@@ -267,7 +267,7 @@ impl ThreadDetails {
     /// The canvas has room for the card next to the narrowest chat.
     fn beside_chat(&self) -> bool {
         let width = f32::from(self.container.get().size.width);
-        width - scaled(WIDTH + GAP + CLEARANCE + LANE_PADDING) >= MIN_CHAT
+        width - GAP - CLEARANCE >= scaled(WIDTH + LANE_PADDING + MIN_CHAT)
     }
 
     /// `resolveThreadDetailsCardLayout`: the card's height beside the chat, if it fits there.

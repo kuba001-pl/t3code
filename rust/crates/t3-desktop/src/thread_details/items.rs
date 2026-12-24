@@ -100,7 +100,7 @@ impl Block {
             Self::Branch => t("Branch and pull request"),
             Self::Git => t("Git actions"),
             Self::Repositories => t("Repositories"),
-            Self::Servers => t("Servers"),
+            Self::Servers => crate::i18n::meaning(0x89b4_7ad6_c148_43e3, "Servers"),
             Self::Automations => t("Automations"),
             Self::Relationships => t("Lineage and side chats"),
             Self::Tasks => t("Agent tasks"),
@@ -270,7 +270,9 @@ pub fn menu_rows<T: 'static>(
         .child(menu::separator(theme))
         .child(
             menu::row("details-items-reset", theme)
-                .child(menu::Name(t("Reset to default").into()))
+                .child(menu::Name(
+                    crate::i18n::meaning(0xe373_8ef0_423d_dfe7, "Reset to default").into(),
+                ))
                 .when(!customized, |row| row.opacity(0.64).cursor_default())
                 .when(customized, |row| {
                     row.on_click(cx.listener(move |this, _, _, cx| {

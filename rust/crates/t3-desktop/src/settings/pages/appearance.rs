@@ -370,14 +370,23 @@ pub(super) fn orb_image(
     colors: &palette::Colors,
     dark: bool,
 ) -> std::sync::Arc<gpui_kit::RenderImage> {
+    glow_image(colors, dark, 104, 52.)
+}
+
+/// [`orb_image`] in `side` pixels for a circle `width` wide: the blur is 3px at every size.
+fn glow_image(
+    colors: &palette::Colors,
+    dark: bool,
+    side: usize,
+    width: f32,
+) -> std::sync::Arc<gpui_kit::RenderImage> {
     type Cache = std::collections::HashMap<String, std::sync::Arc<gpui_kit::RenderImage>>;
     thread_local! {
         static ORBS: std::cell::RefCell<Cache> = std::cell::RefCell::default();
     }
-    const SIDE: usize = 104;
     let hex = |role: &str| palette::to_hex(palette::color(colors, role)).unwrap_or_default();
     let (canvas, accent, action) = (hex("canvas"), hex("accent"), hex("messageAction"));
-    let key = format!("{dark}{canvas}{accent}{action}");
+    let key = format!("{dark}{width}{canvas}{accent}{action}");
     if let Some(image) = ORBS.with_borrow(|orbs| orbs.get(&key).cloned()) {
         return image;
     }
@@ -405,32 +414,33 @@ pub(super) fn orb_image(
         mix(color, accent, strength)
     };
     // The 1.1 scale spreads the drawing past the clip; the blur softens its own round edge.
-    let mut pixels = vec![[0_f32; 4]; SIDE * SIDE];
+    let mut pixels = vec![[0_f32; 4]; side * side];
     for (index, pixel) in pixels.iter_mut().enumerate() {
-        let part = |at: usize| ((at as f32 + 0.5) / SIDE as f32 - 0.5) / 1.1 + 0.5;
-        let (x, y) = (part(index % SIDE), part(index / SIDE));
+        let part = |at: usize| ((at as f32 + 0.5) / side as f32 - 0.5) / 1.1 + 0.5;
+        let (x, y) = (part(index % side), part(index / side));
         if (x - 0.5).hypot(y - 0.5) <= 0.5 {
             let [r, g, b] = palette::oklab_to_srgb(glow(x, y));
             *pixel = [r, g, b, 1.];
         }
     }
-    let sigma = 3.3 * SIDE as f32 / 52.;
-    let kernel: Vec<f32> = (-20..=20)
+    let sigma = 3.3 * side as f32 / width;
+    let span = (sigma * 3.).ceil() as i32;
+    let kernel: Vec<f32> = (-span..=span)
         .map(|at: i32| (-(at as f32).powi(2) / (2. * sigma * sigma)).exp())
         .collect();
     let total: f32 = kernel.iter().sum();
     for horizontal in [true, false] {
         let from = pixels.clone();
         for (index, pixel) in pixels.iter_mut().enumerate() {
-            let (x, y) = ((index % SIDE) as i32, (index / SIDE) as i32);
+            let (x, y) = ((index % side) as i32, (index / side) as i32);
             let mut sum = [0_f32; 4];
-            for (offset, weight) in (-20..=20).zip(&kernel) {
+            for (offset, weight) in (-span..=span).zip(&kernel) {
                 let (x, y) = if horizontal {
                     (x + offset, y)
                 } else {
                     (x, y + offset)
                 };
-                let side = SIDE as i32;
+                let side = side as i32;
                 if (0..side).contains(&x) && (0..side).contains(&y) {
                     let at = from[(y * side + x) as usize];
                     for (sum, channel) in sum.iter_mut().zip(at) {
@@ -453,7 +463,7 @@ pub(super) fn orb_image(
             ]
         })
         .collect();
-    let buffer = image::RgbaImage::from_raw(SIDE as u32, SIDE as u32, bytes).unwrap_or_default();
+    let buffer = image::RgbaImage::from_raw(side as u32, side as u32, bytes).unwrap_or_default();
     let image = std::sync::Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(buffer)]));
     ORBS.with_borrow_mut(|orbs| orbs.insert(key, image.clone()));
     image
@@ -474,6 +484,63 @@ impl Card {
             Some(saved) => palette::modes(saved),
             None => vec![Appearance::Light, Appearance::Dark],
         }
+    }
+
+    /// `ThemePreviewCircle` 12px wide and without its border: the blur takes most of it.
+    pub fn dot(&self, mode: Appearance, cx: &mut gpui_kit::App) -> gpui_kit::Div {
+        let dark = mode == Appearance::Dark;
+        let saved = match (&self.saved, self.id.as_deref()) {
+            (Some(saved), _) => Some(saved.clone()),
+            (None, Some(id)) => palette::definition(id, cx),
+            (None, None) => None,
+        };
+        let colors = saved
+            .and_then(|saved| palette::colors_for(&saved, mode))
+            .unwrap_or_else(|| {
+                let [canvas, accent, action] = if dark {
+                    ["#0a0a0a", "#1c1c1f", "#8b9cff"]
+                } else {
+                    ["#fcfcfc", "#f4f4f5", "#4f46e5"]
+                };
+                [
+                    ("canvas", canvas),
+                    ("accent", accent),
+                    ("messageAction", action),
+                ]
+                .map(|(role, color)| (role.to_owned(), Value::from(color)))
+                .into_iter()
+                .collect()
+            });
+        let (ring, shade) = if dark {
+            (gpui_kit::white().opacity(0.14), 0.18)
+        } else {
+            (gpui_kit::black().opacity(0.1), 0.08)
+        };
+        div()
+            .relative()
+            .flex_none()
+            .size(dp(12.))
+            .rounded_full()
+            .shadow(vec![gpui_kit::BoxShadow {
+                color: gpui_kit::black().opacity(shade),
+                offset: gpui_kit::point(px(0.), px(1.)),
+                blur_radius: px(2.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(ring),
+            )
+            .child(
+                gpui_kit::img(glow_image(&colors, dark, 36, 12.))
+                    .size_full()
+                    .rounded_full(),
+            )
     }
 
     /// `ThemePreviewCircle`, without its edge.
@@ -1070,12 +1137,13 @@ pub fn render(
                     super::theme_collection::card(view, &themes, &owners, theme, cx)
                 });
             }
-            // `repeat(auto-fit, minmax(16rem, 1fr))`: three to a row in the settings pane.
+            // `repeat(auto-fit, minmax(min(100%, 16rem), 1fr))` with `gap-2`.
+            let columns = (((widgets::place() + 8.) / 264.) as usize).max(1);
             let mut rows = div().flex().flex_col().gap_2();
             let mut cards = cards.into_iter().peekable();
             while cards.peek().is_some() {
-                let row: Vec<_> = cards.by_ref().take(3).collect();
-                let blanks = 3 - row.len();
+                let row: Vec<_> = cards.by_ref().take(columns).collect();
+                let blanks = columns - row.len();
                 rows = rows.child(
                     div()
                         .flex()

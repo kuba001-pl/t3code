@@ -32,14 +32,14 @@ fn shown(key: &str, value: &Value) -> String {
             _ => t("Not set"),
         }),
         Value::Bool(on) => word(if *on {
-            t("On")
+            crate::i18n::meaning(0x2cce_b4a0_925c_8b62, "On")
         } else {
-            crate::i18n::meaning(0x3b24_0ec4_e6df_5717, "Off")
+            crate::i18n::meaning(0xa113_52ac_5219_9199, "Off")
         }),
-        Value::Number(count) if key == "sidebarAutoSettleAfterDays" => match count.as_u64() {
-            Some(1) => word("1 day"),
-            _ => tr!("{count} days", count),
-        },
+        Value::Number(count) if key == "sidebarAutoSettleAfterDays" => {
+            let count = count.as_u64().unwrap_or_default() as usize;
+            crate::i18n::counted(count, "{n} day", "{n} days")
+        }
         Value::Number(count) => count.to_string(),
         Value::String(text) => match (key, text.as_str()) {
             (_, "") => word(t("Empty")),
@@ -54,10 +54,7 @@ fn shown(key: &str, value: &Value) -> String {
             ("pullRequestMergeMethod", "fast-forward") => word(t("Fast-forward merge")),
             _ => text.clone(),
         },
-        Value::Array(items) => match items.len() {
-            1 => word("1 item"),
-            count => tr!("{count} items", count),
-        },
+        Value::Array(items) => crate::i18n::counted(items.len(), "{n} item", "{n} items"),
         Value::Object(fields) => {
             let text = |name: &str| fields.get(name).and_then(Value::as_str);
             match (key, text("profile"), text("model"), text("mode")) {
@@ -65,13 +62,14 @@ fn shown(key: &str, value: &Value) -> String {
                     "balanced" => t("Balanced"),
                     "performance" => t("Performance"),
                     "battery-saver" => t("Battery saver"),
-                    "custom" => t("Advanced"),
+                    "custom" => crate::i18n::meaning(0xa418_60df_090d_a07d, "Advanced"),
                     other => other,
                 }),
                 (_, _, Some(model), _) => word(model),
                 (_, _, _, Some(mode)) => word(match (key, mode) {
-                    ("worktreeCleanup" | "agentFeedback", "off") => {
-                        crate::i18n::meaning(0x3b24_0ec4_e6df_5717, "Off")
+                    ("agentFeedback", "off") => t("Off"),
+                    ("worktreeCleanup", "off") => {
+                        crate::i18n::meaning(0xa113_52ac_5219_9199, "Off")
                     }
                     ("worktreeCleanup", _) => crate::i18n::meaning(0xd750_09ff_8e9d_41d5, "Custom"),
                     ("agentFeedback", "on-request") => t("When I ask"),
@@ -96,10 +94,27 @@ fn shown(key: &str, value: &Value) -> String {
 impl SettingsView {
     /// A machine's own value for a setting, or the default while it has none.
     pub(super) fn value_on(&self, machine: ServerKey, key: &str, cx: &gpui_kit::App) -> Value {
+        if let Some(own) = self.projects_own(machine, key, cx) {
+            return own;
+        }
         match &self.host.read(cx).machine(machine).server_settings[key] {
             Value::Null => store::default_of(key),
             value => value.clone(),
         }
+    }
+
+    /// What the project the page is about sets for itself on a machine, if anything.
+    pub(super) fn projects_own(
+        &self,
+        machine: ServerKey,
+        key: &str,
+        cx: &gpui_kit::App,
+    ) -> Option<Value> {
+        let settings = &self.host.read(cx).machine(machine).server_settings;
+        let overrides = &settings["projectSettingsOverrides"];
+        let scope = self.project_scope(cx).into_iter();
+        let mut here = scope.filter(|(server, _)| *server == machine);
+        here.find_map(|(_, id)| overrides[id].get(key).cloned())
     }
 
     /// The mark, for a setting the machines keep. One set right here explains nothing new, so it
@@ -120,8 +135,24 @@ impl SettingsView {
         let customized = targets
             .iter()
             .any(|target| self.value_on(*target, key, cx) != default);
+        let project = !self.project_scope(cx).is_empty();
+        let own =
+            project && (targets.iter()).any(|target| self.projects_own(*target, key, cx).is_some());
+        let inherited;
         let summary = if mixed {
             t("Mixed across selected environments")
+        } else if own {
+            t("Overridden for this project")
+        } else if project {
+            let host = self.host.read(cx);
+            match targets.as_slice() {
+                [one] => {
+                    let environment = host.machine(*one).environment_label();
+                    inherited = tr!("Inherited from {environment}", environment);
+                    &inherited
+                }
+                _ => t("Inherited from environment"),
+            }
         } else if customized {
             t("Set on the environment")
         } else {
@@ -129,8 +160,11 @@ impl SettingsView {
         };
         let menu = SharedString::from(format!("{id}-source"));
         let open = self.open_menu.as_ref() == Some(&menu);
+        let summary = summary.to_owned();
         let ink = if mixed {
             theme.warning
+        } else if own {
+            theme.primary
         } else {
             theme.muted_foreground
         };
@@ -168,7 +202,7 @@ impl SettingsView {
             div()
                 .relative()
                 .flex_none()
-                .when(!mixed && !open, |mark| {
+                .when(!mixed && !open && !project, |mark| {
                     mark.opacity(0.)
                         .group_hover(ROW_GROUP, |style| style.opacity(1.))
                 })
@@ -193,11 +227,14 @@ impl SettingsView {
         let mut groups: Vec<(Value, Vec<ServerKey>)> = Vec::new();
         for target in targets {
             let value = self.value_on(target, key, cx);
-            match groups.iter_mut().find(|(known, _)| *known == value) {
+            let own = self.projects_own(target, key, cx);
+            let same = |member: ServerKey| self.projects_own(member, key, cx) == own;
+            match (groups.iter_mut()).find(|(known, members)| *known == value && same(members[0])) {
                 Some((_, members)) => members.push(target),
                 None => groups.push((value, vec![target])),
             }
         }
+        let project = !self.project_scope(cx).is_empty();
         let default = store::default_of(key);
         let muted = theme.muted_foreground;
         let folds = groups.len() > 1;
@@ -220,19 +257,36 @@ impl SettingsView {
             .into_iter()
             .enumerate()
             .map(|(index, (value, members))| {
-                let set = value != default;
+                let own = self.projects_own(members[0], key, cx);
+                let machine = match &self.host.read(cx).machine(members[0]).server_settings[key] {
+                    Value::Null => default.clone(),
+                    value => value.clone(),
+                };
+                let set = machine != default;
                 let layers = || {
-                    let own = if set {
-                        shown(key, &value)
+                    let project = project.then(|| {
+                        let text = match &own {
+                            Some(own) => shown(key, own),
+                            None => t("Inherits").to_owned(),
+                        };
+                        layer(t("Project"), text, own.is_some(), own.is_some(), theme)
+                    });
+                    let set_here = set && own.is_none();
+                    let machine_text = if set {
+                        shown(key, &machine)
                     } else {
                         t("Inherits").to_owned()
                     };
                     div()
-                        .child(layer(t("Environment"), own, set, set, theme))
+                        .children(project)
+                        .child(layer(t("Environment"), machine_text, set_here, set, theme))
                         .child(layer(
-                            crate::i18n::meaning(0x32cf_7644_d9c2_ba41, "Default"),
-                            shown(key, &default),
-                            !set,
+                            crate::i18n::meaning(0x3c99_f657_0374_198e, "Default"),
+                            match key {
+                                "defaultThreadEnvMode" => t("Current checkout").to_owned(),
+                                _ => shown(key, &default),
+                            },
+                            !set && own.is_none(),
                             true,
                             theme,
                         ))
@@ -297,10 +351,12 @@ impl SettingsView {
                                     .text_xs()
                                     .line_height(dp(16.))
                                     .text_color(muted)
-                                    .child(if set {
+                                    .child(if own.is_some() {
+                                        t("Project")
+                                    } else if set {
                                         t("Environment")
                                     } else {
-                                        crate::i18n::meaning(0x32cf_7644_d9c2_ba41, "Default")
+                                        crate::i18n::meaning(0x3c99_f657_0374_198e, "Default")
                                     }),
                             )
                             .child(icon(

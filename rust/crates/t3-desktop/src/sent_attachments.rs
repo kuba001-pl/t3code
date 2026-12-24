@@ -609,7 +609,10 @@ fn card(file: &File, joined: bool, theme: &Theme) -> gpui_kit::Div {
             (1..=8).contains(&extension.len())
                 && extension.chars().all(|c| c.is_ascii_alphanumeric())
         })
-        .map_or_else(|| t("File").to_owned(), str::to_ascii_uppercase);
+        .map_or_else(
+            || crate::i18n::meaning(0x799e_c087_e40f_686e, "File").to_owned(),
+            str::to_ascii_uppercase,
+        );
     let detail = if file.pasted_text {
         size
     } else {

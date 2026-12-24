@@ -514,13 +514,19 @@ fn facts(link: &PeerLink, health: &Health, theme: &Theme) -> Div {
         .flex()
         .flex_col()
         .gap(dp(6.))
-        .child(fact(t("Access"), access))
+        .child(fact(
+            crate::i18n::meaning(0x49e3_cf16_b3ac_3e5f, "Access"),
+            access,
+        ))
         .child(fact(
             crate::i18n::meaning(0xcc77_db78_ab83_646f, "Status"),
             status,
         ))
         .child(fact(t("Expires"), date(&link.expires_at)))
         .child(fact(t("Addresses"), addresses))
-        .child(fact(t("Linked"), date(&link.linked_at)))
+        .child(fact(
+            crate::i18n::meaning(0xcad0_2575_4d33_7625, "Linked"),
+            date(&link.linked_at),
+        ))
         .children((link.last_reached_at.as_deref()).map(|at| fact(t("Last reached"), date(at))))
 }

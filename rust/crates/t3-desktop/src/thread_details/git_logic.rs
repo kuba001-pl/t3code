@@ -371,9 +371,14 @@ pub fn no_feature_branch(action: Action, branch: &str, changes: bool) -> Option<
 /// `formatGitActionElapsed`.
 pub fn elapsed(seconds: u64) -> String {
     if seconds < 60 {
-        format!("{seconds}s")
+        meant!(0x714f_c585_94f9_60e9, "{seconds}s", seconds)
     } else {
-        format!("{}m {}s", seconds / 60, seconds % 60)
+        meant!(
+            0xe52d_745d_b2bf_c09c,
+            "{minutes}m {seconds}s",
+            minutes = seconds / 60,
+            seconds = seconds % 60
+        )
     }
 }
 

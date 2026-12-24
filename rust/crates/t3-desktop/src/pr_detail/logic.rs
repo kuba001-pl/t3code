@@ -93,12 +93,12 @@ pub fn check_label(check: &Value) -> &'static str {
         return t("Awaiting approval");
     }
     match status(check) {
-        "pending" => t("Running"),
+        "pending" => crate::i18n::meaning(0x00fa_3979_6ba1_43d1, "Running"),
         "action-required" => t("Awaiting action"),
         "success" => t("Passed"),
         "failure" => crate::i18n::meaning(0x3453_c4f7_72b5_e8e7, "Failed"),
-        "cancelled" => t("Cancelled"),
-        "skipped" => t("Skipped"),
+        "cancelled" => crate::i18n::meaning(0x3c49_3499_59e8_c1d3, "Cancelled"),
+        "skipped" => crate::i18n::meaning(0x2f58_184a_4d87_4f06, "Skipped"),
         _ => t("Neutral"),
     }
 }
@@ -219,7 +219,7 @@ pub enum Outcome {
 impl Outcome {
     pub fn label(self) -> &'static str {
         match self {
-            Outcome::Approved => t("Approved"),
+            Outcome::Approved => crate::i18n::meaning(0x4440_97f1_4feb_63c5, "Approved"),
             Outcome::ChangesRequested => t("Changes requested"),
             Outcome::Dismissed => t("Review dismissed"),
         }

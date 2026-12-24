@@ -10,7 +10,6 @@ use t3_client::t3_protocol::common::{RunStatus, ThreadId};
 use t3_client::t3_protocol::shell::ThreadShell;
 use t3_client::t3_protocol::thread::Run;
 
-use crate::i18n::t;
 use crate::time::{iso_from_ms, parse_iso_ms};
 
 /// A workflow step's agent (`RuntimeSubagent` of kind `workflow_agent`).
@@ -64,10 +63,15 @@ impl Timing {
         let seconds = (end - self.started?).max(0) / 1000;
         let minutes = seconds / 60;
         Some(match minutes {
-            0 => format!("{seconds}s"),
-            1..60 => format!("{minutes}m"),
-            60..600 => format!("{}h {:02}m", minutes / 60, minutes % 60),
-            _ => format!("{}h", minutes / 60),
+            0 => meant!(0x4ece_402a_b422_12cd, "{seconds}s", seconds),
+            1..60 => meant!(0xd982_aa7a_55f9_24d6, "{minutes}m", minutes),
+            60..600 => meant!(
+                0xbd43_ef78_050f_c7b2,
+                "{hours}h {minutes}m",
+                hours = minutes / 60,
+                minutes = format!("{:02}", minutes % 60)
+            ),
+            _ => meant!(0x2880_31de_c534_31e0, "{hours}h", hours = minutes / 60),
         })
     }
 }
@@ -136,14 +140,15 @@ pub fn is_terminal(status: &str) -> bool {
 
 /// `threadRelationshipStatusLabel`.
 pub fn status_label(status: &str) -> &'static str {
+    use crate::i18n::meaning;
     match status {
-        "running" => crate::i18n::meaning(0x9d59_19ee_0862_8e3e, "Running"),
-        "pending" => crate::i18n::meaning(0x61ec_59d3_11a6_d89f, "Queued"),
-        "waiting" => t("Waiting"),
-        "completed" => t("Done"),
-        "failed" => t("Failed"),
-        "cancelled" | "interrupted" => t("Stopped"),
-        _ => t("Idle"),
+        "running" => meaning(0x9d59_19ee_0862_8e3e, "Running"),
+        "pending" => meaning(0xe5a4_15ec_6e61_34ad, "Queued"),
+        "waiting" => meaning(0xf138_564b_2bda_6c10, "Waiting"),
+        "completed" => meaning(0x3016_661c_afa0_b0f7, "Done"),
+        "failed" => meaning(0xaf20_2eef_5077_95c9, "Failed"),
+        "cancelled" | "interrupted" => meaning(0x3607_65e3_facc_6595, "Stopped"),
+        _ => meaning(0x63cb_a75f_47f3_e20a, "Idle"),
     }
 }
 

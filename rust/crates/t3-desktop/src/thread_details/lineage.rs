@@ -80,8 +80,8 @@ fn status_of(shell: &ThreadShell) -> String {
 /// `threadRelationshipStatusLabel`.
 fn label(status: &str) -> &'static str {
     match status {
-        "" => t("Unknown"),
-        "preparing" | "starting" => t("Starting"),
+        "" => crate::i18n::meaning(0x0591_b689_3eeb_a4d0, "Unknown"),
+        "preparing" | "starting" => crate::i18n::meaning(0x46a1_f59b_084a_6fbe, "Starting"),
         "rolled_back" => t("Reverted"),
         "resolved_native" => t("Resolved (native)"),
         "resolved_portable" => t("Resolved (portable)"),
@@ -343,7 +343,7 @@ impl ThreadDetails {
             // A lone "Previous agents" row still carries the button that opens the panel.
             let actions = self.lineage_actions(subagents, detach, theme, cx);
             let name = match running {
-                0 => t("Lineage").to_owned(),
+                0 => crate::i18n::meaning(0x205a_ebd3_9280_171b, "Lineage").to_owned(),
                 running => tr!("Lineage · {runningCount} running", runningCount = running),
             };
             block = block.child(heading(name, actions, theme));

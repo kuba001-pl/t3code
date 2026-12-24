@@ -45,11 +45,14 @@ impl Composer {
     ) -> Option<(gpui_kit::Div, Tint)> {
         let session = self.session.read(cx);
         if let Some((title, failures)) = session.failed_copy() {
-            let dismiss = notice_dismiss("dismiss-file-copy", t("Dismiss"), theme).on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.session.update(cx, Session::dismiss_failed_copy);
-                }),
-            );
+            let dismiss = notice_dismiss(
+                "dismiss-file-copy",
+                crate::i18n::meaning(0xa9c0_09dd_c444_e832, "Dismiss"),
+                theme,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.session.update(cx, Session::dismiss_failed_copy);
+            }));
             let (title, lines) = (title.to_owned(), failures.join("\n"));
             let row = notice_row("download", title, lines, dismiss, theme);
             return Some((row, Tint::of(theme.destructive, 0.32, theme)));
@@ -228,16 +231,19 @@ impl Composer {
                     });
                 let mut input = input;
                 input["handoffId"] = json!(handoff_id);
-                let dismiss = notice_dismiss("dismiss-move", t("Dismiss"), theme).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        // Hidden here at once; clearing it on the machine closes it everywhere.
-                        this.dismissed_handoffs.insert(handoff_id.clone());
-                        this.session.update(cx, |session, cx| {
-                            session.rpc("threadHandoff.cancel", input.clone(), cx, |_, _, _| {});
-                        });
-                        cx.notify();
-                    }),
-                );
+                let dismiss = notice_dismiss(
+                    "dismiss-move",
+                    crate::i18n::meaning(0xa9c0_09dd_c444_e832, "Dismiss"),
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    // Hidden here at once; clearing it on the machine closes it everywhere.
+                    this.dismissed_handoffs.insert(handoff_id.clone());
+                    this.session.update(cx, |session, cx| {
+                        session.rpc("threadHandoff.cancel", input.clone(), cx, |_, _, _| {});
+                    });
+                    cx.notify();
+                }));
                 let row = notice_row(
                     "triangle-alert",
                     tr!("Could not move to {machine}", machine),

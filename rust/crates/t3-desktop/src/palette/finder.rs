@@ -37,14 +37,17 @@ const HEADING: f32 = 32.;
 const LINE: f32 = 28.;
 /// A row of the file list, and what is above the first one: the padding and the project's name.
 const FILE_ROW: f32 = 32.;
+const PICTURE_ROW: f32 = 44.;
 const FILES_TOP: f32 = PAD + 28.;
 
 /// `useActiveProjectTarget`.
 #[derive(Clone)]
-struct Target {
+pub(super) struct Target {
     server: ServerKey,
     cwd: String,
     project: String,
+    /// Images only, to be the project's icon; true with a file dialog for one from elsewhere.
+    icon: Option<bool>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -201,6 +204,54 @@ impl Palette {
         self.show(view, String::new(), window, cx);
     }
 
+    /// `ProjectFaviconPickerDialog`: the project's images, to pick its icon from.
+    pub fn open_icon_files(
+        &mut self,
+        (server, cwd, project): (ServerKey, String, String),
+        elsewhere: bool,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.icon_target = Some(Target {
+            server,
+            cwd,
+            project,
+            icon: Some(elsewhere),
+        });
+        self.stack.clear();
+        self.show(View::Files, String::new(), window, cx);
+    }
+
+    /// Whether a project's icon is being picked, and whether from elsewhere too.
+    pub(super) fn picking_icon(&self) -> Option<bool> {
+        self.finder.target.as_ref().and_then(|target| target.icon)
+    }
+
+    /// Asks for the pictures of the rows on screen.
+    pub(super) fn load_pictures(&self, items: &[Item], cx: &mut Context<Self>) {
+        let Some(target) = self
+            .finder
+            .target
+            .as_ref()
+            .filter(|target| target.icon.is_some())
+        else {
+            return;
+        };
+        let paths = items.iter().filter_map(|item| match &item.icon {
+            ItemIcon::Picture(key, path) if !crate::project_icon::favicon_known(key) => {
+                Some((key.clone(), path.clone()))
+            }
+            _ => None,
+        });
+        let paths: Vec<(String, String)> = paths.collect();
+        if !paths.is_empty() {
+            let (server, cwd) = (target.server, target.cwd.clone());
+            self.session.update(cx, |session, cx| {
+                session.load_pictures(server, &cwd, paths, cx);
+            });
+        }
+    }
+
     /// Goes from a file search to the commands; false when none is open.
     pub fn leave_finder(&mut self, window: &mut gpui_kit::Window, cx: &mut Context<Self>) -> bool {
         let open = self.finding();
@@ -218,10 +269,13 @@ impl Palette {
             return;
         }
         let session = self.session.read(cx);
-        self.finder.target = session.workspace().map(|(cwd, project)| Target {
-            server: session.current,
-            cwd,
-            project,
+        self.finder.target = self.icon_target.clone().or_else(|| {
+            session.workspace().map(|(cwd, project)| Target {
+                server: session.current,
+                cwd,
+                project,
+                icon: None,
+            })
         });
         self.highlight_cleared = false;
         self.find(Duration::ZERO, cx);
@@ -229,6 +283,7 @@ impl Palette {
 
     pub(super) fn finder_placeholder(&self) -> String {
         match (&self.finder.target, self.view) {
+            (_, View::Files) if self.picking_icon().is_some() => t("Search image files…").into(),
             (_, View::Files) => t("Search files…").into(),
             (Some(target), _) => tr!("Search in {project}", project = target.project),
             (None, _) => t("Search project contents…").into(),
@@ -280,12 +335,15 @@ impl Palette {
             ("projects.searchContents", payload, typed)
         } else {
             let query: String = typed.trim().chars().take(QUERY_MAX).collect();
-            let payload = json!({
+            let mut payload = json!({
                 "cwd": target.cwd,
                 "query": query,
                 "limit": FILE_LIMIT,
                 "kind": "file",
             });
+            if target.icon.is_some() {
+                payload["imageOnly"] = true.into();
+            }
             ("projects.searchEntries", payload, query)
         };
         self.finder.pending = true;
@@ -305,7 +363,13 @@ impl Palette {
                         let read = cx.background_spawn(async move { Found::read(&answer) });
                         Ok((read.await, Vec::new()))
                     }
-                    Ok(answer) => Ok((Found::default(), file_items(&answer, &query))),
+                    Ok(answer) => {
+                        let mut files = file_items(&answer, &query);
+                        if target.icon.is_some() {
+                            files.iter_mut().for_each(|item| picture_item(item, &target));
+                        }
+                        Ok((Found::default(), files))
+                    }
                     Err(failure) => Err(failure),
                 };
                 let scanning = matches!(
@@ -370,8 +434,13 @@ impl Palette {
         if !self.has_target() {
             return t("Open a project to search its files.").into();
         }
+        let icon = self.picking_icon().is_some();
         match (&self.finder.error, self.finder.pending, searching) {
             (Some(error), ..) => error.clone().into(),
+            (None, true, true) if icon => t("Searching project files…").into(),
+            (None, true, false) if icon => t("Indexing project files…").into(),
+            (None, false, true) if icon => t("No matching image files.").into(),
+            (None, false, false) if icon => t("No image files found.").into(),
             (None, true, true) => t("Searching workspace files…").into(),
             (None, true, false) => t("Indexing workspace files…").into(),
             (None, false, true) => t("No matching files.").into(),
@@ -394,15 +463,23 @@ impl Palette {
     /// The file rows on screen, of `count`: the others only keep their room.
     pub(super) fn files_on_screen(&self, count: usize) -> Range<usize> {
         let shown = self.on_screen();
-        let row = |y: f32| ((y - FILES_TOP) / FILE_ROW).max(0.) as usize;
+        let row = |y: f32| ((y - FILES_TOP) / self.file_row()).max(0.) as usize;
         let start = row(shown.start).min(count);
         start..(row(shown.end) + 1).clamp(start, count)
     }
 
-    pub(super) fn file_spacer(rows: usize) -> AnyElement {
+    fn file_row(&self) -> f32 {
+        if self.picking_icon().is_some() {
+            PICTURE_ROW
+        } else {
+            FILE_ROW
+        }
+    }
+
+    pub(super) fn file_spacer(&self, rows: usize) -> AnyElement {
         div()
             .flex_none()
-            .h(dp(FILE_ROW * rows as f32))
+            .h(dp(self.file_row() * rows as f32))
             .into_any_element()
     }
 
@@ -422,9 +499,9 @@ impl Palette {
         let top = if index == 0 {
             0.
         } else {
-            FILES_TOP + FILE_ROW * index as f32
+            FILES_TOP + self.file_row() * index as f32
         };
-        let bottom = FILES_TOP + FILE_ROW * (index + 1) as f32;
+        let bottom = FILES_TOP + self.file_row() * (index + 1) as f32;
         self.reveal(top, bottom, PAD, PAD);
     }
 
@@ -804,6 +881,15 @@ fn heading(file: &InFile, y: f32, theme: &Theme) -> AnyElement {
                 .child(file.lines.len().to_string()),
         )
         .into_any_element()
+}
+
+/// The row of an image that can be the project's icon, with its picture.
+fn picture_item(item: &mut Item, target: &Target) {
+    if let Act::OpenFile(path) = &item.act {
+        let key = format!("{}\u{0}{}\u{0}file:{path}", target.server, target.cwd);
+        item.icon = ItemIcon::Picture(key, path.clone());
+        item.detail = Detail::Inline(path.clone());
+    }
 }
 
 /// `getProjectFilePickerMatches`: the server's order, with the letters that matched.

@@ -90,13 +90,19 @@ impl Approval {
         given.map_or_else(
             || {
                 [
-                    (ApprovalDecision::Cancel, t("Cancel")),
+                    (
+                        ApprovalDecision::Cancel,
+                        crate::i18n::meaning(0xc4a6_1442_7d04_5f96, "Cancel"),
+                    ),
                     (ApprovalDecision::Decline, t("Decline")),
                     (
                         ApprovalDecision::AcceptForSession,
                         t("Always allow this session"),
                     ),
-                    (ApprovalDecision::Accept, t("Approve")),
+                    (
+                        ApprovalDecision::Accept,
+                        crate::i18n::meaning(0xa339_47f1_7a81_a235, "Approve"),
+                    ),
                 ]
                 .map(|(decision, label)| Choice {
                     decision,

@@ -275,7 +275,11 @@ impl ThreadDetails {
         });
         Some(
             div()
-                .child(heading(t("Servers"), None, theme))
+                .child(heading(
+                    crate::i18n::meaning(0x0959_2a93_0d28_bb13, "Servers"),
+                    None,
+                    theme,
+                ))
                 .children(list)
                 .children(more)
                 .into_any_element(),

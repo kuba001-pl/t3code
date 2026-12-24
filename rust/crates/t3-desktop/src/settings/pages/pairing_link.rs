@@ -326,7 +326,7 @@ pub fn render(
                         .child(preset("pairing-read-only", t("Read only"), &READ_ONLY))
                         .child(preset(
                             "pairing-standard",
-                            crate::i18n::meaning(0x3961_6a09_efe9_7827, "Standard"),
+                            crate::i18n::meaning(0xd8b7_199e_db36_4a4e, "Standard"),
                             &STANDARD,
                         )),
                 ),

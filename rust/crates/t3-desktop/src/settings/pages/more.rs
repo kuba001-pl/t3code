@@ -554,7 +554,12 @@ fn archived_row(
                     t("Unarchive"),
                     false,
                 ))
-                .child(action("thread.delete", "trash-2", t("Delete"), true)),
+                .child(action(
+                    "thread.delete",
+                    "trash-2",
+                    crate::i18n::meaning(0xd632_71c7_d563_fbea, "Delete"),
+                    true,
+                )),
         )
         .render(theme)
 }

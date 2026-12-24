@@ -279,7 +279,11 @@ fn copy_items(session: &Session, thread: &ThreadShell) -> Vec<(Item, ThreadAct)>
         .or_else(|| session.project_root(&thread.project_id));
     let mut workspace = Vec::new();
     if let Some(branch) = thread.branch.clone() {
-        let item = Item::new("copy-branch", t("Branch")).icon("git-branch");
+        let item = Item::new(
+            "copy-branch",
+            crate::i18n::meaning(0xe33e_526a_47f7_ef55, "Branch"),
+        )
+        .icon("git-branch");
         workspace.push((item, ThreadAct::Copy(branch)));
     }
     if let Some(root) = root {
@@ -383,10 +387,13 @@ pub fn header_items(
         add("unsnooze", t("Wake thread"), "clock", ThreadAct::Wake)
     } else {
         let children = snooze_items(session, |id, snooze| snoozes.push((id, snooze.into())));
-        Item::new("snooze", t("Snooze"))
-            .icon("clock")
-            .disabled(!crate::snooze::can_snooze(thread))
-            .submenu(children)
+        Item::new(
+            "snooze",
+            crate::i18n::meaning(0x05c1_a270_adf3_cba8, "Snooze"),
+        )
+        .icon("clock")
+        .disabled(!crate::snooze::can_snooze(thread))
+        .submenu(children)
     });
     if session.machine(thread.server).thread_groups() {
         let grouped = crate::thread_list::group(thread).is_some();
@@ -495,7 +502,12 @@ pub fn header_items(
         "archive",
         ThreadAct::Archive,
     );
-    let delete = add("delete", t("Delete"), "trash-2", ThreadAct::Delete);
+    let delete = add(
+        "delete",
+        crate::i18n::meaning(0x22cd_d22b_ba83_0acc, "Delete"),
+        "trash-2",
+        ThreadAct::Delete,
+    );
     let copy = copy_items(session, thread).into_iter().map(|(item, act)| {
         entries.push((item.id.clone(), Entry::Act(act)));
         item
@@ -554,9 +566,12 @@ pub fn sidebar_items(
         )
     } else {
         let children = snooze_items(session, |id, snooze| snoozes.push((id, snooze.into())));
-        Item::new("snooze", t("Snooze"))
-            .disabled(!crate::snooze::can_snooze(thread))
-            .submenu(children)
+        Item::new(
+            "snooze",
+            crate::i18n::meaning(0x05c1_a270_adf3_cba8, "Snooze"),
+        )
+        .disabled(!crate::snooze::can_snooze(thread))
+        .submenu(children)
     });
     items.push(if crate::thread_list::is_settled(thread) {
         Item::new(
@@ -673,7 +688,7 @@ pub fn sidebar_items(
         Item::new(
             act("delete", Entry::Act(ThreadAct::Delete)),
             if confirms == Value::Bool(false) {
-                t("Delete")
+                crate::i18n::meaning(0x22cd_d22b_ba83_0acc, "Delete")
             } else {
                 t("Delete…")
             },

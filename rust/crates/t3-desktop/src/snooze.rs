@@ -103,22 +103,28 @@ pub fn can_snooze(thread: &ThreadShell) -> bool {
 
 /// `snoozeWakeLabel`: "∞", "now", "45m", "3h", "2d".
 pub fn wake_label(until: &str, now_ms: i64) -> String {
+    let now = || crate::i18n::meaning(0x2f6c_81d7_5732_1d23, "now").to_owned();
     let Some(wake) = time::parse_iso_ms(until) else {
-        return "now".into();
+        return now();
     };
     if wake >= time::parse_iso_ms(INDEFINITE).unwrap_or(i64::MAX) {
         return "∞".into();
     }
     if wake <= now_ms {
-        return "now".into();
+        return now();
     }
     let minutes = (wake / 60_000 - now_ms / 60_000).max(1);
     if minutes < 60 {
-        format!("{minutes}m")
+        meant!(0x8d96_2e28_492f_3fd6, "{minutes}m", minutes)
     } else if minutes < 24 * 60 {
-        format!("{}h", (minutes + 59) / 60)
+        meant!(
+            0x410d_2daf_a1c2_4692,
+            "{hours}h",
+            hours = (minutes + 59) / 60
+        )
     } else {
-        format!("{}d", (minutes + 24 * 60 - 1) / (24 * 60))
+        let days = (minutes + 24 * 60 - 1) / (24 * 60);
+        meant!(0x82e0_6f1c_9780_e8ed, "{days}d", days)
     }
 }
 

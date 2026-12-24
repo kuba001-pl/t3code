@@ -268,10 +268,13 @@ pub fn steer_marker(item: &TurnItem, place: Place, theme: &Theme) -> Option<AnyE
             ),
         )
     } else if intent(item) == "steer" {
-        (t("Steer"), t("Steered the active turn"))
+        (
+            crate::i18n::meaning(0x7aed_2dea_b99c_1f43, "Steer"),
+            t("Steered the active turn"),
+        )
     } else {
         (
-            t("Steer"),
+            crate::i18n::meaning(0x7aed_2dea_b99c_1f43, "Steer"),
             t("Originally queued, then promoted to steer the active turn"),
         )
     };

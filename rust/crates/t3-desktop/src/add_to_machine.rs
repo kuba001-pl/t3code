@@ -537,7 +537,7 @@ impl AddToMachineDialog {
             .child(if whole {
                 crate::i18n::meaning(0x9af8_c46d_1137_0074, "None")
             } else {
-                t("All")
+                crate::i18n::meaning(0xcbc3_14e7_7b79_f760, "All")
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 for (path, size) in &every {

@@ -1816,7 +1816,10 @@ impl TerminalDrawer {
             let count = group.terminals.len();
             let (group_icon, group_label) = match (count > 1, group.split) {
                 (false, _) => ("square", t("Single")),
-                (true, Split::Vertical) => ("square-split-vertical", t("Stacked")),
+                (true, Split::Vertical) => (
+                    "square-split-vertical",
+                    crate::i18n::meaning(0x8439_849a_7c71_3585, "Stacked"),
+                ),
                 (true, Split::Horizontal) => ("square-split-horizontal", t("Side by side")),
             };
             let target = if is_active_group {

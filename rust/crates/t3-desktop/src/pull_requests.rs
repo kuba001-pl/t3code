@@ -912,7 +912,8 @@ impl PullRequestsView {
                         })
                         .when(chevron, |button| {
                             button.child(
-                                icon("chevron-down", dp(14.), theme.muted_foreground).mx(dp(-2.)),
+                                icon("chevron-down", dp(12.), theme.muted_foreground.opacity(0.7))
+                                    .mx(dp(-2.)),
                             )
                         })
                         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -956,7 +957,7 @@ impl PullRequestsView {
                     })
                     .items_center()
                     .h(dp(34.))
-                    .pl(dp(12.))
+                    .pl(dp(9.))
                     .rounded(radius())
                     .border_1()
                     .border_color(if search_focused {
@@ -973,7 +974,7 @@ impl PullRequestsView {
                             Input::new(&self.search)
                                 .appearance(false)
                                 .h(dp(32.))
-                                .pl(dp(4.))
+                                .pl(dp(5.))
                                 .pr(dp(11.)),
                         ),
                     ),
@@ -982,7 +983,7 @@ impl PullRequestsView {
                 Menu::Sort,
                 "pr-sort",
                 "arrow-down-up",
-                t("Sort").into(),
+                crate::i18n::meaning(0x096c_369a_6b22_480b, "Sort").into(),
                 false,
                 cx,
             ))
@@ -1242,7 +1243,11 @@ pub fn review_icon(
     theme: &Theme,
 ) -> Option<AnyElement> {
     let (glyph, tone, label) = match decision.as_str()? {
-        "approved" => ("user-check", emerald(theme), t("Approved")),
+        "approved" => (
+            "user-check",
+            emerald(theme),
+            crate::i18n::meaning(0x7618_2af1_ca82_e194, "Approved"),
+        ),
         "changes-requested" => ("user-round-x", amber(theme, true), t("Changes requested")),
         "review-required" => (
             "user-round",
@@ -1437,7 +1442,7 @@ impl Render for PullRequestsView {
                     .items_center()
                     .h(TOPBAR_HEIGHT)
                     .pl(crate::theme::gutter_start())
-                    .pr(dp(20.))
+                    .pr(dp(13.))
                     .child(
                         div()
                             .flex_1()
@@ -1477,7 +1482,7 @@ impl Render for PullRequestsView {
                                     if available {
                                         theme.muted_foreground
                                     } else {
-                                        theme.muted_foreground.opacity(0.5)
+                                        theme.muted_foreground.opacity(0.64)
                                     },
                                 )),
                         )
@@ -1494,6 +1499,9 @@ impl Render for PullRequestsView {
                         div()
                             .flex()
                             .flex_col()
+                            .w_full()
+                            .max_w(dp(1164.))
+                            .mx_auto()
                             .gap_4()
                             .px(dp(30.))
                             .pt(dp(24.))
@@ -2032,7 +2040,7 @@ impl PullRequestsView {
                         if self.hosted_failed() {
                             t("Couldn't search labels on the host")
                         } else {
-                            t("No labels found")
+                            crate::i18n::meaning(0xd14b_fd1e_3c33_026c, "No labels found")
                         },
                         theme,
                     ));
@@ -2237,7 +2245,7 @@ impl PullRequestsView {
         let mut rows = vec![
             self.radio_submenu(
                 "state",
-                t("State"),
+                crate::i18n::meaning(0xfe4d_9614_37e6_6da1, "State"),
                 &STATE_OPTIONS,
                 state,
                 theme,
@@ -2260,7 +2268,7 @@ impl PullRequestsView {
             self.labels_submenu(theme, focused, cx),
             self.radio_submenu(
                 "draft",
-                t("Draft"),
+                crate::i18n::meaning(0x3364_5417_6dc6_4618, "Draft"),
                 &DRAFT_OPTIONS,
                 self.draft.unwrap_or("all"),
                 theme,
@@ -2269,7 +2277,7 @@ impl PullRequestsView {
             ),
             self.radio_submenu(
                 "review",
-                t("Review"),
+                crate::i18n::meaning(0x724d_8589_15fa_c684, "Review"),
                 &REVIEW_OPTIONS,
                 self.review.unwrap_or("all"),
                 theme,
@@ -2278,7 +2286,7 @@ impl PullRequestsView {
             ),
             self.radio_submenu(
                 "checks",
-                t("Checks"),
+                crate::i18n::meaning(0x0437_621f_c311_ddec, "Checks"),
                 &CHECKS_OPTIONS,
                 self.checks.unwrap_or("all"),
                 theme,
