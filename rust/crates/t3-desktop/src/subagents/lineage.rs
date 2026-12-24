@@ -104,8 +104,13 @@ impl Subagents {
     pub fn direct(&self, finished: bool, shell: &ShellState) -> Vec<Row> {
         let mut rows: Vec<Row> = (self.overview.rows.iter())
             .filter(|row| row.depth == 0)
+            .map(|row| {
+                let child = row.thread.as_ref().and_then(|id| shell.threads.get(id));
+                let mut row = row.clone();
+                row.status = logic::relation_status(row.agent.as_ref(), child, row.status);
+                row
+            })
             .filter(|row| (is_terminal(row.status) || row.status == "idle") == finished)
-            .cloned()
             .collect();
         rows.sort_by_cached_key(|row| {
             let created = row
@@ -275,7 +280,14 @@ impl Subagents {
                 ),
                 None => status,
             },
-            card: self.card_of(row, &who, cx),
+            // The card tells how the task went, the row where its thread stands.
+            card: self.card_of(
+                (self.overview.rows.iter())
+                    .find(|held| held.key == row.key)
+                    .unwrap_or(row),
+                &who,
+                cx,
+            ),
             target,
         };
         let group: SharedString = format!("lineage-group-{}", row.key).into();

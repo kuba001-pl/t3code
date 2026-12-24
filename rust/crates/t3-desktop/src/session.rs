@@ -2762,7 +2762,9 @@ pub struct ThreadModel {
     pub sent_heights: Rc<RefCell<HashMap<String, f32>>>,
     /// What the open entries fetched.
     pub details: Details,
+    /// The folder the thread works in: its worktree, else its project's root.
     pub workspace_root: String,
+    project_root: String,
     pub list: ListState,
     pub error: Option<SharedString>,
     /// A message to scroll to once the thread is in.
@@ -2802,6 +2804,7 @@ impl ThreadModel {
             sent_heights: Rc::default(),
             details: Details::default(),
             workspace_root: String::new(),
+            project_root: String::new(),
             list: new_list_state(0),
             error: None,
             wanted: None,
@@ -2913,7 +2916,7 @@ impl ThreadModel {
     fn open(
         &mut self,
         id: ThreadId,
-        workspace_root: String,
+        project_root: String,
         client: Option<Client>,
         seed: Option<ThreadSnapshot>,
         cx: &mut Context<Self>,
@@ -2928,7 +2931,8 @@ impl ThreadModel {
         }
         self.close(cx);
         self.thread_id = Some(id);
-        self.workspace_root = workspace_root;
+        self.workspace_root.clone_from(&project_root);
+        self.project_root = project_root;
         self.client = client;
         if let Some(seed) = seed {
             self.detail = Some(ThreadDetail::from_snapshot(seed));
@@ -3033,6 +3037,11 @@ impl ThreadModel {
         let Some(detail) = &self.detail else {
             return;
         };
+        let worktree = detail.thread.worktree_path.as_ref();
+        let root = worktree.unwrap_or(&self.project_root);
+        if self.workspace_root != *root {
+            self.workspace_root.clone_from(root);
+        }
         let before = self.timeline.rows.len();
         let splice = self.timeline.update(
             detail,

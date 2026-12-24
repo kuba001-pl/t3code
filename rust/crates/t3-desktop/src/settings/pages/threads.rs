@@ -94,13 +94,17 @@ pub fn render(
     ];
 
     let project = view.in_project();
+    let saved_model = view.value("defaultModelSelection", cx);
     let mut new_threads = vec![
         Row::new(t("Model"))
             .description(if project {
                 t("Model for new threads in this project.")
-            } else {
+            } else if saved_model.is_null() {
                 t("Default model for new threads, selected automatically. Projects can override it.")
+            } else {
+                t("Default model for new threads. Projects can override it.")
             })
+            .status_when(provider_note(view.session.read(cx), &saved_model))
             .reset(view.reset_for("default-model", "defaultModelSelection", theme, cx))
             .control(view.model_picker("default-model", "defaultModelSelection", false, theme, cx))
             .render(theme),
@@ -789,7 +793,8 @@ impl SettingsView {
             entry["instanceId"] == selection["instanceId"] && entry["model"] == selection["model"]
         };
         let shown = if selection.is_null() && !none {
-            first_model(session)
+            let project = self.project_scope(cx).into_iter().next();
+            json!(session.automatic_model(project.map(|(_, project)| project).as_ref()))
         } else {
             selection.clone()
         };
@@ -893,20 +898,19 @@ impl SettingsView {
     }
 }
 
-/// What an unset model stands for: the first usable provider's default one.
-fn first_model(session: &crate::session::Session) -> Value {
-    session
-        .usable_providers()
-        .next()
-        .and_then(|provider| {
-            provider
-                .models
-                .iter()
-                .find(|model| model.is_default == Some(true))
-                .or(provider.models.first())
-                .map(|model| json!({ "instanceId": provider.instance_id, "model": model.slug }))
-        })
-        .unwrap_or(Value::Null)
+/// Why the saved default model cannot run now (`providerNote`).
+fn provider_note(session: &crate::session::Session, saved: &Value) -> Option<String> {
+    let instance = saved["instanceId"].as_str()?;
+    let Some(provider) = (session.providers.iter()).find(|entry| entry.instance_id == instance)
+    else {
+        return Some(t("This provider is not available on this environment.").to_owned());
+    };
+    let name = crate::composer::model_picker::provider_name(provider);
+    if !provider.enabled {
+        return Some(tr!("{provider} is turned off.", provider = name));
+    }
+    (provider.availability.as_deref() == Some("unavailable"))
+        .then(|| tr!("{provider} is unavailable.", provider = name))
 }
 
 /// The model a role of its own starts from: the first of `held` that can be used now.
@@ -930,7 +934,7 @@ pub(super) fn usable_model<'a>(
             })
         })
         .cloned()
-        .unwrap_or_else(|| first_model(session))
+        .unwrap_or_else(|| json!(session.automatic_model(None)))
 }
 
 /// `textGenerators` entries that are on: id, label, and the model they answer with.

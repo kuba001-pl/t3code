@@ -1311,13 +1311,7 @@ impl Composer {
         {
             return Some(detail.thread.model_selection.clone());
         }
-        let provider = session.usable_providers().next()?;
-        let model = provider
-            .models
-            .iter()
-            .find(|model| model.is_default == Some(true))
-            .or_else(|| provider.models.first())?;
-        Some(ModelSelection::new(&provider.instance_id, &model.slug))
+        session.automatic_model(session.current_project(cx).as_ref())
     }
 
     pub fn select_model(&mut self, model: ModelSelection, cx: &mut Context<Self>) {

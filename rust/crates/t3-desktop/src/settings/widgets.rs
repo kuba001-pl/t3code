@@ -343,6 +343,13 @@ impl Row {
         self
     }
 
+    pub fn status_when(self, text: Option<String>) -> Self {
+        match text {
+            Some(text) => self.status(text),
+            None => self,
+        }
+    }
+
     pub fn reset(mut self, saved: impl Into<super::lock::Saved>) -> Self {
         self.reset = saved.into();
         self

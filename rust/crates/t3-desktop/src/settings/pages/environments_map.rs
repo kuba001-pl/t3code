@@ -1671,7 +1671,7 @@ fn backdrop(
     theme: &Theme,
     cx: &mut Context<SettingsView>,
 ) -> impl IntoElement {
-    let dot = widgets::fade(theme.border, 0.7);
+    let dot = theme.border;
     let entity = cx.entity();
     let measured = entity.clone();
     gpui_kit::canvas(
@@ -1726,6 +1726,9 @@ fn backdrop(
     .inset_0()
 }
 
+/// The radius of a dot that is solid for 1px and gone at 1.5px.
+const DOT: f32 = 1.4;
+
 fn dots(view: View, bounds: Bounds<Pixels>, dot: Hsla, window: &mut Window) {
     let step = 24. * view.scale;
     if step < 4. {
@@ -1737,9 +1740,9 @@ fn dots(view: View, bounds: Bounds<Pixels>, dot: Hsla, window: &mut Window) {
     while y < height {
         let mut x = first(view.x);
         while x < width {
-            let origin = point(bounds.origin.x + px(x - 1.), bounds.origin.y + px(y - 1.));
-            let size = gpui_kit::size(px(2.), px(2.));
-            window.paint_quad(gpui_kit::fill(Bounds { origin, size }, dot).corner_radii(px(1.)));
+            let origin = point(bounds.origin.x + px(x - DOT), bounds.origin.y + px(y - DOT));
+            let size = gpui_kit::size(px(2. * DOT), px(2. * DOT));
+            window.paint_quad(gpui_kit::fill(Bounds { origin, size }, dot).corner_radii(px(DOT)));
             x += step;
         }
         y += step;

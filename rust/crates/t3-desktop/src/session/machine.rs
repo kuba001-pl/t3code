@@ -10,8 +10,10 @@ use std::time::Duration;
 use gpui_kit::{Context, SharedString, Task};
 use serde_json::Value;
 use t3_client::store::{NeedsResync, ShellState};
-use t3_client::t3_protocol::common::{ProjectId, ThreadId};
-use t3_client::t3_protocol::config::{ServerConfigEvent, ServerConfigStreamEvent, ServerProvider};
+use t3_client::t3_protocol::common::{ModelSelection, ProjectId, ThreadId};
+use t3_client::t3_protocol::config::{
+    ProviderStatus, ServerConfigEvent, ServerConfigStreamEvent, ServerProvider,
+};
 use t3_client::t3_protocol::http::EnvironmentCapabilities;
 use t3_client::t3_protocol::shell::{ProjectShell, ServerKey, ShellStreamItem};
 use t3_client::{CallError, Client, ConnectOptions, ConnectionStatus, StreamEvent};
@@ -277,6 +279,15 @@ impl Machine {
         self.providers.iter().filter(|provider| {
             provider.enabled && provider.installed && !provider.models.is_empty()
         })
+    }
+
+    /// The model new work starts with when none is saved
+    /// (`resolveProjectDefaultProviderModelSelection`).
+    pub fn automatic_model(&self, project: Option<&ProjectId>) -> Option<ModelSelection> {
+        let own = project.map(|project| {
+            &self.server_settings["projectSettingsOverrides"][project]["providerInstances"]
+        });
+        automatic_model(&self.providers, own.unwrap_or(&Value::Null))
     }
 
     /// Applies one config event; whether anything a view reads changed.
@@ -982,4 +993,61 @@ impl Session {
     pub(super) fn shell_of(&self, key: ServerKey) -> ShellState {
         self.shell.of_server(key)
     }
+}
+
+/// The first driver's instances go before any other's, and each driver's default instance first.
+fn automatic_model(providers: &[ServerProvider], own: &Value) -> Option<ModelSelection> {
+    let selectable = |provider: &ServerProvider| {
+        own[&provider.instance_id]["enabled"]
+            .as_bool()
+            .unwrap_or(provider.enabled)
+            && provider.availability.as_deref() != Some("unavailable")
+    };
+    let healthy = |provider: &ServerProvider| {
+        let backends = provider.extra.get("subProviders").and_then(Value::as_array);
+        selectable(provider)
+            && match provider.status {
+                ProviderStatus::Ready => true,
+                ProviderStatus::Warning => backends.into_iter().flatten().any(|backend| {
+                    backend["unavailableReason"].is_null()
+                        && provider
+                            .models
+                            .iter()
+                            .any(|model| model.extra.get("subProvider") == backend.get("name"))
+                }),
+                ProviderStatus::Error | ProviderStatus::Disabled => false,
+            }
+    };
+    let first = &providers.first()?.driver;
+    let mut order: Vec<&ServerProvider> = providers.iter().collect();
+    let place = |provider: &ServerProvider| {
+        let group = providers
+            .iter()
+            .position(|other| other.driver == provider.driver);
+        (group, provider.instance_id.as_str() != provider.driver)
+    };
+    order.sort_by_key(|provider| place(provider));
+    let pick = |among: &[&ServerProvider]| -> Option<ModelSelection> {
+        let provider = among
+            .iter()
+            .find(|provider| healthy(provider))
+            .or_else(|| {
+                among.iter().find(|provider| {
+                    selectable(provider) && provider.status != ProviderStatus::Error
+                })
+            })?;
+        let models = &provider.models;
+        let model = models
+            .iter()
+            .find(|model| model.is_default == Some(true) && !model.is_custom)
+            .or_else(|| models.iter().find(|model| !model.is_custom))
+            .or(models.first())?;
+        Some(ModelSelection::new(&provider.instance_id, &model.slug))
+    };
+    let group: Vec<_> = order
+        .iter()
+        .copied()
+        .filter(|provider| provider.driver == *first)
+        .collect();
+    pick(&group).or_else(|| pick(&order))
 }

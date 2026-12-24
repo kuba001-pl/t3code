@@ -715,6 +715,11 @@ impl ThreadDetails {
         let adds = toolbar.addable(cx);
         let locked = !offers_workspaces && machines.len() < 2 && adds.is_none();
         let (workspace, workspace_label) = toolbar.workspace();
+        // A started thread keeps the mark of the worktree made for it (`resolveEffectiveEnvMode`).
+        let workspace = match workspace {
+            "folder-git" if !draft => "folder-git-2",
+            other => other,
+        };
         let fresh = toolbar.is_new_worktree();
         let hint = (path.clone().filter(|_| !fresh)).unwrap_or_else(|| workspace_label.to_string());
         let ink = theme.muted_foreground;

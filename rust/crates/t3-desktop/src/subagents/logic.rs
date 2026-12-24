@@ -164,6 +164,25 @@ fn shell_status(shell: &ThreadShell) -> &'static str {
     }
 }
 
+/// The status of a subagent's row in the lineage (`buildThreadRelationshipGraph`): its thread's
+/// once that ran, so a failed task whose thread went on is not failed there.
+pub fn relation_status(
+    agent: Option<&Value>,
+    child: Option<&ThreadShell>,
+    own: &'static str,
+) -> &'static str {
+    let (Some(agent), Some(child)) = (agent, child) else {
+        return own;
+    };
+    let status = text(agent, "status");
+    let live = child.activity_run_status.as_ref().is_some_and(Option::is_some);
+    if live || (child.latest_run_id.is_some() && !is_active(status)) {
+        shell_status(child)
+    } else {
+        normalize(status)
+    }
+}
+
 fn shell_at(shell: &ThreadShell, key: &str) -> Option<i64> {
     parse_iso_ms(shell.extra.get(key)?.as_str()?)
 }

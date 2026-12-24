@@ -161,7 +161,7 @@ fn has_setup(provider: &ServerProvider) -> bool {
     provider.driver == "antigravity" || offers("canAuthenticate") || offers("canInstall")
 }
 
-fn provider_name(provider: &ServerProvider) -> String {
+pub fn provider_name(provider: &ServerProvider) -> String {
     let name = provider.display_name.as_deref().map(str::trim);
     name.filter(|name| !name.is_empty())
         .unwrap_or(&provider.driver)
