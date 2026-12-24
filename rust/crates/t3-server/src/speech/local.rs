@@ -789,7 +789,7 @@ impl LocalSpeech {
         let (parts, mut received) = mpsc::unbounded_channel();
         // The voice stays taken until a speech that was given up has stopped.
         let speaking = tokio::spawn(async move {
-            let Some(loaded) = &slot.loaded else {
+            let Some(loaded) = &*slot.loaded else {
                 return Ok(());
             };
             let given_up = parts.clone();

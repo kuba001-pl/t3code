@@ -1,9 +1,5 @@
 //! Character sets and slices the clean-up rules share.
 
-pub(crate) fn is_word(word: &str, set: &[&str]) -> bool {
-    set.contains(&word)
-}
-
 pub(crate) fn trim_start<'a>(text: &'a str, set: &str) -> &'a str {
     text.trim_start_matches(|c| set.contains(c))
 }

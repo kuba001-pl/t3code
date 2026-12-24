@@ -31,7 +31,6 @@ pub(crate) enum SpeechError {
     Unsupported,
     Busy(&'static str),
     ModelNotFound(String),
-    DownloadCancelled(String),
     Operation {
         operation: &'static str,
         cause: String,
@@ -54,7 +53,6 @@ impl std::fmt::Display for SpeechError {
             Self::Unsupported => f.write_str("This platform has no speech library."),
             Self::Busy(operation) => write!(f, "Speech is busy: {operation}."),
             Self::ModelNotFound(id) => write!(f, "Speech model {id} was not found."),
-            Self::DownloadCancelled(id) => write!(f, "The download of {id} was cancelled."),
             Self::Operation { operation, cause } => {
                 write!(f, "Environment speech {operation} failed. {cause}")
             }

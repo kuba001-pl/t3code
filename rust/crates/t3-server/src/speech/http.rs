@@ -151,7 +151,7 @@ fn refuse(error: SpeechError) -> Response {
     match error {
         SpeechError::InvalidAudio(_) => request_invalid("invalid_audio"),
         SpeechError::Unsupported => request_invalid("speech_unavailable"),
-        SpeechError::Busy(_) | SpeechError::DownloadCancelled(_) => request_invalid("speech_busy"),
+        SpeechError::Busy(_) => request_invalid("speech_busy"),
         SpeechError::ModelNotFound(_) => request_invalid("invalid_command"),
         SpeechError::Operation { .. } => internal_error("internal_error", error),
     }
@@ -564,7 +564,7 @@ async fn audio(
     // Where a player that cannot seek wants the audio to start.
     let at = query
         .get("at")
-        .and_then(|at| js::parse_number(at))
+        .and_then(|at| js::trim(at).parse::<f64>().ok())
         .filter(|at| at.is_finite() && *at >= 0.0);
     let audio = query
         .get("token")
@@ -697,7 +697,7 @@ async fn set_cloud_key(
         };
         require_key_scopes(&session, provider.id(), &shown)?;
         let saved = state.speech.cloud.set_key(provider, key).await;
-        saved.map_err(|error| internal_error("internal_error", error))?;
+        saved.map_err(|error| internal_error("internal_error", format!("{error:?}")))?;
         Ok(no_content())
     };
     respond(answer.await)
