@@ -566,6 +566,9 @@ fn authentication(
             let id = SharedString::from(format!("{method_key}-locked"));
             widgets::select_trigger(id, None, label, 176., theme)
                 .opacity(0.64)
+                .when(method == "", |select| {
+                    select.text_color(theme.muted_foreground)
+                })
                 .cursor_default()
                 .into_any_element()
         } else {

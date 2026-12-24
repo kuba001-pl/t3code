@@ -10,7 +10,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use super::source_control_hosts as hosts;
-use super::{Choice, choices};
+use super::{Choice, FIT, choices};
 use crate::i18n::t;
 use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
@@ -368,7 +368,7 @@ pub fn render(
                     ("rebase", t("Rebase and merge")),
                     ("fast-forward", t("Fast-forward merge")),
                 ]),
-                160.,
+                FIT,
                 theme,
                 cx,
                 |this, value, cx| {

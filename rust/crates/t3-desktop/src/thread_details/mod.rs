@@ -277,7 +277,7 @@ impl ThreadDetails {
         }
         let size = self.container.get().size;
         let (width, height) = (f32::from(size.width), f32::from(size.height));
-        let (card, gap) = (scaled(WIDTH), scaled(GAP));
+        let (card, gap) = (scaled(WIDTH), GAP);
         let left = width - card - gap;
         let bottom = match self.obstacle {
             Some((start, end, top)) if end > left - gap && start < left + card + gap => {
@@ -352,7 +352,7 @@ impl ThreadDetails {
             return;
         }
         let size = self.container.get().size;
-        let (card, gap) = (scaled(WIDTH), scaled(GAP));
+        let (card, gap) = (scaled(WIDTH), GAP);
         let left = f32::from(size.width) - card - gap;
         let span = CardSpan {
             left,
@@ -1114,12 +1114,12 @@ impl Render for ThreadDetails {
             Some(Menu::Path(at)) => Some(self.path_menu(at, &theme, cx)),
             _ => None,
         };
-        let top = if inline.is_some() {
-            scaled(GAP) + self.above
+        let (top, right) = if inline.is_some() {
+            (px(GAP + self.above), px(GAP))
         } else {
-            scaled(8.)
+            (dp(8.), dp(GAP))
         };
-        root.child(div().absolute().top(px(top)).right(dp(GAP)).child(card))
+        root.child(div().absolute().top(top).right(right).child(card))
             .children(menu)
     }
 }

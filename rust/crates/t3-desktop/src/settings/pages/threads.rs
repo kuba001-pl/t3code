@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
-use super::{Choice, choices};
+use super::{Choice, FIT, choices};
 use crate::i18n::t;
 use crate::prefs::dp;
 use crate::settings::lock::only_locked;
@@ -120,7 +120,7 @@ pub fn render(
             },
             "defaultRuntimeMode",
             permission_choices(),
-            160.,
+            FIT,
             theme,
             cx,
         ),
@@ -141,7 +141,7 @@ pub fn render(
                     ("local", t("Current checkout")),
                     ("worktree", t("New worktree")),
                 ]),
-                160.,
+                FIT,
                 theme,
                 cx,
                 |this, value, cx| this.update(vec![("defaultThreadEnvMode", value)], cx),

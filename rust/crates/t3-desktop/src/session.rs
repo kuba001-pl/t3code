@@ -45,6 +45,7 @@ pub mod grants;
 mod hosted;
 pub mod machine;
 pub mod picks;
+pub mod pull_routing;
 pub mod queue;
 pub mod rewind;
 pub mod server_update;
@@ -182,6 +183,7 @@ pub struct Session {
     no_machine: Rc<Machine>,
     last_key: ServerKey,
     links: HashMap<ServerKey, machine::Link>,
+    pull_memory: pull_routing::Memory,
     /// The main session, when this one shows a thread beside it ([`Session::hosted`]).
     host: Option<Entity<Session>>,
     /// `sharedPullRequestSummaryAtom` in miniature: the state each pull request URL last
@@ -420,6 +422,7 @@ impl Session {
             no_machine: Rc::new(Machine::none()),
             last_key: 0,
             links: HashMap::new(),
+            pull_memory: pull_routing::Memory::default(),
             host: None,
             favicon_loading: HashSet::new(),
             told_clones: HashMap::new(),
@@ -2065,9 +2068,9 @@ impl Session {
         method: &'static str,
         payload: Value,
     ) -> impl Future<Output = Result<Value, CallFailure>> + use<> {
-        let request = self.machine(server).client().cloned().map(|client| {
-            bridge::spawn(async move { client.call::<Value>(method, payload).await })
-        });
+        let request = self
+            .pull_client(server)
+            .map(|client| bridge::spawn(async move { client.call(method, payload).await }));
         async move {
             let message = match request {
                 None => t("Not connected yet.").to_owned(),

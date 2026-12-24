@@ -23,6 +23,7 @@ use t3_client::t3_protocol::shell::ThreadShell;
 use crate::bridge;
 use crate::i18n::t;
 use crate::session::checkout::Why;
+use crate::session::pull_routing::PullClient;
 use crate::session::{Machine, Session};
 
 /// A pull request the panel reads (`PullRequestRef`).
@@ -380,8 +381,9 @@ impl PrDetail {
         (self.session.read(cx)).machine_of_project(&self.reference.project_id)
     }
 
-    fn client(&self, cx: &App) -> Option<t3_client::Client> {
-        self.machine(cx).client().cloned()
+    fn client(&self, cx: &App) -> Option<PullClient> {
+        let session = self.session.read(cx);
+        session.pull_client(self.machine(cx).key)
     }
 
     /// `pullRequests.detail`, `.activity` and `.linkedThreads` (and `.reviewGuide` with guides on).
@@ -396,24 +398,18 @@ impl PrDetail {
         let request = bridge::spawn(async move {
             if refresh {
                 let _ = client
-                    .call::<Value>("pullRequests.invalidate", reference.clone())
+                    .call("pullRequests.invalidate", json!({ "reference": reference }))
                     .await;
             }
-            let detail = client
-                .call::<Value>("pullRequests.detail", detail_input)
-                .await;
+            let detail = client.call("pullRequests.detail", detail_input).await;
             let activity = client
-                .call::<Value>("pullRequests.activity", reference.clone())
+                .call("pullRequests.activity", reference.clone())
                 .await;
             let threads = client
-                .call::<Value>("pullRequests.linkedThreads", reference.clone())
+                .call("pullRequests.linkedThreads", reference.clone())
                 .await;
             let guide = if guides {
-                Some(
-                    client
-                        .call::<Value>("pullRequests.reviewGuide", reference)
-                        .await,
-                )
+                Some(client.call("pullRequests.reviewGuide", reference).await)
             } else {
                 None
             };
@@ -538,9 +534,7 @@ impl PrDetail {
         }
         self.pending = Some(action);
         let request =
-            bridge::spawn(
-                async move { client.call::<Value>("pullRequests.runAction", input).await },
-            );
+            bridge::spawn(async move { client.call("pullRequests.runAction", input).await });
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| {
@@ -600,12 +594,12 @@ impl PrDetail {
         });
         self.sending = true;
         let request = bridge::spawn(async move {
-            let sent = client.call::<Value>(method, input).await;
+            let sent = client.call(method, input).await;
             if sent.is_ok()
                 && let Some(close) = close_input
             {
                 client
-                    .call::<Value>("pullRequests.runAction", close)
+                    .call("pullRequests.runAction", close)
                     .await
                     .map(|_| Value::Null)
             } else {
@@ -654,11 +648,8 @@ impl PrDetail {
             input["expectedHeadSha"] = json!(sha);
         }
         self.pending = Some("approve");
-        let request = bridge::spawn(async move {
-            client
-                .call::<Value>("pullRequests.submitReview", input)
-                .await
-        });
+        let request =
+            bridge::spawn(async move { client.call("pullRequests.submitReview", input).await });
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| {
@@ -759,11 +750,10 @@ impl PrDetail {
         let Some(client) = self.client(cx) else {
             return;
         };
-        let request = bridge::spawn(async move {
-            client
-                .call::<Value>("orchestration.dispatchCommand", command)
-                .await
-        });
+        let request =
+            bridge::spawn(
+                async move { client.call("orchestration.dispatchCommand", command).await },
+            );
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| match result {
@@ -830,11 +820,8 @@ impl PrDetail {
         }
         input["content"] = json!(content);
         input["reacted"] = json!(reacted);
-        let request = bridge::spawn(async move {
-            client
-                .call::<Value>("pullRequests.setReaction", input)
-                .await
-        });
+        let request =
+            bridge::spawn(async move { client.call("pullRequests.setReaction", input).await });
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = request.await;
             // `ReactionBar` reports a failure without the reason.
@@ -857,11 +844,10 @@ impl PrDetail {
         input["threadId"] = json!(thread_id);
         input["resolved"] = json!(resolved);
         self.resolving = Some(thread_id);
-        let request = bridge::spawn(async move {
-            client
-                .call::<Value>("pullRequests.setThreadResolution", input)
-                .await
-        });
+        let request =
+            bridge::spawn(
+                async move { client.call("pullRequests.setThreadResolution", input).await },
+            );
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| {
@@ -893,11 +879,10 @@ impl PrDetail {
         self.guide_running = true;
         self.guide_error = None;
         let input = self.reference.input();
-        let request = bridge::spawn(async move {
-            client
-                .call::<Value>("pullRequests.generateReviewGuide", input)
-                .await
-        });
+        let request =
+            bridge::spawn(
+                async move { client.call("pullRequests.generateReviewGuide", input).await },
+            );
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| {

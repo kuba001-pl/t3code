@@ -280,6 +280,10 @@ pub struct Choice {
     pub disabled: bool,
 }
 
+/// The width of a select that grows with its label from the 160 px every row's one has
+/// (`[&_[data-slot=select-trigger]]:min-w-40`).
+pub const FIT: f32 = 0.;
+
 /// The `xs`, `sm` and default sizes of a `SelectTrigger`: 24, 28 and 32 px high.
 #[derive(Clone, Copy)]
 pub enum SelectSize {
@@ -882,8 +886,12 @@ impl SettingsView {
                 crate::ui::icon(name, dp(14.), theme.muted_foreground).into_any_element()
             })
         };
-        let placeholder = picked.is_some_and(|choice| choice.disabled);
+        // Base UI takes an empty value for none.
+        let placeholder = current == "" || picked.is_some_and(|choice| choice.disabled);
+        let fits = width == FIT;
+        let width = if fits { 160. } else { width };
         let trigger = widgets::select_trigger(menu_id.clone(), lead, label, width, theme)
+            .when(fits, |trigger| trigger.w_auto().min_w(dp(width)))
             .map(|trigger| match size {
                 SelectSize::Tiny => trigger
                     .h(dp(24.))
@@ -1024,15 +1032,19 @@ impl SettingsView {
                 _ => (gpui_kit::Anchor::TopRight, gpui_kit::Anchor::BottomRight),
             };
             deferred(
-                div().absolute().inset_0().child(
-                    gpui_kit::anchored()
-                        .position_mode(gpui_kit::AnchoredPositionMode::Local)
-                        .anchor(anchor)
-                        .attach(trigger, corner)
-                        .offset(gpui_kit::point(px(0.), dp(4.)))
-                        .snap_to_window_with_margin(dp(4.))
-                        .child(list),
-                ),
+                div()
+                    .absolute()
+                    .inset_0()
+                    .when(fits, |place| place.left_auto().w(dp(width)))
+                    .child(
+                        gpui_kit::anchored()
+                            .position_mode(gpui_kit::AnchoredPositionMode::Local)
+                            .anchor(anchor)
+                            .attach(trigger, corner)
+                            .offset(gpui_kit::point(px(0.), dp(4.)))
+                            .snap_to_window_with_margin(dp(4.))
+                            .child(list),
+                    ),
             )
             .with_priority(1)
         });

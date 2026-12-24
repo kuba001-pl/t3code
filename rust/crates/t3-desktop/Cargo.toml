@@ -50,7 +50,7 @@ t3-highlights = { path = "../t3-highlights" }
 t3-device3d = { path = "../t3-device3d" }
 # Decoders of previewed files, run in a child process (`preview`).
 t3-preview = { path = "../t3-preview" }
-tokio = { workspace = true, features = ["fs", "io-util", "process"] }
+tokio = { workspace = true, features = ["fs", "io-util", "process", "time"] }
 tokio-tungstenite.workspace = true
 url.workspace = true
 uuid.workspace = true

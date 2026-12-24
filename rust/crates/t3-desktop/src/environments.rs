@@ -34,6 +34,24 @@ pub struct SavedEnvironment {
     pub pinned: bool,
     /// In the order they are tried.
     pub routes: Vec<SavedRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_pulls: Option<SharedPulls>,
+}
+
+/// Whether other trusted machines may use this one's source control access for pull requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Sharing {
+    Off,
+    Read,
+    ReadWrite,
+}
+
+/// Trust in the addresses saved when it was given: a new or changed one ends it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct SharedPulls {
+    addresses: Vec<String>,
+    permission: Sharing,
 }
 
 impl Default for SavedEnvironment {
@@ -44,6 +62,7 @@ impl Default for SavedEnvironment {
             enabled: true,
             pinned: false,
             routes: Vec::new(),
+            shared_pulls: None,
         }
     }
 }
@@ -67,6 +86,28 @@ impl From<Paired> for SavedEnvironment {
 }
 
 impl SavedEnvironment {
+    fn addresses(&self) -> Vec<String> {
+        let mut addresses: Vec<String> = (self.routes.iter())
+            .map(|route| route.url.trim_end_matches('/').to_owned())
+            .collect();
+        addresses.sort();
+        addresses
+    }
+
+    pub fn sharing(&self) -> Sharing {
+        match &self.shared_pulls {
+            Some(shared) if shared.addresses == self.addresses() => shared.permission,
+            _ => Sharing::Off,
+        }
+    }
+
+    pub fn share_pulls(&mut self, permission: Sharing) {
+        self.shared_pulls = (permission != Sharing::Off).then(|| SharedPulls {
+            addresses: self.addresses(),
+            permission,
+        });
+    }
+
     pub fn client_routes(&self) -> Vec<Route> {
         self.routes
             .iter()

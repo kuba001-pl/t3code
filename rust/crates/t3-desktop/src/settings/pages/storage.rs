@@ -10,7 +10,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use super::maintenance::CLEANUP_UNSUPPORTED;
-use super::{choices, diagnostics};
+use super::{FIT, choices, diagnostics};
 use crate::i18n::{counted, t};
 use crate::prefs::dp;
 use crate::settings::lock::only_locked;
@@ -157,7 +157,7 @@ fn project_policy(
                     crate::i18n::meaning(0xd292_627e_33bc_2cc2, "Custom"),
                 ),
             ]),
-            160.,
+            FIT,
             theme,
             cx,
             |this, value, cx| match value.as_str() {
@@ -536,7 +536,7 @@ fn keep_when(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsView>)
                 ("uncommitted-changes", t("Uncommitted changes")),
                 ("tracked-changes", t("Edited tracked files")),
             ]),
-            160.,
+            FIT,
             theme,
             cx,
             |this, value, cx| save(this, KEY, value, cx),
@@ -796,7 +796,7 @@ fn cleanup(
     let body = div()
         .flex()
         .flex_col()
-        .gap(dp(10.))
+        .gap(dp(4.))
         .child(widgets::group(vec![now], theme))
         .children(results);
     let id = "storage-cleanup";

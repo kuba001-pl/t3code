@@ -3,7 +3,7 @@
 use gpui_kit::{AnyElement, Context, ParentElement, Styled, Window, div};
 use serde_json::Value;
 
-use super::choices;
+use super::{FIT, choices};
 use crate::i18n::t;
 use crate::prefs::dp;
 use crate::settings::widgets::Row;
@@ -63,7 +63,7 @@ pub fn render(
             ("top-level", t("Top level only")),
             ("none", t("Skip")),
         ]),
-        160.,
+        FIT,
         theme,
         cx,
     );
@@ -85,7 +85,7 @@ pub fn render(
                 ("semantic", t("Semantic prefix")),
                 ("custom", t("Custom instructions")),
             ]),
-            160.,
+            FIT,
             theme,
             cx,
             |this, value, cx| this.update(vec![("branchNamingMode", value)], cx),

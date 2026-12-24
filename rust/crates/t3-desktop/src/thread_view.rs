@@ -1224,12 +1224,13 @@ fn render_row(
         Row::Meta(item) => (
             crate::message_footer::assistant(&detail.rows[*item].item, session, &theme, cx)
                 .mx_1()
+                .mt_0p5()
                 .into_any_element(),
             dp(16.),
         ),
         Row::Created(item) => (
             created_thread(&detail.rows[*item].item, session, &theme),
-            dp(16.),
+            dp(8.),
         ),
         Row::Interrupted(item) => {
             let item = &detail.rows[*item].item;

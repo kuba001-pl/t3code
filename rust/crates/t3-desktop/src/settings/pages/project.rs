@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use t3_client::t3_protocol::common::{ProjectId, new_id};
 use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
 
-use super::{Choice, choices, dialogs, wizard};
+use super::{Choice, FIT, choices, dialogs, wizard};
 use crate::add_project::{self, Entry};
 use crate::i18n::{meaning, t};
 use crate::prefs::{dp, mono_font};
@@ -493,7 +493,7 @@ fn new_threads(
                     ("local", t("Current checkout")),
                     ("worktree", t("New worktree")),
                 ]),
-                160.,
+                FIT,
                 theme,
                 cx,
                 |this, value, cx| this.update(vec![("defaultThreadEnvMode", value)], cx),

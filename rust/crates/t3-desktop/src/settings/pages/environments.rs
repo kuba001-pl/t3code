@@ -79,7 +79,7 @@ pub fn render(
     if list {
         sections.extend(super::links::sections(view, theme, cx));
     }
-    sections.extend(super::balancing::section(view, theme, cx));
+    sections.extend(super::balancing::sections(view, theme, cx));
     sections
 }
 
