@@ -1513,15 +1513,16 @@ impl Run {
         } else {
             Vec::new()
         };
-        for thread in [
-            &mut self.start.turn_thread,
-            &mut self.start.started.provider_thread,
-        ] {
-            thread["pendingBackgroundTasks"] = json!(tasks);
-            thread["goal"] = Value::Null;
-            if broken {
-                thread["status"] = json!("error");
-            }
+        let thread = &mut self.start.turn_thread;
+        thread["pendingBackgroundTasks"] = json!(tasks);
+        thread["goal"] = Value::Null;
+        let stored = &mut self.start.started.provider_thread;
+        if !tasks.is_empty() || !stored["pendingBackgroundTasks"].is_null() {
+            stored["pendingBackgroundTasks"] = json!(tasks);
+        }
+        if broken {
+            thread["status"] = json!("error");
+            stored["status"] = json!("error");
         }
         let usage = self
             .usage

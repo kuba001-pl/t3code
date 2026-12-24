@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 use super::super::acp::{AcpClient, Inbound};
 use super::super::acp_adapter::AcpTurn;
 use super::super::acp_flavor::{Flavor, McpContext};
 use super::super::{
-    IdleThread, KillOnDrop, Opened, ProviderError, Session, canonical_provider_thread, failure, lock,
+    IdleThread, KillOnDrop, Opened, ProviderError, Session, canonical_provider_thread, lock,
 };
 use super::agent::{Held, Launch, Launched, StartError};
 use super::card::Seen;
@@ -25,8 +26,9 @@ pub(in super::super) struct Live {
     pub(in super::super) instance: Arc<Instance>,
     pub(super) held: Held,
     cwd: PathBuf,
-    /// The folders agy may read through T3.
-    roots: Vec<PathBuf>,
+    attachments: PathBuf,
+    /// The last turn's folders, which agy may read through T3; the first is its own.
+    readable: Mutex<Vec<PathBuf>>,
     pub(super) started_at: i64,
     /// `promptCapabilities`.
     pub(in super::super) takes: Value,
@@ -56,6 +58,11 @@ fn goes_on(turn: &AcpTurn, id: &str) -> bool {
         .is_some_and(|tool| matches!(tool.item_status(false), "pending" | "running"))
 }
 
+fn folders(cwd: &str, extra_roots: &[String]) -> Vec<PathBuf> {
+    let extra = extra_roots.iter().map(PathBuf::from);
+    std::iter::once(PathBuf::from(cwd)).chain(extra).collect()
+}
+
 fn has_released(turn: &AcpTurn) -> bool {
     turn.released.iter().any(|id| goes_on(turn, id))
 }
@@ -81,9 +88,11 @@ impl Live {
     ) -> Option<Inbound> {
         match message {
             Inbound::Request { id, method, params } if method == "fs/read_text_file" => {
-                let (cwd, roots) = (self.cwd.clone(), self.roots.clone());
+                let mut roots = lock(&self.readable).clone();
+                let cwd = roots.first().cloned();
+                roots.push(self.attachments.clone());
                 let path = str_field(&params, "path").unwrap_or_default().to_owned();
-                let read = move || client_files::read(Some(&cwd), &roots, &params);
+                let read = move || client_files::read(cwd.as_deref(), &roots, &params);
                 let answer = tokio::task::spawn_blocking(read)
                     .await
                     .unwrap_or_else(|_| Err((-32603, format!("Could not read '{path}'."))));
@@ -128,6 +137,11 @@ impl Live {
             }
             message => Some(message),
         }
+    }
+
+    /// A turn's folders replace those of the turn before it.
+    pub(in super::super) fn serve_folders(&self, cwd: &str, extra_roots: &[String]) {
+        *lock(&self.readable) = folders(cwd, extra_roots);
     }
 
     pub(super) fn prompt_starts(&self) {
@@ -348,7 +362,7 @@ pub(in super::super) fn forget_tasks(idle: &mut IdleThread) -> Option<Event> {
 /// T3's own text for a session that did not start.
 async fn describe(client: Option<&AcpClient>, error: StartError) -> ProviderError {
     if error.wants_sign_in() {
-        return ProviderError::Known(failure::SIGN_IN.to_owned());
+        return ProviderError::SignInRequired;
     }
     match (error, client) {
         (StartError::Setup(error), _) => ProviderError::Known(error.detail),
@@ -467,6 +481,39 @@ fn session_id(setup: &Value) -> Result<String, (Option<Arc<AcpClient>>, StartErr
     })
 }
 
+/// The commands sent so far tell whether agy runs goals, which the session's record says.
+async fn read_startup(
+    live: &Live,
+    client: &AcpClient,
+    inbound: &mut mpsc::UnboundedReceiver<Inbound>,
+) -> Vec<Inbound> {
+    let mut early = Vec::new();
+    let caught_up = client.caught_up();
+    tokio::pin!(caught_up);
+    loop {
+        let message = tokio::select! {
+            () = &mut caught_up => return early,
+            message = inbound.recv() => message,
+        };
+        match message {
+            None => return early,
+            Some(Inbound::CaughtUp(reached)) => {
+                let _ = reached.send(());
+            }
+            Some(message) => {
+                if let Inbound::Notification { params, .. } = &message
+                    && params["update"]["sessionUpdate"] == "available_commands_update"
+                {
+                    let cwd = live.cwd.to_string_lossy();
+                    let commands = &params["update"]["availableCommands"];
+                    live.instance.commands_changed(commands, Some(&cwd));
+                }
+                early.push(message);
+            }
+        }
+    }
+}
+
 /// Launches agy, signs it in and opens the thread's session.
 pub(in super::super) async fn open(
     instance: Arc<Instance>,
@@ -518,7 +565,7 @@ pub(in super::super) async fn open(
         })
         .await;
     instance.note_start(&opened);
-    let (mut agent, native_id, setup, resumed) = match opened {
+    let (agent, native_id, setup, resumed) = match opened {
         Ok(opened) => opened,
         Err(error) => return Err(describe(failed_client.as_deref(), error).await),
     };
@@ -532,18 +579,15 @@ pub(in super::super) async fn open(
     instance.sign_in.signed_in_elsewhere();
     let Launched {
         client,
-        inbound,
+        mut inbound,
         held,
     } = agent.launched;
-    let cwd = PathBuf::from(opening.cwd);
-    let mut roots = vec![cwd.clone()];
-    roots.extend(opening.extra_roots.iter().map(PathBuf::from));
-    roots.push(opening.attachments);
     let live = Live {
         instance,
         held,
-        cwd,
-        roots,
+        readable: Mutex::new(folders(opening.cwd, opening.extra_roots)),
+        attachments: opening.attachments,
+        cwd: PathBuf::from(opening.cwd),
         started_at,
         takes: agent.initialize["agentCapabilities"]["promptCapabilities"].clone(),
         steers: steers(&agent.initialize),
@@ -552,11 +596,12 @@ pub(in super::super) async fn open(
             ..State::default()
         }),
     };
-    agent.killer.0 = None;
+    let early = read_startup(&live, &client, &mut inbound).await;
     Ok(Opened {
-        killer: KillOnDrop(Some(client.clone())),
+        killer: agent.killer,
         client,
         inbound,
+        early,
         initialize: agent.initialize,
         setup,
         native_id,

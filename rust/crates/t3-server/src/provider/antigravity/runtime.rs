@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -117,6 +117,15 @@ pub(crate) struct Instances {
     built: Mutex<HashMap<String, Arc<Instance>>>,
 }
 
+/// The instances by id, for a command that only has the settings.
+static LATEST: LazyLock<Mutex<HashMap<String, Weak<Instance>>>> = LazyLock::new(Mutex::default);
+
+/// Whether the instance's agent runs `/goal` itself.
+pub(crate) fn runs_goals(instance_id: &str) -> bool {
+    let latest = lock(&LATEST).get(instance_id).and_then(Weak::upgrade);
+    latest.is_some_and(|instance| instance.has_goals())
+}
+
 impl Instances {
     pub(crate) fn new(config: &ServerConfig) -> Self {
         Self {
@@ -140,6 +149,7 @@ impl Instances {
         }
         let installation = self.installation().clone();
         let instance = Instance::new(&self.config, status.clone(), installation, id, entry);
+        lock(&LATEST).insert(id.to_owned(), Arc::downgrade(&instance));
         if let Some(old) = built.insert(id.to_owned(), instance.clone()) {
             old.retire();
         }
@@ -463,11 +473,16 @@ impl Instance {
         if other_account {
             self.reset_usage();
         }
-        let draft = self
+        let mut draft = self
             .card
             .check(&checked, account, email.as_deref(), deferring);
         if reads_usage && matches!(checked, Checked::Ready { .. }) {
             self.read_usage(!other_account);
+            // A refused read is known at once, also on the first check, which has no card to add it to.
+            let usage = &self.card.draft()["usageLimits"];
+            if usage["needsUsageAccess"] == true {
+                draft["usageLimits"] = usage.clone();
+            }
         }
         self.stamped(placeholder, draft).await
     }

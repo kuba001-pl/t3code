@@ -201,6 +201,10 @@ pub enum ProviderError {
     /// `ProviderSessionOpenError`: the run fails with a "Provider session failed to open" item.
     #[error("{0}")]
     SessionOpen(String),
+    /// `ProviderAdapterOpenSessionError.requiresSignIn`: a session that another attempt opens no
+    /// better.
+    #[error("{}", failure::SIGN_IN)]
+    SignInRequired,
     /// A failure with text of T3's own (`knownProviderFailureMessage`), shown as it is.
     #[error("{0}")]
     Known(String),
@@ -241,6 +245,7 @@ pub(crate) fn open_failure(
 ) -> ProviderError {
     eprintln!("provider: {driver} session failed to open: {error}");
     ProviderError::SessionOpen(match error {
+        ProviderError::SignInRequired => return error,
         ProviderError::Known(message) => message,
         _ => open_failure_text(driver, provider_session_id),
     })
@@ -1891,6 +1896,9 @@ impl Providers {
             }
         }
 
+        if let Some(live) = &session.agy {
+            live.serve_folders(&start.cwd, &start.workspace.extra_roots);
+        }
         // The prompt resolves before the turn is installed, so a bad attachment cannot strand it.
         let mut text = handoffs.prompt(&start.text);
         if let Some(terminals) = &session.terminals {
@@ -1937,9 +1945,11 @@ impl Providers {
         });
         let mut turn_thread = started.provider_thread.clone();
         turn_thread["goal"] = Value::Null;
-        if session.agy.is_none() {
+        if session.agy.is_none() || !turn_thread["pendingBackgroundTasks"].is_array() {
             turn_thread["pendingBackgroundTasks"] = json!([]);
-        } else if lock(&session.payload)["capabilities"]["turns"]["supportsNativeGoals"] == true
+        }
+        if session.agy.is_some()
+            && lock(&session.payload)["capabilities"]["turns"]["supportsNativeGoals"] == true
             && let Some(GoalCommand::Set(objective)) =
                 goal_command::parse(&start.raw_text, start.attachments.len())
         {
@@ -2455,6 +2465,7 @@ impl Providers {
         let Opened {
             client,
             mut inbound,
+            early,
             mut killer,
             initialize,
             setup,
@@ -2480,6 +2491,9 @@ impl Providers {
         // MCP over ACP and configuration updates are handled here; the rest goes to whichever
         // turn is running.
         let (routed_tx, routed_rx) = mpsc::unbounded_channel();
+        for message in early {
+            let _ = routed_tx.send(message);
+        }
         {
             let client = client.clone();
             let bridge = mcp_over_acp.clone();
@@ -4778,6 +4792,7 @@ async fn open_agent(
     Ok(Opened {
         client,
         inbound,
+        early: Vec::new(),
         killer,
         extra_directories: extra_directories(&initialize),
         initialize,
@@ -4793,6 +4808,8 @@ async fn open_agent(
 struct Opened {
     client: Arc<AcpClient>,
     inbound: mpsc::UnboundedReceiver<Inbound>,
+    /// What was read from `inbound` while the session opened.
+    early: Vec<Inbound>,
     /// A session that fails to open takes its agent down with it.
     killer: KillOnDrop,
     initialize: Value,

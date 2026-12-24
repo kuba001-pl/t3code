@@ -38,7 +38,7 @@ pub(super) use protocol::{
 };
 pub(super) use prompt::attachment_blocks;
 pub(super) use children::{Follow, update_of as subagent_update};
-pub(crate) use runtime::{Instance, Instances};
+pub(crate) use runtime::{Instance, Instances, runs_goals};
 pub(crate) use profile::{BROWSER_COMMAND, browser_line};
 
 /// `antigravitySteersWithPrompt`: from this release agy reads a prompt sent mid-turn as a steer.
