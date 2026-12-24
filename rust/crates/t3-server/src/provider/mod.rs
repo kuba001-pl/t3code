@@ -618,6 +618,20 @@ impl Session {
         }
     }
 
+    /// The agent has the notes of this prompt, unless it compacted its conversation since.
+    fn note_delivered(&self, parts: AcpPrompt) {
+        if self.compactions.load(Ordering::SeqCst) != parts.compactions {
+            return;
+        }
+        let mut delivered = lock(&self.delivered);
+        if let Some(state) = parts.state {
+            delivered.0 = Some(state);
+        }
+        if let Some(notes) = parts.notes {
+            delivered.1 = Some(notes);
+        }
+    }
+
     /// `markSessionCompacted`: the next prompt carries T3's notes again.
     fn forget_delivered(&self) {
         *lock(&self.delivered) = (None, None);
@@ -4706,7 +4720,6 @@ async fn run_turn(
     let mut replayed = false;
     let mut quiet_at: Option<tokio::time::Instant> = None;
     let mut resend_at: Option<tokio::time::Instant> = None;
-    let compactions = prompt_parts.as_ref().map_or(0, |parts| parts.compactions);
     // Its answer arrives on `inbound` after every update the agent sent before it.
     let mut prompt = match &prompt_parts {
         Some(parts) => {
@@ -5072,6 +5085,72 @@ async fn run_turn(
     }
     let mut events = turn.without_stored_nodes(events);
     events.extend(agent_mode_changes(&engine, &session, &start.started).await);
+    let has_subagents = carries_subagents || turn.has_subagents();
+    // Cancelled, refused or failed prompts may have been dropped: their notes go out again.
+    let took_notes = outcome.as_ref().is_ok_and(|result| {
+        !matches!(
+            result["stopReason"].as_str(),
+            Some("cancelled" | "refusal" | "error")
+        )
+    });
+    let ending = Ending {
+        status,
+        failure,
+        events,
+        model: None,
+        usage: json!({"usageScope": "main_agent", "hasSubagents": has_subagents, "usageStatus": "unavailable"}),
+        errored: outcome.is_err(),
+        gone,
+        force_stopped,
+        settled_by_stop,
+    };
+    if took_notes && let Some(parts) = prompt_parts {
+        session.note_delivered(parts);
+    }
+    conclude(&providers, &session, &active, &mut inbound, writer, start, turn, ending).await;
+}
+
+/// How a turn ended, for [`conclude`].
+struct Ending {
+    status: &'static str,
+    failure: Option<Value>,
+    /// What the turn still writes before its terminal events.
+    events: Vec<Event>,
+    /// The model that answered, when the agent tells.
+    model: Option<String>,
+    usage: Value,
+    /// The prompt got no answer.
+    errored: bool,
+    /// The agent process went away.
+    gone: bool,
+    force_stopped: bool,
+    settled_by_stop: bool,
+}
+
+/// Settles a turn: its terminal events, its run and what the agent goes on with.
+#[allow(clippy::too_many_arguments)]
+async fn conclude(
+    providers: &Arc<Providers>,
+    session: &Arc<Session>,
+    active: &ActiveTurn,
+    inbound: &mut mpsc::UnboundedReceiver<Inbound>,
+    writer: Writer,
+    mut start: TurnStart,
+    mut turn: AcpTurn,
+    ending: Ending,
+) {
+    let engine = providers.engine.clone();
+    let Ending {
+        status,
+        failure,
+        mut events,
+        model,
+        usage,
+        errored,
+        gone,
+        force_stopped,
+        mut settled_by_stop,
+    } = ending;
     // The adapter's terminal provider-turn update.
     let completed_at = now_iso();
     let mut provider_turn = start.provider_turn.clone();
@@ -5082,7 +5161,10 @@ async fn run_turn(
             json!({"driver": start.started.driver, "nativeId": prompt_id, "strength": "strong"});
     }
     provider_turn["completedAt"] = json!(completed_at);
-    provider_turn["turnTokenUsage"] = json!({"usageScope": "main_agent", "hasSubagents": carries_subagents || turn.has_subagents(), "usageStatus": "unavailable"});
+    if let Some(model) = model {
+        provider_turn["model"] = json!(model);
+    }
+    provider_turn["turnTokenUsage"] = usage;
     let mut turn_thread = start.turn_thread.clone();
     turn_thread["updatedAt"] = json!(completed_at);
     let started = &start.started;
@@ -5109,17 +5191,18 @@ async fn run_turn(
     }
     // A force-stopped agent's turn ends before the force stop settles the run; its failure row
     // follows the settlement.
-    if outcome.is_err() && !settled_by_stop && force_stopped {
+    if errored && !settled_by_stop && force_stopped {
         if gone {
             let mut failed_turn = terminal[0].clone();
             failed_turn.id = ids::event();
             events.push(failed_turn);
-            emit(std::mem::take(&mut events));
+            writer.emit(std::mem::take(&mut events));
             writer.flush().await;
             terminal.retain(|event| event.kind != "provider-thread.updated");
         }
         let _ = active.exit_reported.send(true);
-        settled_by_stop = tokio::time::timeout(Duration::from_secs(10), &mut stopped)
+        let stopped = settled_by_command(&engine, &start.started.run_id);
+        settled_by_stop = tokio::time::timeout(Duration::from_secs(10), stopped)
             .await
             .is_ok();
         // The force stop releases the session right after settling; the failure row follows.
@@ -5152,26 +5235,9 @@ async fn run_turn(
         .store(leaves_subagents, Ordering::SeqCst);
     let mut late = Vec::new();
     while let Ok(message) = inbound.try_recv() {
-        late.extend(session.idle_message(&providers, &mut idle, message));
+        late.extend(session.idle_message(providers, &mut idle, message));
     }
     *idle_thread = Some(idle);
-    // Cancelled, refused or failed prompts may have been dropped: their notes go out again.
-    if let Ok(result) = &outcome
-        && !matches!(
-            result["stopReason"].as_str(),
-            Some("cancelled" | "refusal" | "error")
-        )
-        && session.compactions.load(Ordering::SeqCst) == compactions
-    {
-        let mut delivered = lock(&session.delivered);
-        let (state, notes) = prompt_parts.map_or((None, None), |parts| (parts.state, parts.notes));
-        if let Some(state) = state {
-            delivered.0 = Some(state);
-        }
-        if let Some(notes) = notes {
-            delivered.1 = Some(notes);
-        }
-    }
     if superseded(&engine, started).await {
         // The run moved to another attempt (a steering restart): only this turn ends.
         events.extend(terminal.into_iter().take(1));
@@ -5199,6 +5265,7 @@ async fn run_turn(
     let _ = active.exit_reported.send(true);
     let _ = active.ended.send(true);
     let generation = session.turns.load(Ordering::Relaxed);
+    let (providers, session) = (providers.clone(), session.clone());
     tokio::spawn(async move {
         tokio::time::sleep(IDLE_TIMEOUT).await;
         providers.stop_idle(&session, generation).await;

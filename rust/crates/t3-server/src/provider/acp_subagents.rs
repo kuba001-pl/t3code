@@ -2,6 +2,7 @@
 //! it says and the tools it uses (`emitSubagent` in provider-acp's adapter.ts).
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -11,6 +12,7 @@ use sha2::{Digest, Sha256};
 use super::acp_adapter::AcpTurn;
 use super::acp_flavor::FlavorKind;
 use super::acp_tools::{self, Pace, ToolState};
+use super::antigravity;
 use super::codex_subagents::subagent_child_thread;
 use super::notification::Report;
 use crate::orchestration::delegation::subagent_thread_title;
@@ -42,32 +44,43 @@ struct ChildTool {
 }
 
 /// `ActiveAcpSubagent`.
-struct Subagent {
+pub(super) struct Subagent {
     /// The `subagent.updated` payload as last written.
-    task: Value,
-    child_thread_id: String,
-    child_root_node_id: String,
-    child_session_id: Option<String>,
+    pub(super) task: Value,
+    pub(super) child_thread_id: String,
+    pub(super) child_root_node_id: String,
+    pub(super) child_session_id: Option<String>,
     /// Text by native message id; the latest one is the child's reply so far.
-    messages: HashMap<String, String>,
-    latest_text: String,
+    pub(super) messages: HashMap<String, String>,
+    pub(super) latest_text: String,
     unwritten: BTreeSet<String>,
     ordinals: HashMap<String, i64>,
     tools: HashMap<String, ChildTool>,
+    /// Antigravity's own record of what the child does.
+    pub(super) follow: antigravity::Follow,
 }
 
 /// The turn's subagents.
 #[derive(Default)]
 pub struct Subagents {
-    by_task: HashMap<String, Subagent>,
-    by_session: HashMap<String, String>,
+    pub(super) by_task: HashMap<String, Subagent>,
+    pub(super) by_session: HashMap<String, String>,
     /// What sessions said before the call that names them arrived.
     early: HashMap<String, Vec<Value>>,
+    /// The profile whose records tell what Antigravity's subagents do.
+    pub(super) profile: Option<PathBuf>,
+    /// Idle subagents of earlier turns, which may get new work (`idleOutlivingSubagents`).
+    pub(super) idle: HashMap<String, Subagent>,
 }
 
 impl Subagents {
     pub fn is_empty(&self) -> bool {
         self.by_task.is_empty()
+    }
+
+    /// The turn's own and the idle ones it may take up again.
+    pub(super) fn all(&self) -> impl Iterator<Item = &Subagent> {
+        self.by_task.values().chain(self.idle.values())
     }
 
     fn known(&self, update: &SubagentUpdate) -> Option<String> {
@@ -79,8 +92,11 @@ impl Subagents {
     }
 }
 
-fn terminal(status: &str) -> bool {
-    matches!(status, "completed" | "failed" | "interrupted" | "cancelled")
+pub(super) fn terminal(status: &str) -> bool {
+    matches!(
+        status,
+        "completed" | "failed" | "interrupted" | "cancelled" | "idle"
+    )
 }
 
 /// `fxSubagentOutcome`: fx clips a tool result to 199 bytes, so a long reply arrives as cut JSON.
@@ -239,6 +255,7 @@ pub fn update_of(flavor: FlavorKind, tool: &ToolState) -> Option<SubagentUpdate>
         FlavorKind::Kiro => kiro_update(tool),
         FlavorKind::Devin => super::acp_devin::subagent_update(tool),
         FlavorKind::Copilot => super::acp_copilot::subagent_update(tool),
+        FlavorKind::Antigravity => antigravity::subagent_update(tool),
         FlavorKind::Generic => None,
     }
 }
@@ -257,7 +274,10 @@ impl AcpTurn {
         if session == root_session {
             return self.on_update(update);
         }
-        if self.ctx.flavor == FlavorKind::Generic {
+        if matches!(
+            self.ctx.flavor,
+            FlavorKind::Generic | FlavorKind::Antigravity
+        ) {
             return Vec::new();
         }
         let Some(task_id) = self.subagents.by_session.get(session).cloned() else {
@@ -305,7 +325,7 @@ impl AcpTurn {
         }
     }
 
-    fn child_event(&self, thread: &str, kind: &'static str, node: &str, payload: Value) -> Event {
+    pub(super) fn child_event(&self, thread: &str, kind: &'static str, node: &str, payload: Value) -> Event {
         Event::new(thread, kind, &now_iso(), payload)
             .run(Some(&self.ctx.run_id))
             .node(Some(node))
@@ -322,7 +342,18 @@ impl AcpTurn {
         text: &str,
         ordinal: i64,
     ) -> Vec<Event> {
-        let now = now_iso();
+        self.child_message_at(subagent, native_id, role, text, ordinal, &now_iso())
+    }
+
+    pub(super) fn child_message_at(
+        &self,
+        subagent: &Subagent,
+        native_id: &str,
+        role: &str,
+        text: &str,
+        ordinal: i64,
+        now: &str,
+    ) -> Vec<Event> {
         let key = self.key(native_id);
         let message_id = ids::provider_message(&self.ctx.driver, &key);
         let user = role == "user";
@@ -578,6 +609,7 @@ impl AcpTurn {
         if let Some(session) = &update.child_session_id {
             events.extend(self.bind_child_session(&task_id, session, &now));
         }
+        events.extend(self.follow_status(&task_id, update.status));
         events.extend(self.flush_child(&task_id));
         let silent = self
             .subagents
@@ -761,6 +793,7 @@ impl AcpTurn {
             unwritten: BTreeSet::new(),
             ordinals: HashMap::new(),
             tools: HashMap::new(),
+            follow: antigravity::Follow::default(),
         };
         let mut events = vec![self.child_event(
             &child_thread_id,
@@ -938,7 +971,7 @@ impl AcpTurn {
 
 impl Subagent {
     /// `resolveSubagentChildOrdinal`: the task is 100, what follows counts up.
-    fn ordinal_of(&mut self, native_id: &str) -> i64 {
+    pub(super) fn ordinal_of(&mut self, native_id: &str) -> i64 {
         let next = 101 + i64::try_from(self.ordinals.len()).unwrap_or(i64::MAX - 101);
         *self.ordinals.entry(native_id.to_owned()).or_insert(next)
     }

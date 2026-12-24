@@ -3,12 +3,15 @@
 
 mod agent;
 mod card;
+mod children;
+mod client_files;
 mod configure;
 mod edit;
 pub(crate) mod install;
 mod outcome;
 pub(crate) mod profile;
 mod profile_mcp;
+mod prompt;
 mod protocol;
 mod runtime;
 mod session_files;
@@ -16,6 +19,7 @@ mod sign_in;
 mod skills;
 mod text;
 mod transcript;
+pub(super) mod turn;
 mod usage;
 mod work;
 
