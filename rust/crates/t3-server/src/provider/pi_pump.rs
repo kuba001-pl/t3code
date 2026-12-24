@@ -22,7 +22,7 @@ use super::{
     run_settled, settled_by_command, steer_item_update,
 };
 use crate::orchestration::sink::Event;
-use crate::orchestration::str_field;
+use crate::orchestration::{rollback, str_field};
 use crate::time::now_iso;
 
 const SETTLE_PROBE_MAX_ATTEMPTS: u32 = 3;
@@ -1281,6 +1281,20 @@ impl Pump {
         let mut idle = started.provider_thread.clone();
         idle["status"] = json!("idle");
         idle["updatedAt"] = json!(now);
+        let retained = tree.and_then(|tree| tree.retained);
+        let rewound = match retained {
+            Some(retained) => {
+                let (thread, run_id) = (idle.clone(), started.run_id.clone());
+                let read = self.providers.engine().read(move |connection| {
+                    rollback::native_rewind(connection, &thread, &retained, &run_id)
+                });
+                read.await.unwrap_or_else(|error| {
+                    eprintln!("pi: the turns an extension took back stay: {error}");
+                    Vec::new()
+                })
+            }
+            None => Vec::new(),
+        };
         terminal.push(
             started
                 .tag(Event::new(
@@ -1291,6 +1305,7 @@ impl Pump {
                 ))
                 .driver(Some(DRIVER)),
         );
+        terminal.extend(rewound);
         terminal.extend(failure_row);
         live.turn.settled = true;
         self.last_ended = Some(live.turn.provider_turn_id().to_owned());

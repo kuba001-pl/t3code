@@ -102,7 +102,7 @@ impl Listing {
         Some(listing)
     }
 
-    fn has(&self, id: &str) -> bool {
+    pub(super) fn has(&self, id: &str) -> bool {
         self.entries.contains_key(id)
     }
 

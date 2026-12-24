@@ -664,9 +664,26 @@ impl PiSession {
             record["since"] = json!(since);
         }
         let listing = self.request(record, timeout).await.ok();
-        let refs = listing
+        let mut refs = listing
             .as_ref()
             .and_then(|listing| pi_adapter::tree_refs(listing, previous.as_deref(), stale));
+        if let (Some(listing), Some(previous)) = (listing, &previous)
+            && refs.as_ref().is_some_and(|refs| refs.is_rewound)
+        {
+            // What was read ends at the old leaf; the way back needs the whole tree.
+            let tree = if full {
+                Some(listing)
+            } else {
+                let record = json!({"type": "get_entries"});
+                self.request(record, timeout).await.ok()
+            };
+            match (&mut refs, tree) {
+                (Some(refs), Some(tree)) => {
+                    refs.retained = pi_adapter::retained_turns(&tree, previous);
+                }
+                _ => refs = None,
+            }
+        }
         match &refs {
             Some(refs) => *lock(&self.leaf) = (refs.leaf_id.clone(), false),
             None => lock(&self.leaf).1 = true,

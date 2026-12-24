@@ -2,7 +2,7 @@
 //! `emitStreamItem`, `emitToolItem`, `emitCompaction`, `emitProviderRetry`, `emitExtensionError`,
 //! `finalizeTurn`). Pure state: the session's pump in `pi_pump.rs` does the I/O.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
@@ -1042,6 +1042,23 @@ pub struct TreeRefs {
     /// `None` keeps the synthetic ref; `Some(Null)` when the turn left nothing on the branch.
     pub native_turn_ref: Option<Value>,
     pub leaf_id: Option<String>,
+    /// The leaf before is not on the way back from this one.
+    pub is_rewound: bool,
+    /// The prompts still on the branch after an extension went back (`retainedNativeTurnIds`).
+    pub retained: Option<HashSet<String>>,
+}
+
+/// The prompts still on Pi's branch when it left `old_leaf` behind in the same tree. Only a whole
+/// walk to the root proves them, and only a tree that still has the old leaf that Pi went back
+/// instead of taking another session.
+pub fn retained_turns(listing: &Value, old_leaf: &str) -> Option<HashSet<String>> {
+    let listing = super::pi_history::Listing::of(listing)?;
+    if !listing.has(old_leaf) {
+        return None;
+    }
+    let walk = listing.walk(listing.leaf.as_deref(), None)?;
+    walk.reached_stop
+        .then(|| walk.user_ids.into_iter().collect())
 }
 
 /// `walkPiBranch` over a `get_entries` listing from `leaf` back to `stop`.
@@ -1060,6 +1077,8 @@ pub fn tree_refs(listing: &Value, stop: Option<&str>, cursor_was_stale: bool) ->
     Some(TreeRefs {
         native_turn_ref,
         leaf_id: listing.leaf,
+        is_rewound: stop.is_some() && !walk.reached_stop,
+        retained: None,
     })
 }
 
@@ -1222,6 +1241,23 @@ mod tests {
         let refs = tree_refs(&listing, Some("root"), false).unwrap();
         assert_eq!(refs.native_turn_ref, Some(native_ref("u", "strong")));
         assert_eq!(refs.leaf_id.as_deref(), Some("r"));
+        assert!(!refs.is_rewound);
+    }
+
+    #[test]
+    fn an_extension_that_goes_back_leaves_only_the_prompts_before() {
+        let user = |id: &str, parent: Option<&str>| {
+            json!({"id": id, "parentId": parent, "type": "message", "message": {"role": "user"}})
+        };
+        let mut listing = json!({"entries": [
+            user("a", None), user("b", Some("a")), user("c", Some("a")),
+        ], "leafId": "c"});
+        assert!(tree_refs(&listing, Some("b"), false).unwrap().is_rewound);
+        let kept = retained_turns(&listing, "b").unwrap();
+        assert_eq!(kept, HashSet::from(["a".to_owned(), "c".to_owned()]));
+        assert_eq!(retained_turns(&listing, "of another session"), None);
+        listing["entries"][0]["parentId"] = json!("lost");
+        assert_eq!(retained_turns(&listing, "b"), None);
     }
 
     #[test]

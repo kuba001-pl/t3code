@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
@@ -892,6 +893,39 @@ async fn discover(
     }
 }
 
+/// DeepSeek Harness saves a session as soon as it is opened and cannot delete one, so a test
+/// session's history goes to a folder that is removed with it (`isolateDeepSeekProbeHistory`).
+fn isolate_history(command: &str, args: &mut Vec<String>) -> std::io::Result<Option<TempDir>> {
+    let executable = command.rsplit(['/', '\\']).next().unwrap_or_default();
+    let executable = executable.to_lowercase();
+    if !matches!(executable.as_str(), "dsh" | "dsh.cmd" | "dsh.exe") {
+        return Ok(None);
+    }
+    let end = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let own = &args[..end];
+    let is_acp = own.first().is_some_and(|arg| arg == "acp")
+        || own.iter().any(|arg| arg == "--profile=acp")
+        || own.windows(2).any(|pair| pair == ["--profile", "acp"]);
+    if !is_acp {
+        return Ok(None);
+    }
+    let folder = tempfile::Builder::new()
+        .prefix("t3-dsh-acp-probe-")
+        .tempdir()?;
+    let patch = folder.path().join("probe.json");
+    let changes = json!([
+        {"id": "session-persistence-jsonl", "config": {"root": folder.path().join("sessions")}},
+        {"id": "session-projection-cache", "disabled": true},
+    ]);
+    std::fs::write(&patch, changes.to_string())?;
+    let patch = patch.to_string_lossy().into_owned();
+    args.splice(end..end, ["--patch".to_owned(), patch]);
+    Ok(Some(folder))
+}
+
 /// A test session of an ACP agent in the server's folder. `own` is the instance's configuration as
 /// saved, `instance` with the command its agent is started by.
 async fn test_session(
@@ -913,14 +947,21 @@ async fn test_session(
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|limit| *limit > SETUP_TIMEOUT_MS && *limit <= 2_147_483_647)
         .unwrap_or(SETUP_TIMEOUT_MS);
-    let args: Vec<String> = config["commandArgs"]
+    let mut args: Vec<String> = config["commandArgs"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|arg| arg.as_str().map(str::to_owned))
         .collect();
+    let command = str_field(config, "commandPath").unwrap_or_default();
+    let configured = str_field(&own["config"], "commandPath").filter(|path| !path.is_empty());
+    let _history = isolate_history(configured.unwrap_or(command), &mut args).map_err(|_| {
+        Failure::new(
+            "Could not prepare temporary history for the DeepSeek Harness probe.".to_owned(),
+        )
+    })?;
     let (client, inbound) = AcpClient::spawn_with(&Spawn {
-        command: str_field(config, "commandPath").unwrap_or_default(),
+        command,
         args: &args,
         cwd: &server.cwd,
         env,
@@ -1119,4 +1160,40 @@ pub(super) async fn probe(instance_id: &str, instance: &Value, server: &ServerCo
         snapshot["auth"]["status"] = json!("authenticated");
     }
     snapshot
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_test_of_deepseek_harness_keeps_its_history_apart() {
+        let args = |line: &str| -> Vec<String> { line.split(' ').map(str::to_owned).collect() };
+        for (command, line) in [
+            ("/opt/dsh", "chat"),
+            ("npx", "acp"),
+            ("dsh", "run -- --profile=acp"),
+        ] {
+            let mut given = args(line);
+            assert!(isolate_history(command, &mut given).unwrap().is_none());
+            assert_eq!(given, args(line));
+        }
+        let mut given = args("--profile acp -- --patch x");
+        let folder = isolate_history("C:\\tools\\DSH.exe", &mut given)
+            .unwrap()
+            .expect("a folder of its own");
+        let patch = folder.path().join("probe.json");
+        assert_eq!(
+            given,
+            args(&format!(
+                "--profile acp --patch {} -- --patch x",
+                patch.display()
+            ))
+        );
+        let changes: Value = serde_json::from_slice(&std::fs::read(patch).unwrap()).unwrap();
+        assert_eq!(
+            changes[0]["config"]["root"],
+            json!(folder.path().join("sessions"))
+        );
+    }
 }
