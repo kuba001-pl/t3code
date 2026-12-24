@@ -27,6 +27,7 @@
   native.process = globalThis.process;
   globalThis.console = { log() {}, info() {}, warn() {}, error() {} };
   globalThis.global = globalThis;
+  globalThis.setTimeout = (run) => void Promise.resolve().then(run);
   globalThis.__dirname = '';
   const resolve = (name, folder) =>
     files[name] ?? `${folder}${name.replace('./', '')}${name.endsWith('.js') ? '' : '.js'}`;

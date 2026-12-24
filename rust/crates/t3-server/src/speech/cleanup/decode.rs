@@ -63,12 +63,7 @@ const QUOTE_CLOSERS: &str = "\"'”’)]}";
 const NEWLINE: usize = 7;
 const BULLET: usize = 8;
 
-fn punctuation(
-    core: String,
-    separator: &str,
-    edit: usize,
-    next: Option<&str>,
-) -> (String, String) {
+fn punctuation(core: String, separator: &str, edit: usize, next: Option<&str>) -> (String, String) {
     if edit == 0 || (next.is_none() && matches!(edit, NEWLINE | BULLET)) {
         return (core, separator.to_owned());
     }
@@ -190,13 +185,7 @@ fn starts_in_lower_case(word: &str, next: Option<&str>) -> bool {
         })
 }
 
-const SPAN_KINDS: [Kind; 5] = [
-    Kind::Number,
-    Kind::Email,
-    Kind::Url,
-    Kind::Code,
-    Kind::Unit,
-];
+const SPAN_KINDS: [Kind; 5] = [Kind::Number, Kind::Email, Kind::Url, Kind::Code, Kind::Unit];
 
 fn is_wh(atom: &Atom) -> bool {
     matches!(
@@ -333,8 +322,7 @@ impl Line<'_> {
                 deleted: next.unwrap_or(items.len()) > after,
                 punctuated: has_punctuation(&items[at]),
             };
-            let locked =
-                surface_locked(&core) || run.iter().any(|atom| surface_locked(atom.core));
+            let locked = surface_locked(&core) || run.iter().any(|atom| surface_locked(atom.core));
             let mut edit = if locked {
                 0
             } else {

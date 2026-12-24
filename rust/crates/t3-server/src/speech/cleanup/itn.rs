@@ -19,8 +19,25 @@ pub(crate) enum Kind {
 }
 
 const ONES: [&str; 20] = [
-    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
-    "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
     "nineteen",
 ];
 const TENS: [&str; 8] = [
@@ -162,28 +179,8 @@ const SYMBOLS: &[(&str, &str)] = &[
     ("tilde", "~"),
 ];
 const WEB_TLDS: &[&str] = &[
-    "com",
-    "org",
-    "net",
-    "io",
-    "dev",
-    "ai",
-    "co",
-    "app",
-    "edu",
-    "gov",
-    "ly",
-    "gg",
-    "xyz",
-    "me",
-    "uk",
-    "ca",
-    "de",
-    "fr",
-    "jp",
-    "sh",
-    "so",
-    "to",
+    "com", "org", "net", "io", "dev", "ai", "co", "app", "edu", "gov", "ly", "gg", "xyz", "me",
+    "uk", "ca", "de", "fr", "jp", "sh", "so", "to",
 ];
 
 const INTEGER: &str = r"(?:\p{Nd}{1,3}(?:,\p{Nd}{3})+|\p{Nd}+)";
@@ -495,8 +492,8 @@ fn number_in_context(
     {
         return Some(format!("{}%", parsed.written));
     }
-    let led = previous.is_some_and(is_time_lead)
-        && !next_word.as_deref().is_some_and(is_amount_word);
+    let led =
+        previous.is_some_and(is_time_lead) && !next_word.as_deref().is_some_and(is_amount_word);
     if let Some(clock) = time(&words, led, next) {
         return Some(clock);
     }
@@ -533,11 +530,8 @@ fn number_in_context(
         );
     }
     if count >= 3 && words[count - 2] == "oh" {
-        let digit = digit_word(last).or_else(|| {
-            is_digit(last)
-                .then(|| parse_integer(last))
-                .flatten()
-        });
+        let digit =
+            digit_word(last).or_else(|| is_digit(last).then(|| parse_integer(last)).flatten());
         if let Some(prefix) = int_words(&words[..count - 2])
             && let Some(digit) = digit
             && (10..=99).contains(&prefix)
@@ -708,7 +702,9 @@ fn time(words: &[String], led: bool, next: Option<&str>) -> Option<String> {
             meridiem = tail.replace('.', "");
             core = rest;
         }
-        [rest @ .., half, m] if !rest.is_empty() && matches!(half.as_str(), "a" | "p") && m == "m" => {
+        [rest @ .., half, m]
+            if !rest.is_empty() && matches!(half.as_str(), "a" | "p") && m == "m" =>
+        {
             meridiem = format!("{half}m");
             core = rest;
         }
@@ -745,8 +741,7 @@ fn time(words: &[String], led: bool, next: Option<&str>) -> Option<String> {
         [] | [_] => return None,
         _ => {}
     }
-    let anchored =
-        !meridiem.is_empty() || !anchor.is_empty() || next.is_some_and(is_time_follower);
+    let anchored = !meridiem.is_empty() || !anchor.is_empty() || next.is_some_and(is_time_follower);
     if !anchored && !led {
         return None;
     }
@@ -775,7 +770,8 @@ fn time(words: &[String], led: bool, next: Option<&str>) -> Option<String> {
         let mm = int_words(std::slice::from_ref(digit)).filter(|mm| (1..=9).contains(mm))?;
         return Some(suffixed(format!("{hh}:{mm:02}")));
     }
-    let explicit = matches!(minutes, [word] if word.len() == 2 && word.bytes().all(|b| b.is_ascii_digit()));
+    let explicit =
+        matches!(minutes, [word] if word.len() == 2 && word.bytes().all(|b| b.is_ascii_digit()));
     let mm = int_words(minutes).filter(|mm| *mm <= 59 && (explicit || *mm >= 10))?;
     Some(suffixed(format!("{hh}:{mm:02}")))
 }
@@ -820,9 +816,8 @@ pub(crate) fn format_with_context(
             *last = rest;
         }
     }
-    let previous = previous.filter(|word| {
-        !trim_end(word, "\"'”’)]}").ends_with([',', '.', '?', '!', ';', ':'])
-    });
+    let previous = previous
+        .filter(|word| !trim_end(word, "\"'”’)]}").ends_with([',', '.', '?', '!', ';', ':']));
     let next = next.filter(|_| !super::text::contains_any(trail, ",.?!;:"));
     format_in_context(kind, &cores, previous, next)
         .map(|formatted| format!("{lead}{formatted}{trail}"))

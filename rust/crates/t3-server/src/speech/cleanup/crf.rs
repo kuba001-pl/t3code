@@ -12,9 +12,12 @@ pub(crate) struct Crf {
 const NEG: f64 = f64::NEG_INFINITY;
 
 fn argmax(values: impl Iterator<Item = f64>) -> (usize, f64) {
-    values.enumerate().fold((0, NEG), |best, (at, value)| {
-        if value > best.1 { (at, value) } else { best }
-    })
+    values.enumerate().fold(
+        (0, NEG),
+        |best, (at, value)| {
+            if value > best.1 { (at, value) } else { best }
+        },
+    )
 }
 
 fn lse(values: impl Iterator<Item = f64>) -> f64 {
@@ -55,8 +58,7 @@ impl Crf {
             previous = self
                 .states()
                 .map(|j| {
-                    let (from, _) =
-                        argmax(self.states().map(|i| previous[i] + self.trans[i][j]));
+                    let (from, _) = argmax(self.states().map(|i| previous[i] + self.trans[i][j]));
                     pointers.push(from);
                     previous[from] + self.trans[from][j] + row[j]
                 })

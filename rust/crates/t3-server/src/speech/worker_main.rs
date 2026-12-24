@@ -37,8 +37,7 @@ impl Output {
     }
 
     fn reply(&self, answer: Result<Message, String>) {
-        let mut message =
-            answer.unwrap_or_else(|error| Message::new(json!({ "error": error })));
+        let mut message = answer.unwrap_or_else(|error| Message::new(json!({ "error": error })));
         if message.header.is_null() {
             message.header = json!({});
         }
@@ -50,10 +49,7 @@ impl Output {
 /// Exit handlers of the libraries crash while inference is running, so none of them runs.
 fn end_at_once() -> ! {
     #[cfg(unix)]
-    let _ = rustix::process::kill_process(
-        rustix::process::getpid(),
-        rustix::process::Signal::KILL,
-    );
+    let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
     std::process::abort()
 }
 
@@ -103,6 +99,22 @@ pub(crate) fn run(args: &[String]) -> i32 {
         "cleanup" => {
             let mut engine = super::cleanup::Engine::default();
             serve(&output, |_| false, |request| engine.answer(&request.header));
+        }
+        "math" => {
+            let mut reader = None;
+            serve(
+                &output,
+                |_| false,
+                |request| {
+                    if reader.is_none() {
+                        reader = Some(super::math::Reader::start()?);
+                    }
+                    reader
+                        .as_mut()
+                        .expect("a started reader")
+                        .answer(&request.header)
+                },
+            );
         }
         other => {
             eprintln!("t3: unknown speech worker mode {other}");

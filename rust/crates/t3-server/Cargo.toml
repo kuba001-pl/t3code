@@ -55,6 +55,9 @@ unicode-segmentation = "1"
 # Voice: the exponential and logarithm of V8, and ONNX Runtime 1.31 from a file.
 libm = "0.2"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["api-31", "load-dynamic"] }
+# Voice: spoken text as MP3, and the script engine that reads formulas (as in t3-preview).
+rump3 = "0.1"
+boa_engine = { version = "0.22", default-features = false, features = ["annex-b"] }
 tokio = { workspace = true, features = ["signal", "io-util", "io-std", "fs", "process"] }
 uuid.workspace = true
 jiff = "0.2"

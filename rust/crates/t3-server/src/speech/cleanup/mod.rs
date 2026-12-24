@@ -43,11 +43,7 @@ const ARCHIVE_URL: &str = "https://github.com/anomalyco/hex/releases/download/mo
 const ARCHIVE_BYTES: u64 = 26_975_342;
 const ARCHIVE_SHA256: &str = "e8e468e3e36b45a0c62f6aab136a49ecb0de451e43690f02bffe5303140c42ce";
 /// The files of the archive with the largest unpacked size of each.
-const FILES: [(&str, u64); 3] = [
-    (TOKENIZER, 16 << 20),
-    (RUNTIME, 1 << 20),
-    (MODEL, 64 << 20),
-];
+const FILES: [(&str, u64); 3] = [(TOKENIZER, 16 << 20), (RUNTIME, 1 << 20), (MODEL, 64 << 20)];
 const MAX_ENTRIES: usize = 16;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const RETRY_AFTER: Duration = Duration::from_secs(600);
@@ -120,7 +116,9 @@ impl Inner {
             unpack(&archive, &unpacked)?;
             write_private(&unpacked.join(PIN), ARCHIVE_SHA256.as_bytes()).map_err(message)?;
             match fs::remove_dir_all(&folder) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(message(error)),
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(message(error));
+                }
                 _ => {}
             }
             fs::rename(&unpacked, &folder).map_err(message)?;
@@ -191,7 +189,10 @@ impl Inner {
             let mut state = self.state();
             if worker.is_busy() {
                 // Stuck for so long, it is stopped, and the next dictation starts another.
-                if state.busy_since.is_some_and(|since| since.elapsed() > STALLED) {
+                if state
+                    .busy_since
+                    .is_some_and(|since| since.elapsed() > STALLED)
+                {
                     worker.stop();
                 }
                 return None;
@@ -282,7 +283,11 @@ fn unpack(archive: &Path, destination: &Path) -> Result<(), String> {
     }
     fs::create_dir(destination).map_err(message)?;
     let mut found = HashSet::new();
-    for entry in archive.entries.iter().filter(|entry| !entry.name.ends_with('/')) {
+    for entry in archive
+        .entries
+        .iter()
+        .filter(|entry| !entry.name.ends_with('/'))
+    {
         let (folder, name) = entry.name.rsplit_once('/').unwrap_or(("", &entry.name));
         let known = FILES
             .iter()

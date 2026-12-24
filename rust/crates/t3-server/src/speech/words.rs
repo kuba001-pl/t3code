@@ -21,10 +21,7 @@ const MATCH_THRESHOLD: f64 = 0.18;
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     let letter = format!(r"[[\p{{L}}\p{{M}}\p{{N}}]--[{UNSPACED}]]");
     let space = js::SPACE;
-    Regex::new(&format!(
-        "{letter}(?:[^{space}{UNSPACED}]*{letter})?"
-    ))
-    .expect("token pattern")
+    Regex::new(&format!("{letter}(?:[^{space}{UNSPACED}]*{letter})?")).expect("token pattern")
 });
 static PLAIN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[\p{L}\p{M}\p{N}'’-]+$").expect("plain word"));
@@ -35,9 +32,8 @@ static JOINING: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[\t\p{Zs}]+$").expect("joining space"));
 static POSSESSIVE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)['’]s$").expect("possessive"));
-static INNER_POSSESSIVE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!("(?i)['’]s[{}]", js::SPACE)).expect("inner possessive")
-});
+static INNER_POSSESSIVE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("(?i)['’]s[{}]", js::SPACE)).expect("inner possessive"));
 
 fn match_key(value: &str) -> String {
     LETTER_OR_DIGIT
@@ -137,10 +133,14 @@ fn word_keys(words: &[String]) -> Vec<WordKey> {
             }
             own.push(key);
         }
-        keys.extend(own.into_iter().filter(|key| is_ascii_key(key)).map(|key| WordKey {
-            word: word.clone(),
-            key,
-        }));
+        keys.extend(
+            own.into_iter()
+                .filter(|key| is_ascii_key(key))
+                .map(|key| WordKey {
+                    word: word.clone(),
+                    key,
+                }),
+        );
     }
     keys
 }
@@ -199,7 +199,11 @@ fn best_match<'a>(phrase: &str, keys: &'a [WordKey]) -> Option<Match<'a>> {
             best = Some(Match {
                 word: &custom.word,
                 score,
-                suffix: if keep_suffix { suffix.to_owned() } else { String::new() },
+                suffix: if keep_suffix {
+                    suffix.to_owned()
+                } else {
+                    String::new()
+                },
             });
         }
     }
@@ -278,7 +282,9 @@ impl Corrector {
                 }
                 let phrase = &text[slice[0].start..slice[count - 1].end];
                 if let Some(found) = best_match(phrase, &self.keys)
-                    && best.as_ref().is_none_or(|(_, best)| found.score <= best.score)
+                    && best
+                        .as_ref()
+                        .is_none_or(|(_, best)| found.score <= best.score)
                 {
                     best = Some((count, found));
                 }
@@ -361,8 +367,11 @@ pub(crate) fn normalize(words: &[CustomWord]) -> Vec<CustomWord> {
     let mut normalized = Vec::new();
     for word in words {
         if let Some(term) = accept(&word.term) {
-            let mut aliases: Vec<String> =
-                word.aliases.iter().filter_map(|alias| accept(alias)).collect();
+            let mut aliases: Vec<String> = word
+                .aliases
+                .iter()
+                .filter_map(|alias| accept(alias))
+                .collect();
             aliases.truncate(8);
             normalized.push(CustomWord { term, aliases });
         }
@@ -403,7 +412,9 @@ pub(crate) fn remove_fillers(text: &str, language: Option<&str>, cue: Option<&st
     };
     let pattern = fancy_regex::Regex::new(&pattern).expect("filler pattern");
     let kept = |found: &fancy_regex::Captures<'_>| {
-        found.get(1).map_or(String::new(), |cue| cue.as_str().to_owned())
+        found
+            .get(1)
+            .map_or(String::new(), |cue| cue.as_str().to_owned())
     };
     let filtered = pattern.replace_all(text, kept);
 

@@ -37,21 +37,7 @@ pub struct Policy {
 /// `projectSettingsFor` + the writer model choice in `runStackedAction`.
 pub fn writer_settings(state: &SharedState) -> WriterSettings {
     let settings = state.host.settings.get_hydrated();
-    let text_selection = settings
-        .get("textGenerationModelSelection")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let selection = match settings.get("sourceControlWriterModelSelection") {
-        Some(writer) if writer.is_object() => {
-            let instance = writer["instanceId"].as_str().unwrap_or_default();
-            if selection_enabled(&settings, instance) && target_usable(state, &settings, instance) {
-                writer.clone()
-            } else {
-                text_selection
-            }
-        }
-        _ => text_selection,
-    };
+    let selection = model_selection(state, &settings, "sourceControlWriterModelSelection");
     let style = settings
         .get("sourceControlWritingStyle")
         .cloned()
@@ -87,6 +73,26 @@ pub fn writer_settings(state: &SharedState) -> WriterSettings {
         custom_instructions: custom,
         follow_templates: follow,
     }
+}
+
+/// The model of the setting `key`, else, when it is unset or cannot run, the text generation
+/// model.
+pub fn model_selection(
+    state: &SharedState,
+    settings: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Value {
+    settings
+        .get(key)
+        .filter(|selection| {
+            let instance = selection["instanceId"].as_str().unwrap_or_default();
+            selection.is_object()
+                && selection_enabled(settings, instance)
+                && target_usable(state, settings, instance)
+        })
+        .or_else(|| settings.get("textGenerationModelSelection"))
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 /// `resolveTextGenerationSelectionEnabled` without project overrides.

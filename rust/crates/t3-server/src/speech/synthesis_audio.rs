@@ -6,9 +6,7 @@ use rump3::{BitrateMode, DECODER_DELAY, ENCODER_DELAY, Encoder, EncoderOptions};
 use super::synthesis_timings::MP3_DELAY_SAMPLES;
 
 pub(crate) const MAX_SYNTHESIS_BYTES: usize = 32 * 1024 * 1024;
-const MP3_RATES: [u32; 9] = [
-    8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000,
-];
+const MP3_RATES: [u32; 9] = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
 
 pub(crate) fn is_encodable(rate: u32, channels: usize) -> bool {
     MP3_RATES.contains(&rate) && (1..=2).contains(&channels)
@@ -29,9 +27,7 @@ impl Mp3Encoder {
         let mut encoder = Encoder::new(rate, 1, options).ok()?;
         // Word timings count on the delay of LAME, which is a little longer.
         let silence = MP3_DELAY_SAMPLES - (ENCODER_DELAY + DECODER_DELAY) as usize;
-        encoder
-            .encode(&vec![0.0; silence], &mut Vec::new())
-            .ok()?;
+        encoder.encode(&vec![0.0; silence], &mut Vec::new()).ok()?;
         Some(Self(encoder))
     }
 

@@ -204,26 +204,6 @@ const ABI_STRUCTS: [(&str, c_int, usize); 34] = [
 
 type LogCallback = extern "C" fn(c_int, *const c_char, *mut c_void);
 
-/// Declares the C functions and how they are looked up.
-macro_rules! functions {
-    ($($field:ident = $symbol:literal: fn($($arg:ty),*) $(-> $ret:ty)?;)*) => {
-        struct Functions { $($field: unsafe extern "C" fn($($arg),*) $(-> $ret)?),* }
-
-        impl Functions {
-            fn load(library: &Library) -> Result<Self> {
-                Ok(Self { $($field: {
-                    // SAFETY: the signature is the one `ffi.js` binds for this symbol, and the
-                    // contract check has tied the library to that header. The pointer outlives
-                    // no call: `Native` keeps the library open beside it.
-                    *unsafe { library.get($symbol.as_bytes()) }.map_err(|error| {
-                        Error::new(format!("{} is missing: {error}", $symbol))
-                    })?
-                }),* })
-            }
-        }
-    };
-}
-
 functions! {
     version = "transcribe_version": fn() -> *const c_char;
     status_string = "transcribe_status_string": fn(c_int) -> *const c_char;
@@ -870,9 +850,8 @@ impl Stream {
         let native = self.0.model.native();
         let mut update = initialized(native.f.stream_update_init);
         // SAFETY: the samples outlive this blocking call and `&mut self` excludes all others.
-        let status = unsafe {
-            (native.f.stream_feed)(self.0.handle, pcm.as_ptr(), count, &raw mut update)
-        };
+        let status =
+            unsafe { (native.f.stream_feed)(self.0.handle, pcm.as_ptr(), count, &raw mut update) };
         native.check(status, "transcribe_stream_feed")?;
         Ok(update.committed_changed || update.tentative_changed)
     }

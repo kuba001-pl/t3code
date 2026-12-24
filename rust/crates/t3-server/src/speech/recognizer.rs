@@ -77,7 +77,11 @@ fn device_id(device: &Device) -> String {
 
 impl Loaded {
     fn supports_streaming(&self) -> Result<bool, String> {
-        Ok(self.model.capabilities().map_err(failed)?.supports_streaming)
+        Ok(self
+            .model
+            .capabilities()
+            .map_err(failed)?
+            .supports_streaming)
     }
 
     fn is_long_form(&self) -> bool {

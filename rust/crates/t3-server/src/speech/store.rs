@@ -147,9 +147,7 @@ fn identity(model: &ModelFile, info: &fs::Metadata) -> String {
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0.0, |time| {
-            js::round(
-                time.as_secs() as f64 * 1000.0 + f64::from(time.subsec_nanos()) / 1_000_000.0,
-            )
+            js::round(time.as_secs() as f64 * 1000.0 + f64::from(time.subsec_nanos()) / 1_000_000.0)
         });
     #[cfg(unix)]
     let (device, inode) = {
@@ -180,7 +178,10 @@ fn digest_matches(model: &ModelFile, file: &Path, cancelled: &AtomicBool) -> boo
             match file.read(&mut buffer)? {
                 0 => {
                     let digest = hash.finalize();
-                    return Ok(digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                    return Ok(digest
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
                         == model.sha256);
                 }
                 read => hash.update(&buffer[..read]),
@@ -482,8 +483,11 @@ impl ModelStore {
         let client = crate::http_client::builder()
             .read_timeout(SILENCE)
             .build()?;
-        let received =
-            || async { tokio::fs::metadata(partial).await.map_or(0, |info| info.len()) };
+        let received = || async {
+            tokio::fs::metadata(partial)
+                .await
+                .map_or(0, |info| info.len())
+        };
         // Transport and disk failures resume from the partial file; a bad response does not.
         // Only attempts that receive nothing count against the budget.
         let mut failures = 0;

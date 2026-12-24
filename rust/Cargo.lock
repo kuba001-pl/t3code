@@ -7180,6 +7180,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rump3"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "410c5e462c588e0498b37c030ba7917acbb24795e475ae02e60e7a248b94b0f7"
+
+[[package]]
 name = "rusqlite"
 version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8341,6 +8347,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "boa_engine",
  "brotli 7.0.0",
  "encoding_rs",
  "fancy-regex",
@@ -8364,6 +8371,7 @@ dependencies = [
  "regex",
  "reqwest",
  "ring",
+ "rump3",
  "rusqlite",
  "rustix",
  "serde",

@@ -341,7 +341,8 @@ impl Form {
             .into_bytes(),
         );
         self.0.extend(audio);
-        self.0.extend(format!("\r\n--{BOUNDARY}--\r\n").into_bytes());
+        self.0
+            .extend(format!("\r\n--{BOUNDARY}--\r\n").into_bytes());
         request
             .header(
                 "content-type",
@@ -393,9 +394,7 @@ fn pcm_format(provider: Provider, response: &Response) -> Option<(f64, f64)> {
                         let (key, value) = part.split_once('=')?;
                         js::trim(key).eq_ignore_ascii_case(name).then_some(value)
                     })
-                    .map_or(default, |value| {
-                        js::trim(value).parse().unwrap_or(f64::NAN)
-                    })
+                    .map_or(default, |value| js::trim(value).parse().unwrap_or(f64::NAN))
             };
             Some((parameter("rate", 24_000.0), parameter("channels", 1.0)))
         }
@@ -650,7 +649,10 @@ impl CloudSpeech {
                 if let Some(language) = spoken {
                     form.text("languages[]", language);
                 }
-                for term in terms.iter().filter(|term| !term.contains(['<', '>', '\r', '\n'])) {
+                for term in terms
+                    .iter()
+                    .filter(|term| !term.contains(['<', '>', '\r', '\n']))
+                {
                     form.text("keywords[]", term);
                 }
                 form.send(
@@ -831,9 +833,8 @@ impl CloudSpeech {
         request: &SynthesisRequest,
         text: &str,
     ) -> Outcome<RequestBuilder> {
-        let given = |value: &str, default: &str| {
-            if value.is_empty() { default } else { value }.to_owned()
-        };
+        let given =
+            |value: &str, default: &str| if value.is_empty() { default } else { value }.to_owned();
         Ok(match provider {
             Provider::OpenAi => return Err(Reason::Unavailable),
             Provider::Xai => self.http.post("https://api.x.ai/v1/tts").json(&json!({

@@ -284,8 +284,7 @@ impl SpeechAudio {
         } else {
             self.maximum
         };
-        best.or(fallback)
-            .map_or(self.start + hard, |(cut, _)| cut)
+        best.or(fallback).map_or(self.start + hard, |(cut, _)| cut)
     }
 }
 
@@ -309,7 +308,13 @@ mod tests {
         let frames = 70 * RATE / FRAME;
         let pause = 28 * RATE / FRAME;
         let scores: Vec<f64> = (0..frames)
-            .map(|frame| if (pause..pause + 16).contains(&frame) { 0.0 } else { 0.9 })
+            .map(|frame| {
+                if (pause..pause + 16).contains(&frame) {
+                    0.0
+                } else {
+                    0.9
+                }
+            })
             .collect();
         let pcm: Vec<f32> = (0..frames * FRAME).map(|i| i as f32).collect();
         audio.append(pcm.clone());

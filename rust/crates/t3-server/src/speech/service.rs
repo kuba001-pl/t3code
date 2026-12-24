@@ -995,20 +995,10 @@ impl SpeechService {
     }
 
     pub async fn update_acceleration(&self, settings: &SettingsStore, value: &str) -> Result<()> {
-        write_settings(
-            settings,
-            "acceleration update",
-            "speechAcceleration",
-            value,
-        )
-        .await
+        write_settings(settings, "acceleration update", "speechAcceleration", value).await
     }
 
-    pub async fn update_unload_timeout(
-        &self,
-        settings: &SettingsStore,
-        value: &str,
-    ) -> Result<()> {
+    pub async fn update_unload_timeout(&self, settings: &SettingsStore, value: &str) -> Result<()> {
         write_settings(
             settings,
             "model unload timeout update",
@@ -1101,9 +1091,8 @@ impl SpeechService {
             .ok_or(SpeechError::InvalidAudio("audio must be 16 kHz mono PCM"))?;
         let active = Transcribing::start(inner);
         let plan = Plan::new(model, options);
-        let translate = options.translate_to_english
-            && model.supports_translation
-            && plan.language != "en";
+        let translate =
+            options.translate_to_english && model.supports_translation && plan.language != "en";
         let path = inner.installed_model(model).await?;
         let load = |acceleration| Load {
             path: &path,
@@ -1118,7 +1107,11 @@ impl SpeechService {
             .await?;
         let vad_path = inner.silence_model(&loaded, options, false).await;
         let mut result = inner
-            .run(&loaded, &pcm, &plan.recording(&loaded, translate, options, vad_path.as_deref()))
+            .run(
+                &loaded,
+                &pcm,
+                &plan.recording(&loaded, translate, options, vad_path.as_deref()),
+            )
             .await;
         if result.is_err() && can_retry_on_cpu(&preferences.acceleration, &loaded) {
             let lifetime = inner.state().lifetime();
@@ -1353,7 +1346,10 @@ impl SpeechStream {
 
     fn require_ready(&self) -> Result<()> {
         if self.guard.finished || !self.guard.started || self.lifetime.is_over() {
-            return Err(SpeechError::operation(STREAM, "Speech stream is not ready."));
+            return Err(SpeechError::operation(
+                STREAM,
+                "Speech stream is not ready.",
+            ));
         }
         Ok(())
     }

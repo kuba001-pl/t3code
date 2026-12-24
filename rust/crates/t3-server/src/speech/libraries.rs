@@ -29,9 +29,7 @@ const ONNX_RUNTIME: &str = if cfg!(target_os = "macos") {
 pub(crate) fn can_transcribe() -> bool {
     catalog::is_platform_supported()
         && directory().is_some_and(|folder| {
-            folder
-                .join(t3_speech_native::transcribe::LIBRARY)
-                .is_file()
+            folder.join(t3_speech_native::transcribe::LIBRARY).is_file()
                 && folder.join("contract.json").is_file()
         })
 }

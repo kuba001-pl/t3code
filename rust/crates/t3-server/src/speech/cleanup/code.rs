@@ -80,114 +80,18 @@ const SLASH_PROSE_MODIFIERS: &[&str] = &[
     "your",
 ];
 const PROSE_CAMEL_BLOCKLIST: &[&str] = &[
-    "a",
-    "already",
-    "also",
-    "although",
-    "am",
-    "an",
-    "and",
-    "are",
-    "at",
-    "be",
-    "because",
-    "been",
-    "being",
-    "but",
-    "can",
-    "could",
-    "did",
-    "do",
-    "does",
-    "even",
-    "had",
-    "have",
-    "he",
-    "her",
-    "him",
-    "his",
-    "how",
-    "i",
-    "its",
-    "just",
-    "may",
-    "me",
-    "might",
-    "must",
-    "my",
-    "no",
-    "nor",
-    "not",
-    "only",
-    "or",
-    "our",
-    "really",
-    "shall",
-    "she",
-    "should",
-    "so",
-    "still",
-    "that",
-    "the",
-    "their",
-    "them",
-    "these",
-    "they",
-    "this",
-    "those",
-    "though",
-    "unless",
-    "until",
-    "us",
-    "very",
-    "was",
-    "we",
-    "were",
-    "what",
-    "when",
-    "where",
-    "whether",
-    "which",
-    "while",
-    "who",
-    "whom",
-    "whose",
-    "why",
-    "will",
-    "would",
-    "yet",
-    "you",
-    "your",
+    "a", "already", "also", "although", "am", "an", "and", "are", "at", "be", "because", "been",
+    "being", "but", "can", "could", "did", "do", "does", "even", "had", "have", "he", "her", "him",
+    "his", "how", "i", "its", "just", "may", "me", "might", "must", "my", "no", "nor", "not",
+    "only", "or", "our", "really", "shall", "she", "should", "so", "still", "that", "the", "their",
+    "them", "these", "they", "this", "those", "though", "unless", "until", "us", "very", "was",
+    "we", "were", "what", "when", "where", "whether", "which", "while", "who", "whom", "whose",
+    "why", "will", "would", "yet", "you", "your",
 ];
 const EXPLICIT_CAMEL_HEAD_BLOCKLIST: &[&str] = &[
-    "a",
-    "an",
-    "and",
-    "are",
-    "because",
-    "but",
-    "could",
-    "for",
-    "if",
-    "in",
-    "of",
-    "or",
-    "should",
-    "that",
-    "the",
-    "this",
-    "versus",
-    "vs",
-    "was",
-    "were",
-    "when",
-    "where",
-    "which",
-    "while",
-    "will",
-    "with",
-    "without",
-    "would",
+    "a", "an", "and", "are", "because", "but", "could", "for", "if", "in", "of", "or", "should",
+    "that", "the", "this", "versus", "vs", "was", "were", "when", "where", "which", "while",
+    "will", "with", "without", "would",
 ];
 const DOT_PROSE_NOUNS: &[&str] = &[
     "matrices",
@@ -428,8 +332,7 @@ fn symbol_code(pieces: &[Piece]) -> Option<String> {
             && second.text != "::"
             && (word_in(third, SYMBOL_META_NOUNS)
                 || (second.text == "/" && word_in(first, SLASH_PROSE_MODIFIERS))
-                || (second.text == "."
-                    && word_in(first, &["a", "an", "the", "these", "those"])))
+                || (second.text == "." && word_in(first, &["a", "an", "the", "these", "those"])))
         {
             return None;
         }
@@ -492,15 +395,18 @@ fn is_unprefixed_camel(words: &[Word]) -> bool {
     match (lower[0], tail) {
         ("use", _) => {
             tail.iter().any(|word| REACT_HOOK_STEMS.contains(word))
-                || matches!(tail, ["layout", "effect", ..] | ["local" | "session", "storage", ..])
+                || matches!(
+                    tail,
+                    ["layout", "effect", ..] | ["local" | "session", "storage", ..]
+                )
         }
         ("get" | "set", [word]) => matches!(
             *word,
             "attribute" | "immediate" | "interval" | "item" | "property" | "state" | "timeout"
         ),
         (
-            "get" | "find" | "fetch" | "load" | "select" | "query" | "delete" | "remove"
-            | "lookup" | "filter" | "sort" | "group",
+            "get" | "find" | "fetch" | "load" | "select" | "query" | "delete" | "remove" | "lookup"
+            | "filter" | "sort" | "group",
             _,
         ) if words.len() >= 4 => lower[2..lower.len() - 1].contains(&"by"),
         ("on" | "handle", [word]) => matches!(

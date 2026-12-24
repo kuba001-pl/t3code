@@ -5,9 +5,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::itn::{
-    MERIDIEMS, TIME_LEADS, ends_sentence, is_amount_word, is_clock_zone, norm,
-};
+use super::itn::{MERIDIEMS, TIME_LEADS, ends_sentence, is_amount_word, is_clock_zone, norm};
 use super::safety::ProtectedTerms;
 use super::text::{trim_end, whitespace_words};
 
@@ -117,8 +115,7 @@ fn other_range(ahead: &[&str]) -> bool {
 fn clock_time(earlier: &str, lead: &str, text: &str, ahead: &[&str]) -> Option<String> {
     let found = CLOCK_DOT.captures(text)?;
     let group = |at| found.get(at).map_or("", |part| part.as_str());
-    let (open, hour, minute, meridiem, trail) =
-        (group(1), group(2), group(3), group(4), group(5));
+    let (open, hour, minute, meridiem, trail) = (group(1), group(2), group(3), group(4), group(5));
     // Digits of other scripts do not parse.
     if !(1..=23).contains(&hour.parse::<u8>().ok()?) {
         return None;

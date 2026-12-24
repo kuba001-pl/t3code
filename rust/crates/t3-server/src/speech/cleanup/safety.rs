@@ -132,8 +132,8 @@ fn quotative(words: &[&str], i: usize) -> bool {
     ) && (starts_with_any(words[i + 1], "\"“‘")
         || has(
             &[
-                "i", "we", "you", "he", "she", "they", "it", "let's", "wait", "stop", "hey",
-                "wow", "oh", "what", "why", "how",
+                "i", "we", "you", "he", "she", "they", "it", "let's", "wait", "stop", "hey", "wow",
+                "oh", "what", "why", "how",
             ],
             &apostrophe(words[i + 1]),
         ))
@@ -169,10 +169,7 @@ fn verb_like(words: &[&str], i: usize) -> bool {
     let right = apostrophe(words[i + 1]);
     let gerund = right.len() >= 5
         && right.ends_with("ing")
-        && !has(
-            &["anything", "everything", "nothing", "something"],
-            &right,
-        );
+        && !has(&["anything", "everything", "nothing", "something"], &right);
     let definite = gerund
         || has(
             &[
@@ -185,8 +182,8 @@ fn verb_like(words: &[&str], i: usize) -> bool {
     if has(SUBJECTS, &left) {
         return noun && ends_word(words[i]);
     }
-    let earlier = (i >= 2 && ends_word_or_apostrophe(words[i - 2]))
-        .then(|| apostrophe(words[i - 2]));
+    let earlier =
+        (i >= 2 && ends_word_or_apostrophe(words[i - 2])).then(|| apostrophe(words[i - 2]));
     match left.as_str() {
         "don't" | "doesn't" | "didn't" => noun,
         "do" | "does" | "did" => {
