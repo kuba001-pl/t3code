@@ -508,8 +508,8 @@ pub struct Header<'a> {
     pub read_at: i64,
 }
 
-/// Feeds each line of `path` to the aggregator; `Ok(false)` when the file is absent.
-fn stream_lines(path: &str, aggregator: &mut Aggregator) -> Result<bool, String> {
+/// Feeds each line of `path` to `on_line`; `Ok(false)` when the file is absent.
+pub fn stream_lines(path: &str, on_line: &mut dyn FnMut(&str)) -> Result<bool, String> {
     let read_failed = || format!("Failed to read local trace file '{path}'.");
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -525,7 +525,7 @@ fn stream_lines(path: &str, aggregator: &mut Aggregator) -> Result<bool, String>
             Ok(_) => {
                 let text = String::from_utf8_lossy(&buffer);
                 let line = text.strip_suffix('\n').unwrap_or(&text);
-                aggregator.add_line(line.strip_suffix('\r').unwrap_or(line));
+                on_line(line.strip_suffix('\r').unwrap_or(line));
             }
             Err(_) => return Err(read_failed()),
         }
@@ -539,7 +539,7 @@ pub fn read_trace_diagnostics(trace_file_path: &Path, max_files: f64, read_at: i
     let mut found = false;
     let mut read_failure = None;
     for path in &paths {
-        match stream_lines(path, &mut aggregator) {
+        match stream_lines(path, &mut |line| aggregator.add_line(line)) {
             Ok(present) => found |= present,
             Err(message) => {
                 read_failure.get_or_insert(message);

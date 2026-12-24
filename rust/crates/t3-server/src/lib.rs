@@ -7,6 +7,8 @@
 //! interrupt) and ACP providers.
 
 pub mod auth;
+pub mod browser;
+pub mod cli;
 pub mod config;
 pub mod device;
 mod dpop;
@@ -15,16 +17,20 @@ pub mod feedback;
 pub mod forge;
 pub mod guest;
 pub mod host;
+pub mod host_address;
+mod html_render;
 pub mod http;
+pub mod http_client;
 pub mod http_compression;
 pub mod mcp;
 pub mod mcp_oauth;
 pub mod node_runtime;
+pub mod observability;
 pub mod orchestration;
 pub mod ownership;
-pub mod pair;
 pub mod peer;
 pub mod persistence;
+mod project_http;
 pub mod provider;
 pub mod review;
 pub mod rpc;
@@ -34,11 +40,12 @@ pub mod secrets;
 pub mod server;
 pub mod server_config;
 pub mod settings_redaction;
+pub mod startup;
 pub mod static_app;
+pub mod tailscale;
 pub mod terminal;
 pub mod time;
 pub mod vcs;
-pub mod workflow_cli;
 mod workflow_host;
 pub mod workflow_worker;
 pub mod workflows;
@@ -58,8 +65,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// `serverVersion` as reported to clients; distinct from the Node server's versions so client
 /// caches keyed on it never mix data from the two.
-pub fn server_version() -> String {
-    format!("{VERSION}-rust")
+pub fn server_version() -> &'static str {
+    static FULL: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("{VERSION}-rust"));
+    &FULL
 }
 
 /// Everything a request handler needs.
@@ -79,6 +88,7 @@ pub struct AppState {
     pub workflows: workflow_worker::Engine,
     pub finder: orchestration::find::Finder,
     pub settle_scripts: orchestration::settle_scripts::SettleScripts,
+    pub traces: observability::Traces,
 }
 
 pub type SharedState = Arc<AppState>;

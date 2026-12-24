@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::SharedState;
+use crate::cli::invocation::host_cli_command;
 use crate::config::ServerConfig;
 use crate::orchestration::maintenance;
 use crate::persistence::Db;
@@ -28,42 +29,10 @@ const RECLAIM_PAGES_PER_WRITE: u32 = 32;
 /// core at most.
 const COMPACTION_SLICE: Duration = Duration::from_millis(25);
 
-fn shell_word(value: &str) -> String {
-    if !value.is_empty()
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c))
-    {
-        value.to_owned()
-    } else {
-        format!("'{}'", value.replace('\'', "'\"'\"'"))
-    }
-}
-
-/// `resolveHostCliCommand("doctor", ["--base-dir", baseDir])`.
+/// The command that repairs this database while no server runs.
 pub fn compact_command(config: &ServerConfig) -> String {
-    let args = format!(
-        "--base-dir {}",
-        shell_word(&config.base_dir.display().to_string())
-    );
-    let own = std::env::current_exe()
-        .ok()
-        .and_then(|p| std::fs::canonicalize(p).ok());
-    let prefix = match crate::workspace::editor::which("t3") {
-        Some(on_path) if std::fs::canonicalize(&on_path).ok() == own => "t3".to_owned(),
-        Some(on_path) => shell_word(&on_path),
-        None => std::env::var("T3CODE_CLI_PATH")
-            .ok()
-            .map(|shim| shim.trim().to_owned())
-            .filter(|shim| !shim.is_empty() && std::path::Path::new(shim).exists())
-            .or_else(|| {
-                std::env::current_exe()
-                    .ok()
-                    .map(|p| p.display().to_string())
-            })
-            .map_or_else(|| "t3".to_owned(), |p| shell_word(&p)),
-    };
-    format!("{prefix} doctor {args}")
+    let base_dir = config.base_dir.to_string_lossy();
+    host_cli_command("doctor", &["--base-dir", &base_dir])
 }
 
 /// `doctor --base-dir` targets `userdata`; any other database reports no status.
@@ -253,12 +222,5 @@ mod tests {
         assert_eq!(delay(Some("0"), 9 * hour), 60);
         // A clock set back never delays it past one interval.
         assert_eq!(delay(Some("999999999999"), 0), 6 * 60 * 60);
-    }
-
-    #[test]
-    fn shell_words_quote_like_the_cli_hint() {
-        assert_eq!(shell_word("/home/u/.t3"), "/home/u/.t3");
-        assert_eq!(shell_word("/tmp/a b"), "'/tmp/a b'");
-        assert_eq!(shell_word("it's"), "'it'\"'\"'s'");
     }
 }

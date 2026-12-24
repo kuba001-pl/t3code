@@ -295,12 +295,6 @@ pub fn load(path: &Path) -> std::io::Result<Arc<SettingsFile>> {
         Err(error) => return Err(error),
     };
     let file = Arc::new(file);
-    if let Some(failure) = &file.failure {
-        eprintln!(
-            "failed to parse settings.json, using defaults: {} ({failure})",
-            path.display()
-        );
-    }
     loaded().insert(path.to_owned(), (seen, file.clone()));
     Ok(file)
 }

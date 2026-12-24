@@ -1280,7 +1280,7 @@ async fn clean_up_thread(
                 .map_err(|error| error.message())
         }
         "preview.cleanup" => {
-            state.host.previews.close(thread_id, None);
+            state.host.browser.close_tabs(thread_id, None).await;
             Ok(())
         }
         _ => crate::scheduled_tasks::delete_for_thread(&state, thread_id)
@@ -1437,7 +1437,13 @@ async fn execute(orchestrator: Arc<Orchestrator>, effect: Claimed) {
             .await
         }
         "provider-thread.rollback" => {
-            let outcome = execute_rollback(&orchestrator, &effect.thread_id, payload).await;
+            let outcome = execute_rollback(
+                &orchestrator,
+                &effect.thread_id,
+                &effect.command_id,
+                payload,
+            )
+            .await;
             let thread_id = effect.thread_id.clone();
             let request_id = effect.command_id.clone();
             if let Err((_, client_message)) = &outcome {
@@ -1788,15 +1794,25 @@ async fn execute_title(
         .map_err(|error| error.to_string())
 }
 
-/// `CheckpointRollbackService.execute` (conversation rewind): validate, move the provider
-/// conversation, then record the rewind in one write under the thread's lock.
+/// `CheckpointRollbackService.execute`: validate, bring back removed checkouts, move the provider
+/// conversation, restore the files, then record the rewind in one write under the thread's lock.
+#[allow(clippy::too_many_lines)]
 async fn execute_rollback(
     orchestrator: &Arc<Orchestrator>,
     thread_id: &str,
+    request_id: &str,
     request: &Value,
 ) -> Result<(), (String, &'static str)> {
     // `rollbackFailureClientMessage`: only a held Git index lock gets its own explanation.
     let generic = |message: String| (message, super::mutations::ROLLBACK_FAILED);
+    // Storage cleanup removes worktrees under the same lease, and turns start under it.
+    let _lease = match worktree_restore::read_thread(&orchestrator.engine, thread_id)
+        .await
+        .and_then(|thread| thread.worktree_path)
+    {
+        Some(worktree) => Some(crate::workspace::lease::exclusive(&worktree).await),
+        None => None,
+    };
     let (owned_thread, owned_request) = (thread_id.to_owned(), request.clone());
     let prepared = orchestrator
         .engine
@@ -1810,9 +1826,41 @@ async fn execute_rollback(
         .await
         .map_err(|error| generic(error.to_string()))?
         .map_err(|invalid| generic(format!("rollback refused: {}", invalid.0)))?;
-    let Some(prepared) = prepared else {
+    let Some(mut prepared) = prepared else {
         return Ok(());
     };
+    let set_aside = worktree_restore::for_rollback(
+        &orchestrator.engine,
+        &prepared.reach.project_id,
+        prepared.reach.worktree_path.as_deref(),
+        prepared.branch.as_deref(),
+        prepared.fenced,
+        prepared.restore_files,
+    )
+    .await
+    .map_err(generic)?;
+    // Before the provider conversation changes: a rewind with nothing to restore is refused.
+    let repositories = if prepared.restore_files && prepared.in_task_folder {
+        super::checkpoints::repository_scopes_if_readable(
+            &orchestrator.engine,
+            &prepared.root_scope,
+            &prepared.reach,
+        )
+        .await
+        .ok_or_else(|| generic("The thread's repositories could not be read.".into()))?
+    } else {
+        Vec::new()
+    };
+    let repository_targets = prepared.restore_repositories(&repositories);
+    let restore_targets: Vec<super::checkpoints::RestoreTarget> = prepared
+        .restore
+        .take()
+        .into_iter()
+        .chain(repository_targets)
+        .collect();
+    if prepared.restore_files && restore_targets.is_empty() {
+        return Err(generic("rollback refused: rollback-target-invalid".into()));
+    }
     let (owned_thread, session_id) = (
         thread_id.to_owned(),
         str_field(&prepared.provider_thread, "providerSessionId")
@@ -1879,8 +1927,14 @@ async fn execute_rollback(
         .write(opened, Vec::new())
         .await
         .map_err(|error| generic(error.to_string()))?;
-    if let Some(target) = &prepared.restore {
-        super::checkpoints::restore(std::slice::from_ref(target))
+    if let Some(set_aside) = set_aside {
+        set_aside.merge();
+    }
+    if prepared.restore_files {
+        let scopes: Vec<Value> = std::iter::once(prepared.root_scope.clone())
+            .chain(repositories)
+            .collect();
+        super::checkpoints::restore(&restore_targets, &scopes)
             .await
             .map_err(|error| {
                 let locked = error.cause.as_ref().is_some_and(|cause| {
@@ -1898,9 +1952,23 @@ async fn execute_rollback(
     {
         let lock = orchestrator.engine.thread_lock(thread_id);
         let _guard = lock.lock().await;
+        let owned_thread = thread_id.to_owned();
+        let thread = orchestrator
+            .engine
+            .read(move |connection| {
+                super::sink::read_payload(
+                    connection,
+                    "orchestration_v2_projection_threads",
+                    "thread_id",
+                    &owned_thread,
+                )
+            })
+            .await
+            .map_err(|error| generic(error.to_string()))?;
+        let events = super::rollback::events(&prepared, &snapshot, thread.as_ref(), request_id);
         orchestrator
             .engine
-            .write(super::rollback::events(&prepared, &snapshot), Vec::new())
+            .write(events, Vec::new())
             .await
             .map_err(|error| generic(error.to_string()))?;
     }
@@ -1911,6 +1979,13 @@ async fn execute_rollback(
     {
         eprintln!("Edit from here kept stale checkpoint refs (thread {thread_id}): {cause}");
     }
+    super::checkpoints::discard_repository_snapshots(
+        &orchestrator.engine,
+        &prepared.root_scope,
+        &prepared.reach,
+        &prepared.discarded_ordinals(),
+    )
+    .await;
     Ok(())
 }
 

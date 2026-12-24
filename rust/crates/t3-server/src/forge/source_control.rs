@@ -71,6 +71,24 @@ fn lookup_failure(detail: &str, inner: Option<Value>) -> Value {
     )
 }
 
+/// A failure without fixed product text: its detail may be upstream response text, so the user
+/// gets a generic message and the detail stays in the cause (`userFacingSourceControlDetail`).
+fn unexplained_failure(error: &GitHubError) -> Value {
+    let failure = github::pulls::from_github_error(
+        error,
+        "Repository not found. Check the owner and name and try again.",
+    );
+    repository_error(
+        "lookupRepository",
+        "github",
+        super::repository::GENERIC_DETAIL,
+        Some(provider_failure(
+            &failure.detail,
+            failure.cause.unwrap_or(Value::Null),
+        )),
+    )
+}
+
 async fn viewer_login(settings: &Value, host: &str) -> Result<String, GitHubError> {
     let user = github::rest_get(settings, host, "getViewerLogin", "user", true).await?;
     Ok(user["login"].as_str().unwrap_or_default().trim().to_owned())
@@ -100,7 +118,7 @@ async fn lookup_github(state: &SharedState, payload: &Value) -> Result<Value, Va
         None if !bare.is_empty() && !bare.contains(['/', ' ', '\t', '\n']) => {
             let owner = viewer_login(&settings, &fallback)
                 .await
-                .map_err(|error| lookup_failure(&error.message(), Some(error.defect())))?;
+                .map_err(|error| unexplained_failure(&error))?;
             Some(repository::Locator {
                 host: fallback.clone(),
                 owner,
@@ -127,21 +145,7 @@ async fn lookup_github(state: &SharedState, payload: &Value) -> Result<Value, Va
                 );
                 lookup_failure(&detail, Some(error.defect()))
             }
-            other => {
-                let failure = github::pulls::from_github_error(
-                    other,
-                    "Repository not found. Check the owner and name and try again.",
-                );
-                repository_error(
-                    "lookupRepository",
-                    "github",
-                    &failure.detail,
-                    Some(provider_failure(
-                        &failure.detail,
-                        failure.cause.unwrap_or(Value::Null),
-                    )),
-                )
-            }
+            other => unexplained_failure(other),
         })?;
     match (
         raw["full_name"].as_str(),

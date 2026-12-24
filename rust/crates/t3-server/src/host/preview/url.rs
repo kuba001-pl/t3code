@@ -43,7 +43,7 @@ pub struct InvalidUrl {
 }
 
 impl InvalidUrl {
-    fn message(&self) -> String {
+    pub fn message(&self) -> String {
         let protocol = self
             .protocol
             .as_ref()

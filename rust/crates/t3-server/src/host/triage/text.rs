@@ -25,8 +25,7 @@ pub struct Located {
 }
 
 pub enum Entry {
-    /// `t3 triage`; the Rust binary has no such command yet.
-    #[allow(dead_code)]
+    /// `t3 triage`.
     Cli {
         cli_version: String,
         launched_as: String,
@@ -114,6 +113,14 @@ pub fn build_app_prompt(prompt_file_path: &str) -> String {
     format!(
         "Read {} and follow it. ",
         serialize_composer_file_link(prompt_file_path)
+    )
+}
+
+/// What `t3 triage` hands the agent it starts: the playbook's file, not its text, which would be
+/// a very long argument.
+pub fn build_launch_prompt(prompt_file_path: &str) -> String {
+    format!(
+        "Read the file \"{prompt_file_path}\" and follow its instructions exactly: it is your T3 Code triage playbook, and it starts with asking the user what went wrong."
     )
 }
 

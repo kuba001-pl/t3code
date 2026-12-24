@@ -200,7 +200,7 @@ pub async fn assert_contains(state: &SharedState, cwd: &str) -> Result<(), Optio
 }
 
 /// `normalizeProjectPathForComparison` for this host's paths.
-fn comparable(path: &str) -> &str {
+pub(crate) fn comparable(path: &str) -> &str {
     let path = path.trim();
     match path.trim_end_matches('/') {
         "" => path,

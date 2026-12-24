@@ -102,6 +102,7 @@ async fn read_thread(state: &SharedState, thread_id: &str) -> Option<Value> {
 }
 
 async fn read_project(state: &SharedState, project_id: &str) -> Option<Value> {
+    super::folder_sync::sync(&state.orchestrator.engine, project_id);
     let id = project_id.to_owned();
     state
         .read(move |connection| read_project_row(connection, &id))

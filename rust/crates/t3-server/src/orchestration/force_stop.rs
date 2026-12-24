@@ -445,7 +445,13 @@ impl<'a> SubagentEnding<'a> {
         }
     }
 
-    fn push(&mut self, kind: &'static str, value: &Value, tag: impl FnOnce(Event) -> Event) {
+    fn push(
+        &mut self,
+        thread: &str,
+        kind: &'static str,
+        value: &Value,
+        tag: impl FnOnce(Event) -> Event,
+    ) {
         let id = str_field(value, "id").unwrap_or_default().to_owned();
         if !work_active(value) || !self.written.insert((kind, id)) {
             return;
@@ -459,7 +465,6 @@ impl<'a> SubagentEnding<'a> {
         if ended.get("streaming").is_some() {
             ended["streaming"] = json!(false);
         }
-        let thread = str_field(value, "threadId").unwrap_or_default();
         self.events
             .push(tag(Event::new(thread, kind, self.now, ended)));
     }
@@ -471,13 +476,14 @@ impl<'a> SubagentEnding<'a> {
         item: Option<&Value>,
     ) -> Result<(), Refusal> {
         let id = str_field(subagent, "id").unwrap_or_default();
+        let thread = str_field(subagent, "threadId").unwrap_or_default();
         let tag = |event: Event| {
             event
                 .run(str_field(subagent, "runId"))
                 .node(Some(id))
                 .instance(str_field(subagent, "providerInstanceId"))
         };
-        self.push("subagent.updated", subagent, |event| {
+        self.push(thread, "subagent.updated", subagent, |event| {
             tag(event).driver(str_field(subagent, "driver"))
         });
         let node = read_payload(
@@ -488,10 +494,10 @@ impl<'a> SubagentEnding<'a> {
         )
         .map_err(sql)?;
         if let Some(node) = node {
-            self.push("node.updated", &node, tag);
+            self.push(thread, "node.updated", &node, tag);
         }
         if let Some(item) = item {
-            self.push("turn-item.updated", item, tag);
+            self.push(thread, "turn-item.updated", item, tag);
         }
         Ok(())
     }
@@ -522,16 +528,16 @@ impl<'a> SubagentEnding<'a> {
             let node_id = str_field(&node, "id").unwrap_or_default();
             let on_node = |row: &&Value| str_field(row, "nodeId") == Some(node_id);
             let tag = |event: Event| event.node(Some(node_id)).instance(instance);
-            self.push("node.updated", &node, tag);
+            self.push(thread_id, "node.updated", &node, tag);
             for item in items.iter().filter(on_node) {
-                self.push("turn-item.updated", item, tag);
+                self.push(thread_id, "turn-item.updated", item, tag);
             }
             for turn in turns
                 .iter()
                 .filter(on_node)
                 .filter(|turn| turn["runAttemptId"].is_null())
             {
-                self.push("provider-turn.updated", turn, tag);
+                self.push(thread_id, "provider-turn.updated", turn, tag);
             }
         }
         Ok(())

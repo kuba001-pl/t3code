@@ -17,10 +17,25 @@ use serde_json::{Value, json};
 use crate::auth::{
     self, ConsumeFailure, CredentialFailure, Session, SessionMethod, client_metadata, trace_id,
 };
-use crate::orchestration::shell_trim;
+use crate::host::access;
+use crate::orchestration::shell_wire::{self, Compact};
+use crate::orchestration::{shell_stream, shell_trim};
 use crate::{SharedState, time};
 
 pub fn router(state: SharedState) -> Router {
+    // Node's router knows a path only under its own methods, and names none of them. Axum adds
+    // `allow` outside every layer of the inner router.
+    Router::new()
+        .fallback_service(api(state))
+        .layer(middleware::map_response(|mut response: Response| async {
+            if response.status() != StatusCode::METHOD_NOT_ALLOWED {
+                response.headers_mut().remove(header::ALLOW);
+            }
+            response
+        }))
+}
+
+fn api(state: SharedState) -> Router {
     Router::new()
         .route("/.well-known/t3/environment", get(environment))
         .route("/api/auth/session", get(auth_session))
@@ -62,8 +77,12 @@ pub fn router(state: SharedState) -> Router {
         .merge(crate::peer::serve::routes())
         .merge(crate::host::assets::routes())
         .merge(crate::host::preview_tunnel::routes())
+        .merge(crate::host::server_browser::stream::routes())
         .merge(crate::guest::http::routes())
+        .merge(crate::observability::routes())
+        .merge(crate::project_http::routes())
         .fallback(crate::static_app::handle)
+        .method_not_allowed_fallback(crate::static_app::handle)
         .layer(middleware::from_fn_with_state(state.clone(), cors))
         .layer(middleware::from_fn(crate::http_compression::compress))
         .layer(middleware::from_fn(crate::dpop::stamp_target))
@@ -98,7 +117,7 @@ fn dpop_challenge(mut response: Response) -> Response {
 }
 
 /// `appendDpopChallengeOnUnauthorized`: an API route's refusal tells a DPoP client to sign again.
-fn denied(headers: &HeaderMap, failure: CredentialFailure) -> Response {
+pub(crate) fn denied(headers: &HeaderMap, failure: CredentialFailure) -> Response {
     let response = auth_failure(failure);
     let signed = auth::header(headers, "authorization")
         .and_then(|value| value.get(..5))
@@ -117,9 +136,20 @@ pub(crate) fn request_invalid(reason: &str) -> Response {
     )
 }
 
+/// A refusal of a route that is not traced: it names no trace.
+pub(crate) async fn untraced(response: Response) -> Response {
+    let (parts, body) = response.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_default();
+    let mut body: Value = serde_json::from_slice(&body).unwrap_or_default();
+    body["traceId"] = json!("unavailable");
+    json_response(parts.status, body)
+}
+
 /// What Effect's HttpApi answers for a request that fails its schema.
 /// `HttpApiSchemaError`: Effect's HTTP API answers a request it cannot decode with an empty 400.
-fn schema_error() -> Response {
+pub(crate) fn schema_error() -> Response {
     StatusCode::BAD_REQUEST.into_response()
 }
 
@@ -151,7 +181,7 @@ pub(crate) fn internal_error(reason: &str, detail: impl std::fmt::Display) -> Re
     )
 }
 
-async fn authenticate(
+pub(crate) async fn authenticate(
     state: &SharedState,
     headers: &HeaderMap,
 ) -> Result<Session, CredentialFailure> {
@@ -630,6 +660,7 @@ async fn oauth_token(
                     runtime_mode_ceiling: None,
                     peer_link: false,
                     proof_key: key,
+                    ttl_ms: None,
                 },
             )?;
             Ok(Ok((issued, grant.scopes)))
@@ -879,14 +910,7 @@ async fn revoke_pairing_link(
     let inner = state.clone();
     let result = state
         .write(move |connection| {
-            let revoked = connection.execute(
-                "UPDATE auth_pairing_links
-                 SET revoked_at = ?1, connect_denied = requires_connect_approval
-                 WHERE id = ?2 AND revoked_at IS NULL AND consumed_at IS NULL
-                   AND NOT (requires_connect_approval = 1
-                     AND proof_key_thumbprint IN (SELECT proof_key_thumbprint FROM auth_connect_devices))",
-                rusqlite::params![time::now_iso(), id],
-            )? > 0;
+            let revoked = access::revoke_pairing_link(connection, &id)?;
             if revoked {
                 inner.auth.notify_access_changed();
             }
@@ -928,17 +952,7 @@ async fn approve_connect_device(
     let inner = state.clone();
     let result = state
         .write(move |connection| {
-            let approved = connection.execute(
-                "INSERT INTO auth_connect_devices (proof_key_thumbprint, client_json, approved_at)
-                 SELECT proof_key_thumbprint, requested_client_json, ?1
-                 FROM auth_pairing_links
-                 WHERE id = ?2 AND requires_connect_approval = 1
-                   AND proof_key_thumbprint IS NOT NULL AND revoked_at IS NULL
-                   AND consumed_at IS NULL AND expires_at > ?1
-                 ON CONFLICT (proof_key_thumbprint) DO UPDATE
-                   SET client_json = COALESCE(excluded.client_json, auth_connect_devices.client_json)",
-                rusqlite::params![time::now_iso(), id],
-            )? > 0;
+            let approved = access::approve_connect_device(connection, &id)?;
             if approved {
                 inner.auth.notify_access_changed();
             }
@@ -971,96 +985,17 @@ async fn revoke_connect_device(
     let inner = state.clone();
     let result = state
         .write(move |connection| {
-            let now = time::now_iso();
-            let links = revoke_unspent_links(connection, Some(&key), None, false, &now)?;
-            let removed = connection.execute(
-                "DELETE FROM auth_connect_devices WHERE proof_key_thumbprint = ?1",
-                [&key],
-            )? > 0;
-            let sessions = connection.execute(
-                "UPDATE auth_sessions SET revoked_at = ?1
-                 WHERE proof_key_thumbprint = ?2 AND revoked_at IS NULL",
-                rusqlite::params![now, key],
-            )?;
-            if links > 0 || removed || sessions > 0 {
+            let (revoked, changed) = access::revoke_connect_device(connection, &key)?;
+            if changed {
                 inner.auth.notify_access_changed();
             }
-            Ok(removed || sessions > 0)
+            Ok(revoked)
         })
         .await;
     match result {
         Ok(revoked) => json_response(StatusCode::OK, json!({ "revoked": revoked })),
         Err(error) => internal_error("connect_device_revoke_failed", error),
     }
-}
-
-/// `proofKeyThumbprintOf`: the T3 Connect device key a session was issued to.
-fn proof_key_of(
-    connection: &rusqlite::Connection,
-    session_id: &str,
-) -> rusqlite::Result<Option<String>> {
-    use rusqlite::OptionalExtension as _;
-    connection
-        .query_row(
-            "SELECT proof_key_thumbprint FROM auth_sessions
-             WHERE session_id = ?1 AND proof_key_thumbprint IS NOT NULL",
-            [session_id],
-            |row| row.get(0),
-        )
-        .optional()
-}
-
-/// `PairingGrantStore.revokeUnspentLinks`: only T3 Connect mints bind a proof key, so bound links
-/// are that key's connect credentials.
-fn revoke_unspent_links(
-    connection: &rusqlite::Connection,
-    proof_key: Option<&str>,
-    keep: Option<&str>,
-    include_unbound: bool,
-    now: &str,
-) -> rusqlite::Result<usize> {
-    connection.execute(
-        "UPDATE auth_pairing_links SET revoked_at = ?1
-         WHERE revoked_at IS NULL AND consumed_at IS NULL
-           AND ((proof_key_thumbprint IS NOT NULL
-                 AND (?2 IS NULL OR proof_key_thumbprint = ?2)
-                 AND proof_key_thumbprint IS NOT ?3)
-             OR (proof_key_thumbprint IS NULL AND ?4 = 1))",
-        rusqlite::params![now, proof_key, keep, i64::from(include_unbound)],
-    )
-}
-
-/// `EnvironmentAuth.revokeClientSession`: a T3 Connect device would mint itself a new session right
-/// away, so its device trust goes with it, unless it is the caller's own device.
-fn revoke_client_session(
-    connection: &rusqlite::Connection,
-    current: &str,
-    target: &str,
-) -> rusqlite::Result<bool> {
-    let now = time::now_iso();
-    let revoke_session = |session: &str| -> rusqlite::Result<bool> {
-        Ok(connection.execute(
-            "UPDATE auth_sessions SET revoked_at = ?1 WHERE session_id = ?2 AND revoked_at IS NULL",
-            rusqlite::params![now, session],
-        )? > 0)
-    };
-    let Some(target_key) = proof_key_of(connection, target)? else {
-        return revoke_session(target);
-    };
-    if proof_key_of(connection, current)?.as_deref() == Some(target_key.as_str()) {
-        return revoke_session(target);
-    }
-    revoke_unspent_links(connection, Some(&target_key), None, false, &now)?;
-    let removed = connection.execute(
-        "DELETE FROM auth_connect_devices WHERE proof_key_thumbprint = ?1",
-        [&target_key],
-    )? > 0;
-    let sessions = connection.execute(
-        "UPDATE auth_sessions SET revoked_at = ?1
-         WHERE proof_key_thumbprint = ?2 AND revoked_at IS NULL",
-        rusqlite::params![now, target_key],
-    )?;
-    Ok(removed || sessions > 0)
 }
 
 /// `POST /api/auth/clients/revoke` (`revokeClient`): `{revoked}`; the caller cannot revoke itself.
@@ -1097,7 +1032,7 @@ async fn revoke_client(
     let current = session.session_id.clone();
     let result = state
         .write(move |connection| {
-            let revoked = revoke_client_session(connection, &current, &target)?;
+            let revoked = access::revoke_client_session(connection, Some(&current), &target)?;
             if revoked {
                 inner.auth.notify_access_changed();
             }
@@ -1125,8 +1060,8 @@ async fn revoke_other_clients(State(state): State<SharedState>, headers: HeaderM
     let result = state
         .write(move |connection| {
             let now = time::now_iso();
-            let keep = proof_key_of(connection, &current)?;
-            revoke_unspent_links(connection, None, keep.as_deref(), true, &now)?;
+            let keep = access::proof_key_of(connection, &current)?;
+            access::revoke_unspent_links(connection, None, keep.as_deref(), true, &now)?;
             connection.execute(
                 "DELETE FROM auth_connect_devices WHERE proof_key_thumbprint IS NOT ?1",
                 [&keep],
@@ -1165,6 +1100,18 @@ pub(crate) async fn orchestration_reader(
     Ok(())
 }
 
+/// `Number(text)`, when it is a cursor.
+fn safe_integer(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let number: f64 = if text.is_empty() {
+        0.0
+    } else {
+        text.parse().ok()?
+    };
+    (number.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&number))
+        .then_some(number as i64)
+}
+
 async fn orchestration_shell(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -1173,12 +1120,27 @@ async fn orchestration_shell(
     if let Err(refusal) = orchestration_reader(&state, &headers).await {
         return refusal;
     }
-    // `resumeFrom` is ignored: the answer is always a full snapshot, never `{resumable: true}`.
     let asked = |key: &str| query.get(key).is_some_and(|value| value == "1");
     let trims = shell_trim::Trims {
         idle_subagents: asked("omitIdleSubagents"),
         older_settled: asked("omitOlderSettled"),
     };
+    let compact = Compact {
+        shell: asked("compactShell"),
+        ids: asked("compactIds"),
+    };
+    // A client that holds rows names their cursor; a small answer tells it to keep them.
+    if let Some(after) = query.get("resumeFrom").and_then(|text| safe_integer(text)) {
+        let engine = state.orchestrator.engine.clone();
+        match state
+            .read(move |connection| shell_stream::is_resumable(connection, &engine, after))
+            .await
+        {
+            Ok(true) => return json_response(StatusCode::OK, json!({"resumable": true})),
+            Ok(false) => {}
+            Err(error) => return internal_error("shell_snapshot_failed", error),
+        }
+    }
     match state
         .read(move |connection| shell_trim::read_subscriber_snapshot(connection, trims))
         .await
@@ -1187,6 +1149,11 @@ async fn orchestration_shell(
             crate::forge::enrichment::enrich(&mut snapshot["projects"]);
             snapshot["projectIdentities"] =
                 json!(crate::forge::enrichment::digest(&snapshot["projects"]));
+            let snapshot = shell_wire::encode_container(
+                snapshot,
+                compact,
+                &["projects", "threads", "archivedThreads"],
+            );
             json_response(StatusCode::OK, snapshot)
         }
         Err(error) => internal_error("shell_snapshot_failed", error),

@@ -12,10 +12,13 @@ use tokio::time::{Instant, sleep_until};
 use super::engine::Published;
 use super::live::{self, Chunks};
 use super::text_deltas::Encoder;
-use super::thread::{ThreadReadError, read_thread_snapshot};
+use super::thread::{
+    Bodies, Sketch, ThreadReadError, ThreadSnapshot, read_thread_sketch, read_thread_snapshot,
+};
 use super::wire_compact::{BodyDeduper, compact_projection, compact_stream_item};
 use crate::guest::coalesce::{Coalescer, Offer, WINDOW};
 use crate::guest::compact::{Compactions, bounded_snapshot, dedupe_bodies, encode_id_table};
+use crate::guest::folding::{Fold, FoldFacts};
 use crate::guest::paging::{Window, bounded_projection, snapshot_window};
 
 /// `THREAD_RESUME_MAX_REPLAY_EVENTS`; past any of these limits a snapshot is cheaper.
@@ -28,6 +31,7 @@ pub struct Options {
     after: Option<i64>,
     completion_marker: bool,
     bounded: bool,
+    fold: Option<Fold>,
     prune_messages: bool,
     text_deltas: bool,
     compactions: Compactions,
@@ -40,6 +44,14 @@ impl Options {
             after: payload["afterSequence"].as_i64(),
             completion_marker: accepts("requestCompletionMarker"),
             bounded: accepts("acceptBoundedSnapshot"),
+            fold: match (
+                accepts("acceptDeferredWork"),
+                accepts("acceptDeferredTurns"),
+            ) {
+                (true, true) => Some(Fold::Turn),
+                (true, false) => Some(Fold::Work),
+                (false, _) => None,
+            },
             prune_messages: accepts("acceptPrunedOffWindowMessages"),
             text_deltas: accepts("acceptTextDeltas"),
             compactions: Compactions {
@@ -68,25 +80,29 @@ pub fn read_opening(
     {
         return Ok(replay);
     }
-    let mut snapshot = read_thread_snapshot(connection, thread_id)?;
-    let sequence = snapshot.snapshot_sequence;
-    let item = if options.bounded {
+    let (sequence, item) = if options.bounded {
         let window = Window::owner(options.prune_messages);
-        read_window(connection, thread_id, &mut snapshot.projection, window)?;
-        let bounded = bounded_projection(&snapshot.projection, sequence, options.prune_messages);
-        bounded_snapshot(bounded, sequence, options.compactions)
+        let snapshot = read_window(connection, thread_id, window, options.fold)?;
+        let sequence = snapshot.snapshot_sequence;
+        let bounded = bounded_projection(snapshot.projection, sequence, options.prune_messages);
+        let item = bounded_snapshot(bounded, sequence, options.compactions);
+        (sequence, item)
     } else {
+        let mut snapshot = read_thread_snapshot(connection, thread_id)?;
+        let sequence = snapshot.snapshot_sequence;
         if options.compactions.bodies {
             compact_projection(&mut snapshot.projection);
         }
         if options.compactions.dedupe {
             dedupe_bodies(&mut snapshot.projection);
         }
-        json!({
+        let mut item = json!({
             "kind": "snapshot",
             "snapshotSequence": sequence,
-            "projection": snapshot.projection,
-        })
+            "projection": null,
+        });
+        item["projection"] = snapshot.projection;
+        (sequence, item)
     };
     Ok(Opening {
         items: vec![item],
@@ -94,21 +110,34 @@ pub fn read_opening(
     })
 }
 
-/// Cuts a whole projection to `window`.
+/// A thread's snapshot cut to `window`, with the completed work of long turns folded if asked.
 pub fn read_window(
     connection: &Connection,
     thread_id: &str,
-    projection: &mut Value,
     window: Window,
-) -> rusqlite::Result<()> {
+    fold: Option<Fold>,
+) -> Result<ThreadSnapshot, ThreadReadError> {
+    let sketch = Sketch {
+        window: Some(window),
+        fold,
+    };
+    let mut snapshot = read_thread_sketch(connection, thread_id, sketch)?;
+    let projection = &mut snapshot.projection;
     let presented = super::shell::presented_run(connection, thread_id)?;
-    snapshot_window(projection, presented.as_deref(), window);
-    Ok(())
+    let facts = match fold {
+        Some(_) => FoldFacts::of_timeline(connection, projection, snapshot.floor)?,
+        None => FoldFacts::default(),
+    };
+    let fold = fold.map(|fold| (fold, &facts));
+    let bodies = Bodies::new(connection);
+    snapshot_window(projection, presented.as_deref(), window, fold, &bodies);
+    bodies.finish()?;
+    Ok(snapshot)
 }
 
 /// Compaction stores a repeated prompt as the sequence of the event that still has it
 /// (`restoredPayloadJson`).
-const RESTORED_PAYLOAD: &str = "CASE
+pub(super) const RESTORED_PAYLOAD: &str = "CASE
     WHEN event.event_type IN ('subagent.updated', 'turn-item.updated')
       AND json_type(event.payload_json, '$.promptSequence') = 'integer'
     THEN json_set(json_remove(event.payload_json, '$.promptSequence'), '$.prompt',
@@ -224,7 +253,7 @@ fn replaced_updates(items: Vec<Value>) -> Vec<Value> {
 }
 
 /// `isKnownOrchestrationV2EventType`: a downgrade can leave rows this version cannot read.
-fn is_known_event(kind: &str) -> bool {
+pub(super) fn is_known_event(kind: &str) -> bool {
     matches!(
         kind,
         "thread.created"

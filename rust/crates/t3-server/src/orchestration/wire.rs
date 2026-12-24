@@ -19,7 +19,7 @@ const MAX_ON_DEMAND_BYTES: usize = 256 * 1024;
 const MAX_DYNAMIC_VALUE_BYTES: usize = 16_384;
 const TRUNCATION_MARKER: &str = "\n… output truncated for transport";
 
-pub(super) fn utf16_len(text: &str) -> usize {
+pub(crate) fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
@@ -154,7 +154,7 @@ fn tool_output_indicates_failure(text: &str) -> bool {
 }
 
 /// The first / last `n` UTF-16 units of `text`, as JS `slice` would cut them.
-fn utf16_slice(text: &str, start: usize, end: usize) -> String {
+pub(crate) fn utf16_slice(text: &str, start: usize, end: usize) -> String {
     let units: Vec<u16> = text.encode_utf16().collect();
     let end = end.min(units.len());
     String::from_utf16_lossy(&units[start.min(end)..end])
@@ -201,7 +201,7 @@ pub(super) fn is_js_space(unit: u16) -> bool {
     )
 }
 
-pub(super) fn js_trim(text: &str) -> &str {
+pub(crate) fn js_trim(text: &str) -> &str {
     text.trim_matches(|c: char| {
         let mut buffer = [0u16; 2];
         c.encode_utf16(&mut buffer).len() == 1 && is_js_space(buffer[0])
@@ -612,30 +612,47 @@ pub(crate) fn compact_dynamic_tool_output(
 
 /// `projectTurnItemForWireBase`.
 pub fn project_turn_item(item: &Value) -> Value {
-    let Some(object) = item.as_object() else {
-        return item.clone();
+    let mut projected = item.clone();
+    turn_item_for_wire(&mut projected);
+    projected
+}
+
+/// [`project_turn_item`] in place.
+pub fn turn_item_for_wire(item: &mut Value) {
+    if str_field(item, "type") == Some("checkpoint") {
+        *item = cap_checkpoint_files(item);
+        return;
+    }
+    let indicates_failure =
+        str_field(item, "type") == Some("command_execution") && command_indicates_failure(item);
+    let Some(projected) = item.as_object_mut() else {
+        return;
     };
-    let mut projected = object.clone();
-    match str_field(item, "type") {
+    let text = |projected: &Map<String, Value>, key: &str| {
+        projected
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    match projected.get("type").and_then(Value::as_str) {
         Some("notification") => {
-            if item.get("source").and_then(|s| str_field(s, "kind")) != Some("command") {
-                return item.clone();
+            if projected.get("source").and_then(|s| str_field(s, "kind")) != Some("command") {
+                return;
             }
-            let detail = truncate_detail_value(item.get("detail"));
-            if detail.as_ref() != item.get("detail")
+            let detail = truncate_detail_value(projected.get("detail"));
+            if detail.as_ref() != projected.get("detail")
                 && let Some(detail) = detail
             {
                 projected.insert("detail".into(), detail);
                 projected.insert("detailTruncated".into(), json!(true));
             }
         }
-        Some("checkpoint") => return cap_checkpoint_files(item),
         Some("handoff") => {
             projected.remove("summary");
         }
         Some("command_execution") => {
             let output = projected.remove("output");
-            if command_indicates_failure(item) {
+            if indicates_failure {
                 projected.insert("outputIndicatesFailure".into(), json!(true));
             }
             if output
@@ -650,7 +667,7 @@ pub fn project_turn_item(item: &Value) -> Value {
             let diff = projected.remove("diffStr");
             projected.remove("oldStr");
             projected.remove("newStr");
-            if str_field(item, "status") == Some("failed")
+            if text(projected, "status").as_deref() == Some("failed")
                 && let Some(diff) = diff.as_ref().and_then(Value::as_str)
                 && !js_trim(diff).is_empty()
             {
@@ -661,15 +678,14 @@ pub fn project_turn_item(item: &Value) -> Value {
             }
         }
         Some("subagent") => {
-            projected.insert(
-                "prompt".into(),
-                truncate_detail_value(item.get("prompt")).unwrap_or_else(|| json!("")),
-            );
-            match truncate_detail_value(item.get("progress")) {
+            let prompt =
+                truncate_detail_value(projected.get("prompt")).unwrap_or_else(|| json!(""));
+            projected.insert("prompt".into(), prompt);
+            match truncate_detail_value(projected.get("progress")) {
                 Some(progress) => projected.insert("progress".into(), progress),
                 None => projected.remove("progress"),
             };
-            let result = match item.get("result") {
+            let result = match projected.get("result") {
                 None | Some(Value::Null) => Value::Null,
                 Some(result) => truncate_detail_value(Some(result)).unwrap_or(Value::Null),
             };
@@ -677,12 +693,12 @@ pub fn project_turn_item(item: &Value) -> Value {
         }
         Some("dynamic_tool") => {
             let raw_output = projected.remove("output");
-            let output =
-                compact_dynamic_tool_output(raw_output.as_ref(), str_field(item, "toolName"));
-            projected.insert(
-                "input".into(),
-                summarize_dynamic_value(item.get("input").unwrap_or(&Value::Null)),
+            let output = compact_dynamic_tool_output(
+                raw_output.as_ref(),
+                text(projected, "toolName").as_deref(),
             );
+            let input = summarize_dynamic_value(projected.get("input").unwrap_or(&Value::Null));
+            projected.insert("input".into(), input);
             if let Some(output) = output {
                 projected.insert("output".into(), output);
             }
@@ -690,9 +706,8 @@ pub fn project_turn_item(item: &Value) -> Value {
                 projected.insert("outputOmitted".into(), json!(true));
             }
         }
-        _ => return item.clone(),
+        _ => {}
     }
-    Value::Object(projected)
 }
 
 fn bound_dynamic_value(value: &Value) -> Value {

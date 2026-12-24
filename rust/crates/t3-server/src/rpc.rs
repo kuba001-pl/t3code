@@ -11,9 +11,10 @@ use crate::mcp::tools::project_write;
 use crate::orchestration::engine::CommitError;
 use crate::orchestration::provider_gate;
 use crate::orchestration::runtime::ProjectFailure;
+use crate::orchestration::shell_wire::{self, Compact};
 use crate::orchestration::thread::{ThreadReadError, read_thread_projection_slice};
 use crate::orchestration::thread_stream::{self, read_opening};
-use crate::orchestration::{live, shell, shell_trim};
+use crate::orchestration::{live, shell, shell_stream, shell_trim};
 use crate::schema::{Field, Presence::*, literal, object, positive, trimmed};
 use crate::server_config;
 use crate::workspace::wire::non_blank;
@@ -171,6 +172,31 @@ fn payload_scopes(tag: &str, payload: &Value) -> &'static [&'static str] {
     &[]
 }
 
+/// `mutateProjectWithClone`.
+pub(crate) async fn run_project_mutation(
+    state: &SharedState,
+    input: &serde_json::Map<String, Value>,
+) -> Result<Value, ProjectFailure> {
+    let text = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
+    let project_id = text("projectId");
+    if project_id.is_empty() || text("commandId").is_empty() {
+        return Err(ProjectFailure::Failed);
+    }
+    match text("type") {
+        "project.create" => project_write::create_project(state, input).await,
+        "project.update" => project_write::update_project(state, input).await,
+        "project.delete" => {
+            let force = input.get("force") == Some(&Value::Bool(true));
+            let project =
+                project_write::delete_project(state, project_id, text("commandId"), force).await?;
+            // A deleted project's clone record and unfinished checkout go with it.
+            crate::forge::project_clone::discard(project_id).await;
+            Ok(project)
+        }
+        _ => Err(ProjectFailure::Failed),
+    }
+}
+
 /// `projects.mutate`.
 async fn mutate_project(state: &SharedState, payload: Value) -> Reply {
     let Value::Object(mut input) = payload else {
@@ -183,36 +209,16 @@ async fn mutate_project(state: &SharedState, payload: Value) -> Reply {
     }
     // Not in the contract: only the server's own workspace recovery asks for this check.
     input.remove("expectedMissingWorkspaceRoot");
-    let text = |key: &str| {
-        let value = input.get(key).and_then(Value::as_str);
-        value.unwrap_or_default().to_owned()
-    };
-    let (project_id, command_id) = (text("projectId"), text("commandId"));
-    let outcome = match text("type").as_str() {
-        _ if project_id.is_empty() || command_id.is_empty() => Err(ProjectFailure::Failed),
-        "project.create" => project_write::create_project(state, &input).await,
-        "project.update" => project_write::update_project(state, &input).await,
-        "project.delete" => {
-            let force = input.get("force") == Some(&Value::Bool(true));
-            project_write::delete_project(state, &project_id, &command_id, force).await
-        }
-        _ => Err(ProjectFailure::Failed),
-    };
-    match outcome {
-        Ok(project) => {
-            if input["type"] == "project.delete" {
-                // A deleted project's clone record and unfinished checkout go with it.
-                crate::forge::project_clone::discard(&project_id).await;
-            }
-            success(project)
-        }
+    match run_project_mutation(state, &input).await {
+        Ok(project) => success(project),
         Err(failure) => {
+            let text = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
             let mut error = json!({
                 "_tag": "ProjectMutationError",
-                "commandId": command_id,
+                "commandId": text("commandId"),
                 "message": failure.message(),
             });
-            if let Some(cause) = failure.cause(&project_id) {
+            if let Some(cause) = failure.cause(text("projectId")) {
                 error["cause"] = cause;
             }
             Reply::Exit(fail(error))
@@ -407,29 +413,17 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             success(json!({"providers": providers}))
         }
         "orchestration.subscribeShell" => {
-            // Subscribed before the snapshot read, so no commit falls between them.
-            let published = state.orchestrator.engine.subscribe();
-            let identities = crate::forge::enrichment::subscribe();
-            let trims = shell_trim::Trims {
-                idle_subagents: payload["omitIdleSubagents"] == true,
-                older_settled: payload["omitOlderSettled"] == true,
+            let Some(options) = shell_stream::Options::decode(&payload) else {
+                return Reply::Exit(die(
+                    "Expected a value greater than or equal to 0\n  at [\"afterSequence\"]",
+                ));
             };
-            match state
-                .read(move |connection| shell_trim::read_subscriber_snapshot(connection, trims))
-                .await
-            {
-                Ok(snapshot) => {
-                    let after = snapshot["snapshotSequence"].as_i64().unwrap_or_default();
-                    let chains = shell_trim::Chains::of(&snapshot);
-                    let mut values = live::initial_shell(snapshot);
-                    if payload.get("requestCompletionMarker") == Some(&json!(true)) {
-                        values.push(json!({"kind": "synchronized"}));
-                    }
-                    let engine = state.orchestrator.engine.clone();
-                    Reply::Live(
-                        values,
-                        live::shell(engine, published, identities, after, trims, chains),
-                    )
+            match shell_stream::open(state.orchestrator.engine.clone(), options).await {
+                Ok(shell_stream::Opened::Live(items, live)) => Reply::Live(items, live),
+                Ok(shell_stream::Opened::SnapshotRequired(item)) => {
+                    let (tx, rx) = tokio::sync::mpsc::channel(1);
+                    let _ = tx.try_send(vec![item]);
+                    Reply::Feed(rx)
                 }
                 Err(error) => Reply::Exit(fail(snapshot_error(format!(
                     "Failed to load the orchestration shell: {error}"
@@ -445,7 +439,11 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             match state.read(shell::read_archived_shell_snapshot).await {
                 Ok(mut snapshot) => {
                     crate::forge::enrichment::enrich(&mut snapshot["projects"]);
-                    success(snapshot)
+                    success(shell_wire::encode_container(
+                        snapshot,
+                        Compact::of(&payload),
+                        &["projects", "threads"],
+                    ))
                 }
                 Err(error) => Reply::Exit(fail(snapshot_error(error))),
             }
@@ -459,10 +457,14 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             else {
                 return Reply::Exit(die("Expected { readonly threadId: ThreadId }"));
             };
+            let compact = Compact::of(&payload);
             shell_rows(
                 state,
                 "Failed to load the thread family",
-                move |connection| shell_trim::read_thread_family(connection, &thread_id),
+                move |connection| {
+                    let family = shell_trim::read_thread_family(connection, &thread_id)?;
+                    Ok(shell_wire::encode_container(family, compact, &["threads"]))
+                },
             )
             .await
         }
@@ -472,10 +474,18 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
                     "Expected { readonly before: { readonly settledAt: string; readonly threadId?: ThreadId }; readonly projectIds?: ReadonlyArray<ProjectId>; readonly limit: number }",
                 ));
             };
+            let compact = Compact::of(&payload);
             shell_rows(
                 state,
                 "Failed to load older settled threads",
-                move |connection| shell_trim::read_older_settled(connection, &request),
+                move |connection| {
+                    let page = shell_trim::read_older_settled(connection, &request)?;
+                    Ok(shell_wire::encode_container(
+                        page,
+                        compact,
+                        &["threads", "counts"],
+                    ))
+                },
             )
             .await
         }

@@ -337,6 +337,7 @@ async fn perform(
             &project,
             &project_cwd,
             &worktree_path,
+            asker,
         )
         .await;
     }
@@ -487,6 +488,7 @@ async fn run_setup_script(
     project: &Value,
     project_cwd: &str,
     worktree_path: &str,
+    asker: Asker,
 ) -> Value {
     let owner = thread_id.to_owned();
     let fenced = state
@@ -514,6 +516,10 @@ async fn run_setup_script(
         worktree_path,
         &script,
         None,
+        Some(crate::orchestration::setup_script::Gate {
+            engine: state.orchestrator.engine.clone(),
+            asker,
+        }),
     )
     .await
     {

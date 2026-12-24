@@ -69,6 +69,16 @@ pub struct McpOAuth {
 }
 
 impl McpOAuth {
+    /// For a command on a home nobody serves: it signs nothing, so it leaves no key behind.
+    pub fn unsaved() -> std::io::Result<Self> {
+        let mut key = vec![0; 32];
+        getrandom::fill(&mut key).map_err(std::io::Error::other)?;
+        Ok(Self {
+            key,
+            codes: Mutex::default(),
+        })
+    }
+
     /// Like Node, the signing key is created at startup.
     pub fn load(secrets: &SecretStore) -> std::io::Result<Self> {
         Ok(Self {
@@ -1343,6 +1353,7 @@ async fn exchange_code(
                             .then_some(pending.access.as_str()),
                         peer_link: pending.peer_link,
                         proof_key: None,
+                        ttl_ms: None,
                     },
                 )
                 .map(Some)

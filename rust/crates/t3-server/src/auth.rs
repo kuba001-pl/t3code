@@ -272,6 +272,8 @@ pub struct NewSession<'a> {
     pub runtime_mode_ceiling: Option<&'a str>,
     pub peer_link: bool,
     pub proof_key: Option<&'a str>,
+    /// How long it lasts; its kind's usual term when unset.
+    pub ttl_ms: Option<i64>,
 }
 
 pub struct Auth {
@@ -462,6 +464,7 @@ impl Auth {
                 runtime_mode_ceiling,
                 peer_link: false,
                 proof_key: None,
+                ttl_ms: None,
             },
         )
     }
@@ -481,10 +484,10 @@ impl Auth {
         } = session;
         let session_id = uuid::Uuid::new_v4().to_string();
         let issued_at = time::now_ms();
-        let token_ttl = match session.proof_key {
+        let token_ttl = session.ttl_ms.unwrap_or(match session.proof_key {
             Some(_) => DPOP_TOKEN_TTL_MS,
             None => SESSION_TTL_MS,
-        };
+        });
         let expires_at = issued_at + token_ttl;
         // Only a plain pairing link's session renews: its row outlives the token.
         let renewable = session.proof_key.is_some() && *subject == PAIRING_LINK_SUBJECT;
@@ -1154,9 +1157,25 @@ fn insert_pairing_link(
     })
 }
 
-/// `buildPairingUrl`: `<base>/pair#token=<credential>`.
+/// `buildPairingUrl`: `<base>/pair#token=<credential>`, keeping what else the base asks for.
 pub fn pairing_url(base: &str, credential: &str) -> String {
-    format!("{}/pair#token={credential}", base.trim_end_matches('/'))
+    let Ok(mut url) = url::Url::parse(base) else {
+        return format!("{}/pair#token={credential}", base.trim_end_matches('/'));
+    };
+    url.set_path("/pair");
+    if url.query_pairs().any(|(name, _)| name == "token") {
+        let kept: Vec<(String, String)> = url
+            .query_pairs()
+            .filter(|(name, _)| name != "token")
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect();
+        url.set_query(None);
+        if !kept.is_empty() {
+            url.query_pairs_mut().extend_pairs(kept);
+        }
+    }
+    url.set_fragment(Some(&format!("token={credential}")));
+    url.into()
 }
 
 /// `t3code://pair?pairingUrl=<encoded>`.
@@ -1311,14 +1330,8 @@ mod tests {
 
     fn auth() -> Auth {
         let config = ServerConfig {
-            mode: Mode::Web,
             port: Some(23901),
-            host: None,
-            base_dir: "/tmp/m4/fresh-home".into(),
-            state_dir: "/tmp/m4/fresh-home/userdata".into(),
-            dev_url: None,
-            dev_allowed_origins: vec![],
-            cwd: "/".into(),
+            ..ServerConfig::for_tests(std::path::Path::new("/tmp/m4/fresh-home"))
         };
         Auth::new(
             &config,

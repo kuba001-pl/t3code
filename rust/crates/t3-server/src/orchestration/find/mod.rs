@@ -20,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
-use super::thread::{ThreadReadError, read_thread_projection};
+use super::thread::{Bodies, ThreadReadError, read_sketched_projection};
 use super::wire::compact_dynamic_tool_output;
 use crate::SharedState;
 use t3_protocol::rpc::{CauseReason, Exit};
@@ -289,7 +289,7 @@ fn shows_result(item: &Value) -> bool {
     super::mcp_apps::of_tool(name, &output).is_some()
 }
 
-fn render(projection: &Value, context: &Context) -> Vec<Document> {
+fn render(projection: &Value, bodies: &Bodies, context: &Context) -> Vec<Document> {
     let text_of = |item: &Value| item["text"].as_str().unwrap_or_default().to_owned();
     let is_empty_reply = |item: &Value| {
         item["type"] == "assistant_message"
@@ -320,7 +320,9 @@ fn render(projection: &Value, context: &Context) -> Vec<Document> {
         .iter()
         .filter(|item| item["type"] == "dynamic_tool")
         .filter_map(|item| Some((item["runId"].as_str()?, item)))
-        .filter(|(run, item)| silent.contains(run) && shows_result(item))
+        .filter(|(run, item)| {
+            silent.contains(run) && bodies.stored(item).is_some_and(|item| shows_result(&item))
+        })
         .map(|(run, _)| run)
         .collect();
     items
@@ -428,7 +430,8 @@ impl Finder {
         {
             return Ok(last);
         }
-        let projection = read_thread_projection(connection, &input.thread_id)?;
+        let projection = read_sketched_projection(connection, &input.thread_id)?;
+        let bodies = Bodies::new(connection);
         let mut sources = vec![input.thread_id.clone()];
         for row in projection["visibleTurnItems"]
             .as_array()
@@ -442,11 +445,13 @@ impl Finder {
             }
         }
         let sequence = revision(connection, &sources)?;
+        let documents = render(&projection, &bodies, &context);
+        bodies.finish()?;
         let rendered = Arc::new(Rendered {
             key,
             sequence,
             sources,
-            documents: render(&projection, &context),
+            documents,
         });
         let size: usize = rendered
             .documents
@@ -572,8 +577,8 @@ fn answer(
         entries.push(json!({
             "entryId": document.entry_id,
             "runId": document.run_id,
-            "count": count,
             "startIndex": before,
+            "count": count,
         }));
         before += count;
     }
@@ -589,11 +594,11 @@ fn answer(
         "snapshotSequence": rendered.sequence,
         "totalMatches": total,
         "activeIndex": active,
-        "navigation": navigation,
         "match": selected.map(|(_, document, occurrence)| json!({
             "entryId": document.entry_id,
             "runId": document.run_id,
             "occurrence": occurrence,
         })),
+        "navigation": navigation,
     })
 }

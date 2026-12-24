@@ -1494,6 +1494,27 @@ pub fn read_thread_shells(
     read_shells(connection, &RowFilter::Location(location), Some(location))
 }
 
+/// `getShellSnapshot({ threadIds })`: the shells among these threads that are not deleted, by id.
+pub fn read_shells_of(
+    connection: &Connection,
+    thread_ids: &[String],
+) -> rusqlite::Result<HashMap<String, Value>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT thread_id FROM orchestration_v2_projection_threads
+         WHERE thread_id IN (SELECT value FROM json_each(?1)) AND deleted_at IS NULL",
+    )?;
+    let live: Vec<String> = statement
+        .query_map([json!(thread_ids).to_string()], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if live.is_empty() {
+        return Ok(HashMap::new());
+    }
+    Ok(read_shells(connection, &RowFilter::Ids(&live), None)?
+        .into_iter()
+        .filter_map(|shell| Some((str_field(&shell, "id")?.to_owned(), shell)))
+        .collect())
+}
+
 /// One thread's shell row in either location, for live shell deltas; `None` once it is deleted.
 pub fn read_thread_shell(
     connection: &Connection,

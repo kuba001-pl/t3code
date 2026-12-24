@@ -485,6 +485,9 @@ pub struct Chains {
     held: HashMap<String, Option<String>>,
     /// Ancestors the last snapshot itself lacked: archived or deleted, so another lacks them too.
     absent: HashSet<String>,
+    /// Whether `held` is every row the client holds. A resumed client's is not: it holds rows from
+    /// before, its roots among them.
+    complete: bool,
 }
 
 impl Chains {
@@ -500,6 +503,7 @@ impl Chains {
             .iter()
             .filter_map(|thread| chains.missing_ancestor(thread))
             .collect();
+        chains.complete = true;
         chains
     }
 
@@ -514,8 +518,10 @@ impl Chains {
     }
 
     pub fn needs_snapshot(&self, thread: &Value) -> bool {
-        self.missing_ancestor(thread)
-            .is_some_and(|id| !self.absent.contains(&id))
+        self.missing_ancestor(thread).is_some_and(|id| {
+            !self.absent.contains(&id)
+                && (self.complete || lineage(thread, "rootThreadId") != Some(&id))
+        })
     }
 
     fn missing_ancestor(&self, thread: &Value) -> Option<String> {

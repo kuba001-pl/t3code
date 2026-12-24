@@ -148,7 +148,7 @@ pub(super) fn with_saved_settings(settings: &Map<String, Value>, mut project: Va
 }
 
 /// `ProjectService.hydrate`, with the repository identity and favicon resolved from the checkout.
-pub(super) async fn hydrate(row: Value) -> Value {
+pub(crate) async fn hydrate(row: Value) -> Value {
     let identity = match str_field(&row, "workspaceRoot") {
         Some(root) => crate::forge::identity::resolve(root).await,
         None => None,
@@ -185,6 +185,7 @@ pub(super) async fn project_row(
     state: &SharedState,
     project_id: &str,
 ) -> Result<Option<Value>, Value> {
+    crate::workspace::folder_sync::sync(&state.orchestrator.engine, project_id);
     let id = project_id.to_owned();
     state
         .read(move |connection| crate::orchestration::runtime::read_project_row(connection, &id))
