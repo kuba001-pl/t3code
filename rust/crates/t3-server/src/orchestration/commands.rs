@@ -587,7 +587,7 @@ fn decide_bare_launch(
     root: &str,
     settings: &Map<String, Value>,
 ) -> Result<Plan, Refusal> {
-    let _ = (connection, settings);
+    let _ = settings;
     let instance_id = launch.model_selection.instance_id.clone();
     let created_by = match launch.extra.get("createdBy").and_then(Value::as_str) {
         Some("agent") => "agent",
@@ -624,16 +624,73 @@ fn decide_bare_launch(
     }
     stamp_launch_origin(&mut thread, launch);
     thread["deletedAt"] = Value::Null;
-    Ok(Plan {
-        events: vec![
+    let mut events = vec![
+        Event::new(
+            thread_id,
+            "thread.created",
+            &now,
+            super::mutations::canonical_thread(thread),
+        )
+        .instance(Some(&instance_id)),
+    ];
+    if let Some(imported) = launch.extra.get("importedNativeThread") {
+        let driver = str_field(&imported["ref"], "driver").unwrap_or_default();
+        let native_id = str_field(&imported["ref"], "nativeId").unwrap_or_default();
+        let own_id = format!(
+            "provider-thread:provider:{driver}:provider-instance:{}:native-thread:{}",
+            ids::enc(&instance_id),
+            ids::enc(native_id)
+        );
+        // A deleted thread keeps the provider threads its runs refer to.
+        let is_retained = read_payload(
+            connection,
+            "orchestration_v2_projection_provider_threads",
+            "provider_thread_id",
+            &own_id,
+        )
+        .map_err(sql)?
+        .is_some();
+        let id = if is_retained {
+            format!(
+                "provider-thread:reimport:{}:{}",
+                ids::enc(thread_id),
+                ids::enc(&own_id)
+            )
+        } else {
+            own_id
+        };
+        let row = json!({
+            "id": id,
+            "driver": driver,
+            "providerInstanceId": instance_id,
+            "providerSessionId": null,
+            "appThreadId": thread_id,
+            "ownerNodeId": null,
+            "nativeThreadRef": imported["ref"],
+            "nativeConversationHeadRef": null,
+            "status": "not_loaded",
+            "firstRunOrdinal": null,
+            "lastRunOrdinal": null,
+            "handoffIds": [],
+            "forkedFrom": null,
+            "contextUsage": null,
+            "nativeMetadata": imported["metadata"],
+            "createdAt": now,
+            "updatedAt": now,
+        });
+        events.push(
             Event::new(
                 thread_id,
-                "thread.created",
+                "provider-thread.updated",
                 &now,
-                super::mutations::canonical_thread(thread),
+                canonical_provider_thread(row),
             )
+            .driver(Some(driver))
             .instance(Some(&instance_id)),
-        ],
+        );
+    }
+    Ok(Plan {
+        events,
         effects: Vec::new(),
     })
 }

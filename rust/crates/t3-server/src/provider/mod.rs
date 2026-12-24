@@ -20,6 +20,7 @@ mod acp_kiro;
 pub(crate) mod acp_permission;
 pub(crate) mod acp_registry;
 pub(crate) mod acp_registry_install;
+pub(crate) mod acp_import;
 pub(crate) mod acp_registry_manage;
 mod acp_sign_in;
 mod acp_subagents;
@@ -464,6 +465,18 @@ impl Session {
         }
     }
 
+    /// `cancelBehavior: "wait-for-prompt"`.
+    fn confirms_cancel(&self) -> bool {
+        self.agy.is_some() || self.flavor.kind == acp_flavor::FlavorKind::Fx
+    }
+
+    /// Stops the process of an agent that ignored a cancel, after telling who waits for the Stop.
+    async fn stop_deaf(&self, answer: StopAnswer) {
+        eprintln!("The ACP agent did not finish cancellation. Its process was stopped.");
+        let _ = answer.send(Err(self.unresponsive()));
+        self.client.shutdown(KILL_GRACE).await;
+    }
+
     fn unresponsive(&self) -> ProviderError {
         ProviderError::Unresponsive(format!(
             "The agent did not stop within {} s.",
@@ -772,6 +785,10 @@ impl continuations::Waiting for OfferedRun {
 
 /// How long an agent has to stop before the user is offered Force stop.
 const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an agent that must confirm a cancel has for it before its process is stopped
+/// (`cancelBehavior: "wait-for-prompt"`).
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(15);
+const KILL_GRACE: Duration = Duration::from_secs(1);
 /// How long a restart waits for the interrupted turn to end.
 const INTERRUPT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -1882,14 +1899,8 @@ impl Providers {
             .write(std::mem::take(&mut events), Vec::new())
             .await
             .map_err(|error| failed(error.to_string()))?;
-        let mut delivered = handoffs.marked(&start, run_id, "pending");
-        delivered.extend(handoffs.marked(&start, run_id, "inline"));
-        for event in delivered {
-            self.engine
-                .write(vec![event], Vec::new())
-                .await
-                .map_err(|error| failed(error.to_string()))?;
-        }
+        self.write_each(handoffs.marked(&start, run_id, "pending"))
+            .await?;
         // `configureSession` + `validateModelSelection` run inside the started turn, so a model
         // the agent does not take fails the turn.
         let picked = Configured::of(&start);
@@ -1923,10 +1934,15 @@ impl Providers {
             match configured {
                 Ok(()) => *session.configured.lock().await = Some(picked),
                 Err(error) => {
-                    let message = match error {
-                        acp_flavor::ConfigureError::ModelRejected => model_refused(&model),
-                        acp_flavor::ConfigureError::Acp(_) => START_FAILED.to_owned(),
+                    let (message, is_unsent) = match error {
+                        acp_flavor::ConfigureError::ModelRejected => (model_refused(&model), true),
+                        acp_flavor::ConfigureError::Acp(error) => {
+                            (START_FAILED.to_owned(), matches!(error, acp::AcpError::Closed))
+                        }
                     };
+                    if is_unsent {
+                        self.write_each(handoffs.unsent(&start, run_id)).await?;
+                    }
                     return record_failed_start(&self.engine, &started, &message).await;
                 }
             }
@@ -1945,6 +1961,7 @@ impl Providers {
             {
                 Some(replacement) => session = replacement,
                 None => {
+                    self.write_each(handoffs.unsent(&start, run_id)).await?;
                     self.fail_relaunched_turn(&started, dead).await;
                     return Ok(());
                 }
@@ -1968,8 +1985,11 @@ impl Providers {
         if compact && !session.compacts && !session.lists_compact().await {
             // `ProviderCompactionUnsupportedError`.
             let message = "This provider does not support /compact. Start a new thread to continue with a fresh context.";
+            self.write_each(handoffs.unsent(&start, run_id)).await?;
             return record_failed_start(&self.engine, &started, message).await;
         }
+        self.write_each(handoffs.marked(&start, run_id, "inline"))
+            .await?;
         let waking = start.provider_continuation && lock(&session.wake).ends.is_some();
         let prompt = if waking || (compact && session.compacts) {
             None
@@ -2283,6 +2303,17 @@ impl Providers {
         }
     }
 
+    /// Writes each event on its own, as Node persists handoffs.
+    async fn write_each(&self, events: Vec<Event>) -> Result<(), ProviderError> {
+        for event in events {
+            self.engine
+                .write(vec![event], Vec::new())
+                .await
+                .map_err(|error| failed(error.to_string()))?;
+        }
+        Ok(())
+    }
+
     /// `startRootRun`'s failed terminal for a turn whose agent could not be relaunched: the run
     /// fails with "The provider could not start this turn", its checkpoint is captured, and the
     /// session it no longer has an agent for is released.
@@ -2515,12 +2546,7 @@ impl Providers {
         let cwd = PathBuf::from(&start.cwd);
         let mut env = flavor.env.clone();
         env.extend(context.process_env.iter().cloned());
-        if flavor.kind == acp_flavor::FlavorKind::Claude
-            && !env.iter().any(|(name, _)| name == CLAUDE_ACP_V2)
-            && std::env::var_os(CLAUDE_ACP_V2).is_none()
-        {
-            env.push((CLAUDE_ACP_V2.to_owned(), "1".to_owned()));
-        }
+        env.extend(claude_acp_env(&flavor, &env));
         // A provider thread that already has a native session resumes it.
         let resume = start.provider_thread["nativeThreadRef"]["nativeId"]
             .as_str()
@@ -2538,7 +2564,18 @@ impl Providers {
                 };
                 antigravity::live::open(instance, &mut flavor, opening).await?
             }
-            _ => open_agent(start, &flavor, &context, env, resume, relaunch).await?,
+            _ => {
+                open_agent(
+                    &start.cwd,
+                    &start.workspace.extra_roots,
+                    &flavor,
+                    &context,
+                    env,
+                    resume,
+                    relaunch,
+                )
+                .await?
+            }
         };
         let Opened {
             client,
@@ -3024,7 +3061,12 @@ impl Providers {
             }
             let (answer, answered) = tokio::sync::oneshot::channel();
             let _ = active.interrupt.send(answer);
-            return match tokio::time::timeout(STOP_CONFIRM_TIMEOUT, answered).await {
+            let limit = if session.confirms_cancel() {
+                CANCEL_TIMEOUT + KILL_GRACE
+            } else {
+                STOP_CONFIRM_TIMEOUT
+            };
+            return match tokio::time::timeout(limit, answered).await {
                 Ok(Ok(stopped)) => stopped,
                 Ok(Err(_)) => Ok(()),
                 Err(_) => Err(session.unresponsive()),
@@ -3095,6 +3137,7 @@ impl Providers {
         {
             return Ok(());
         }
+        let deadline = deadline.max(tokio::time::Instant::now() + INTERRUPT_CONFIRMATION_TIMEOUT);
         self.await_turn_settled(provider_turn_id, None, deadline)
             .await
             .map_err(ProviderError::Unresponsive)
@@ -4752,21 +4795,33 @@ async fn signed_in_request(
     client.request(method, params).await
 }
 
+/// The second protocol of `claude-acp`, which tells of its subagents, unless the user set it.
+fn claude_acp_env(
+    flavor: &acp_flavor::Flavor,
+    env: &[(String, String)],
+) -> Option<(String, String)> {
+    let is_open = flavor.kind == acp_flavor::FlavorKind::Claude
+        && !env.iter().any(|(name, _)| name == CLAUDE_ACP_V2)
+        && std::env::var_os(CLAUDE_ACP_V2).is_none();
+    is_open.then(|| (CLAUDE_ACP_V2.to_owned(), "1".to_owned()))
+}
+
 /// Launches an ACP agent and opens the thread's session: its own, or a new one.
 async fn open_agent(
-    start: &RunStartContext,
+    cwd: &str,
+    extra_roots: &[String],
     flavor: &acp_flavor::Flavor,
     context: &acp_flavor::McpContext,
     env: Vec<(String, String)>,
     resume: Option<String>,
     relaunch: bool,
 ) -> Result<Opened, ProviderError> {
-    let cwd = PathBuf::from(&start.cwd);
+    let folder = PathBuf::from(cwd);
     let spawn = || {
         AcpClient::spawn_with(&acp::Spawn {
             command: &flavor.command,
             args: &flavor.args,
-            cwd: &cwd,
+            cwd: &folder,
             env: env.clone(),
             env_remove: Vec::new(),
             clean_env: false,
@@ -4800,7 +4855,7 @@ async fn open_agent(
         {
             Vec::new()
         } else {
-            start.workspace.extra_roots.clone()
+            extra_roots.to_vec()
         }
     };
     let reopen_method = |initialize: &Value| {
@@ -4817,7 +4872,7 @@ async fn open_agent(
         Some(native_id) => {
             let method = reopen_method(&initialize);
             let params = flavor.session_params(
-                json!({"sessionId": native_id, "cwd": start.cwd}),
+                json!({"sessionId": native_id, "cwd": cwd}),
                 servers.clone(),
                 &extra_directories(&initialize),
             );
@@ -4851,7 +4906,7 @@ async fn open_agent(
                 _ => None,
             };
             let params = flavor.session_params(
-                json!({"cwd": start.cwd}),
+                json!({"cwd": cwd}),
                 servers.clone(),
                 &extra_directories(&initialize),
             );
@@ -4874,7 +4929,7 @@ async fn open_agent(
                         .request(
                             reopen_method(&initialize),
                             flavor.session_params(
-                                json!({"sessionId": old, "cwd": start.cwd}),
+                                json!({"sessionId": old, "cwd": cwd}),
                                 servers.clone(),
                                 &extra_directories(&initialize),
                             ),
@@ -5093,6 +5148,8 @@ async fn run_turn(
     // The steer now on the wire, sent again as a plain prompt if the turn ended before it.
     let mut steering: Option<Vec<Value>> = None;
     let mut cancel_at: Option<tokio::time::Instant> = None;
+    // Until when a stopped prompt may still end by itself, and who waits for it.
+    let mut cancelled: Option<(tokio::time::Instant, StopAnswer)> = None;
     let mut flush_at: Option<tokio::time::Instant> = None;
     let mut child_flush_at: Option<tokio::time::Instant> = None;
     let due = async |at: Option<tokio::time::Instant>| match at {
@@ -5234,6 +5291,7 @@ async fn run_turn(
                 let _ = client.notify("session/cancel", json!({"sessionId": native_id})).await;
             }
             Some(answer) = interrupts.recv() => {
+                let mut answer = Some(answer);
                 // Cancelling leaves an ACP v2 agent's own subagents alive; closing its session
                 // confirms that all of it stopped. A refused close leaves the turn running.
                 let closes = ends == Some(acp_wake::EndOfWork::State)
@@ -5241,7 +5299,9 @@ async fn run_turn(
                 if closes {
                     let closed = session.confirm_close().await;
                     let refused = closed.is_err();
-                    let _ = answer.send(closed);
+                    if let Some(answer) = answer.take() {
+                        let _ = answer.send(closed);
+                    }
                     if refused {
                         continue;
                     }
@@ -5281,6 +5341,23 @@ async fn run_turn(
                     || resend_at.is_some()
                     || (start.waking && ends != Some(acp_wake::EndOfWork::State))
                 {
+                    break Ok(json!({"stopReason": "cancelled"}));
+                }
+                if session.confirms_cancel()
+                    && let Some(answer) = answer
+                {
+                    let at = cancelled.take().map_or_else(
+                        || tokio::time::Instant::now() + CANCEL_TIMEOUT,
+                        |(at, _)| at,
+                    );
+                    cancelled = Some((at, answer));
+                }
+            }
+            () = due(cancelled.as_ref().map(|(at, _)| *at)) => {
+                if let Some((_, answer)) = cancelled.take() {
+                    let id = str_field(&lock(&session.payload), "id").unwrap_or_default().to_owned();
+                    providers.retire(&id, &session).await;
+                    session.stop_deaf(answer).await;
                     break Ok(json!({"stopReason": "cancelled"}));
                 }
             }

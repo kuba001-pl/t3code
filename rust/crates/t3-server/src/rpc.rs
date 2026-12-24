@@ -99,7 +99,9 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         "server.searchAcpRegistry"
         | "server.listAcpRegistrySessions"
         | "server.listAcpRegistryProviders" => (READ, Kind::Unary),
-        "server.deleteAcpRegistrySession" => ("orchestration:operate", Kind::Unary),
+        "server.importAcpRegistrySession" | "server.deleteAcpRegistrySession" => {
+            ("orchestration:operate", Kind::Unary)
+        }
         "provider.install.subscribe" => (READ, Kind::Stream),
         "provider.auth.subscribe" | "provider.chatgpt.handoff.subscribe" => {
             ("providers:manage", Kind::Stream)
@@ -369,6 +371,12 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
                 &settings,
                 &payload,
             ) {
+                Ok(value) => success(value),
+                Err(error) => Reply::Exit(fail(error)),
+            }
+        }
+        "server.importAcpRegistrySession" => {
+            match crate::provider::acp_import::import(&state.orchestrator, &payload).await {
                 Ok(value) => success(value),
                 Err(error) => Reply::Exit(fail(error)),
             }
@@ -1328,6 +1336,7 @@ async fn launch_thread(state: &SharedState, mut payload: Value) -> Reply {
     launch.extra.remove("createdBy");
     launch.extra.remove("titleRenamed");
     launch.extra.remove("workflowRun");
+    launch.extra.remove("importedNativeThread");
     if let Some(message) = launch.initial_message.as_mut() {
         message.extra.remove("senderThreadId");
     }

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::Providers;
 use super::acp::{AcpClient, AcpError, Spawn};
+use super::acp_import;
 use super::acp_registry::operation_error;
 use crate::orchestration::{ids, str_field};
 use crate::server_config::read_settings;
@@ -161,7 +162,7 @@ where
 }
 
 /// `AcpRegistrySessions.project`.
-async fn project_root(providers: &Providers, project_id: &str) -> Result<String, Value> {
+pub(super) async fn project_root(providers: &Providers, project_id: &str) -> Result<String, Value> {
     let id = project_id.to_owned();
     let found = providers
         .engine()
@@ -186,7 +187,7 @@ async fn project_root(providers: &Providers, project_id: &str) -> Result<String,
 }
 
 /// `AcpRegistrySessions.sessionManager`: the instance, ready to launch, and its last snapshot.
-async fn session_manager(
+pub(super) async fn session_manager(
     providers: &Providers,
     instance_id: &str,
 ) -> Result<(Value, Value), Value> {
@@ -243,25 +244,23 @@ fn web_url(value: &Value) -> Option<String> {
     matches!(url.scheme(), "http" | "https").then(|| url.to_string())
 }
 
-async fn thread_exists(providers: &Providers, thread_id: &str) -> bool {
+async fn bound_thread(providers: &Providers, thread_id: &str) -> Option<acp_import::Bound> {
     let id = thread_id.to_owned();
-    providers
+    let found = providers
         .engine()
-        .read(move |connection| {
-            connection.query_row(
-                "SELECT COUNT(*) FROM orchestration_v2_projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL",
-                [&id],
-                |row| row.get::<_, i64>(0),
-            )
-        })
-        .await
-        .is_ok_and(|count| count > 0)
+        .read(move |connection| acp_import::bound(connection, &id))
+        .await;
+    found.ok().flatten()
 }
 
-/// `findOwner`, else the id an import would give the session.
-async fn owner_thread(providers: &Providers, instance_id: &str, session_id: &str) -> String {
+/// `findOwner`.
+pub(super) async fn find_owner(
+    providers: &Providers,
+    instance_id: &str,
+    session_id: &str,
+) -> Option<String> {
     let (instance, session) = (instance_id.to_owned(), session_id.to_owned());
-    let owner = providers
+    providers
         .engine()
         .read(move |connection| {
             use rusqlite::OptionalExtension;
@@ -280,14 +279,23 @@ async fn owner_thread(providers: &Providers, instance_id: &str, session_id: &str
         })
         .await
         .ok()
-        .flatten();
-    owner.unwrap_or_else(|| {
-        format!(
-            "thread:provider:acpRegistry:provider-instance:{}:native-thread:{}",
-            ids::enc(instance_id),
-            ids::enc(session_id)
-        )
-    })
+        .flatten()
+}
+
+/// `importedThreadId`.
+pub(super) fn imported_thread_id(instance_id: &str, session_id: &str) -> String {
+    format!(
+        "thread:provider:acpRegistry:provider-instance:{}:native-thread:{}",
+        ids::enc(instance_id),
+        ids::enc(session_id)
+    )
+}
+
+/// The thread that has the session, else the id an import would give it.
+async fn owner_thread(providers: &Providers, instance_id: &str, session_id: &str) -> String {
+    find_owner(providers, instance_id, session_id)
+        .await
+        .unwrap_or_else(|| imported_thread_id(instance_id, session_id))
 }
 
 const MAX_LISTED_SESSIONS: usize = 256;
@@ -403,12 +411,11 @@ async fn list_sessions(providers: &Providers, input: &Value) -> Result<Value, Va
             .unwrap_or_default()
             .to_owned();
         let thread_id = owner_thread(providers, instance_id, &session_id).await;
-        let imported = thread_exists(providers, &thread_id).await;
-        session["importedThreadId"] = if imported {
-            json!(thread_id)
-        } else {
-            Value::Null
-        };
+        let bound = bound_thread(providers, &thread_id).await;
+        session["importedThreadId"] = json!(bound.as_ref().map(|_| thread_id));
+        if bound.is_some_and(|bound| bound.is_pending) {
+            session["nativeHistoryPending"] = json!(true);
+        }
     }
     Ok(listed)
 }
@@ -505,6 +512,7 @@ async fn list_agent_sessions(
 }
 
 async fn delete_session(providers: &Providers, input: &Value) -> Result<Value, Value> {
+    let _alone = acp_import::MUTATION.lock().await;
     let instance_id = str_field(input, "instanceId").unwrap_or_default();
     let session_id = str_field(input, "sessionId").unwrap_or_default().to_owned();
     let session_id_for_pages = session_id.clone();
@@ -517,7 +525,7 @@ async fn delete_session(providers: &Providers, input: &Value) -> Result<Value, V
         ));
     }
     let thread_id = owner_thread(providers, instance_id, &session_id).await;
-    if thread_exists(providers, &thread_id).await {
+    if bound_thread(providers, &thread_id).await.is_some() {
         return Err(operation_error(
             "session_delete_failed",
             "Delete the imported T3 thread before deleting its native ACP session.",

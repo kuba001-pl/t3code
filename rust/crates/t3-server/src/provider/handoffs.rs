@@ -97,6 +97,16 @@ impl Handoffs {
         events
     }
 
+    /// The handoffs as they were before a prompt the agent never got (`unsent`).
+    pub fn unsent(&self, start: &RunStartContext, run_id: &str) -> Vec<Event> {
+        let pending = self
+            .delivery
+            .as_ref()
+            .map(|delivery| delivery.pending.clone())
+            .unwrap_or_default();
+        handoff_events(start, run_id, &now_iso(), pending)
+    }
+
     /// The side chat's note, once a prompt carried it.
     pub fn side_chat_told(&self, start: &RunStartContext, run_id: &str) -> Vec<Event> {
         let Some(side_chat) = self

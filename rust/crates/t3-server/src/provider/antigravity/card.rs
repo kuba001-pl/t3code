@@ -433,8 +433,9 @@ impl Card {
         held.set("version", Some(version));
         held.set("status", Some(json!(status)));
         held.set("checkedAt", Some(json!(now_iso())));
-        if missing || is_other_account(&before["auth"], email) {
-            held.set("usageLimits", None);
+        // Node sends limits it knows to be unknown as null.
+        if missing || is_other_account(&before["auth"], email) || before["usageLimits"].is_null() {
+            held.set("usageLimits", Some(Value::Null));
         }
         if missing {
             for key in ["models", "slashCommands", "skills", "workspaceSnapshots"] {
@@ -516,7 +517,7 @@ impl Card {
         held.set("supportedRuntimeModes", Some(modes.clone()));
         held.set("supportsTextGeneration", Some(json!(generates_text)));
         if other_account {
-            held.set("usageLimits", None);
+            held.set("usageLimits", Some(Value::Null));
         }
         if let Some(cwd) = cwd {
             let commands = held
@@ -611,7 +612,7 @@ impl Card {
         }
         held.set("supportedRuntimeModes", Some(json!(MODES)));
         held.set("supportsTextGeneration", Some(json!(false)));
-        held.set("usageLimits", None);
+        held.set("usageLimits", Some(Value::Null));
         held.skills.clear();
         held.commands.clear();
         held.thinking.clear();

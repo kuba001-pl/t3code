@@ -19,7 +19,7 @@ use super::super::acp_tools::ToolState;
 use super::super::app_context::Offer;
 use super::super::failure::Failure;
 use super::super::{
-    AcpPrompt, ActiveTurn, BUSY_PROMPT_RETRY, BackgroundWait, Ending, PromptSteer, Providers,
+    AcpPrompt, ActiveTurn, BUSY_PROMPT_RETRY, BackgroundWait, CANCEL_TIMEOUT, Ending, PromptSteer, Providers,
     Session, StopAnswer, TurnStart, Writer, acp_subagents, acp_wake, agent_mode_changes, conclude,
     forget_usage, handle_inbound, launch_phase, lock, permission_answer, settled_by_command,
     skipped_mcp_servers_notice, steer_item_update, superseded, takes_notes, thread_state_update,
@@ -282,6 +282,8 @@ struct Run {
     /// `schedulePostSettleHoldExpiry`: the next look, and since when it was quiet.
     hold: Option<(Instant, i64)>,
     silence: Option<Silence>,
+    /// Until when a stopped prompt may still end by itself, and who waits for it.
+    cancelled: Option<(Instant, StopAnswer)>,
     flush_at: Option<Instant>,
     child_flush_at: Option<Instant>,
     /// The user stopped the turn, instead of a steer replacing it.
@@ -335,6 +337,7 @@ pub(in super::super) async fn run(
         verify_at: None,
         hold: None,
         silence: None,
+        cancelled: None,
         flush_at: None,
         child_flush_at: None,
         stopped: false,
@@ -405,6 +408,9 @@ impl Run {
                     self.end_as_settled();
                 }
                 () = due(self.verify_at) => self.verify().await,
+                () = due(self.cancelled.as_ref().map(|(at, _)| *at)) => {
+                    self.retire_deaf().await;
+                }
                 () = due(self.hold.map(|(at, _)| at)) => self.hold_over(),
                 () = due(self.silence.as_ref().map(|silence| silence.next)) => {
                     self.check_silence().await;
@@ -1437,8 +1443,6 @@ impl Run {
     }
 
     async fn interrupt(&mut self, answer: StopAnswer) {
-        // Its caller waits for the turn's end instead.
-        drop(answer);
         if self.end.is_some() {
             return;
         }
@@ -1456,8 +1460,29 @@ impl Run {
         self.cancel_requests(true).await;
         let is_waiting = self.wire.as_ref().is_some_and(|wire| wire.id.is_some());
         if self.settled.is_none() && is_waiting {
-            return self.cancel_prompt().await;
+            self.cancel_prompt().await;
+            let at = match self.cancelled.take() {
+                Some((at, _)) => at,
+                None => Instant::now() + CANCEL_TIMEOUT,
+            };
+            self.cancelled = Some((at, answer));
+            return;
         }
+        if !replaced {
+            // Its prompt was answered, and work it left running held the turn open.
+            self.cancel_prompt().await;
+        }
+        self.end(End::with("interrupted"));
+    }
+
+    /// The agent ignored the cancel.
+    async fn retire_deaf(&mut self) {
+        let Some((_, answer)) = self.cancelled.take() else {
+            return;
+        };
+        self.retire = true;
+        self.session.gone.store(true, Ordering::SeqCst);
+        self.session.stop_deaf(answer).await;
         self.end(End::with("interrupted"));
     }
 
