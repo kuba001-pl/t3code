@@ -60,22 +60,73 @@ fn portions(text: &str, selection: &Range<usize>) -> Vec<Range<usize>> {
     out
 }
 
+/// Words between the marks that open and close in the same order: both ends of `**\`words\`**`.
+struct Nest {
+    words: Range<usize>,
+    marks: String,
+}
+
+impl Nest {
+    fn around(text: &str, part: Range<usize>, mark: &str) -> Self {
+        let is_mark = |at: char| matches!(at, '*' | '_' | '~' | '`');
+        let nested = |words: Range<usize>| {
+            let before = text[..words.start].chars().rev();
+            let after = text[words.end..].chars();
+            let marks: String = (before.zip(after))
+                .take_while(|(open, close)| open == close && is_mark(*open))
+                .map(|(open, _)| open)
+                .collect();
+            Self {
+                words,
+                marks: marks.chars().rev().collect(),
+            }
+        };
+        let selected = &text[part.clone()];
+        let from = part.start + selected.len() - selected.trim_start_matches(is_mark).len();
+        let to = part.start + selected.trim_end_matches(is_mark).len();
+        if from < to && !text[from..to].contains(mark) {
+            let nest = nested(from..to);
+            let outer = nest.outer();
+            // Signs that belong to a part of the words only stay where they are.
+            if outer.start <= part.start && outer.end >= part.end {
+                return nest;
+            }
+        }
+        nested(part)
+    }
+
+    fn outer(&self) -> Range<usize> {
+        self.words.start - self.marks.len()..self.words.end + self.marks.len()
+    }
+
+    /// Where the run of this mark's sign starts, when it holds the mark.
+    fn holds(&self, mark: &str) -> Option<usize> {
+        let sign = mark.chars().next()?;
+        let at = self.marks.find(sign)?;
+        holds(run(self.marks[at..].chars(), sign), mark).then_some(at)
+    }
+
+    fn without(&mut self, mark: &str) {
+        if let Some(at) = self.holds(mark) {
+            self.marks.replace_range(at..at + mark.len(), "");
+        }
+    }
+
+    /// Code goes inside the other marks, which mean nothing in it.
+    fn with(&mut self, mark: &str) {
+        let at = if mark == "`" { self.marks.len() } else { 0 };
+        self.marks.insert_str(at, mark);
+    }
+}
+
 pub(super) fn toggle(text: &str, selection: Range<usize>, mark: &str) -> Marked {
     let sign = mark.chars().next().unwrap_or('*');
     let size = mark.len();
-    let mut portions = portions(text, &selection);
-    // A selection over several lines can hold the mark at one end of a line's words only.
-    for at in &mut portions {
-        let words = &text[at.clone()];
-        let opens = words.len() > size && holds(run(words.chars(), sign), mark);
-        let closes = words.len() > size && holds(run(words.chars().rev(), sign), mark);
-        if opens && !closes && holds(run(text[at.end..].chars(), sign), mark) {
-            at.start += size;
-        } else if closes && !opens && holds(run(text[..at.start].chars().rev(), sign), mark) {
-            at.end -= size;
-        }
-    }
-    if portions.is_empty() {
+    let mut nests: Vec<Nest> = portions(text, &selection)
+        .into_iter()
+        .map(|part| Nest::around(text, part, mark))
+        .collect();
+    let (Some(first), Some(last)) = (nests.first(), nests.last()) else {
         let caret = selection.end;
         let before = run(text[..caret].chars().rev(), sign);
         let after = run(text[caret..].chars(), sign);
@@ -99,54 +150,36 @@ pub(super) fn toggle(text: &str, selection: Range<usize>, mark: &str) -> Marked 
             text: mark.repeat(2),
             selection: caret + size..caret + size,
         };
-    }
+    };
 
-    // The mark around the words, or inside their ends.
-    let around = |at: &Range<usize>| {
-        holds(run(text[..at.start].chars().rev(), sign), mark)
-            && holds(run(text[at.end..].chars(), sign), mark)
-    };
-    let inside = |at: &Range<usize>| {
-        let words = &text[at.clone()];
-        words.len() > 2 * size
-            && holds(run(words.chars(), sign), mark)
-            && holds(run(words.chars().rev(), sign), mark)
-    };
-    let off = portions.iter().all(|at| around(at) || inside(at));
-    let first = &portions[0];
-    let start = if off && around(first) {
-        first.start - size
-    } else {
-        first.start
-    };
+    let range = first.outer().start..last.outer().end;
+    let off = nests.iter().all(|nest| nest.holds(mark).is_some());
     let mut out = String::new();
-    let mut at = start;
-    let (mut from, mut to) = (start, start);
-    for (index, part) in portions.iter().enumerate() {
-        let words = &text[part.clone()];
-        let (lead, words, end) = match (off, around(part)) {
-            (false, _) => (part.start, words, part.end),
-            (true, true) => (part.start - size, words, part.end + size),
-            (true, false) => (part.start, &words[size..words.len() - size], part.end),
-        };
-        out.push_str(&text[at..lead]);
-        if !off {
-            out.push_str(mark);
+    let mut at = range.start;
+    for nest in &mut nests {
+        let outer = nest.outer();
+        let mut words = text[nest.words.clone()].to_owned();
+        if off {
+            nest.without(mark);
+        } else if nest.holds(mark).is_none() {
+            nest.with(mark);
+            // The parts that had the mark are joined by the new one.
+            if mark != "*" {
+                words = words.replace(mark, "");
+            }
         }
-        if index == 0 {
-            from = start + out.len();
-        }
-        out.push_str(words);
-        to = start + out.len();
-        if !off {
-            out.push_str(mark);
-        }
-        at = end;
+        out.push_str(&text[at..outer.start]);
+        out.push_str(&nest.marks);
+        out.push_str(&words);
+        out.extend(nest.marks.chars().rev());
+        at = outer.end;
     }
+    // The marks that show are selected with their words (`revealStyledText`).
+    let selection = range.start..range.start + out.len();
     Marked {
-        range: start..at,
+        range,
         text: out,
-        selection: from..to,
+        selection,
     }
 }
 
@@ -168,17 +201,23 @@ mod tests {
     #[test]
     fn marks_go_on_and_come_off() {
         for (before, mark, after) in [
-            ("a [word ]b", "**", "a **[word]** b"),
+            ("a [word ]b", "**", "a [**word**] b"),
             ("a **[word]** b", "**", "a [word] b"),
             ("a [**word**] b", "**", "a [word] b"),
-            ("a **[word]** b", "*", "a ***[word]*** b"),
-            ("a ***[word]*** b", "*", "a **[word]** b"),
-            ("[- one\n- two]", "`", "- `[one`\n- `two]`"),
+            ("a [**word**] b", "*", "a [***word***] b"),
+            ("a [***word***] b", "*", "a [**word**] b"),
+            ("a [**word**] b", "`", "a [**`word`**] b"),
+            ("a [**`word`**] b", "**", "a [`word`] b"),
+            ("a [`word`] b", "**", "a [**`word`**] b"),
+            ("[a **b**]", "*", "[*a **b***]"),
+            ("[**a** **b**]", "**", "[**a b**]"),
+            ("[- one\n- two]", "`", "- [`one`\n- `two`]"),
+            ("- [`one`\n- `two`]", "`", "- [one\n- two]"),
             ("- `[one`\n- `two]`", "`", "- [one\n- two]"),
             ("say []", "*", "say *[]*"),
             ("say *[]*", "*", "say []"),
             ("say **so[]**", "**", "say **so**[]"),
-            ("żółty [kąt]", "**", "żółty **[kąt]**"),
+            ("żółty [kąt]", "**", "żółty [**kąt**]"),
         ] {
             assert_eq!(toggled(before, mark), after, "{before} with {mark}");
         }

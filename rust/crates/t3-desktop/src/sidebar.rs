@@ -110,7 +110,7 @@ pub struct Sidebar {
     seen: (u64, u64, Selection, crate::session::Page),
     scroll: gpui_kit::ScrollHandle,
     /// The open thread, and whether the list still has to scroll to it (`useActiveRowReveal`).
-    shown: Option<ThreadId>,
+    shown: Option<(ThreadId, bool)>,
     reveal: Rc<std::cell::Cell<bool>>,
     gesture: Option<drag::Gesture>,
     probes: drag::Probes,
@@ -859,7 +859,8 @@ impl Sidebar {
             .id(SharedString::from(format!("thread-{}", thread.id)))
             .relative()
             .when(
-                self.reveal.get() && self.shown.as_ref() == Some(&thread.id),
+                self.reveal.get()
+                    && (self.shown.as_ref()).is_some_and(|(shown, _)| *shown == thread.id),
                 |row| {
                     let card = div().absolute().left_0().right_0();
                     let card = card.top(row_layout::pad()).bottom(row_layout::pad());
@@ -1951,14 +1952,21 @@ impl Render for Sidebar {
         self.refresh_shelves(cx);
         self.refresh_search(cx);
         self.layout = row_layout::Layout::of(cx);
-        let open = match &self.session.read(cx).selection {
-            Selection::Thread(id) => Some(id.clone()),
-            _ => None,
+        let session = self.session.read(cx);
+        let at = match &session.selection {
+            _ if session.page != crate::session::Page::Chat => None,
+            Selection::Thread(id) => Some((id.clone(), false)),
+            Selection::Draft { id, .. } => Some((id.clone(), true)),
+            Selection::None => self.shown.clone(),
         };
-        if open.is_some() && self.shown != open {
-            // A row under the pointer was just clicked, so it is in view.
-            self.reveal.set(self.hovered != open);
-            self.shown = open;
+        if self.shown != at {
+            // A row under the pointer was just clicked, so it is in view. A draft's first send
+            // makes its thread in place, and nobody looks for that one.
+            self.reveal.set(at.as_ref().is_some_and(|(id, draft)| {
+                let in_place = self.shown.as_ref().is_some_and(|(shown, _)| shown == id);
+                !draft && !in_place && self.hovered.as_ref() != Some(id)
+            }));
+            self.shown = at;
         }
         let toggled = crate::thread_groups::toggled(cx);
         let pressure = self.pressure_notice(&theme, cx);

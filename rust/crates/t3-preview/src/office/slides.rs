@@ -25,7 +25,7 @@ pub fn open(bytes: &[u8]) -> Opened {
     let size =
         [snapshot.width_emu, snapshot.height_emu].map(|side| (side as f32 / EMU_PER_PIXEL).max(1.));
     // The snapshot leaves the hidden flags out; the parsed slides have them.
-    let hidden = |index| {
+    let hidden = |index: usize| {
         let slide = deck.slides().get(index);
         slide.and_then(|slide| slide.hidden).unwrap_or_default()
     };
