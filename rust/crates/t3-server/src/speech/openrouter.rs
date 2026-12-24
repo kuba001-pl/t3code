@@ -33,6 +33,14 @@ impl SignInError {
             Self::Unavailable => "unavailable",
         }
     }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Expired => "This OpenRouter sign-in expired. Sign in again.",
+            Self::Rejected => "OpenRouter didn’t accept this sign-in. Sign in again.",
+            Self::Unavailable => "Couldn’t reach OpenRouter. Try again.",
+        }
+    }
 }
 
 struct Pending {

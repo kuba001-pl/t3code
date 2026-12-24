@@ -116,6 +116,7 @@ fn api(state: SharedState) -> Router {
         .merge(crate::guest::http::routes())
         .merge(crate::observability::routes())
         .merge(crate::project_http::routes())
+        .merge(crate::speech::http::routes())
         .fallback(crate::static_app::handle)
         .method_not_allowed_fallback(crate::static_app::handle)
         .layer(middleware::from_fn_with_state(state.clone(), cors))

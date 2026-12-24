@@ -17,7 +17,7 @@ use super::js;
 use crate::config;
 
 /// A file of a Hugging Face repository; `url` replaces that source.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub(crate) struct ModelFile {
     pub id: String,
     pub filename: String,

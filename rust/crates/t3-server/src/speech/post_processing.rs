@@ -105,8 +105,23 @@ impl Request {
     }
 }
 
+pub(crate) enum Failure {
+    /// What the model or its provider said, which people may see.
+    Generation(String),
+    Folder(std::io::Error),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Generation(detail) => f.write_str(detail),
+            Self::Folder(error) => error.fmt(f),
+        }
+    }
+}
+
 /// The cleaned transcript, or why there is none.
-pub(crate) async fn process(state: &SharedState, request: Request) -> Result<String, String> {
+pub(crate) async fn process(state: &SharedState, request: Request) -> Result<String, Failure> {
     if js::trim(&request.transcript).is_empty() {
         return Ok(request.transcript);
     }
@@ -129,7 +144,7 @@ pub(crate) async fn process(state: &SharedState, request: Request) -> Result<Str
     let folder = tempfile::Builder::new()
         .prefix("t3-voice-cleanup-")
         .tempdir()
-        .map_err(|error| error.to_string())?;
+        .map_err(Failure::Folder)?;
     let reply = state
         .orchestrator
         .providers
@@ -143,7 +158,8 @@ pub(crate) async fn process(state: &SharedState, request: Request) -> Result<Str
             project_id: String::new(),
             attachments: Vec::new(),
         })
-        .await?;
+        .await
+        .map_err(Failure::Generation)?;
     let text = js::trim(reply["transcription"].as_str().unwrap_or_default());
     Ok(if text.is_empty() {
         request.transcript

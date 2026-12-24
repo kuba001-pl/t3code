@@ -100,6 +100,21 @@ pub(crate) fn run(args: &[String]) -> i32 {
             let mut engine = super::cleanup::Engine::default();
             serve(&output, |_| false, |request| engine.answer(&request.header));
         }
+        "synthesis" => {
+            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop = cancelled.clone();
+            let aside = move |header: &Value| {
+                let is_cancel = header["kind"] == super::synthesis_worker::CANCEL;
+                if header["kind"] == "speak" || is_cancel {
+                    stop.store(is_cancel, std::sync::atomic::Ordering::Relaxed);
+                }
+                is_cancel
+            };
+            let mut synthesizer = super::synthesis_worker::Synthesizer::default();
+            serve(&output, aside, |request| {
+                synthesizer.answer(&request, &cancelled, &|part| output.send(part))
+            });
+        }
         "math" => {
             let mut reader = None;
             serve(
