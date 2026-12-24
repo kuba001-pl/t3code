@@ -91,10 +91,11 @@ fn spend_percent(limits: &Value) -> Option<f64> {
         .filter(|percent| *percent >= 0.0)
 }
 
-/// `claudeUsageResponseToLimits`; `None` when the probe got no reply.
-pub(super) fn limits(response: Option<&Value>) -> Value {
-    let unavailable = |reason: &str| json!({"checkedAt": now_iso(), "windows": [], "unavailable": {"reason": reason}});
-    let Some(response) = response else {
+/// `claudeUsageResponseToLimits` of a reply and when it was asked for; `None` when there was none.
+pub(super) fn limits(response: Option<&(Value, String)>) -> Value {
+    let checked_at = response.map_or_else(now_iso, |(_, checked_at)| checked_at.clone());
+    let unavailable = |reason: &str| json!({"checkedAt": checked_at, "windows": [], "unavailable": {"reason": reason}});
+    let Some((response, _)) = response else {
         return unavailable("probeFailed");
     };
     if response["rate_limits_available"] != true {
@@ -139,7 +140,7 @@ pub(super) fn limits(response: Option<&Value>) -> Value {
             None,
         ));
     }
-    let mut usage = json!({"checkedAt": now_iso(), "windows": sorted_windows(windows)});
+    let mut usage = json!({"checkedAt": checked_at, "windows": sorted_windows(windows)});
     let extra = &limits["extra_usage"];
     if extra["is_enabled"] == true && extra["monthly_limit"].as_f64() == Some(0.0) {
         usage["zeroSpendCap"] = json!(true);
@@ -173,15 +174,16 @@ mod tests {
 
     #[test]
     fn reads_every_allowance() {
-        let usage = limits(Some(
-            &json!({"rate_limits_available": true, "rate_limits": {
+        let usage = limits(Some(&(
+            json!({"rate_limits_available": true, "rate_limits": {
             "five_hour": {"utilization": 12.5, "resets_at": "2026-12-22T15:00:00+00:00"},
             "seven_day": {"utilization": 130, "resets_at": null},
             "model_scoped": [{"display_name": "Opus 5.6", "utilization": 40, "resets_at": null}],
             "extra_usage": {"is_enabled": true, "monthly_limit": 0, "used_credits": 0, "utilization": null},
             "spend": {"enabled": true, "used": {"amount_minor": 50, "currency": "EUR", "exponent": 2},
                 "limit": {"amount_minor": 200, "currency": "EUR", "exponent": 2}}}}),
-        ));
+            now_iso(),
+        )));
         let rows: Vec<_> = usage["windows"]
             .as_array()
             .into_iter()

@@ -149,6 +149,7 @@ pub fn run_worker(args: &[String]) -> Option<i32> {
             println!("{result}");
             Ok(())
         }),
+        "__managed-chatgpt-token" => managed_chatgpt_token(args),
         "__document-text" => document_text(args),
         "__bundle-node" => bundle_node(args),
         "mcp-token" => mcp_token(args),
@@ -175,6 +176,19 @@ pub fn run_worker(args: &[String]) -> Option<i32> {
         }
         Err(Failure::Help(_)) => 1,
     })
+}
+
+/// A managed Codex's `auth.command`: the bare token on stdout.
+fn managed_chatgpt_token(args: &[String]) -> Outcome {
+    use std::io::Write as _;
+    let token = crate::provider::chatgpt_broker::run_token_command(args).map_err(|error| {
+        Failure::Line {
+            message: error.into(),
+            code: 1,
+        }
+    })?;
+    let _ = std::io::stdout().write_all(token.as_bytes());
+    Ok(())
 }
 
 /// Node's isolated extractor entry point: exit 2 rejects the document.

@@ -217,16 +217,20 @@ impl MuseTurn {
         }
         let owner = seen.owner.clone();
         let mut events = self.on_owner(&owner, |turn| turn.publish_item(item, None));
-        // An ended run stops recording once the last work it waited for has its own row.
-        if item["kind"] == "workflow"
-            && !self.shared.listening()
+        self.stop_recording(&mut events);
+        Some(events)
+    }
+
+    /// An ended run stops recording once the last work it waited for has its own row, so a child
+    /// thread that outlived it stays open until the thread's work is settled.
+    fn stop_recording(&self, events: &mut Vec<Event>) {
+        if !self.shared.listening()
             && let Some(row) = events
                 .iter()
                 .position(|event| event.kind == "turn-item.updated")
         {
             events.truncate(row + 1);
         }
-        Some(events)
     }
 
     /// `settleObservedChildren`: the host is gone, and its children with it.
@@ -239,7 +243,12 @@ impl MuseTurn {
             .map(|seen| (seen.owner.clone(), seen.item.clone()))
             .collect();
         for (owner, item) in open {
-            events.extend(self.on_owner(&owner, |turn| turn.publish_item(&item, Some(status))));
+            let mut settled = self.on_owner(&owner, |turn| turn.publish_item(&item, Some(status)));
+            // A workflow's agents end with it, before the run notices.
+            if item["kind"] == "subagent" && (self.ended || owner != self.native_id) {
+                self.stop_recording(&mut settled);
+            }
+            events.extend(settled);
         }
         self.shared.observed.clear();
         if self.shared.thread["pendingBackgroundTasks"]

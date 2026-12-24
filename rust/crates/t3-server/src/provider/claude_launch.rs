@@ -178,6 +178,16 @@ impl LaunchArgs {
         }
     }
 
+    /// [`Self::settings`] when they do not depend on the folder: inline, absolute or `~/`.
+    pub(super) fn machine_settings(&self) -> Option<Map<String, Value>> {
+        let value = self.flag("settings")??.trim();
+        let is_machine_wide =
+            value.starts_with('{') || Path::new(&expand_home(value)).is_absolute();
+        is_machine_wide
+            .then(|| self.settings(Path::new("/")).ok().flatten())
+            .flatten()
+    }
+
     /// The launch arguments' system prompt text: the file's, then the inline one.
     pub fn system_prompt(&self, cwd: &Path) -> Result<Vec<String>, String> {
         let missing = |flag: &str, what: &str| {
@@ -214,7 +224,7 @@ impl LaunchArgs {
     }
 }
 
-fn read_json(path: &Path) -> Option<Value> {
+pub(super) fn read_json(path: &Path) -> Option<Value> {
     parse_lenient_json(&std::fs::read_to_string(path).ok()?)
 }
 
@@ -298,7 +308,7 @@ fn truthy(value: Option<&str>) -> bool {
 
 /// `claudeLocalSettingsDirectory`: Claude Code keeps `settings.local.json` at the main checkout's
 /// root, or in `cwd` outside a repository or when that root is the home directory.
-fn local_settings_directory(cwd: &Path) -> PathBuf {
+pub(super) fn local_settings_directory(cwd: &Path) -> PathBuf {
     let Some(checkout) = cwd.ancestors().find(|dir| dir.join(".git").exists()) else {
         return cwd.to_owned();
     };

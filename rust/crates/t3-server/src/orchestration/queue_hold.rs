@@ -32,7 +32,7 @@ fn sql(error: rusqlite::Error) -> Refusal {
 }
 
 /// `latestRootProviderFailure`.
-fn root_failure(connection: &Connection, run: &Value) -> Result<Option<Value>, Refusal> {
+pub(super) fn root_failure(connection: &Connection, run: &Value) -> Result<Option<Value>, Refusal> {
     if run["status"] != "failed" {
         return Ok(None);
     }

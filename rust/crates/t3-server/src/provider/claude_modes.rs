@@ -3,9 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::claude_launch::LaunchArgs;
+use crate::config::ServerConfig;
 use crate::host::keybindings::parse_lenient_json;
 
 /// Who turned Auto off, in the order Node names them.
@@ -73,6 +74,32 @@ pub(crate) fn mode_availability(
             .map(|(reason, _)| *reason)
             .min(),
     }
+}
+
+/// `runtimeModeLimits`: the modes an instance cannot run in a folder, read from Claude's settings
+/// files without starting it; no other provider reports any.
+pub(crate) fn mode_limits(config: &ServerConfig, instance_id: &str, cwd: &Path) -> Value {
+    let settings = crate::server_config::read_settings(&config.settings_path());
+    let configured = settings
+        .get("providerInstances")
+        .and_then(|instances| instances.get(instance_id));
+    let driver = configured
+        .and_then(|instance| instance["driver"].as_str())
+        .unwrap_or(instance_id);
+    if driver != "claudeAgent" {
+        return json!([]);
+    }
+    let launch = super::claude::launch_base(&super::instance_entry(config, instance_id));
+    let Some(home) = super::claude_fork::config_dir(&launch.env) else {
+        return json!([]);
+    };
+    let reason = match mode_availability(&home, cwd, &launch.launch_args).auto_disabled_by {
+        Some(LimitReason::Managed) => "managed-settings",
+        Some(LimitReason::User) => "user-settings",
+        Some(LimitReason::Project) => "project-settings",
+        None => return json!([]),
+    };
+    json!([{"mode": "auto", "reason": reason}])
 }
 
 pub(crate) fn auto_unavailable_notice(reason: Option<LimitReason>) -> String {

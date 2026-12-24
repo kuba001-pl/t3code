@@ -10,8 +10,9 @@ use serde_json::{Value, json};
 use sha2::Digest;
 use tokio::sync::watch;
 
+use super::codex_managed::is_managed;
 use super::status::Status;
-use super::{lock, status, status_opencode, status_pi};
+use super::{lock, status_opencode, status_pi};
 use crate::SharedState;
 use crate::workspace::worktree_restore;
 
@@ -53,6 +54,8 @@ type Key = (String, String);
 #[derive(Default)]
 pub struct Workspaces {
     held: Mutex<HashMap<String, Vec<Value>>>,
+    /// When a report last changed a snapshot of an instance (`workspaceRescannedAt`).
+    rescanned: Mutex<HashMap<String, Value>>,
     /// The scan that may publish for an instance and folder; later callers wait for it.
     running: Mutex<HashMap<Key, watch::Receiver<bool>>>,
 }
@@ -90,20 +93,42 @@ impl Workspaces {
         lock(&self.running).retain(|(id, _), _| id != instance_id);
     }
 
+    /// The instance lists other models than before: what its folders have of their own was found
+    /// against the old list, so clients ask for them again.
+    pub fn expect_models(&self, instance_id: &str) {
+        let mut held = lock(&self.held);
+        for snapshot in held.get_mut(instance_id).into_iter().flatten() {
+            snapshot["modelsPending"] = json!(true);
+        }
+    }
+
     /// Adds the snapshots held to the providers they belong to.
     pub fn attach(&self, providers: &mut [Value]) {
-        let held = lock(&self.held);
+        let (held, rescanned) = (lock(&self.held), lock(&self.rescanned));
         for provider in providers {
-            let id = provider["instanceId"].as_str().unwrap_or_default();
-            if let Some(snapshots) = held.get(id) {
+            let id = provider["instanceId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if let Some(snapshots) = held.get(&id) {
                 provider["workspaceSnapshots"] = json!(snapshots);
+            }
+            if let Some(at) = rescanned.get(&id) {
+                provider["workspaceRescannedAt"] = at.clone();
             }
         }
     }
 
     /// `upsertProviderWorkspaceSnapshot`, unless another scan took over or the snapshot changed
-    /// since `base`.
-    fn publish(&self, key: &Key, claim: &watch::Receiver<bool>, base: Option<&Value>, next: Value) {
+    /// since `base`. `changed` tells clients to fetch it again.
+    fn publish(
+        &self,
+        key: &Key,
+        claim: &watch::Receiver<bool>,
+        base: Option<&Value>,
+        next: Value,
+        changed: bool,
+    ) {
         let running = lock(&self.running);
         let owned = running
             .get(key)
@@ -112,6 +137,10 @@ impl Workspaces {
             return;
         }
         let mut held = lock(&self.held);
+        if changed {
+            let at = next["checkedAt"].clone();
+            lock(&self.rescanned).insert(key.0.clone(), at);
+        }
         let snapshots = held.entry(key.0.clone()).or_default();
         snapshots.retain(|held| held["cwd"] != key.1.as_str());
         snapshots.push(next);
@@ -162,7 +191,22 @@ async fn scan(
     cwd: &Path,
 ) -> Option<Found> {
     match driver {
-        "claudeAgent" => status::scan_claude(instance, cwd).await,
+        "claudeAgent" => super::claude_probe::scan(instance, cwd).await,
+        "codex" if is_managed(&instance) => {
+            match status.managed.resolve(instance_id, &instance).await {
+                Ok(runtime) => {
+                    let skills = super::status_codex::scan_once(&runtime.entry, cwd).await?;
+                    Some(Found::skills(skills))
+                }
+                // Signed out, there is nothing to find.
+                Err(_) => {
+                    let snapshot =
+                        super::status::cached_snapshot(&status.caches_dir(), instance_id)?;
+                    (snapshot["auth"]["status"] == "unauthenticated")
+                        .then(|| Found::skills(Vec::new()))
+                }
+            }
+        }
         "codex" => {
             let helpers = &status.codex_helpers;
             let skills = super::status_codex::scan(helpers, instance_id, &instance, cwd).await?;
@@ -228,6 +272,38 @@ impl Status {
             return;
         }
         let key: Key = (instance_id.to_owned(), cwd.to_owned());
+        let kind = if fresh { Scan::Fresh } else { Scan::Asked };
+        self.run_scan(key, machine, scan_cwd, kind).await;
+    }
+
+    /// `refreshWorkspaceSnapshot` for an instance's own report (`rescan`): it never enrolls a
+    /// folder nobody asked for, and clients that keep what they fetched are told when it changed.
+    pub(super) async fn rescan_workspace(self: &Arc<Self>, instance_id: &str, cwd: &str) {
+        let key: Key = (instance_id.to_owned(), cwd.to_owned());
+        // What clients saw before the scan awaited here, which may publish the change already.
+        let shown = self.workspaces.get(instance_id, cwd);
+        let running = lock(&self.workspaces.running).get(&key).cloned();
+        let awaited = running.is_some();
+        if let Some(mut running) = running {
+            let _ = running.wait_for(|done| *done).await;
+        }
+        let held = self.workspaces.get(instance_id, cwd);
+        if !awaited && held.is_none() {
+            return;
+        }
+        let mut providers = self.providers().into_iter();
+        let machine = providers.find(|provider| provider["instanceId"] == instance_id);
+        if let Some(machine) =
+            machine.filter(|machine| machine["enabled"] == true && scans(machine))
+        {
+            self.run_scan(key, machine, cwd, Scan::Reported(shown.or(held)))
+                .await;
+        }
+    }
+
+    /// Scans for `key` and waits for it, or for the scan already running.
+    async fn run_scan(self: &Arc<Self>, key: Key, machine: Value, scan_cwd: &str, kind: Scan) {
+        let fresh = matches!(kind, Scan::Fresh);
         let (done, claim) = watch::channel(false);
         let joined = {
             let mut running = lock(&self.workspaces.running);
@@ -245,6 +321,7 @@ impl Status {
                 let checked_at = crate::time::now_iso();
                 let mut machine = machine;
                 if fresh {
+                    super::opencode_server::forget(&key.0).await;
                     let mut providers = status.refresh_only(Some(&key.0)).await.into_iter();
                     if let Some(checked) = providers.find(|p| p["instanceId"] == key.0.as_str()) {
                         machine = checked;
@@ -257,7 +334,13 @@ impl Status {
                     scan(&status, driver, &key.0, instance, Path::new(&scan_cwd)).await
                 {
                     let next = snapshot(&key.1, &checked_at, &machine, base.as_ref(), found);
-                    status.workspaces.publish(&key, &claim, base.as_ref(), next);
+                    let changed = match &kind {
+                        Scan::Reported(shown) => !same_lists(shown.as_ref(), &next),
+                        _ => false,
+                    };
+                    status
+                        .workspaces
+                        .publish(&key, &claim, base.as_ref(), next, changed);
                     status.publish();
                 }
                 let mut running = lock(&status.workspaces.running);
@@ -273,6 +356,24 @@ impl Status {
         }
         let _ = waiting.wait_for(|done| *done).await;
     }
+}
+
+/// Why a folder is scanned.
+enum Scan {
+    /// A client wants to see it.
+    Asked,
+    /// A client wants the instance checked with it.
+    Fresh,
+    /// The instance reported a change of what clients were shown.
+    Reported(Option<Value>),
+}
+
+fn same_lists(shown: Option<&Value>, next: &Value) -> bool {
+    shown.is_some_and(|shown| {
+        ["skills", "models", "slashCommands"]
+            .iter()
+            .all(|key| shown.get(key) == next.get(key))
+    })
 }
 
 /// `machineCatalogNames`: names and labels keep skill links working until a client has the folder's

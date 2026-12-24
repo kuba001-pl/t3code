@@ -6,6 +6,8 @@ use serde_json::{Map, Value, json};
 
 use super::{parse_payload, str_field};
 use crate::SharedState;
+use crate::provider::mcp_app::claude_tool_name;
+use crate::provider::mcp_live::Failure;
 use crate::rpc::Reply;
 use crate::schema::{Presence::*, array, object, trimmed};
 use crate::workspace::wire::{die, error_defect, fail, success, tagged_defect};
@@ -99,26 +101,6 @@ pub fn read_reference(value: &Value) -> Option<Value> {
         reference["prefersBorder"] = value["prefersBorder"].clone();
     }
     Some(reference)
-}
-
-/// `claudeMcpToolName`: Claude Code's name for a server's tool.
-fn claude_tool_name(server: &str, tool: &str) -> String {
-    let part = |name: &str| -> String {
-        name.encode_utf16()
-            .map(|unit| match u8::try_from(unit) {
-                Ok(byte) if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') => {
-                    char::from(byte)
-                }
-                _ => '_',
-            })
-            .collect()
-    };
-    let mut prefix = part(server);
-    if server.starts_with("claude.ai ") {
-        let words: Vec<&str> = prefix.split('_').filter(|word| !word.is_empty()).collect();
-        prefix = words.join("_");
-    }
-    format!("mcp__{prefix}__{}", part(tool))
 }
 
 /// `mcpAppFromToolItem`, given the item's compacted output.
@@ -339,7 +321,7 @@ pub async fn call(state: &SharedState, tag: &str, payload: &Value) -> Reply {
     let result = if tag == "mcpApps.updateModelContext" {
         update_model_context(state, input).await
     } else {
-        reach_server(state, &input).await
+        reach_server(state, tag, &input).await
     };
     match result {
         Ok(value) => success(value),
@@ -379,13 +361,31 @@ async fn update_model_context(state: &SharedState, input: Value) -> Result<Value
     })
 }
 
-/// A stopped session is reported, never started: showing an app must not spend a turn. The live
-/// ones have no way to reach an MCP server yet, which is what Node says of such a provider.
-async fn reach_server(state: &SharedState, input: &Value) -> Result<Value, Refusal> {
+impl From<Failure> for Refusal {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Stopped => Self::new("session-stopped"),
+            Failure::Unsupported => Self::new("provider-unsupported"),
+            Failure::SignIn(text) => Self::failed(error_defect(text)),
+            Failure::Failed(cause) => Self::failed(cause),
+        }
+    }
+}
+
+/// `mcpAppToolCallableByApp`.
+fn is_callable(tool: &Value) -> bool {
+    tool["_meta"]["ui"]["visibility"]
+        .as_array()
+        .is_none_or(|seen_by| seen_by.iter().any(|one| one == "app"))
+}
+
+/// Asks the server behind an app. A stopped session is reported, never started: showing an app
+/// must not spend a turn.
+async fn reach_server(state: &SharedState, tag: &str, input: &Value) -> Result<Value, Refusal> {
     let thread_id = input["threadId"].as_str().unwrap_or_default().to_owned();
     let item_id = input["itemId"].as_str().unwrap_or_default().to_owned();
     let id = thread_id.clone();
-    let session = state
+    let (app, provider_thread) = state
         .read(move |connection| {
             let app = match resolve_app(connection, &id, &item_id) {
                 Ok(app) => app,
@@ -397,23 +397,42 @@ async fn reach_server(state: &SharedState, input: &Value) -> Result<Value, Refus
                  WHERE provider_thread_id = ?1 AND thread_id = ?2",
                 [&app.provider_thread_id, &id],
             )?;
-            Ok(provider_thread
-                .as_ref()
-                .and_then(|thread| str_field(thread, "providerSessionId"))
-                .map(str::to_owned)
-                .ok_or(Refusal::new("session-stopped")))
+            Ok(Ok((app, provider_thread.unwrap_or_default())))
         })
         .await
         .map_err(|error| {
             Refusal::unread(&thread_id, "ProjectionStoreReadError", &error.to_string())
         })??;
-    Err(Refusal::new(
-        if state.orchestrator.providers.is_live(&session).await {
-            "provider-unsupported"
-        } else {
-            "session-stopped"
-        },
-    ))
+    let providers = &state.orchestrator.providers;
+    let live = providers.mcp_live(&provider_thread).await?;
+    if tag == "mcpApps.readResource" {
+        let uri = input["uri"].as_str().unwrap_or_default();
+        return Ok(live.read_resource(providers, &app.server, uri).await?);
+    }
+    let name = input["name"].as_str().unwrap_or_default();
+    let tools = live.list_tools(providers, &app.server).await?;
+    let tool = tools.iter().find(|tool| tool["name"] == name);
+    if tag == "mcpApps.toolInfo" {
+        let annotations = |key: &str| tool.map(|tool| &tool["annotations"][key]);
+        let mut info = json!({
+            "callable": tool.is_some_and(is_callable),
+            "readOnly": annotations("readOnlyHint").is_some_and(|hint| hint == true),
+        });
+        if let Some(title) = annotations("title").and_then(Value::as_str) {
+            info["title"] = json!(title);
+        }
+        if let Some(tool) = tool {
+            info["tool"] = tool.clone();
+        }
+        return Ok(info);
+    }
+    // The page's own checks cannot be trusted with a tool hidden from apps.
+    if !tool.is_some_and(is_callable) {
+        return Err(Refusal::new("tool-not-callable"));
+    }
+    Ok(live
+        .call_tool(providers, &app.server, name, &input["arguments"])
+        .await?)
 }
 
 #[cfg(test)]

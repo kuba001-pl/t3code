@@ -73,6 +73,8 @@ pub(super) struct ThreadState {
     pub(super) model: Option<Value>,
     pub(super) rules: Option<Value>,
     grants: Vec<Value>,
+    /// Folders the session may use besides its own (`policy.workspace.extraRoots`).
+    pub(super) extra_roots: Vec<String>,
     instructions: Option<String>,
     title: Option<String>,
     /// T3's MCP server as registered: name, directory and credential.
@@ -159,10 +161,19 @@ struct UserToolRules {
     disabled_skills: Vec<String>,
 }
 
+/// The patterns that cover the thread's other folders. A glob character in a path would allow
+/// sibling folders too, so such a folder keeps asking.
+pub(super) fn granted_folders(extra_roots: &[String]) -> impl Iterator<Item = String> {
+    extra_roots
+        .iter()
+        .filter(|root| !root.contains(['*', '?']))
+        .map(|root| format!("{}/*", root.strip_suffix('/').unwrap_or(root)))
+}
+
 /// `sessionRules`.
 fn session_rules(
-    runtime_mode: &str,
-    interaction_mode: &str,
+    (runtime_mode, interaction_mode): (&str, &str),
+    extra_roots: &[String],
     paths: &[Value],
     grants: &[Value],
     mcp_name: &str,
@@ -185,6 +196,10 @@ fn session_rules(
         ]
     };
     if runtime_mode != "full-access" {
+        // The thread's other folders count as workspace; `edit` still decides whether writes ask.
+        rules.extend(granted_folders(extra_roots).map(
+            |folder| json!({"action": "external_directory", "resource": folder, "effect": "allow"}),
+        ));
         rules.extend(grants.iter().cloned());
     }
     if interaction_mode == "plan" {
@@ -606,7 +621,7 @@ impl OcSession {
         &self,
         directory: &str,
         agent: &str,
-        grants: &[Value],
+        (grants, extra_roots): (&[Value], &[String]),
         (runtime_mode, interaction_mode): (&str, &str),
         app_thread_id: &str,
         registered: &[(String, String)],
@@ -644,8 +659,8 @@ impl OcSession {
             disabled_skills: tools.disabled_skills,
         };
         session_rules(
-            runtime_mode,
-            interaction_mode,
+            (runtime_mode, interaction_mode),
+            extra_roots,
             &paths,
             grants,
             &mcp_server_name(app_thread_id),
@@ -660,12 +675,13 @@ impl OcSession {
         runtime_mode: &str,
         interaction_mode: &str,
     ) -> Result<(), HttpError> {
-        let (directory, agent, grants, app_thread_id, session_id, current, registered) = {
+        let (directory, agent, grants, extra_roots, app_thread_id, session_id, current, registered) = {
             let state = lock(state);
             (
                 state.directory.clone(),
                 state.agent.clone(),
                 state.grants.clone(),
+                state.extra_roots.clone(),
                 state.app_thread_id.clone(),
                 state.session_id.clone(),
                 state.rules.clone(),
@@ -676,7 +692,7 @@ impl OcSession {
             .rules_for(
                 &directory,
                 &agent,
-                &grants,
+                (&grants, &extra_roots),
                 (runtime_mode, interaction_mode),
                 &app_thread_id,
                 &registered,
@@ -749,6 +765,7 @@ impl OcSession {
             model,
             rules,
             grants: Vec::new(),
+            extra_roots: Vec::new(),
             instructions: None,
             title,
             mcp: None,
@@ -1442,6 +1459,7 @@ impl Sessions {
                 .collect()
         };
         futures_util::future::join_all(taken.iter().map(|(_, session)| session.close())).await;
+        server::close(Some(instance_id)).await;
         let mut released = self.v1.release_instance(instance_id).await;
         released.extend(taken.into_iter().map(|(id, _)| id));
         released
@@ -1457,7 +1475,7 @@ impl Sessions {
             .collect();
         futures_util::future::join_all(sessions.iter().map(|session| session.close())).await;
         self.v1.shutdown().await;
-        server::shutdown().await;
+        server::close(None).await;
     }
 }
 
@@ -1466,7 +1484,7 @@ pub(super) fn load_key(start: &RunStartContext, session_id: &str) -> String {
     json!({
         "providerThread": session_id,
         "modelSelection": start.run["modelSelection"],
-        "runtimePolicy": [start.runtime_mode, start.interaction_mode, start.cwd],
+        "runtimePolicy": [start.runtime_mode, start.interaction_mode, start.cwd, start.workspace_instructions(), start.workspace.extra_roots],
     })
     .to_string()
 }
@@ -1511,6 +1529,7 @@ async fn fork_thread(
         .map_err(|error| error.message())?;
     let forked = forked.get("data").cloned().unwrap_or(forked);
     let state = session.register(&forked, &start.thread_id, &start.cwd);
+    lock(&state).extra_roots = start.workspace.extra_roots.clone();
     session
         .write_rules(&state, &start.runtime_mode, &start.interaction_mode)
         .await
@@ -1689,6 +1708,7 @@ async fn load_thread(
         let loaded = session.thread(&session_id).is_some();
         let native_directory = native["location"]["directory"].as_str().map(str::to_owned);
         let state = session.register(&native, &start.thread_id, &directory);
+        lock(&state).extra_roots = start.workspace.extra_roots.clone();
         if !loaded {
             session.stop_leftover_requests(&state).await;
             session.load_background(start, &state).await;
@@ -1730,7 +1750,7 @@ async fn load_thread(
         .rules_for(
             &directory,
             "build",
-            &[],
+            (&[], &start.workspace.extra_roots),
             (&start.runtime_mode, &start.interaction_mode),
             &start.thread_id,
             &[],
@@ -1918,6 +1938,7 @@ async fn prepare_turn(
         model_name: None,
         reasoning_effort: None,
         pull_request_linking: true,
+        workspace: &start.workspace_instructions(),
     });
     let parts = [
         Some(runtime),
@@ -2013,6 +2034,9 @@ pub(crate) async fn start_turn(
     }
     if attached {
         session.record_attached(&engine, &start.thread_id).await?;
+    }
+    if super::background_compaction::nothing_to_compact(providers, &start, run_id, None).await? {
+        return Ok(());
     }
     // A fork's first run forks the source's OpenCode session (`loadProviderThread`).
     let mut forked = None;
@@ -2183,6 +2207,7 @@ pub(crate) async fn start_turn(
                 .await?;
             lock(&state).agent = agent.to_owned();
         }
+        lock(&state).extra_roots = start.workspace.extra_roots.clone();
         session
             .write_rules(&state, &start.runtime_mode, &start.interaction_mode)
             .await?;
@@ -2209,6 +2234,7 @@ pub(crate) async fn start_turn(
         // Running subagents outlive this turn, so their rules follow the thread's.
         let children = session.graph.lock().await.running_children(&session_id);
         for child in children {
+            lock(&child).extra_roots = start.workspace.extra_roots.clone();
             let written = tokio::time::timeout(
                 REQUEST_REPLY_TIMEOUT,
                 session.write_rules(&child, &start.runtime_mode, &start.interaction_mode),
@@ -3359,8 +3385,8 @@ mod tests {
     #[test]
     fn full_access_rules_keep_mcp_to_the_thread() {
         let rules = session_rules(
-            "full-access",
-            "default",
+            ("full-access", "default"),
+            &["/other".to_owned()],
             &[],
             &[],
             "t3-code-abc",

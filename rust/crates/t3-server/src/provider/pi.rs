@@ -23,6 +23,7 @@ use super::{
     canonical_session, failed, lock, record_failed_start, run_settled, session_events,
 };
 use crate::host::local_servers::has_agent_server_for_threads;
+use crate::orchestration::engine::CommitError;
 use crate::orchestration::sink::Event;
 use crate::orchestration::{ids, str_field};
 use crate::time::now_iso;
@@ -146,6 +147,31 @@ fn find_reported<'a>(
     })
 }
 
+/// Work Pi started by itself, which a run was asked for.
+pub(super) struct OfferedWake(pub std::sync::Weak<PiSession>);
+
+#[async_trait::async_trait]
+impl super::continuations::Waiting for OfferedWake {
+    async fn dispatch(
+        &self,
+        dispatch: futures_util::future::BoxFuture<'_, Result<i64, CommitError>>,
+    ) -> Option<Result<i64, CommitError>> {
+        let (reply, waits) = oneshot::channel();
+        let _ = self.0.upgrade()?.control.send(Control::WakeWaits(reply));
+        if waits.await == Ok(true) {
+            Some(dispatch.await)
+        } else {
+            None
+        }
+    }
+
+    async fn clear(&self) {
+        if let Some(session) = self.0.upgrade() {
+            let _ = session.control.send(Control::RefuseWake);
+        }
+    }
+}
+
 pub struct PiSession {
     pub(super) id: String,
     pub(super) instance_id: String,
@@ -235,15 +261,6 @@ impl Sessions {
             session.wait_ended().await;
         }
         true
-    }
-
-    /// The run a session's own work asked for could not start.
-    pub async fn refuse_wake(&self, thread_id: &str) {
-        for session in self.by_session.lock().await.values() {
-            if session.thread_id == thread_id {
-                let _ = session.control.send(Control::RefuseWake);
-            }
-        }
     }
 
     pub(super) async fn forget(&self, session: &Arc<PiSession>) {
@@ -1144,6 +1161,10 @@ pub(crate) async fn start_turn(
         }
     };
     let generation = session.turns.fetch_add(1, Ordering::SeqCst) + 1;
+    if super::background_compaction::nothing_to_compact(providers, &start, run_id, None).await? {
+        schedule_idle_stop(providers.clone(), session, generation);
+        return Ok(());
+    }
     let native_id = lock(&session.native_thread_id).clone();
     let handoffs = providers
         .prepare_handoffs(&start, &native_id, true, false)

@@ -466,6 +466,13 @@ async fn launch_host(
     .await
 }
 
+/// `museCanonicalPath`.
+fn canonical(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| path.to_owned())
+}
+
 /// Opens Muse for this thread and tells the thread; [`register`] binds its native session.
 async fn open_session(
     providers: &Arc<Providers>,
@@ -474,9 +481,7 @@ async fn open_session(
 ) -> Result<Arc<MuseSession>, ProviderError> {
     let instance_id = start.instance_id().to_owned();
     // Native realpath also corrects filesystem case, which Muse validates.
-    let cwd = std::fs::canonicalize(&start.cwd)
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|_| start.cwd.clone());
+    let cwd = canonical(&start.cwd);
     let host = launch_host(providers, start, &cwd).await.map_err(|error| {
         let error = failed(format!("Muse SDK start failed: {error}"));
         super::open_failure(DRIVER, provider_session_id, error)
@@ -718,8 +723,12 @@ pub(crate) async fn start_turn(
         Some(session) => session,
         None => open_session(providers, &start, &provider_session_id).await?,
     };
-    let relaunched = register(providers, &session, &start, &provider_session_id).await?;
     let generation = session.turns.fetch_add(1, Ordering::SeqCst) + 1;
+    if super::background_compaction::nothing_to_compact(providers, &start, run_id, None).await? {
+        schedule_idle_stop(providers.clone(), session, provider_session_id, generation);
+        return Ok(());
+    }
+    let relaunched = register(providers, &session, &start, &provider_session_id).await?;
     let native_session_id = session.native_id();
     let handoffs = providers
         .prepare_handoffs(&start, &native_session_id, true, false)
@@ -928,7 +937,7 @@ pub(crate) async fn start_turn(
         }
     } else {
         let mut input = vec![
-            json!({"type": "text", "text": runtime_notes(providers, &session, &lock(&session.payload).clone(), effort.as_deref())}),
+            json!({"type": "text", "text": runtime_notes(providers, &session, &lock(&session.payload).clone(), effort.as_deref(), &start.workspace_instructions())}),
         ];
         match prompt_parts(
             &providers.engine().config.attachments_dir(),
@@ -938,11 +947,19 @@ pub(crate) async fn start_turn(
             Err(error) => Err(error),
             Ok(parts) => {
                 input.extend(parts);
+                let extra_roots = start
+                    .workspace
+                    .extra_roots
+                    .iter()
+                    .map(|root| canonical(root));
+                let workspace_roots: Vec<String> = std::iter::once(session.workspace_root.clone())
+                    .chain(extra_roots)
+                    .collect();
                 let mut params = json!({
                     "input": input,
                     "displayText": if start.text.is_empty() { "Image attachment" } else { start.text.as_str() },
                     // Resumed sessions retain old roots; pin edits to the current checkouts.
-                    "workspaceRoots": [session.workspace_root],
+                    "workspaceRoots": workspace_roots,
                     "ifBusy": "queue",
                 });
                 if let Some(effort) = &effort {
@@ -1115,6 +1132,7 @@ fn runtime_notes(
     session: &MuseSession,
     payload: &Value,
     effort: Option<&str>,
+    workspace: &str,
 ) -> String {
     let settings = crate::server_config::read_settings(&providers.engine().config.settings_path());
     let feedback = settings
@@ -1130,6 +1148,7 @@ fn runtime_notes(
             model: str_field(payload, "model"),
             reasoning_effort: effort,
             pull_request_linking: true,
+            workspace,
             ..Default::default()
         });
     if lock(&session.binding).has_browser_tools {

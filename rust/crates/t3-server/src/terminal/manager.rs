@@ -781,6 +781,10 @@ impl Manager {
         };
         set(&mut env, "TERM_PROGRAM", "t3code".into());
         set(&mut env, "TERM_PROGRAM_VERSION", crate::VERSION.into());
+        let unset = input["unsetEnv"].as_array().into_iter().flatten();
+        for name in unset.filter_map(Value::as_str) {
+            env.retain(|(key, _)| key != name);
+        }
         for (key, value) in runtime_env(input) {
             set(&mut env, &key, value);
         }

@@ -705,7 +705,7 @@ async fn vite_plus_latest(package: &str, env: &Env) -> Option<String> {
 }
 
 async fn http_text(url: &str) -> Option<String> {
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .timeout(LATEST_VERSION_TIMEOUT)
         .build()
         .ok()?;
@@ -722,7 +722,7 @@ async fn npm_registry_latest(package: &str) -> Option<String> {
         "https://registry.npmjs.org/{}/latest",
         urlencoding_component(package)
     );
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .timeout(LATEST_VERSION_TIMEOUT)
         .build()
         .ok()?;
@@ -1952,8 +1952,12 @@ pub(crate) async fn resolve_instance(
             })
             .unwrap_or_else(|| default.to_owned())
     };
-    let env = super::acp_flavor::instance_env(instance);
+    let mut env = super::acp_flavor::instance_env(instance);
+    if matches!(driver, "codex" | "claudeAgent" | "antigravity") {
+        super::vendor_path::append(&mut env);
+    }
     let capabilities = match driver {
+        "codex" if super::codex_managed::is_managed(instance) => manual(driver, None, None),
         "codex" => {
             let context = context_for(&binary("codex"), env);
             let mut capabilities = resolve_package_managed(&CODEX, context).await;

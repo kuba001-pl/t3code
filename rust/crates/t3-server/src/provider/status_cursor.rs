@@ -43,7 +43,7 @@ impl CatalogError {
 }
 
 fn client() -> Option<reqwest::Client> {
-    reqwest::Client::builder().build().ok()
+    crate::http_client::builder().build().ok()
 }
 
 fn backend_url() -> String {
@@ -270,7 +270,7 @@ pub(crate) fn with_custom_models(models: Vec<Value>, config: &Value) -> Vec<Valu
 pub(crate) struct CustomModel {
     pub slug: String,
     name: String,
-    capabilities: Option<Value>,
+    pub(super) capabilities: Option<Value>,
 }
 
 pub(crate) fn custom_model_entries(config: &Value) -> Vec<CustomModel> {

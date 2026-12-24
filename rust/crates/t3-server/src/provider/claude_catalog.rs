@@ -354,7 +354,7 @@ fn cap_efforts(catalog: &Value, listed: &mut [Value], settings: Option<&Value>) 
         let Some((highest, label)) = highest else {
             continue;
         };
-        let runtime = entry(&slug).map(|entry| entry.runtime);
+        let runtime = Scope::default().entry(&slug).map(|entry| entry.runtime);
         for option in options {
             let id = text(&option["id"]);
             let sent = match runtime
@@ -466,25 +466,96 @@ struct Entry {
     runtime: Value,
 }
 
-/// `resolveClaudeCatalogModel`: exact slugs first, then aliases ignoring case.
-fn entry(model: &str) -> Option<Entry> {
-    let wanted = model.trim();
-    if wanted.is_empty() {
-        return None;
+/// The catalogue as one instance's turns use it.
+#[derive(Clone, Default)]
+pub(super) struct Scope {
+    /// `scopeClaudeModelCatalog`: the user's own models, whose names win over the catalogue's
+    /// aliases, with the options they were given.
+    custom: Vec<(String, Option<Value>)>,
+    /// `withClaudeCodeModelRoutes`: the id the backend takes, per catalogue slug.
+    routes: HashMap<String, String>,
+}
+
+impl Scope {
+    pub(super) fn of(config: &Value) -> Self {
+        let custom = custom_model_entries(config).into_iter().map(|model| {
+            let capabilities = model.capabilities.as_ref().map(with_ultracode_toggle);
+            (model.slug, capabilities)
+        });
+        Self {
+            custom: custom.collect(),
+            routes: HashMap::new(),
+        }
     }
-    let catalog = catalog();
-    let found = models(&catalog)
-        .find(|model| model["slug"] == wanted)
-        .or_else(|| {
-            models(&catalog)
-                .find(|model| aliases(model).any(|alias| alias.eq_ignore_ascii_case(wanted)))
+
+    /// Takes the ids Claude Code listed for first-party models; whether there are any.
+    pub(super) fn route(&mut self, reported: &[(String, String)]) -> bool {
+        for (value, stands_for) in reported.iter().filter(|(value, _)| value != "default") {
+            let wire = strip_window(stands_for);
+            let first_party = strip_backend(wire);
+            if first_party == wire {
+                continue;
+            }
+            if let Some(entry) = self.entry(first_party) {
+                self.routes
+                    .entry(entry.slug)
+                    .or_insert_with(|| strip_window(value).to_owned());
+            }
+        }
+        !self.routes.is_empty()
+    }
+
+    pub(super) fn forget_routes(&mut self) {
+        self.routes.clear();
+    }
+
+    /// `pinnedAlias`: a custom model named like one of Claude Code's aliases. One a built-in model
+    /// is routed to is Claude Code's own.
+    pub(super) fn pinned_alias(&self, model: &str, options: &Value) -> Option<String> {
+        let api_model = self.api_model(model, options);
+        let slug = self.model_slug(model).unwrap_or_else(|| model.to_owned());
+        (matches!(api_model.as_str(), "opus" | "sonnet" | "haiku" | "fable") && slug == api_model)
+            .then_some(api_model)
+    }
+
+    /// `resolveClaudeCatalogModel`: exact slugs first, then aliases ignoring case.
+    fn entry(&self, model: &str) -> Option<Entry> {
+        let wanted = model.trim();
+        if wanted.is_empty() {
+            return None;
+        }
+        let catalog = catalog();
+        let is_hidden = |alias: &str| {
+            self.custom
+                .iter()
+                .any(|(slug, _)| slug.eq_ignore_ascii_case(alias))
+        };
+        let custom = || {
+            let (slug, capabilities) = self.custom.iter().find(|(slug, _)| slug == wanted)?;
+            Some(Entry {
+                slug: slug.clone(),
+                capabilities: capabilities.clone()?,
+                runtime: Value::Null,
+            })
+        };
+        let listed = models(&catalog).find(|model| model["slug"] == wanted);
+        if listed.is_none()
+            && let Some(custom) = custom()
+        {
+            return Some(custom);
+        }
+        let found = listed.or_else(|| {
+            models(&catalog).find(|model| {
+                aliases(model).any(|alias| alias.eq_ignore_ascii_case(wanted) && !is_hidden(alias))
+            })
         })?;
-    let profile = &catalog["profiles"][text(&found["profile"])];
-    Some(Entry {
-        slug: text(&found["slug"]).to_owned(),
-        capabilities: with_ultracode_toggle(&profile["capabilities"]),
-        runtime: profile["adapter"]["claudeCode"].clone(),
-    })
+        let profile = &catalog["profiles"][text(&found["profile"])];
+        Some(Entry {
+            slug: text(&found["slug"]).to_owned(),
+            capabilities: with_ultracode_toggle(&profile["capabilities"]),
+            runtime: profile["adapter"]["claudeCode"].clone(),
+        })
+    }
 }
 
 impl Entry {
@@ -548,147 +619,165 @@ fn selected<'a>(options: &'a Value, id: &str) -> Option<&'a Value> {
     selection.get("value")
 }
 
-/// `resolveClaudeCatalogModel(...).model.slug`.
-pub(super) fn model_slug(model: &str) -> Option<String> {
-    entry(model).map(|entry| entry.slug)
-}
-
-/// `resolveClaudeReportedModelSlug`: Claude reports dated ids that the catalogue may not list.
-pub(super) fn reported_slug(reported: &str) -> String {
-    model_slug(reported)
-        .or_else(|| model_slug(strip_date(reported)))
-        .unwrap_or_else(|| reported.to_owned())
-}
-
-/// Whether the model's select option `id` offers `value` (`claudeSubagentModelSelection`).
-pub(super) fn offers_option(model: &str, id: &str, value: &str) -> bool {
-    let Some(entry) = entry(model) else {
-        return false;
-    };
-    let select = entry
-        .descriptor(id)
-        .filter(|descriptor| descriptor["type"] == "select");
-    let options = select.and_then(|descriptor| descriptor["options"].as_array());
-    options.is_some_and(|options| options.iter().any(|option| option["id"] == value))
-}
-
-/// `resolveClaudeCatalogContextWindowTokens`: the fixed window, else the selected window's size.
-pub(super) fn context_window(model: &str, options: &Value) -> Option<i64> {
-    let entry = entry(model)?;
-    if let Some(fixed) = entry.runtime["fixedContextWindowTokens"]
-        .as_i64()
-        .filter(|size| *size != 0)
-    {
-        return Some(fixed);
+impl Scope {
+    /// `resolveClaudeCatalogModel(...).model.slug`.
+    pub(super) fn model_slug(&self, model: &str) -> Option<String> {
+        self.entry(model).map(|entry| entry.slug)
     }
-    let window = entry.choice("contextWindow", &entry.selections(options))?;
-    entry.runtime["contextWindowTokens"][window.as_str()].as_i64()
-}
 
-/// `resolveClaudeCatalogEffort` then `normalizeClaudeCatalogEffort`: the effort Claude Code is
-/// launched with (the catalogue's `effortMap` renames or drops some levels).
-pub(super) fn effort(model: &str, options: &Value) -> Option<String> {
-    let Some(entry) = entry(model) else {
-        let raw = selected(options, "effort")
-            .and_then(Value::as_str)
-            .map(str::trim);
-        return raw.filter(|raw| EFFORTS.contains(raw)).map(str::to_owned);
-    };
-    let effort = entry.choice("effort", &entry.selections(options))?;
-    match entry.runtime["effortMap"].get(&effort) {
-        Some(mapped) => mapped.as_str().map(str::to_owned),
-        None => Some(effort),
+    /// `resolveClaudeReportedModelSlug`: Claude reports dated ids that the catalogue may not list.
+    pub(super) fn reported_slug(&self, reported: &str) -> String {
+        self.model_slug(reported)
+            .or_else(|| self.model_slug(strip_date(reported)))
+            .unwrap_or_else(|| reported.to_owned())
     }
-}
 
-/// `applyClaudePromptEffortPrefix`: an effort Claude Code only knows as a word in the prompt.
-pub(super) fn prompt_text(selection: &Value, prompt: &str) -> String {
-    let trimmed = super::opencode::trim_message_text(prompt);
-    let effort = selected(&selection["options"], "effort")
-        .and_then(Value::as_str)
-        .map(str::trim);
-    let injected = effort == Some("ultrathink")
-        && entry(text(&selection["model"])).is_some_and(|entry| {
-            let descriptors = entry.capabilities["optionDescriptors"].as_array();
-            descriptors.into_iter().flatten().any(|descriptor| {
-                let values = descriptor["promptInjectedValues"].as_array();
-                values.is_some_and(|values| values.iter().any(|value| value == "ultrathink"))
-            })
-        });
-    if !injected
-        || trimmed.is_empty()
-        || super::opencode::starts_with_command(&trimmed)
-        || trimmed.trim_start().starts_with("Ultrathink:")
-    {
-        return trimmed;
+    /// Whether the model's select option `id` offers `value` (`claudeSubagentModelSelection`).
+    pub(super) fn offers_option(&self, model: &str, id: &str, value: &str) -> bool {
+        let Some(entry) = self.entry(model) else {
+            return false;
+        };
+        let select = entry
+            .descriptor(id)
+            .filter(|descriptor| descriptor["type"] == "select");
+        let options = select.and_then(|descriptor| descriptor["options"].as_array());
+        options.is_some_and(|options| options.iter().any(|option| option["id"] == value))
     }
-    format!("Ultrathink:\n{trimmed}")
-}
 
-/// `compileClaudeModelSelection(...).settings`: the selection's switches as Claude settings.
-pub(super) fn selection_settings(model: &str, options: &Value) -> Map<String, Value> {
-    let entry = entry(model);
-    let has_switch = |id: &str| {
-        let descriptor = entry.as_ref().and_then(|entry| entry.descriptor(id));
-        descriptor.is_some_and(|descriptor| descriptor["type"] == "boolean")
-    };
-    let is_on = |id: &str| {
-        selected(options, id)
-            .filter(|value| value.is_boolean())
-            .cloned()
-    };
-    let mut settings = Map::new();
-    if (entry.is_none() || has_switch("thinking"))
-        && let Some(thinking) = is_on("thinking")
-    {
-        settings.insert("alwaysThinkingEnabled".into(), thinking);
+    /// `resolveClaudeCatalogContextWindowTokens`: the fixed window, else the selected window's size.
+    pub(super) fn context_window(&self, model: &str, options: &Value) -> Option<i64> {
+        let entry = self.entry(model)?;
+        if let Some(fixed) = entry.runtime["fixedContextWindowTokens"]
+            .as_i64()
+            .filter(|size| *size != 0)
+        {
+            return Some(fixed);
+        }
+        let window = entry.choice("contextWindow", &entry.selections(options))?;
+        entry.runtime["contextWindowTokens"][window.as_str()].as_i64()
     }
-    if has_switch("fastMode") {
-        settings.insert("fastMode".into(), is_on("fastMode").unwrap_or(json!(false)));
-    }
-    if let Some(entry) = &entry
-        && let Some(descriptor) = entry.descriptor("ultracode")
-    {
-        let selections = entry.selections(options);
-        let chosen = selections
-            .get("ultracode")
-            .filter(|value| value.is_boolean());
-        let value = chosen.unwrap_or(&descriptor["currentValue"]);
-        if value.is_boolean() {
-            settings.insert("ultracode".into(), value.clone());
+
+    /// `resolveClaudeCatalogEffort` then `normalizeClaudeCatalogEffort`: the effort Claude Code is
+    /// launched with (the catalogue's `effortMap` renames or drops some levels).
+    pub(super) fn effort(&self, model: &str, options: &Value) -> Option<String> {
+        let Some(entry) = self.entry(model) else {
+            let raw = selected(options, "effort")
+                .and_then(Value::as_str)
+                .map(str::trim);
+            return raw.filter(|raw| EFFORTS.contains(raw)).map(str::to_owned);
+        };
+        let effort = entry.choice("effort", &entry.selections(options))?;
+        match entry.runtime["effortMap"].get(&effort) {
+            Some(mapped) => mapped.as_str().map(str::to_owned),
+            None => Some(effort),
         }
     }
-    settings
-}
 
-/// `claudeLiveSelectionFlagSettings(compileClaudeModelSelection(...))`: what
-/// `apply_flag_settings` carries for a live selection change.
-pub(super) fn flag_settings(model: &str, options: &Value) -> Value {
-    let selection = selection_settings(model, options);
-    let switch = |id: &str| selection.get(id).cloned().unwrap_or(Value::Null);
-    let mut settings = Map::new();
-    if let Some(effort) = effort(model, options) {
-        settings.insert("effortLevel".into(), Value::String(effort));
+    /// `applyClaudePromptEffortPrefix`: an effort Claude Code only knows as a word in the prompt.
+    pub(super) fn prompt_text(&self, selection: &Value, prompt: &str) -> String {
+        let trimmed = super::opencode::trim_message_text(prompt);
+        let effort = selected(&selection["options"], "effort")
+            .and_then(Value::as_str)
+            .map(str::trim);
+        let injected = effort == Some("ultrathink")
+            && self.entry(text(&selection["model"])).is_some_and(|entry| {
+                let descriptors = entry.capabilities["optionDescriptors"].as_array();
+                descriptors.into_iter().flatten().any(|descriptor| {
+                    let values = descriptor["promptInjectedValues"].as_array();
+                    values.is_some_and(|values| values.iter().any(|value| value == "ultrathink"))
+                })
+            });
+        if !injected
+            || trimmed.is_empty()
+            || super::opencode::starts_with_command(&trimmed)
+            || trimmed.trim_start().starts_with("Ultrathink:")
+        {
+            return trimmed;
+        }
+        format!("Ultrathink:\n{trimmed}")
     }
-    settings.insert("fastMode".into(), switch("fastMode"));
-    settings.insert("ultracode".into(), switch("ultracode"));
-    Value::Object(settings)
-}
 
-/// `resolveClaudeCatalogApiModelId`: the canonical slug plus any option suffix (`[1m]`).
-pub(super) fn api_model(model: &str, options: &Value) -> String {
-    let Some(entry) = entry(model) else {
-        return model.to_owned();
-    };
-    let selections = entry.selections(options);
-    let suffixes = entry.runtime["modelSuffixes"].as_object();
-    let suffix = suffixes.into_iter().flatten().find_map(|(option, values)| {
-        let value = entry.choice(option, &selections)?;
-        values[value.as_str()]
-            .as_str()
-            .filter(|suffix| !suffix.is_empty())
-    });
-    format!("{}{}", entry.slug, suffix.unwrap_or_default())
+    /// `compileClaudeModelSelection(...).settings`: the selection's switches as Claude settings.
+    pub(super) fn selection_settings(&self, model: &str, options: &Value) -> Map<String, Value> {
+        let entry = self.entry(model);
+        let has_switch = |id: &str| {
+            let descriptor = entry.as_ref().and_then(|entry| entry.descriptor(id));
+            descriptor.is_some_and(|descriptor| descriptor["type"] == "boolean")
+        };
+        let is_on = |id: &str| {
+            selected(options, id)
+                .filter(|value| value.is_boolean())
+                .cloned()
+        };
+        let mut settings = Map::new();
+        if (entry.is_none() || has_switch("thinking"))
+            && let Some(thinking) = is_on("thinking")
+        {
+            settings.insert("alwaysThinkingEnabled".into(), thinking);
+        }
+        if has_switch("fastMode") {
+            settings.insert("fastMode".into(), is_on("fastMode").unwrap_or(json!(false)));
+        }
+        if let Some(entry) = &entry
+            && let Some(descriptor) = entry.descriptor("ultracode")
+        {
+            let selections = entry.selections(options);
+            let chosen = selections
+                .get("ultracode")
+                .filter(|value| value.is_boolean());
+            let value = chosen.unwrap_or(&descriptor["currentValue"]);
+            if value.is_boolean() {
+                settings.insert("ultracode".into(), value.clone());
+            }
+        }
+        settings
+    }
+
+    /// `claudeLiveSelectionFlagSettings(compileClaudeModelSelection(...))`: what
+    /// `apply_flag_settings` carries for a live selection change.
+    pub(super) fn flag_settings(&self, model: &str, options: &Value) -> Value {
+        let selection = self.selection_settings(model, options);
+        let switch = |id: &str| selection.get(id).cloned().unwrap_or(Value::Null);
+        let mut settings = Map::new();
+        if let Some(effort) = self.effort(model, options) {
+            settings.insert("effortLevel".into(), Value::String(effort));
+        }
+        settings.insert("fastMode".into(), switch("fastMode"));
+        settings.insert("ultracode".into(), switch("ultracode"));
+        Value::Object(settings)
+    }
+
+    /// `resolveClaudeCatalogApiModelId`: the canonical slug plus any option suffix (`[1m]`), or
+    /// the id the backend takes for it.
+    pub(super) fn api_model(&self, model: &str, options: &Value) -> String {
+        self.named_model(model, options, &self.routes)
+    }
+
+    /// The model's id without any backend's.
+    pub(super) fn own_model(&self, model: &str, options: &Value) -> String {
+        self.named_model(model, options, &HashMap::new())
+    }
+
+    fn named_model(
+        &self,
+        model: &str,
+        options: &Value,
+        routes: &HashMap<String, String>,
+    ) -> String {
+        let Some(entry) = self.entry(model) else {
+            return model.to_owned();
+        };
+        let selections = entry.selections(options);
+        let suffixes = entry.runtime["modelSuffixes"].as_object();
+        let suffix = suffixes.into_iter().flatten().find_map(|(option, values)| {
+            let value = entry.choice(option, &selections)?;
+            values[value.as_str()]
+                .as_str()
+                .filter(|suffix| !suffix.is_empty())
+        });
+        let slug = routes.get(&entry.slug).unwrap_or(&entry.slug);
+        format!("{slug}{}", suffix.unwrap_or_default())
+    }
 }
 
 #[cfg(test)]
@@ -709,8 +798,14 @@ mod tests {
         assert!(options.iter().all(|option| option["id"] != "ultracode"));
 
         let old = json!([{"id": "effort", "value": "ultracode"}]);
-        assert_eq!(effort("opus", &old).as_deref(), Some("xhigh"));
-        assert_eq!(selection_settings("opus", &old)["ultracode"], true);
+        assert_eq!(
+            Scope::default().effort("opus", &old).as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            Scope::default().selection_settings("opus", &old)["ultracode"],
+            true
+        );
     }
 
     #[test]

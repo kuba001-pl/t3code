@@ -9,11 +9,14 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::acp::{AcpError, Inbound};
-use super::codex::{CodexSession, Loaded, SettledTurn, settle_exited_commands, write_by_thread};
+use super::codex::{
+    CodexSession, Loaded, SettledTurn, settle_exited_commands, thread_config, write_by_thread,
+};
 use super::codex_adapter::{CodexTurn, Pending, PendingKind};
 use super::codex_failure::{changed_windows, merge_limits, reset_at};
 use super::codex_items::{APP_READ, readable_app};
 use super::codex_rewind::is_archived_error;
+use super::codex_start::{background_compaction, config_read};
 use super::{Engine, Providers, lock};
 use crate::host::assets::store;
 use crate::orchestration::str_field;
@@ -97,6 +100,19 @@ impl CodexSession {
         Ok(())
     }
 
+    /// `unsubscribe`, then Codex's own word that it closed the thread.
+    pub(super) async fn unsubscribe_and_await_closed(&self, native: &str) -> Result<(), AcpError> {
+        self.unsubscribe(native).await?;
+        let closed = lock(&self.closing)
+            .get(native)
+            .map(watch::Sender::subscribe);
+        if let Some(mut closed) = closed {
+            // Closing the thread drops its sender.
+            let _ = closed.changed().await;
+        }
+        Ok(())
+    }
+
     /// `resumeNativeThread`: an archived thread is unarchived, and one Codex still closes is
     /// waited for.
     pub(super) async fn resume_thread(
@@ -131,6 +147,30 @@ impl CodexSession {
             lock(&self.reported).settings(native, resumed["model"].as_str());
         }
         Ok(())
+    }
+
+    /// Loads a thread Codex unloaded, with its own saved settings: the session's model and folder
+    /// belong to whichever thread opened this app-server.
+    pub(super) async fn load_idle(
+        &self,
+        providers: &Providers,
+        thread_id: &str,
+        native: &str,
+    ) -> Result<(), AcpError> {
+        // Codex resumes in the thread's saved folder, whose project config can add servers.
+        let read = self.client.request(
+            "thread/read",
+            json!({"threadId": native, "includeTurns": false}),
+        );
+        let read = tokio::time::timeout(Duration::from_secs(10), read).await;
+        let read = read.ok().and_then(Result::ok).unwrap_or_default();
+        let codex_config = config_read(&self.client(), &read["thread"]["cwd"]).await;
+        let compaction = background_compaction(providers);
+        let mcp = providers.mcp.read(thread_id);
+        let config = thread_config(thread_id, None, &codex_config, mcp.as_ref(), compaction);
+        let params = json!({"threadId": native, "excludeTurns": true, "config": config});
+        self.resume_thread(native, params, &codex_config, compaction)
+            .await
     }
 
     /// `thread/closed`: the thread's terminals ended with it, without a word about their commands.

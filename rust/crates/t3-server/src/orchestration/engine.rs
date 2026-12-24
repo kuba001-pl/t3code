@@ -210,6 +210,11 @@ impl Engine {
             return Ok(());
         }
         self.write_decided(move |connection| {
+            if let Some(run) = sink::restarted_run(connection, &events)
+                .map_err(|error| Refusal(error.to_string()))?
+            {
+                return Err(Refusal(format!("Run {run} has already ended.")));
+            }
             if owned {
                 events.retain(|event| {
                     event.kind != "provider-thread.updated"

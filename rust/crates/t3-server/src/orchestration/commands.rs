@@ -12,6 +12,7 @@ use super::engine::{Plan, Refusal, require};
 use super::ids;
 use super::sink::{Effect, Event, read_payload};
 use super::str_field;
+use crate::provider::LiveSessions;
 
 pub const RUN_STOPPED_BY_USER: &str = "Stopped by user";
 const WORKSPACE_PREPARATION_INPUT: &str = "Preparing workspace";
@@ -104,23 +105,7 @@ pub(super) fn active_or_capturing_run(
     let Some(mut run) = latest else {
         return Ok(None);
     };
-    if str_field(&run, "status") != Some("completed")
-        || run.get("checkpointId").is_some_and(|c| !c.is_null())
-    {
-        return Ok(None);
-    }
-    let capturing: bool = connection
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox
-             WHERE effect_id = ?1 AND status IN ('pending', 'running'))",
-            [format!(
-                "effect:checkpoint.capture:{}",
-                str_field(&run, "id").unwrap_or_default()
-            )],
-            |row| row.get(0),
-        )
-        .map_err(sql)?;
-    if !capturing {
+    if !awaits_capture(connection, &run)? {
         return Ok(None);
     }
     run["status"] = json!("waiting");
@@ -1202,6 +1187,43 @@ pub(super) fn run_interrupted(
         .map_err(sql)
 }
 
+/// A Stop that the provider carried out ended the run.
+pub(super) fn run_stopped(
+    connection: &Connection,
+    thread_id: &str,
+    run_id: &str,
+) -> Result<bool, Refusal> {
+    connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items
+               WHERE thread_id = ?1 AND run_id = ?2 AND type = 'run_interrupt_request'
+                 AND status = 'completed')",
+            [thread_id, run_id],
+            |row| row.get(0),
+        )
+        .map_err(sql)
+}
+
+/// `awaitsCheckpointCapture`: a completed run whose checkpoint is still being captured.
+pub(super) fn awaits_capture(connection: &Connection, run: &Value) -> Result<bool, Refusal> {
+    if str_field(run, "status") != Some("completed")
+        || run.get("checkpointId").is_some_and(|c| !c.is_null())
+    {
+        return Ok(false);
+    }
+    connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox
+             WHERE effect_id = ?1 AND status IN ('pending', 'running'))",
+            [format!(
+                "effect:checkpoint.capture:{}",
+                str_field(run, "id").unwrap_or_default()
+            )],
+            |row| row.get(0),
+        )
+        .map_err(sql)
+}
+
 /// The run a continuation continues (restart, then usage limit, then manual).
 fn continued_run_id(command: &MessageDispatch) -> Option<&str> {
     [
@@ -1231,6 +1253,76 @@ fn continued_output_schema(
     Ok(run
         .and_then(|run| run.get("outputSchema").cloned())
         .filter(Value::is_object))
+}
+
+/// What a dispatched run carries from its command beside its own fields: when its work started,
+/// the run it continues and the output it is asked for.
+pub(super) fn stamp_run(
+    connection: &Connection,
+    command: &MessageDispatch,
+    creation_source: &str,
+    run: &mut Value,
+) -> Result<(), Refusal> {
+    let thread_id = command.thread_id.as_str();
+    let trigger = json!({
+        "createdBy": message_actor(command),
+        "creationSource": creation_source,
+        "senderThreadId": command.extra.get("senderThreadId"),
+        "notification": command.extra.get("notification"),
+        "delegatedCompletion": command.extra.get("delegatedCompletion"),
+    });
+    if let Some(started) = super::delivery::wake_work_started_at(
+        connection,
+        thread_id,
+        &trigger,
+        command.extra.contains_key("restartContinuationOfRunId"),
+        "immediate",
+    )? {
+        run["workStartedAt"] = started;
+    }
+    stamp_continuation(connection, thread_id, command, run)?;
+    if let Some(schema) = output_schema(command)?.or(continued_output_schema(connection, command)?)
+    {
+        run["outputSchema"] = schema;
+    }
+    *run = canonical_run(run.take());
+    Ok(())
+}
+
+/// A background result or notification in the message that starts its turn.
+pub(super) fn stamp_notice(
+    connection: &Connection,
+    command: &MessageDispatch,
+    message_events: &mut [Event],
+) -> Result<(), Refusal> {
+    let thread_id = command.thread_id.as_str();
+    if let Some(completion) = delegated_completion(command) {
+        let text = super::delivery::wake_message_text(connection, thread_id, completion)?;
+        let tasks = super::delegation::subagents(connection, thread_id)?;
+        let mut message = Value::Null;
+        for event in message_events.iter_mut() {
+            event.payload["text"] = json!(text);
+            if event.kind == "message.updated" {
+                event.payload["delegatedCompletion"] = completion.clone();
+                event.payload = super::delegation::canonical_message(event.payload.take());
+                message = event.payload.clone();
+            } else {
+                event.payload =
+                    super::notification::turn_item(event.payload.take(), &message, &tasks);
+            }
+        }
+    } else if let Some(notification) = command.extra.get("notification").filter(|n| n.is_object()) {
+        let message = json!({"notification": notification});
+        for event in message_events.iter_mut() {
+            if event.kind == "message.updated" {
+                event.payload["notification"] = notification.clone();
+                event.payload = super::delegation::canonical_message(event.payload.take());
+            } else {
+                event.payload = super::notification::turn_item(event.payload.take(), &message, &[]);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The run's continuation links, and the delegated task a restart continuation carries on.
@@ -1330,6 +1422,7 @@ pub(super) fn stamp_user_message(events: &mut [Event], command: &Map<String, Val
         ("scheduledTaskId", Value::is_string as fn(&Value) -> bool),
         ("senderThreadId", Value::is_string),
         ("linkedSender", Value::is_object),
+        ("idleCompaction", Value::is_string),
     ]
     .into_iter()
     .filter_map(|(key, is_given)| Some((key, command.get(key).filter(|value| is_given(value))?)))
@@ -1357,79 +1450,94 @@ pub(super) fn stamp_user_message(events: &mut [Event], command: &Map<String, Val
 
 pub(super) const FRESH_CONTEXT_DETACH_REASON: &str = "Started a fresh session.";
 
-/// `sessionsReleasedByFreshContext`: a provider that hosts one native thread per session keeps
-/// the old conversation alive otherwise. Background-work probes are not ported.
+/// The sessions a fresh start ends: the old conversation's own process, and another provider's
+/// when the message also switches (`sessionsReleasedByFreshContext`, `releasableSessions`).
 fn fresh_context_detaches(
     connection: &Connection,
+    command: &MessageDispatch,
     thread: &Value,
-    command_id: &str,
-    keep_session: Option<&str>,
+    selection: &Value,
+    settings: &Map<String, Value>,
+    busy_sessions: &[String],
     now: &str,
 ) -> Result<(Vec<Event>, Vec<Effect>), Refusal> {
+    use super::queued_start::{is_live, plan_switch, thread_sessions};
+    let thread_id = command.thread_id.as_str();
+    let command_id = command.command_id.as_str();
+    let candidates = super::switch::provider_threads(connection, thread_id)?;
+    let sessions = thread_sessions(connection, thread_id)?;
+    let active = candidates
+        .iter()
+        .find(|candidate| candidate["id"] == thread["activeProviderThreadId"]);
+    let switched = active.filter(|active| active["providerInstanceId"] != selection["instanceId"]);
+    let released = match switched {
+        Some(active) => {
+            let mut current = thread["modelSelection"].clone();
+            current["instanceId"] = active["providerInstanceId"].clone();
+            plan_switch(
+                settings,
+                thread,
+                &current,
+                selection,
+                &sessions,
+                &candidates,
+            )?
+            .release
+        }
+        None => Vec::new(),
+    };
     let mut events = Vec::new();
     let mut effects = Vec::new();
-    let Some(active) = str_field(thread, "activeProviderThreadId") else {
-        return Ok((events, effects));
-    };
-    let Some(provider_thread) = read_payload(
-        connection,
-        "orchestration_v2_projection_provider_threads",
-        "provider_thread_id",
-        active,
-    )
-    .map_err(sql)?
-    else {
-        return Ok((events, effects));
-    };
-    let Some(session_id) = str_field(&provider_thread, "providerSessionId") else {
-        return Ok((events, effects));
-    };
-    if Some(session_id) == keep_session {
-        return Ok((events, effects));
+    for session in sessions.iter().filter(|session| is_live(session)) {
+        let id = str_field(session, "id").unwrap_or_default();
+        let ends_conversation = active
+            .is_some_and(|active| str_field(active, "providerSessionId") == Some(id))
+            && session["capabilities"]["sessions"]["supportsMultipleProviderThreadsPerSession"]
+                != json!(true);
+        if !ends_conversation && !released.iter().any(|known| known == id) {
+            continue;
+        }
+        if busy_sessions.iter().any(|busy| busy == id) {
+            // A schedule has nobody to wait or press Stop, so the busy session stays up.
+            if command
+                .extra
+                .get("scheduledTaskId")
+                .is_some_and(Value::is_string)
+            {
+                continue;
+            }
+            return Err(Refusal(
+                "The current session is still running background agents or commands, and a fresh session would end them. Wait for them to finish, or press Stop, then send the message again.".into(),
+            ));
+        }
+        events.push(
+            Event::new(
+                thread_id,
+                "provider-session.detached",
+                now,
+                json!({"providerSessionId": id, "detachedAt": now, "reason": FRESH_CONTEXT_DETACH_REASON}),
+            )
+            .driver(str_field(session, "driver"))
+            .instance(str_field(session, "providerInstanceId")),
+        );
+        effects.push(Effect {
+            id: format!("effect:{command_id}:provider-session.detach:{id}"),
+            command_id: command_id.to_owned(),
+            thread_id: thread_id.to_owned(),
+            request: json!({
+                "type": "provider-session.detach",
+                "providerSessionId": id,
+                "detail": FRESH_CONTEXT_DETACH_REASON,
+            }),
+        });
     }
-    let Some(session) = read_payload(
-        connection,
-        "orchestration_v2_projection_provider_sessions",
-        "provider_session_id",
-        session_id,
-    )
-    .map_err(sql)?
-    else {
-        return Ok((events, effects));
-    };
-    if matches!(str_field(&session, "status"), Some("stopped" | "error"))
-        || session["capabilities"]["sessions"]["supportsMultipleProviderThreadsPerSession"] == true
-    {
-        return Ok((events, effects));
-    }
-    let thread_id = str_field(thread, "id").unwrap_or_default();
-    events.push(
-        Event::new(
-            thread_id,
-            "provider-session.detached",
-            now,
-            json!({"providerSessionId": session_id, "detachedAt": now, "reason": FRESH_CONTEXT_DETACH_REASON}),
-        )
-        .driver(str_field(&session, "driver"))
-        .instance(str_field(&session, "providerInstanceId")),
-    );
-    effects.push(Effect {
-        id: format!("effect:{command_id}:provider-session.detach:{session_id}"),
-        command_id: command_id.to_owned(),
-        thread_id: thread_id.to_owned(),
-        request: json!({
-            "type": "provider-session.detach",
-            "providerSessionId": session_id,
-            "detail": FRESH_CONTEXT_DETACH_REASON,
-        }),
-    });
     Ok((events, effects))
 }
 
 pub fn decide_message_dispatch(
     connection: &Connection,
     command: &MessageDispatch,
-    live_sessions: &[String],
+    live_sessions: &LiveSessions,
     settings: &Map<String, Value>,
 ) -> Result<Plan, Refusal> {
     let thread_id = command.thread_id.as_str();
@@ -1462,8 +1570,56 @@ pub fn decide_message_dispatch(
             });
         }
     }
+    let extra = |key: &str| command.extra.get(key).and_then(Value::as_str);
+    if let Some(source) = extra("manualContinuationOfRunId") {
+        super::limit_recovery::check_manual(
+            connection,
+            thread_id,
+            source,
+            matches!(
+                command.dispatch_mode,
+                t3_protocol::commands::DispatchMode::StartImmediately
+            ),
+        )?;
+    }
+    if let Some(source) = extra("usageLimitContinuationOfRunId")
+        && let Some(event) = super::limit_recovery::stale_resume(
+            connection,
+            thread_id,
+            &command.command_id,
+            source,
+            extra("usageLimitRecoveryRequestId"),
+        )?
+    {
+        return Ok(Plan {
+            events: vec![event],
+            effects: Vec::new(),
+        });
+    }
+    if extra("idleCompaction") == Some("beforeCacheExpires")
+        && let Some(event) = super::idle_compaction::refuse_busy(connection, thread_id)?
+    {
+        return Ok(Plan {
+            events: vec![event],
+            effects: Vec::new(),
+        });
+    }
     let thread = thread(connection, thread_id)?;
     super::pr_watch::refuse_native_subagent(&thread)?;
+    let dispatchable;
+    let command = match delegated_completion(command) {
+        Some(completion) => {
+            let mut wake = command.clone();
+            let completion = super::delivery::dispatchable(connection, command, completion)?;
+            wake.extra.insert("delegatedCompletion".into(), completion);
+            dispatchable = wake;
+            &dispatchable
+        }
+        None => command,
+    };
+    if let Some(target) = super::steer::wake_target(connection, command, live_sessions)? {
+        return decide_steer(connection, command, &target, false, live_sessions, settings);
+    }
     if let Some(run) = active_or_capturing_run(connection, thread_id)? {
         return match super::steer::route(connection, command, &run, settings)? {
             super::steer::Route::Queue {
@@ -1491,7 +1647,14 @@ pub fn decide_message_dispatch(
                     &command.text,
                     command.attachments.len(),
                 )?;
-                decide_steer(connection, command, &target, force_restart, live_sessions)
+                decide_steer(
+                    connection,
+                    command,
+                    &target,
+                    force_restart,
+                    live_sessions,
+                    settings,
+                )
             }
         };
     }
@@ -1571,6 +1734,7 @@ pub fn decide_message_dispatch(
             &model_selection,
             settings,
             merge_backs,
+            &live_sessions.busy,
         );
     }
     let ordinal = next_run_ordinal(connection, thread_id)?;
@@ -1601,9 +1765,11 @@ pub fn decide_message_dispatch(
         let session_id = ids::provider_session(&instance_id, thread_id);
         fresh_detaches = fresh_context_detaches(
             connection,
+            command,
             &thread,
-            &command.command_id,
-            Some(&session_id),
+            &model_selection,
+            settings,
+            &live_sessions.busy,
             &now,
         )?;
         provider_thread = json!({
@@ -1710,32 +1876,8 @@ pub fn decide_message_dispatch(
     {
         created.payload["contextHandoffId"] = merge.handoff["id"].clone();
     }
-    let trigger = json!({
-        "createdBy": message_actor(command),
-        "creationSource": creation_source,
-        "senderThreadId": command.extra.get("senderThreadId"),
-        "notification": command.extra.get("notification"),
-        "delegatedCompletion": command.extra.get("delegatedCompletion"),
-    });
-    if let Some(started) = super::delivery::wake_work_started_at(
-        connection,
-        thread_id,
-        &trigger,
-        command.extra.contains_key("restartContinuationOfRunId"),
-        "immediate",
-    )? && let Some(created) = run_events.iter_mut().find(|e| e.kind == "run.created")
-    {
-        created.payload["workStartedAt"] = started;
-        created.payload = canonical_run(created.payload.take());
-    }
     if let Some(created) = run_events.iter_mut().find(|e| e.kind == "run.created") {
-        stamp_continuation(connection, thread_id, command, &mut created.payload)?;
-    }
-    if let Some(schema) = output_schema(command)?.or(continued_output_schema(connection, command)?)
-        && let Some(created) = run_events.iter_mut().find(|e| e.kind == "run.created")
-    {
-        created.payload["outputSchema"] = schema;
-        created.payload = canonical_run(created.payload.take());
+        stamp_run(connection, command, &creation_source, &mut created.payload)?;
     }
     if fresh && let Some(created) = run_events.iter_mut().find(|e| e.kind == "run.created") {
         created.payload["freshContext"] = json!(true);
@@ -1762,7 +1904,7 @@ pub fn decide_message_dispatch(
                 run: &run,
                 node: &node,
                 provider_thread_id: &provider_thread_id,
-                ordinal,
+                ordinal: ordinal * 100 - 1,
                 title: "Merge-back context",
                 handoff: &merge.handoff,
                 source_runs: &[&merge.source_run],
@@ -1803,32 +1945,7 @@ pub fn decide_message_dispatch(
         event.payload["followsThreadSelection"] = json!(true);
         event.payload = super::delegation::canonical_message(event.payload.take());
     }
-    if let Some(completion) = delegated_completion(command) {
-        let text = super::delivery::wake_message_text(connection, thread_id, completion)?;
-        let tasks = super::delegation::subagents(connection, thread_id)?;
-        let mut message = Value::Null;
-        for event in &mut message_events {
-            event.payload["text"] = json!(text);
-            if event.kind == "message.updated" {
-                event.payload["delegatedCompletion"] = completion.clone();
-                event.payload = super::delegation::canonical_message(event.payload.take());
-                message = event.payload.clone();
-            } else {
-                event.payload =
-                    super::notification::turn_item(event.payload.take(), &message, &tasks);
-            }
-        }
-    } else if let Some(notification) = command.extra.get("notification").filter(|n| n.is_object()) {
-        let message = json!({"notification": notification});
-        for event in &mut message_events {
-            if event.kind == "message.updated" {
-                event.payload["notification"] = notification.clone();
-                event.payload = super::delegation::canonical_message(event.payload.take());
-            } else {
-                event.payload = super::notification::turn_item(event.payload.take(), &message, &[]);
-            }
-        }
-    }
+    stamp_notice(connection, command, &mut message_events)?;
     events.extend(message_events);
     events.extend(fresh_detaches.0);
     effects.extend(fresh_detaches.1);
@@ -1850,31 +1967,51 @@ fn decide_steer(
     command: &MessageDispatch,
     target: &str,
     force_restart: bool,
-    live_sessions: &[String],
+    live_sessions: &LiveSessions,
+    settings: &Map<String, Value>,
 ) -> Result<Plan, Refusal> {
     let thread_id = command.thread_id.as_str();
     let thread = super::mutations::load_thread(connection, thread_id)?;
     refuse_inactive_thread(&thread, thread_id)?;
     let now = crate::time::now_iso();
     let (mut events, mut effects, _) = dispatch_preamble(connection, &thread, command, &now)?;
-    let model_selection = match &command.model_selection {
-        Some(selection) => serde_json::to_value(selection).map_err(json_error)?,
-        None => super::or_null(&thread, "modelSelection"),
+    let completion = delegated_completion(command).cloned();
+    let text = match &completion {
+        Some(completion) => super::delivery::wake_message_text(connection, thread_id, completion)?,
+        None => command.text.clone(),
+    };
+    let notice = completion
+        .map(|completion| ("delegatedCompletion", completion))
+        .or_else(|| {
+            let notification = command.extra.get("notification")?;
+            (!notification.is_null()).then(|| ("notification", notification.clone()))
+        });
+    // A wake runs on what the turn it joins already runs on.
+    let target_selection = match &notice {
+        Some(_) => super::delivery::run_by_id(connection, target)?
+            .map(|run| super::or_null(&run, "modelSelection"))
+            .filter(|selection| !selection.is_null()),
+        None => None,
+    };
+    let model_selection = match (target_selection, &command.model_selection) {
+        (Some(selection), _) => selection,
+        (None, Some(selection)) => serde_json::to_value(selection).map_err(json_error)?,
+        (None, None) => super::or_null(&thread, "modelSelection"),
     };
     let input = super::steer::SteerInput {
+        settings,
         command_id: command.command_id.as_str(),
         promoted: false,
         thread_id,
         message_id: command.message_id.as_str(),
-        text: &command.text,
+        text: &text,
         attachments: serde_json::to_value(&command.attachments).map_err(json_error)?,
         context: command.extra.get("context").cloned(),
         created_by: json!(message_actor(command)),
         creation_source: json!(enum_text(&command.creation_source).unwrap_or_else(|| "web".into())),
         model_selection,
         sender: super::steer::sender_fields(&json!(command.extra)),
-        carries_selection: delegated_completion(command).is_none()
-            && command.extra.get("notification").is_none_or(Value::is_null),
+        notice,
     };
     let (steer_events, steer_effects) =
         super::steer::steer_into_run(connection, &input, target, force_restart, live_sessions)?;
@@ -2247,6 +2384,13 @@ fn decide_queue_message(
     }
     if let Some(sender) = command.extra.get("linkedSender").filter(|s| s.is_object()) {
         message["linkedSender"] = sender.clone();
+    }
+    if let Some(kind) = command
+        .extra
+        .get("idleCompaction")
+        .filter(|kind| kind.is_string())
+    {
+        message["idleCompaction"] = kind.clone();
     }
     if follows_thread {
         message["followsThreadSelection"] = json!(true);
@@ -3122,7 +3266,14 @@ pub fn decide_interrupt(
             str_field(&run, "userMessageId").unwrap_or_default(),
         )?;
         let owner = super::cohort::wake_owner(message.as_ref()).map_or(run_id.clone(), |o| o.0);
-        super::mutations::hold_stopped_thread(connection, thread_id, Some(&owner), &now, events)
+        super::mutations::hold_stopped_thread(
+            connection,
+            thread_id,
+            command_id,
+            Some(&owner),
+            &now,
+            events,
+        )
     };
     let stop_tasks = Effect {
         id: format!("effect:{command_id}:delegated-tasks.stop"),
@@ -3138,6 +3289,13 @@ pub fn decide_interrupt(
             return Err(not_interruptible());
         }
         // Stopped before the provider turn started: settle the run here.
+        super::mutations::cancel_unsettled(
+            connection,
+            &[thread_id.to_owned()],
+            &["provider-turn.start", "provider-turn.restart"],
+            &format!("Run {run_id} was interrupted before its provider turn started."),
+            &now,
+        )?;
         let attempt = require(
             connection,
             "orchestration_v2_projection_run_attempts",
@@ -3544,7 +3702,14 @@ pub fn decide_thread_stop(
     if target.is_none() {
         super::force_stop::end_stale_subagents(connection, thread_id, &mut events, &now)?;
     }
-    super::mutations::hold_stopped_thread(connection, thread_id, None, &now, &mut events)?;
+    super::mutations::hold_stopped_thread(
+        connection,
+        thread_id,
+        command_id,
+        None,
+        &now,
+        &mut events,
+    )?;
     super::stop_tasks::cancel_idle_orphans(connection, thread_id, &now, &mut events)?;
     Ok(Plan {
         events,

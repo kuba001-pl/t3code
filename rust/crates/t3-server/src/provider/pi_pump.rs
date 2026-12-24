@@ -54,6 +54,8 @@ pub(super) enum Control {
     },
     /// Nobody takes the run Pi's own work asked for.
     RefuseWake,
+    /// Whether that work still waits for its run.
+    WakeWaits(oneshot::Sender<bool>),
     Rewind(Reply<()>),
     /// The rewind is over; `moved` when Pi holds another file now.
     Rewound {
@@ -340,6 +342,9 @@ impl Pump {
                 let _ = reply.send(answered);
             }
             Control::RefuseWake => self.stop_wake().await,
+            Control::WakeWaits(reply) => {
+                let _ = reply.send(self.wake.is_some() && !self.stopping());
+            }
             Control::Rewind(reply) => {
                 let refusal = if self.current.is_some() {
                     Some("Cannot roll back while a Pi turn is active")
@@ -734,15 +739,18 @@ impl Pump {
         }
         self.write(vec![self.session.status_event("running", None)])
             .await;
-        self.providers
-            .continuations
-            .offer(continuations::dispatch_command(
+        self.providers.continuations.offer(continuations::Offer {
+            command: continuations::dispatch_command(
                 &self.session.thread_id,
                 "Background task completed.",
                 json!({"source": {"kind": "background_task"}, "outcome": "updated",
                     "summary": "Background activity updated"}),
                 "provider",
-            ));
+            ),
+            work: Some(Arc::new(super::pi::OfferedWake(Arc::downgrade(
+                &self.session,
+            )))),
+        });
         // The wake's run holds the session now.
         self.runs.release_all();
     }
@@ -920,7 +928,7 @@ impl Pump {
             "message_end" if record["message"]["role"] == "assistant" => {
                 live.writer.emit(turn.on_assistant_end(&record["message"]));
                 // Some providers report usage only here, and a background compaction starts on it.
-                if pi_compaction::enabled(&self.providers) {
+                if super::background_compaction::enabled(&self.providers) {
                     live.writer
                         .emit(turn.live_usage(&record["message"]["usage"]));
                 }

@@ -57,7 +57,7 @@ fn label_for(table: &[(&str, &str)], id: &str) -> String {
 }
 
 /// `mapCodexModelCapabilities`.
-fn model_capabilities(model: &Value) -> Value {
+pub(super) fn model_capabilities(model: &Value) -> Value {
     let slug = model["model"].as_str().unwrap_or_default();
     let default_effort = if slug.contains("astra") && slug.starts_with("gpt-6-astra") {
         Some("medium")
@@ -477,6 +477,7 @@ async fn read_report(
     cwd: &Path,
     spawned_ms: i64,
     deadline: Instant,
+    managed: bool,
 ) -> Result<Report, AcpError> {
     let version = initialize["userAgent"]
         .as_str()
@@ -506,9 +507,10 @@ async fn read_report(
     };
     let config = async {
         let config = read_config(client, deadline).await;
-        let native = config
-            .as_ref()
-            .is_some_and(|config| spends_native_quota(&account, config));
+        let native = !managed
+            && config
+                .as_ref()
+                .is_some_and(|config| spends_native_quota(&account, config));
         let usage = if native {
             Some(read_usage(client, deadline).await)
         } else {
@@ -529,10 +531,10 @@ async fn read_report(
 }
 
 /// The snapshot fields a report gives (`checkCodexProviderStatus`).
-fn describe(report: Report, instance: &Value) -> Value {
+fn describe(report: Report, instance: &Value, managed: bool) -> Value {
     let checked_at = now_iso();
     let account = &report.account["account"];
-    let signed_out = account.is_null() && report.account["requiresOpenaiAuth"] == true;
+    let signed_out = !managed && account.is_null() && report.account["requiresOpenaiAuth"] == true;
     let read = report.usage.as_ref().and_then(|usage| usage.as_ref().ok());
     let mut message = None;
     let mut auth = json!({"status": "unauthenticated"});
@@ -614,7 +616,7 @@ fn probe_launch(instance: &Value) -> Launch {
     launch
 }
 
-async fn initialize(client: &AcpClient) -> Result<Value, AcpError> {
+pub(super) async fn initialize(client: &AcpClient) -> Result<Value, AcpError> {
     let params = codex::initialize_params(false);
     let initialize = client.request("initialize", params).await?;
     client.notify("initialized", Value::Null).await?;
@@ -647,6 +649,15 @@ async fn stop_after_startup_work(client: Arc<AcpClient>) {
 
 /// `checkCodexProviderStatus`: the machine-wide status of an instance.
 pub(super) async fn probe(instance: &Value, cwd: &Path) -> Value {
+    probe_as(instance, cwd, false).await
+}
+
+/// The same for a managed Codex, whose account is T3's and not Codex's.
+pub(super) async fn probe_managed(instance: &Value, cwd: &Path) -> Value {
+    probe_as(instance, cwd, true).await
+}
+
+async fn probe_as(instance: &Value, cwd: &Path, managed: bool) -> Value {
     let launch = probe_launch(instance);
     let failed = |installed: bool, version: Option<String>, message: String| {
         json!({"installed": installed, "version": version, "status": "error",
@@ -672,7 +683,7 @@ pub(super) async fn probe(instance: &Value, cwd: &Path) -> Value {
         let initialize = initialize(&client).await?;
         opened = true;
         let deadline = started + TIMEOUT - DISCOVERY_MARGIN;
-        read_report(&client, &initialize, cwd, spawned_ms, deadline).await
+        read_report(&client, &initialize, cwd, spawned_ms, deadline, managed).await
     };
     let read = tokio::time::timeout_at(started + TIMEOUT, read).await;
     let exit = client.exit_status();
@@ -682,7 +693,7 @@ pub(super) async fn probe(instance: &Value, cwd: &Path) -> Value {
         client.shutdown(KILL_GRACE).await;
     }
     let error = match read {
-        Ok(Ok(report)) => return describe(report, instance),
+        Ok(Ok(report)) => return describe(report, instance, managed),
         Err(_) => {
             let message = "Timed out while checking Codex app-server provider status.";
             return failed(true, None, message.into());
@@ -832,6 +843,23 @@ pub(super) async fn scan(
     Some(parse_skills(&listed, &cwd))
 }
 
+/// `probeCodexSkillsForCwd`: the same on a process of its own.
+pub(super) async fn scan_once(instance: &Value, cwd: &Path) -> Option<Vec<Value>> {
+    let read = async {
+        let (client, _inbound) = probe_launch(instance).spawn(cwd, "codex skills").await?;
+        let listed = async {
+            initialize(&client).await?;
+            let params = json!({"cwds": [cwd.display().to_string()]});
+            client.request("skills/list", params).await
+        };
+        let listed = tokio::time::timeout(SCAN_TIMEOUT, listed).await;
+        tokio::spawn(async move { client.shutdown(KILL_GRACE).await });
+        listed.unwrap_or(Err(AcpError::Closed))
+    };
+    let listed = read.await.ok()?;
+    Some(parse_skills(&listed, &cwd.display().to_string()))
+}
+
 /// `probeCodexUsageLimits`: only the usage, and the account it belongs to. `None` when signed out.
 pub(super) async fn probe_usage(
     helpers: &Arc<Helpers>,
@@ -963,7 +991,7 @@ fn parse_skills(response: &Value, cwd: &str) -> Vec<Value> {
 }
 
 /// `CODEX_SLASH_COMMANDS`.
-fn slash_commands() -> Value {
+pub(super) fn slash_commands() -> Value {
     json!([
         {"name": "compact", "description": "Summarize the conversation and reduce context usage"},
         {"name": "goal", "description": "Set a goal Codex keeps working toward until it is done",
