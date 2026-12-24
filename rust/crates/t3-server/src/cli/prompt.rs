@@ -312,7 +312,7 @@ pub fn login_actions() -> (
                 Key::Text(text) if text.eq_ignore_ascii_case("h") => {
                     send.send(LoginAction::Headless)
                 }
-                Key::Quit { .. } => return,
+                Key::Escape | Key::Quit { .. } => return,
                 _ => Ok(()),
             };
             if sent.is_err() {

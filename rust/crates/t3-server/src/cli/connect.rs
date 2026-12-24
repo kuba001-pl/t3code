@@ -50,10 +50,13 @@ impl From<TokenError> for Failure {
             TokenError::Refresh { .. } => "CloudCliCredentialRefreshError",
             TokenError::Read => "CloudCliCredentialReadError",
             TokenError::Authorization { .. } => "CloudCliAuthorizationError",
-            TokenError::Timeout => "CloudCliAuthorizationTimeoutError",
+            TokenError::Timeout { .. } => "CloudCliAuthorizationTimeoutError",
             TokenError::Denied => "CloudCliAuthorizationDeniedError",
         };
-        Self::error(tag, error)
+        match error.cause() {
+            Some(cause) => Self::error(tag, format!("{error} {{\n  [cause]: {cause}\n}}")),
+            None => Self::error(tag, error),
+        }
     }
 }
 
@@ -279,7 +282,9 @@ impl Cloud {
 
     async fn unlink_at_relay(&self) -> Result<RelayUnlink, String> {
         let token = self.connect.tokens.existing().await;
-        let Some(token) = token.map_err(|error| error.to_string())? else {
+        let Some(token) =
+            token.map_err(|error| format!("CloudCliCredentialRefreshError: {error}"))?
+        else {
             return Ok(RelayUnlink::NotAuthenticated);
         };
         let relay_url = public_config::relay_url().ok_or("The relay URL is not configured.")?;
@@ -297,7 +302,7 @@ impl Cloud {
             |body| body["ok"].as_bool(),
         )
         .await
-        .map_err(|error: RelayError| error.message)?;
+        .map_err(|error: RelayError| error.logged())?;
         Ok(if removed {
             RelayUnlink::Revoked
         } else {
@@ -402,8 +407,10 @@ fn alert_box(text: &str) -> String {
 /// record of this environment, so those outcomes say where to remove it.
 fn report_disconnect(live: &LiveUnlink, relay: &Result<RelayUnlink, String>, sign_out: bool) {
     let failed = |operation: &str, cause: &str| {
+        // As `util.inspect` quotes a string.
+        let quote = if cause.contains('\'') { '"' } else { '\'' };
         super::warn(&format!(
-            "T3 Connect disconnect operation failed. {{ operation: '{operation}', clearAuthorization: {sign_out}, cause: '{cause}' }}"
+            "T3 Connect disconnect operation failed. {{\n  operation: '{operation}',\n  clearAuthorization: {sign_out},\n  cause: {quote}{cause}{quote}\n}}"
         ));
     };
     if let LiveUnlink::Failed(cause) = live {

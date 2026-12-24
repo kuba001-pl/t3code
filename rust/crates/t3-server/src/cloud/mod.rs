@@ -10,7 +10,7 @@ pub mod host_request;
 pub mod http;
 pub mod jwt;
 pub mod keys;
-mod ledger;
+pub(crate) mod ledger;
 pub mod link;
 pub mod public_config;
 pub mod reachability;

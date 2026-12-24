@@ -538,6 +538,20 @@ fn activity(
     Some(state)
 }
 
+/// The proof signs the state as it was built; the body carries it in the order of the wire schema.
+fn in_wire_order(activity: &Value) -> Value {
+    let mut fields: Vec<_> = activity.as_object().into_iter().flatten().collect();
+    if let Some(at) = fields.iter().position(|(key, _)| *key == "detail") {
+        let detail = fields.remove(at);
+        let after = fields.iter().position(|(key, _)| *key == "headline");
+        fields.insert(after.map_or(at, |headline| headline + 1), detail);
+    }
+    let ordered = fields
+        .into_iter()
+        .map(|(key, value)| (key.clone(), value.clone()));
+    Value::Object(ordered.collect())
+}
+
 fn is_terminal(activity: &Value) -> bool {
     activity["phase"] == "completed" || activity["phase"] == "failed"
 }
@@ -1045,7 +1059,7 @@ async fn send(
         reqwest::Method::POST,
         &url,
         Some(&connection.credential),
-        Some(&json!({"state": activity, "proof": proof})),
+        Some(&json!({"state": activity.map(in_wire_order), "proof": proof})),
         relay::TIMEOUT,
         |body| {
             body["ok"].as_bool()?;

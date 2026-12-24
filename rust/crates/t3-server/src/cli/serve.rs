@@ -153,6 +153,12 @@ pub fn run_worker(args: &[String]) -> Option<i32> {
             println!("{result}");
             Ok(())
         }),
+        crate::cloud::ledger::GUARD => super::wait(async {
+            if let [state_dir] = args {
+                crate::cloud::ledger::guard(Path::new(state_dir)).await;
+            }
+            Ok(())
+        }),
         "__document-text" => document_text(args),
         "__bundle-node" => bundle_node(args),
         "mcp-token" => mcp_token(args),

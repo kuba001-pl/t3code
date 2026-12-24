@@ -164,29 +164,18 @@ fn machine_kind() -> Option<&'static str> {
 /// client behavior. Left out because the feature is missing: hostPressure off Linux, serverBrowser on
 /// Windows, voice.
 fn capabilities() -> Value {
-    let mut capabilities = Map::new();
-    for name in [
+    // Node sends them in the order of the wire schema.
+    let names = [
         "repositoryIdentity",
         "connectionProbe",
-        "attachmentUploads",
         "accessTokenRenewal",
         "sessionKeyPairing",
+        "attachmentUploads",
         "questionAttachments",
-    ] {
-        capabilities.insert(name.into(), json!(true));
-    }
-    // A socket on a direct route is told its larger cap (`build_config`).
-    capabilities.insert(
-        "fileAttachments".into(),
-        json!({ "maxUploadBytes": crate::host::assets::upload::MAX_FILE_BYTES }),
-    );
-    let names = [
+        "fileAttachments",
         "pullRequests",
         "pullRequestChecks",
         "issues",
-        "linkedThreadRefreshes",
-        "issueLinkedThreads",
-        "issueTrackerAccounts",
         "sideChats",
         "vcsBranchStatus",
         "inlineMessageContext",
@@ -208,6 +197,7 @@ fn capabilities() -> Value {
         "projectProviderInstanceOverrides",
         "threadSnooze",
         "threadForceStop",
+        "hostPressure",
         "environmentThemes",
         "usageLimitSources",
         "providerWorkspaceSnapshotsOnDemand",
@@ -220,28 +210,25 @@ fn capabilities() -> Value {
         "threadAutoSettleOptOut",
         "threadProjectFromScratch",
         "threadTitleRegeneration",
-        "commandOutputStreaming",
         "threadVisitedTracking",
-        "threadPullRequests",
-        "threadPullRequestWatch",
-        "pullRequestStackActions",
         "threadPullRequestLinking",
         "serverResolvedCommandContext",
         "threadStop",
-        "threadWorkspaceMoves",
-        "environmentIcon",
+        "localServerStop",
+        "previewTunnelSetting",
+        "threadPullRequests",
+        "threadPullRequestWatch",
+        "pullRequestStackActions",
+        "npmReleaseLookup",
+        "agentActivityPublishing",
         "projectCloneTracking",
         "projectOrganization",
+        "threadWorkspaceMoves",
         "ignoredFileListing",
         "ignoredFileSearch",
-        "triage",
-        "oneTimeSchedules",
-        "freshContext",
-        "scheduledTaskThreadModes",
-        "scheduledTaskGateScripts",
-        "npmReleaseLookup",
-        "previewTunnelSetting",
+        "environmentIcon",
         "environmentName",
+        "commandOutputStreaming",
         "serverBrowser",
         "peerLinks",
         "threadGroups",
@@ -250,31 +237,42 @@ fn capabilities() -> Value {
         "linkThreadStream",
         "linkClientPairing",
         "linkPairingForLink",
-        "threadImport",
         "runScopedThreadWait",
+        "threadImport",
         "mcpApprovalCodes",
         "peerLinkPairingCodes",
         "mcpHostedApproval",
+        "triage",
+        "oneTimeSchedules",
+        "freshContext",
+        "scheduledTaskThreadModes",
+        "scheduledTaskGateScripts",
         "shellThreadFamilies",
         "shellOlderSettled",
         "htmlPreviewTheme",
+        "linkedThreadRefreshes",
         "agentFeedback",
+        "issueLinkedThreads",
+        "issueTrackerAccounts",
+        "wsAckWindow",
     ];
-    // The browser cannot be started on Windows yet.
-    let supported = names
-        .into_iter()
-        .filter(|name| cfg!(unix) || *name != "serverBrowser");
-    capabilities.extend(supported.map(|name| (name.to_owned(), json!(true))));
-    if cfg!(target_os = "linux") {
-        capabilities.insert("hostPressure".into(), json!(true));
-    }
-    if !cfg!(windows) {
-        capabilities.insert("localServerStop".into(), json!(true));
-    }
-    capabilities.insert("wsAckWindow".into(), json!(crate::ws::MAX_ACK_WINDOW));
-    // Clients seed Live Activities unless told that this server publishes none.
-    capabilities.insert("agentActivityPublishing".into(), json!(false));
-    Value::Object(capabilities)
+    let known = names.into_iter().filter_map(|name| {
+        let value = match name {
+            // A socket on a direct route is told its larger cap (`build_config`).
+            "fileAttachments" => {
+                json!({ "maxUploadBytes": crate::host::assets::upload::MAX_FILE_BYTES })
+            }
+            "wsAckWindow" => json!(crate::ws::MAX_ACK_WINDOW),
+            // Clients seed Live Activities unless told that this server publishes none.
+            "agentActivityPublishing" => json!(false),
+            "hostPressure" if !cfg!(target_os = "linux") => return None,
+            // The browser cannot be started on Windows yet.
+            "localServerStop" | "serverBrowser" if cfg!(windows) => return None,
+            _ => json!(true),
+        };
+        Some((name.to_owned(), value))
+    });
+    Value::Object(known.collect())
 }
 
 /// The descriptor under the name the settings give this environment, else as it is.

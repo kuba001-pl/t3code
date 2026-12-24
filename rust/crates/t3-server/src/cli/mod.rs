@@ -218,7 +218,37 @@ fn wait<T>(command: impl Future<Output = Result<T, Failure>>) -> Result<T, Failu
     result
 }
 
+/// A command that is interrupted ends with 130, whichever signal it was. The servers and `triage`
+/// clean up after themselves first.
+fn exit_when_interrupted() {
+    std::thread::spawn(|| {
+        let interrupted = wait(async {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                let failed = |error| Failure::error("PlatformError", error);
+                let mut terminate = signal(SignalKind::terminate()).map_err(failed)?;
+                tokio::select! {
+                    _ = terminate.recv() => {}
+                    done = tokio::signal::ctrl_c() => done.map_err(failed)?,
+                }
+            }
+            #[cfg(not(unix))]
+            tokio::signal::ctrl_c()
+                .await
+                .map_err(|error| Failure::error("PlatformError", error))?;
+            Ok(())
+        });
+        if interrupted.is_ok() {
+            std::process::exit(130);
+        }
+    });
+}
+
 fn run_command(path: &[&str], args: &Args) -> Outcome {
+    if !matches!(path, [] | ["start" | "serve" | "triage"]) {
+        exit_when_interrupted();
+    }
     match path {
         [] => serve::default(args),
         ["start"] => serve::start(args),

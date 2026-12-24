@@ -152,6 +152,7 @@ impl Connector {
         if std::env::var("TUNNEL_POST_QUANTUM").map_or(true, |value| value.trim().is_empty()) {
             command.env("TUNNEL_POST_QUANTUM", "true");
         }
+        super::ledger::start_guard(state_dir);
         let mut child = command.spawn()?;
         let gone = || std::io::Error::other("the relay client has no output");
         let stdout = child.stdout.take().ok_or_else(gone)?;

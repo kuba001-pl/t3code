@@ -625,14 +625,16 @@ mod tests {
     /// Only the pinned bytes may run: a changed download leaves nothing behind.
     #[tokio::test]
     async fn installs_only_what_matches_its_pin() {
-        let script = format!("#!/bin/sh
+        let script = format!(
+            "#!/bin/sh
 echo cloudflared version {CLOUDFLARED_VERSION}
-");
+"
+        );
         let sha256 = format!("{:x}", Sha256::digest(&script));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/cloudflared", listener.local_addr().unwrap());
-        let app = axum::Router::new()
-            .route("/cloudflared", axum::routing::get(move || async { script }));
+        let app =
+            axum::Router::new().route("/cloudflared", axum::routing::get(move || async { script }));
         tokio::spawn(async move { axum::serve(listener, app).await });
 
         let home = tempfile::tempdir().unwrap();
@@ -647,13 +649,19 @@ echo cloudflared version {CLOUDFLARED_VERSION}
         let wrong = client("00").install(&|_| {}).await.unwrap_err();
         assert_eq!(wrong.reason, "invalid_checksum");
         let path = client("00").managed_path(CLOUDFLARED_VERSION);
-        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            0
+        );
 
         let stages = Mutex::new(Vec::new());
         let report = |stage| stages.lock().unwrap().push(stage);
         let good = client(&sha256);
         assert_eq!(good.install(&report).await.unwrap().path, path);
-        assert_eq!(good.install(&report).await.unwrap().version, CLOUDFLARED_VERSION);
+        assert_eq!(
+            good.install(&report).await.unwrap().version,
+            CLOUDFLARED_VERSION
+        );
         assert_eq!(
             stages.into_inner().unwrap(),
             [

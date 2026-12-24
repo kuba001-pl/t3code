@@ -100,7 +100,8 @@ impl SigningKey {
 pub fn generate() -> std::io::Result<(String, String)> {
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed).map_err(std::io::Error::other)?;
-    let pair = Ed25519KeyPair::from_seed_unchecked(&seed).map_err(|error| std::io::Error::other(error.to_string()))?;
+    let pair = Ed25519KeyPair::from_seed_unchecked(&seed)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
     let private = [&PKCS8_PREFIX[..], &seed].concat();
     let public = [&SPKI_PREFIX[..], pair.public_key().as_ref()].concat();
     Ok((

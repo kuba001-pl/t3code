@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use axum::extract::RawQuery;
 use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse as _, Response};
+use axum::http::header::CONTENT_TYPE;
+use axum::response::{IntoResponse as _, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
@@ -121,7 +122,7 @@ pub enum TokenError {
     #[error("Could not authorize the T3 Connect CLI.")]
     Authorization { cause: String },
     #[error("Timed out waiting for T3 Connect authorization.")]
-    Timeout,
+    Timeout { cause: Option<String> },
     #[error("T3 Connect authorization was denied in the browser.")]
     Denied,
     /// The user left the prompt.
@@ -149,6 +150,15 @@ impl TokenError {
         matches!(self, Self::Refresh { status, .. } if is_permanent(*status))
     }
 
+    /// What the command line prints below the message, in the words of Node's error.
+    pub fn cause(&self) -> Option<&str> {
+        match self {
+            Self::Authorization { cause } => Some(cause),
+            Self::Timeout { cause } => cause.as_deref(),
+            _ => None,
+        }
+    }
+
     fn authorization(cause: impl Into<String>) -> Self {
         Self::Authorization {
             cause: cause.into(),
@@ -159,7 +169,24 @@ impl TokenError {
 /// How a call of the token endpoint failed: with an answer of the server, or with none.
 enum ExchangeError {
     Status(u16, Value),
-    Failed(&'static str),
+    Failed(String),
+}
+
+fn bad_status(status: u16, url: &str) -> String {
+    format!("HttpClientError: StatusCode: non 2xx status code ({status} POST {url})")
+}
+
+fn no_answer(url: &str) -> String {
+    format!("HttpClientError: Transport error (POST {url})")
+}
+
+/// Why the body of a success is not what it should be.
+fn bad_body(status: u16, url: &str, body: &Value) -> String {
+    if body.is_null() {
+        format!("HttpClientError: Decode error ({status} POST {url})")
+    } else {
+        "SchemaError: Expected string".into()
+    }
 }
 
 /// What a prompt shows for the sign-in with a code.
@@ -339,7 +366,7 @@ impl TokenManager {
             tokio::select! {
                 biased;
                 Some(code) = codes.recv() => break Ok(Some(code)),
-                () = tokio::time::sleep_until(deadline) => break Err(TokenError::Timeout),
+                () = tokio::time::sleep_until(deadline) => break Err(TokenError::Timeout { cause: None }),
                 action = actions.recv() => match action {
                     None => break Err(TokenError::Quit),
                     Some(LoginAction::Headless) => break Ok(None),
@@ -375,7 +402,12 @@ impl TokenManager {
         exchange(&self.http, &oauth, &params, "")
             .await
             .map(Login::Authorized)
-            .map_err(exchange_failed)
+            .map_err(|error| {
+                TokenError::authorization(match error {
+                    ExchangeError::Status(status, _) => bad_status(status, &oauth.token_endpoint),
+                    ExchangeError::Failed(cause) => cause,
+                })
+            })
     }
 
     /// `deviceAuthorizationLogin`: the sign-in with a code on any device. The caller stores it.
@@ -391,21 +423,19 @@ impl TokenManager {
                 .await
                 .ok()
                 .flatten()
-                .ok_or_else(|| TokenError::authorization("The sign-in server did not answer."))?;
+                .ok_or_else(|| TokenError::authorization(no_answer(endpoint)))?;
         if !(200..300).contains(&status) {
-            return Err(TokenError::authorization(format!(
-                "The sign-in server answered HTTP {status}."
-            )));
+            return Err(TokenError::authorization(bad_status(status, endpoint)));
         }
         let (device_code, interval, prompt) = decode_device_authorization(&body)
-            .ok_or_else(|| TokenError::authorization("The sign-in server's answer is not one."))?;
+            .ok_or_else(|| TokenError::authorization(bad_body(status, endpoint, &body)))?;
         show(&prompt);
         tokio::time::timeout(
             prompt.expires_in,
             self.poll_device_token(&oauth, &device_code, interval),
         )
         .await
-        .unwrap_or(Err(TokenError::Timeout))
+        .unwrap_or(Err(TokenError::Timeout { cause: None }))
     }
 
     async fn poll_device_token(
@@ -432,7 +462,7 @@ impl TokenManager {
             };
             if (200..300).contains(&status) {
                 return Token::from_response(&body, "").ok_or_else(|| {
-                    TokenError::authorization("The sign-in server's token is not one.")
+                    TokenError::authorization(bad_body(status, &oauth.token_endpoint, &body))
                 });
             }
             let description = body.get("error_description");
@@ -442,27 +472,26 @@ impl TokenManager {
             match error {
                 Some("authorization_pending") => {}
                 Some("slow_down") => interval += SLOW_DOWN,
-                Some("expired_token") => return Err(TokenError::Timeout),
+                Some("expired_token") => {
+                    let mut answer = json!({"error": "expired_token"});
+                    if let Some(description) = description {
+                        answer["error_description"] = description.clone();
+                    }
+                    let cause = Some(format!("Error: {answer}"));
+                    return Err(TokenError::Timeout { cause });
+                }
                 Some("access_denied") => return Err(TokenError::Denied),
                 Some(error) => {
                     let cause = description.and_then(Value::as_str).unwrap_or(error);
-                    return Err(TokenError::authorization(cause));
+                    return Err(TokenError::authorization(format!("Error: {cause}")));
                 }
                 None => {
-                    return Err(TokenError::authorization(format!(
-                        "The sign-in server answered HTTP {status}."
-                    )));
+                    let cause = bad_status(status, &oauth.token_endpoint);
+                    return Err(TokenError::authorization(cause));
                 }
             }
         }
     }
-}
-
-fn exchange_failed(error: ExchangeError) -> TokenError {
-    TokenError::authorization(match error {
-        ExchangeError::Status(status, _) => format!("The sign-in server answered HTTP {status}."),
-        ExchangeError::Failed(cause) => cause.to_owned(),
-    })
 }
 
 fn decode_device_authorization(body: &Value) -> Option<(String, Duration, DevicePrompt)> {
@@ -531,16 +560,11 @@ async fn exchange(
 ) -> Result<Token, ExchangeError> {
     let answer = post_form(http, &oauth.token_endpoint, params);
     match tokio::time::timeout(REQUEST_TIMEOUT, answer).await {
-        Err(_) => Err(ExchangeError::Failed(
-            "The sign-in server did not answer in time.",
-        )),
-        Ok(None) => Err(ExchangeError::Failed(
-            "The sign-in server could not be reached.",
-        )),
+        Err(_) | Ok(None) => Err(ExchangeError::Failed(no_answer(&oauth.token_endpoint))),
         Ok(Some((status, body))) if (200..300).contains(&status) => {
-            Token::from_response(&body, refresh_token).ok_or(ExchangeError::Failed(
-                "The sign-in server's token is not one.",
-            ))
+            Token::from_response(&body, refresh_token).ok_or_else(|| {
+                ExchangeError::Failed(bad_body(status, &oauth.token_endpoint, &body))
+            })
         }
         Ok(Some((status, body))) => Err(ExchangeError::Status(status, body)),
     }
@@ -559,12 +583,13 @@ fn finish_callback(code: Option<String>, codes: &mpsc::UnboundedSender<String>) 
     match code {
         None => (
             StatusCode::BAD_REQUEST,
+            [(CONTENT_TYPE, "text/plain")],
             "Invalid T3 Connect authorization callback.",
         )
             .into_response(),
         Some(code) => {
             let _ = codes.send(code);
-            Html(authorization_complete()).into_response()
+            ([(CONTENT_TYPE, "text/html")], authorization_complete()).into_response()
         }
     }
 }

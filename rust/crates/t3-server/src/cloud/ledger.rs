@@ -2,6 +2,7 @@
 //! <pid>.json`, so the next server can stop the ones a crashed server left behind.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use nix::sys::signal::{Signal, kill};
@@ -162,6 +163,50 @@ pub fn track(state_dir: &Path, pid: u32) -> Option<PathBuf> {
     recorded
 }
 
+/// The hidden command that runs [`guard`].
+pub const GUARD: &str = "__relay-client-guard";
+
+/// Node starts its child processes through a helper that ends them when the server is killed; a
+/// tunnel must not stay open without its server here either. One helper serves all relay clients.
+pub fn start_guard(state_dir: &Path) {
+    static GUARDED: Mutex<Option<std::process::Child>> = Mutex::new(None);
+    let mut guarded = GUARDED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(guard) = guarded.as_mut()
+        && matches!(guard.try_wait(), Ok(None))
+    {
+        return;
+    }
+    let started = std::env::current_exe().and_then(|program| {
+        let mut command = std::process::Command::new(program);
+        // Away from the terminal's signals, which are for the server.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        command
+            .arg(GUARD)
+            .arg(state_dir)
+            .env_clear()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    });
+    match started {
+        Ok(guard) => *guarded = Some(guard),
+        Err(error) => eprintln!("A killed server would leave its relay client running: {error}"),
+    }
+}
+
+/// Waits for the server, which holds the other end of the input, and stops what it left behind.
+pub async fn guard(state_dir: &Path) {
+    let mut input = tokio::io::stdin();
+    let _ = tokio::io::copy(&mut input, &mut tokio::io::sink()).await;
+    // A dying process closes its files before it is seen to be gone.
+    for delay in [50, 250, 1000] {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        reap_orphans(state_dir).await;
+    }
+}
+
 /// Stops the relay clients whose server is gone, before this server starts one of its own.
 pub async fn reap_orphans(state_dir: &Path) {
     let entries = std::fs::read_dir(directory(state_dir));
@@ -185,7 +230,9 @@ pub async fn reap_orphans(state_dir: &Path) {
         {
             continue;
         }
-        if let Err(error) = std::fs::remove_file(&path) {
+        if let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
             eprintln!("Could not clean up a recorded relay client: {error}");
         }
     }

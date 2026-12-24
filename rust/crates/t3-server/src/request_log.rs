@@ -43,10 +43,9 @@ impl Drop for Entry {
         }
         let now = jiff::Zoned::now();
         println!(
-            "[{}] INFO (#{}) http.span.{}={}ms: Sent HTTP response\n  http.method: {}\n  \
+            "[{}] INFO (#{}) http.span={}ms: Sent HTTP response\n  http.method: {}\n  \
              http.url: {}\n  http.status: {status}",
             now.strftime("%H:%M:%S%.3f"),
-            self.number,
             self.number,
             self.started.elapsed().as_millis(),
             self.method,
