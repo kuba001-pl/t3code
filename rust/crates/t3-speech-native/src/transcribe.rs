@@ -395,10 +395,8 @@ impl Native {
     fn device(&self, handle: *mut c_void, context: &str) -> Result<Device> {
         let mut info = initialized(self.f.device_info_init);
         // SAFETY: `handle` came from this library, whose devices live as long as it does.
-        self.check(
-            unsafe { (self.f.device_get_info)(handle, &raw mut info) },
-            context,
-        )?;
+        let status = unsafe { (self.f.device_get_info)(handle, &raw mut info) };
+        self.check(status, context)?;
         Ok(Device {
             name: text(info.name).unwrap_or_default(),
             description: text(info.description).unwrap_or_default(),

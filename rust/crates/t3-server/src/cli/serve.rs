@@ -139,6 +139,9 @@ pub fn run_worker(args: &[String]) -> Option<i32> {
         eprintln!("t3: {failure}");
         Failure::Exit(2)
     };
+    if command == crate::speech::WORKER_COMMAND {
+        return Some(crate::speech::worker_main::run(args));
+    }
     let result = match command.as_str() {
         // ACP agents spawn the bridge per session and the call per terminal tool call.
         "acp-mcp-bridge" => super::wait(async {

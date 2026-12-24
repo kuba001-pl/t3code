@@ -100,6 +100,10 @@ pub(crate) fn run(args: &[String]) -> i32 {
             let mut recognizer = super::recognizer::Recognizer::default();
             serve(&output, |_| false, |request| recognizer.answer(request));
         }
+        "cleanup" => {
+            let mut engine = super::cleanup::Engine::default();
+            serve(&output, |_| false, |request| engine.answer(&request.header));
+        }
         other => {
             eprintln!("t3: unknown speech worker mode {other}");
             return 2;

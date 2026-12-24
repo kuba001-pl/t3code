@@ -17,8 +17,7 @@ pub(crate) fn directory() -> Option<PathBuf> {
         })
 }
 
-/// The file name of ONNX Runtime, which the clean-up of transcripts uses.
-pub(crate) const ONNX_RUNTIME: &str = if cfg!(target_os = "macos") {
+const ONNX_RUNTIME: &str = if cfg!(target_os = "macos") {
     "libonnxruntime.dylib"
 } else if cfg!(windows) {
     "onnxruntime.dll"
@@ -35,4 +34,11 @@ pub(crate) fn can_transcribe() -> bool {
                 .is_file()
                 && folder.join("contract.json").is_file()
         })
+}
+
+/// ONNX Runtime, which the clean-up of transcripts uses.
+pub(crate) fn onnx_runtime() -> Option<PathBuf> {
+    directory()
+        .map(|folder| folder.join(ONNX_RUNTIME))
+        .filter(|file| file.is_file())
 }

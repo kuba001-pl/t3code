@@ -45,6 +45,7 @@ pub mod secrets;
 pub mod server;
 pub mod server_config;
 pub mod settings_redaction;
+pub(crate) mod speech;
 pub mod startup;
 pub mod static_app;
 pub mod tailscale;

@@ -244,6 +244,10 @@ impl Worker {
         self.shared.state.lock().expect("worker state").alive
     }
 
+    pub fn is_busy(&self) -> bool {
+        *self.shared.busy.borrow()
+    }
+
     /// Sends a request and waits for its answer. Giving up the wait does not stop the worker.
     pub async fn request(&self, message: Message) -> Answer {
         self.request_with_parts(message, None).await
