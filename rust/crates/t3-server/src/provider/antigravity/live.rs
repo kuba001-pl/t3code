@@ -164,7 +164,7 @@ impl Live {
     /// Gives a new turn the idle subagents of the turns before it.
     pub(super) fn adopt(&self, turn: &mut AcpTurn) {
         let mut state = lock(&self.state);
-        let mut idle = std::collections::HashMap::new();
+        let mut idle = indexmap::IndexMap::new();
         for owner in &mut state.owners {
             idle.extend(owner.take_idle_children());
         }

@@ -16,12 +16,14 @@ use super::super::acp::{AcpError, Inbound};
 use super::super::acp_adapter::{self, AcpTurn, PendingRequest};
 use super::super::acp_elicitation::Form;
 use super::super::acp_tools::ToolState;
+use super::super::app_context::Offer;
 use super::super::failure::Failure;
 use super::super::{
     AcpPrompt, ActiveTurn, BUSY_PROMPT_RETRY, BackgroundWait, Ending, PromptSteer, Providers,
     Session, StopAnswer, TurnStart, Writer, acp_subagents, acp_wake, agent_mode_changes, conclude,
     forget_usage, handle_inbound, launch_phase, lock, permission_answer, settled_by_command,
-    skipped_mcp_servers_notice, steer_item_update, superseded, thread_state_update, used_tokens,
+    skipped_mcp_servers_notice, steer_item_update, superseded, takes_notes, thread_state_update,
+    used_tokens,
 };
 use super::live::{self, Live};
 use super::outcome::{Hidden, Outcome, Watch};
@@ -104,6 +106,7 @@ struct Wire {
     id: Option<i64>,
     params: Value,
     parts: Option<AcpPrompt>,
+    app_notes: Option<Offer>,
     /// The steering message it carries.
     steer: Option<String>,
 }
@@ -440,7 +443,7 @@ impl Run {
 
     async fn begin(
         &mut self,
-        prompt: AcpPrompt,
+        mut prompt: AcpPrompt,
         interrupts: &mut mpsc::UnboundedReceiver<StopAnswer>,
     ) {
         let profile = self.live.instance.profile.clone();
@@ -469,6 +472,7 @@ impl Run {
         let wire = Wire {
             id: None,
             params,
+            app_notes: prompt.app_notes.take(),
             parts: Some(prompt),
             steer: None,
         };
@@ -541,10 +545,10 @@ impl Run {
 
     async fn answered(&mut self, id: i64, result: Result<Value, AcpError>) {
         if let Some(at) = self.older.iter().position(|wire| wire.id == Some(id)) {
-            let wire = self.older.remove(at);
+            let mut wire = self.older.remove(at);
             return match result {
-                Ok(result) => self.took(&result, wire.parts),
-                Err(_) => self.superseded(&wire).await,
+                Ok(result) => self.took(&result, &mut wire),
+                Err(_) => self.superseded(&mut wire).await,
             };
         }
         if self.wire.as_ref().is_none_or(|wire| wire.id != Some(id)) {
@@ -567,7 +571,7 @@ impl Run {
         }
         match result {
             Ok(result) => {
-                self.took(&result, wire.parts);
+                self.took(&result, &mut wire);
                 self.settle(&result).await;
             }
             Err(error) => self.unanswered(wire, error).await,
@@ -576,15 +580,14 @@ impl Run {
 
     /// The agent took a prompt: its tokens count, and the notes in it are delivered unless the
     /// prompt was dropped.
-    fn took(&mut self, result: &Value, parts: Option<AcpPrompt>) {
+    fn took(&mut self, result: &Value, wire: &mut Wire) {
         self.usage.add(&result["usage"]);
-        let dropped = matches!(
-            result["stopReason"].as_str(),
-            Some("cancelled" | "refusal" | "error")
-        );
-        if let Some(parts) = parts.filter(|_| !dropped) {
+        let is_kept = takes_notes(result);
+        if let Some(parts) = wire.parts.take().filter(|_| is_kept) {
             self.session.note_delivered(parts);
         }
+        self.session
+            .settle_app_notes(wire.app_notes.take(), is_kept && !self.turn.interrupted);
     }
 
     /// The answer to the turn's last prompt.
@@ -609,7 +612,7 @@ impl Run {
                 let retry = self.turn.on_failed_attempt(hidden.failure.clone());
                 self.emit(retry);
                 let blocks = vec![json!({"type": "text", "text": text})];
-                if !self.send_steer(blocks, None).await {
+                if !self.send_steer(blocks, None, None).await {
                     self.end = None;
                     self.fail_hidden(hidden);
                 }
@@ -668,7 +671,8 @@ impl Run {
     }
 
     /// The turn's last prompt failed.
-    async fn unanswered(&mut self, wire: Wire, error: AcpError) {
+    async fn unanswered(&mut self, mut wire: Wire, error: AcpError) {
+        self.session.settle_app_notes(wire.app_notes.take(), false);
         self.silence = None;
         self.verify_at = None;
         self.steer_refused(&wire).await;
@@ -718,8 +722,8 @@ impl Run {
     }
 
     async fn exited(&mut self) {
-        for wire in std::mem::take(&mut self.older) {
-            self.superseded(&wire).await;
+        for mut wire in std::mem::take(&mut self.older) {
+            self.superseded(&mut wire).await;
         }
         self.resend_at = None;
         if let Some(wire) = self.wire.take() {
@@ -885,6 +889,7 @@ impl Run {
             let writer = &self.writer;
             let request = Inbound::Request { id, method, params };
             handle_inbound(
+                &self.providers,
                 &mut self.turn,
                 &self.active,
                 &self.session,
@@ -1194,14 +1199,24 @@ impl Run {
     }
 
     async fn steer(&mut self, steer: PromptSteer) {
-        let sent = !self.turn.interrupted
-            && self.send_steer(steer.blocks, Some(steer.message_id)).await;
+        let sent = if self.turn.interrupted {
+            self.session.settle_app_notes(steer.app_notes, false);
+            false
+        } else {
+            self.send_steer(steer.blocks, steer.app_notes, Some(steer.message_id))
+                .await
+        };
         let _ = steer.sent.send(sent);
     }
 
     /// `steerWithPrompt`: a prompt that carries the turn on, also past one that settled.
     /// `message_id` is `None` for a prompt of T3's own.
-    async fn send_steer(&mut self, blocks: Vec<Value>, message_id: Option<String>) -> bool {
+    async fn send_steer(
+        &mut self,
+        blocks: Vec<Value>,
+        app_notes: Option<Offer>,
+        message_id: Option<String>,
+    ) -> bool {
         let watch = self.start_watch().await;
         if self.first_watch.is_none() {
             self.first_watch.clone_from(&watch);
@@ -1243,16 +1258,17 @@ impl Run {
         } else {
             None
         };
-        if let Some(before) = self.wire.take() {
+        if let Some(mut before) = self.wire.take() {
             if before.id.is_some() {
                 self.older.push(before);
             } else {
-                self.superseded(&before).await;
+                self.superseded(&mut before).await;
             }
         }
         let wire = Wire {
             id: None,
             params: json!({"sessionId": self.root, "prompt": blocks}),
+            app_notes,
             parts: None,
             steer: message_id.clone(),
         };
@@ -1361,7 +1377,8 @@ impl Run {
     }
 
     /// A prompt failed after a later steer took over from it.
-    async fn superseded(&mut self, wire: &Wire) {
+    async fn superseded(&mut self, wire: &mut Wire) {
+        self.session.settle_app_notes(wire.app_notes.take(), false);
         let Some(id) = &wire.steer else {
             return;
         };
@@ -1515,8 +1532,11 @@ impl Run {
         };
         let thread = &mut self.start.turn_thread;
         thread["pendingBackgroundTasks"] = json!(tasks);
-        thread["goal"] = Value::Null;
+        let had_goal = !std::mem::take(&mut thread["goal"]).is_null();
         let stored = &mut self.start.started.provider_thread;
+        if had_goal || !stored["goal"].is_null() {
+            stored["goal"] = Value::Null;
+        }
         if !tasks.is_empty() || !stored["pendingBackgroundTasks"].is_null() {
             stored["pendingBackgroundTasks"] = json!(tasks);
         }

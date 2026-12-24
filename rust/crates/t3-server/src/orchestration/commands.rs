@@ -1662,6 +1662,10 @@ pub fn decide_message_dispatch(
             }
         };
     }
+    if let Some(target) = super::steer::ended_target(connection, command, &thread, settings)? {
+        // Refuses it, and says why.
+        return decide_steer(connection, command, &target, false, live_sessions, settings);
+    }
     // A steer whose run already ended still keeps its place in the queue.
     if let Some(source) = command
         .extra

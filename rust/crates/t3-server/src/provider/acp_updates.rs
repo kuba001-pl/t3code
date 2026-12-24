@@ -121,7 +121,7 @@ pub enum PlanContent<'a> {
 }
 
 /// The text of a whole message; `None` leaves the message as it is.
-fn message_text(update: &Value) -> Option<String> {
+pub(super) fn message_text(update: &Value) -> Option<String> {
     let content = update.get("content")?;
     let parts: Vec<String> = content
         .as_array()

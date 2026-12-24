@@ -49,6 +49,8 @@ pub struct Flavor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlavorKind {
     Generic,
+    /// Claude's own ACP agent, once it speaks ACP v2.
+    Claude,
     Fx,
     Kiro,
     Devin,
@@ -59,7 +61,10 @@ pub enum FlavorKind {
 impl FlavorKind {
     /// The agents Node's registry adapter runs.
     pub fn is_registry(self) -> bool {
-        matches!(self, Self::Generic | Self::Devin | Self::Copilot)
+        matches!(
+            self,
+            Self::Generic | Self::Claude | Self::Devin | Self::Copilot
+        )
     }
 }
 
@@ -209,6 +214,7 @@ impl Flavor {
                 let kind = match agent.as_str() {
                     "devin" => FlavorKind::Devin,
                     COPILOT => FlavorKind::Copilot,
+                    "claude-acp" => FlavorKind::Claude,
                     _ => FlavorKind::Generic,
                 };
                 Ok(Flavor {
@@ -989,10 +995,16 @@ impl Configurer<'_> {
                     .await
                     .map(|()| true)
             }
-            FlavorKind::Generic | FlavorKind::Devin | FlavorKind::Copilot if model.is_empty() => {
+            FlavorKind::Generic
+            | FlavorKind::Claude
+            | FlavorKind::Devin
+            | FlavorKind::Copilot if model.is_empty() => {
                 Ok(true)
             }
-            FlavorKind::Generic | FlavorKind::Devin | FlavorKind::Copilot => {
+            FlavorKind::Generic
+            | FlavorKind::Claude
+            | FlavorKind::Devin
+            | FlavorKind::Copilot => {
                 self.apply_catalog_model(flavor, model).await
             }
         };
@@ -1032,6 +1044,7 @@ impl Configurer<'_> {
             }
             FlavorKind::Kiro => &["reasoningEffort", "mode"],
             FlavorKind::Generic
+            | FlavorKind::Claude
             | FlavorKind::Devin
             | FlavorKind::Copilot
             | FlavorKind::Antigravity => &[],

@@ -792,6 +792,11 @@ impl Instance {
         }
     }
 
+    /// The options a thread's session answers with when T3 sets one.
+    pub(crate) fn options_chosen(&self, options: &[Value]) {
+        self.models_changed(options, Seen::Chosen);
+    }
+
     /// `onAvailableCommands`.
     pub(crate) fn commands_changed(&self, commands: &Value, cwd: Option<&str>) {
         let commands = commands.as_array().map(Vec::as_slice).unwrap_or_default();

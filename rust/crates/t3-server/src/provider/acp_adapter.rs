@@ -884,7 +884,11 @@ impl AcpTurn {
         }
         let status = merged.item_status(tool.stopped);
         let subagent = acp_subagents::update_of(self.ctx.flavor, &merged);
+        let is_provisional = acp_subagents::is_provisional(self.ctx.flavor, &merged);
         tool.state = Some(merged);
+        if is_provisional {
+            return Vec::new();
+        }
         if let Some(update) = subagent {
             let mut events = Vec::new();
             if self.starts_subagent(&update) {
@@ -1526,13 +1530,33 @@ pub fn prompt_failure(kind: FlavorKind, error: &AcpError, exit_reason: &str) -> 
 /// T3's own text, the sign-in hint for ACP's reserved `auth_required` (-32000).
 fn request_failure(kind: FlavorKind, code: i64, message: &str) -> Value {
     match kind {
-        FlavorKind::Kiro | FlavorKind::Generic | FlavorKind::Devin | FlavorKind::Copilot => {
+        FlavorKind::Kiro
+        | FlavorKind::Generic
+        | FlavorKind::Claude
+        | FlavorKind::Devin
+        | FlavorKind::Copilot => {
             provider_failure(message, Some(code.to_string()))
         }
         FlavorKind::Fx | FlavorKind::Antigravity if code == -32000 => {
             provider_failure(super::failure::SIGN_IN, None)
         }
         FlavorKind::Fx | FlavorKind::Antigravity => provider_failure("", None),
+    }
+}
+
+/// `acpUnfinishedStopMessage`.
+pub fn unfinished_message(stop_reason: Option<&str>) -> Option<&'static str> {
+    match stop_reason? {
+        "refusal" => Some(
+            "The agent refused this request. The agent's next turn won't include this message or its reply.",
+        ),
+        "max_tokens" => {
+            Some("The agent stopped because its reply reached the output token limit.")
+        }
+        "max_turn_requests" => {
+            Some("The agent stopped because it reached its request limit for this turn.")
+        }
+        _ => None,
     }
 }
 
@@ -1546,6 +1570,7 @@ pub fn stop_reason_failure(kind: FlavorKind, result: &Value) -> Option<Value> {
             return Some(match kind {
                 FlavorKind::Kiro
                 | FlavorKind::Generic
+                | FlavorKind::Claude
                 | FlavorKind::Devin
                 | FlavorKind::Copilot => request_failure(
                     kind,
@@ -1558,14 +1583,7 @@ pub fn stop_reason_failure(kind: FlavorKind, result: &Value) -> Option<Value> {
                 ),
             });
         }
-        Some("refusal") => {
-            "The agent refused this request. The agent's next turn won't include this message or its reply."
-        }
-        Some("max_tokens") => "The agent stopped because its reply reached the output token limit.",
-        Some("max_turn_requests") => {
-            "The agent stopped because it reached its request limit for this turn."
-        }
-        _ => return None,
+        reason => unfinished_message(reason)?,
     };
     Some(provider_failure(
         message,

@@ -9,6 +9,7 @@
 
 pub mod acp;
 pub mod acp_adapter;
+mod acp_children;
 mod acp_copilot;
 mod acp_devin;
 mod acp_elicitation;
@@ -379,6 +380,7 @@ struct Session {
     delivered: Mutex<(Option<instructions::AcpInstructionState>, Option<String>)>,
     /// How often the conversation lost those notes to a compaction.
     compactions: AtomicU64,
+    app_notes: Mutex<app_context::Ledger>,
     /// The MCP credential this agent holds while it runs.
     _mcp_lease: Option<mcp::McpLease>,
     mcp_over_acp: Option<Arc<mcp_bridge::McpOverAcp>>,
@@ -400,6 +402,8 @@ struct Session {
     wake: Mutex<acp_wake::Wake>,
     /// Settled turns whose subagents still run (`carryoverSubagents`).
     carried: Mutex<Vec<AcpTurn>>,
+    /// The sessions an ACP v2 agent runs under this one.
+    children: Mutex<acp_children::Children>,
     /// The last turn left subagents running, whether or not they ended since.
     left_subagents: AtomicBool,
     /// Prompts whose run ended before the agent answered them (`pendingWirePrompts`).
@@ -483,6 +487,7 @@ impl Session {
         lock(&self.wake).pending()
             || !lock(&self.held_prompts).is_empty()
             || !lock(&self.carried).is_empty()
+            || lock(&self.children).works_under(&self.native_id())
             || self.agy.as_ref().is_some_and(|live| live.works())
     }
 
@@ -537,6 +542,37 @@ impl Session {
         self.offer_run(providers);
     }
 
+    /// What an ACP v2 agent's child sessions do. `None` when the message is not theirs.
+    fn child_events(
+        self: &Arc<Self>,
+        providers: &Providers,
+        live: Option<&mut AcpTurn>,
+        message: &Inbound,
+    ) -> Option<Vec<Event>> {
+        let Inbound::Notification { method, params } = message else {
+            return None;
+        };
+        let stopped = {
+            let wake = lock(&self.wake);
+            if method != "session/update" || wake.ends != Some(acp_wake::EndOfWork::State) {
+                return None;
+            }
+            wake.stopped
+        };
+        let root = self.native_id();
+        let has_turn = live.is_some();
+        let mut children = lock(&self.children);
+        if stopped {
+            return children.owns(&root, params).then(Vec::new);
+        }
+        let (events, calls) = children.follow(live, &root, params)?;
+        drop(children);
+        if calls && !has_turn {
+            self.offer_run(providers);
+        }
+        Some(events)
+    }
+
     /// A subagent of a settled turn says something or ends.
     fn carried_events(&self, message: &Inbound) -> Option<Vec<Event>> {
         let Inbound::Notification { method, params } = message else {
@@ -586,6 +622,9 @@ impl Session {
         idle: &mut IdleThread,
         message: Inbound,
     ) -> Vec<Event> {
+        if let Some(events) = self.child_events(providers, None, &message) {
+            return events;
+        }
         if let Some(events) = self.carried_events(&message) {
             return events;
         }
@@ -655,10 +694,23 @@ impl Session {
         }
     }
 
+    fn settle_app_notes(&self, offer: Option<app_context::Offer>, is_held: bool) {
+        let Some(offer) = offer else {
+            return;
+        };
+        let mut ledger = lock(&self.app_notes);
+        if is_held {
+            ledger.deliver(offer);
+        } else {
+            ledger.take_back(offer);
+        }
+    }
+
     /// `markSessionCompacted`: the next prompt carries T3's notes again.
     fn forget_delivered(&self) {
         *lock(&self.delivered) = (None, None);
         self.compactions.fetch_add(1, Ordering::SeqCst);
+        lock(&self.app_notes).forget();
     }
 
     /// Answers a `terminal/*` request beside the turn: a wait lasts as long as its command.
@@ -753,6 +805,7 @@ type StopAnswer = tokio::sync::oneshot::Sender<Result<(), ProviderError>>;
 struct PromptSteer {
     message_id: String,
     blocks: Vec<Value>,
+    app_notes: Option<app_context::Offer>,
     sent: tokio::sync::oneshot::Sender<bool>,
 }
 
@@ -1359,6 +1412,8 @@ struct TurnStart {
     offered: bool,
 }
 
+/// Claude's ACP agent speaks ACP v2 only when told to.
+const CLAUDE_ACP_V2: &str = "CLAUDE_AGENT_ACP_EXPERIMENTAL_V2";
 const HANDOFF_TOO_LARGE: &str = "handoff_budget_exhausted";
 const BACKGROUND_WORK: &str = "The target provider still has background work running. Wait for it to finish or stop it before retrying the handoff.";
 
@@ -1921,6 +1976,7 @@ impl Providers {
         } else {
             Some(
                 self.acp_prompt(&session, &start, &model, &text)
+                    .await
                     .map_err(failed)?,
             )
         };
@@ -1949,7 +2005,7 @@ impl Providers {
             turn_thread["pendingBackgroundTasks"] = json!([]);
         }
         if session.agy.is_some()
-            && lock(&session.payload)["capabilities"]["turns"]["supportsNativeGoals"] == true
+            && antigravity::runs_goals(&instance_id)
             && let Some(GoalCommand::Set(objective)) =
                 goal_command::parse(&start.raw_text, start.attachments.len())
         {
@@ -2147,7 +2203,7 @@ impl Providers {
             .as_str()
             .ok_or("session/fork returned no sessionId")?;
         *lock(&session.native_id) = id.to_owned();
-        *lock(&session.delivered) = (None, None);
+        session.forget_delivered();
         *session.configured.lock().await = None;
         let driver = &session.flavor.driver;
         let instance_id = start.instance_id();
@@ -2285,18 +2341,20 @@ impl Providers {
                 default["aliases"][0].as_str().map(str::to_owned)
             })
             .unwrap_or_else(|| "auto".into());
-        let antigravity_default = match self.status.antigravity(instance_id) {
-            Some(instance) if flavor.kind == acp_flavor::FlavorKind::Antigravity => {
-                instance.default_model().await
-            }
-            _ => None,
+        let antigravity = self
+            .status
+            .antigravity(instance_id)
+            .filter(|_| flavor.kind == acp_flavor::FlavorKind::Antigravity);
+        let antigravity_default = match &antigravity {
+            Some(instance) => instance.default_model().await,
+            None => None,
         };
         let options = start.run["modelSelection"]["options"]
             .as_array()
             .cloned()
             .unwrap_or_default();
         let state = configurer.state;
-        configurer
+        let configured = configurer
             .configure(
                 flavor,
                 &acp_flavor::Selection {
@@ -2309,7 +2367,11 @@ impl Providers {
                     antigravity_default: antigravity_default.as_deref(),
                 },
             )
-            .await?;
+            .await;
+        if let Some(instance) = antigravity {
+            instance.options_chosen(&lock(state).clone().config_options);
+        }
+        configured?;
         self.publish_configuration(flavor, instance_id, state);
         Ok(())
     }
@@ -2354,7 +2416,7 @@ impl Providers {
         }
     }
 
-    fn acp_prompt(
+    async fn acp_prompt(
         &self,
         session: &Session,
         start: &RunStartContext,
@@ -2396,6 +2458,7 @@ impl Providers {
             feedback,
             &start.workspace_instructions(),
         );
+        let app_notes = app_context::of_thread(self, &start.thread_id).await;
         let compactions = session.compactions.load(Ordering::SeqCst);
         let (previous_state, previous_notes) = lock(&session.delivered).clone();
         let slash = user_text.trim_start().starts_with('/');
@@ -2417,8 +2480,17 @@ impl Providers {
         if send_notes {
             blocks.push(json!({"type": "text", "text": notes}));
         }
+        let app_notes = {
+            let mut ledger = lock(&session.app_notes);
+            ledger.begin_turn();
+            ledger.offer(app_notes, slash)
+        };
+        if let Some(offer) = &app_notes {
+            blocks.splice(0..0, offer.blocks());
+        }
         Ok(AcpPrompt {
             blocks,
+            app_notes,
             state: (wrapped != *text).then_some(state),
             notes: send_notes.then_some(notes),
             compactions,
@@ -2443,6 +2515,12 @@ impl Providers {
         let cwd = PathBuf::from(&start.cwd);
         let mut env = flavor.env.clone();
         env.extend(context.process_env.iter().cloned());
+        if flavor.kind == acp_flavor::FlavorKind::Claude
+            && !env.iter().any(|(name, _)| name == CLAUDE_ACP_V2)
+            && std::env::var_os(CLAUDE_ACP_V2).is_none()
+        {
+            env.push((CLAUDE_ACP_V2.to_owned(), "1".to_owned()));
+        }
         // A provider thread that already has a native session resumes it.
         let resume = start.provider_thread["nativeThreadRef"]["nativeId"]
             .as_str()
@@ -2475,6 +2553,10 @@ impl Providers {
             env,
             agy,
         } = opened;
+        // Its older protocol tells too little of its subagents to show them.
+        if flavor.kind == acp_flavor::FlavorKind::Claude && initialize["protocolVersion"] != 2 {
+            flavor.kind = acp_flavor::FlavorKind::Generic;
+        }
         let config = client.config.clone();
         let mcp_over_acp = match (&context.endpoint, &context.authorization) {
             (Some(endpoint), Some(authorization))
@@ -2594,6 +2676,7 @@ impl Providers {
             config,
             delivered: Mutex::new((None, None)),
             compactions: AtomicU64::new(0),
+            app_notes: Mutex::default(),
             compact_command: tokio::sync::watch::channel(None).0,
             _mcp_lease: lease,
             mcp_over_acp,
@@ -2605,6 +2688,7 @@ impl Providers {
                 ..Default::default()
             }),
             carried: Mutex::default(),
+            children: Mutex::default(),
             left_subagents: AtomicBool::new(false),
             held_prompts: Mutex::default(),
             work: Arc::default(),
@@ -2782,6 +2866,8 @@ impl Providers {
                     let by_turn = session.agy.is_some() && lock(&session.active).is_some();
                     if !by_turn && !session.gone.swap(true, Ordering::SeqCst) {
                         let mut events = vec![launch_phase(&session)];
+                        let root = session.native_id();
+                        events.extend(lock(&session.children).fail(None, &root));
                         if let Some(live) = &session.agy {
                             events.extend(live.end_work("failed"));
                             let mut idle = session.idle_thread.lock().await;
@@ -3117,8 +3203,15 @@ impl Providers {
             .ok_or_else(inactive)?;
         let text =
             attachments::text_with_paths(&message.text, &message.attachments, attachments_dir);
+        let notes = app_context::of_thread(self, &session.thread_id).await;
+        let is_command = message.text.trim_start().starts_with('/');
         if session.flavor.kind == acp_flavor::FlavorKind::Kiro && message.attachments.is_empty() {
-            return acp_kiro::steer(
+            let offer = lock(&session.app_notes).offer(notes, is_command);
+            let text = match &offer {
+                Some(offer) => offer.before_text(&text),
+                None => text,
+            };
+            let read = acp_kiro::steer(
                 &session.client,
                 &session.native_id(),
                 &text,
@@ -3126,6 +3219,10 @@ impl Providers {
                 provider_turn_id,
             )
             .await;
+            // A steer still unread may yet be dropped, so its notes go out again.
+            let is_held = matches!(read, Ok(true)) && !active.progress.borrow().stopped;
+            session.settle_app_notes(offer, is_held);
+            return read.map(|_| ());
         }
         if !session.steers_with_prompt && !session.agy.as_ref().is_some_and(|live| live.steers) {
             return Err(format!(
@@ -3146,10 +3243,15 @@ impl Providers {
                 |image| json!({"type": "image", "data": image.data, "mimeType": image.mime_type}),
             ));
         }
+        let app_notes = lock(&session.app_notes).offer(notes, is_command);
+        if let Some(offer) = &app_notes {
+            blocks.splice(0..0, offer.blocks());
+        }
         let (sent, taken) = tokio::sync::oneshot::channel();
         let _ = active.steer.send(PromptSteer {
             message_id: message.message_id.clone(),
             blocks,
+            app_notes,
             sent,
         });
         match taken.await {
@@ -4859,6 +4961,7 @@ fn session_update(session: &Session, change: impl FnOnce(&mut Value)) -> Event {
 /// A turn's `session/prompt` content and what it delivers once the agent takes it.
 struct AcpPrompt {
     blocks: Vec<Value>,
+    app_notes: Option<app_context::Offer>,
     state: Option<instructions::AcpInstructionState>,
     notes: Option<String>,
     /// `Session::compactions` when it was built.
@@ -4914,6 +5017,14 @@ fn used_tokens(thread: &Value) -> Option<Value> {
     (!used.is_null()).then(|| used.clone())
 }
 
+/// Whether the agent kept the prompt it answered with `result`.
+fn takes_notes(result: &Value) -> bool {
+    !matches!(
+        result["stopReason"].as_str(),
+        Some("cancelled" | "refusal" | "error")
+    )
+}
+
 fn forget_usage(start: &mut TurnStart) {
     start.turn_thread["contextUsage"] = Value::Null;
     start.started.provider_thread["contextUsage"] = Value::Null;
@@ -4928,7 +5039,7 @@ async fn run_turn(
     mut interrupts: mpsc::UnboundedReceiver<StopAnswer>,
     mut steers: mpsc::UnboundedReceiver<PromptSteer>,
     mut start: TurnStart,
-    prompt_parts: Option<AcpPrompt>,
+    mut prompt_parts: Option<AcpPrompt>,
 ) {
     let engine = providers.engine.clone();
     let writer = Writer::new(engine.clone(), start.started.streaming);
@@ -4942,6 +5053,9 @@ async fn run_turn(
     let native_id = session.native_id();
     if let Some(notice) = skipped_mcp_servers_notice(&providers, &session, &turn) {
         emit(vec![notice]);
+    }
+    if lock(&session.wake).ends == Some(acp_wake::EndOfWork::State) {
+        emit(lock(&session.children).attach(&mut turn, &native_id));
     }
     let kimi = (session.flavor.agent == "kimi-code")
         .then(|| {
@@ -4971,6 +5085,11 @@ async fn run_turn(
         None => Ok(None),
     };
     let sent_at = tokio::time::Instant::now();
+    // The app notes in the prompt that settles the turn, and in those a steer took over from.
+    let mut app_notes = prompt_parts
+        .as_mut()
+        .and_then(|parts| parts.app_notes.take());
+    let mut older_notes: HashMap<i64, app_context::Offer> = HashMap::new();
     // The steer now on the wire, sent again as a plain prompt if the turn ended before it.
     let mut steering: Option<Vec<Value>> = None;
     let mut cancel_at: Option<tokio::time::Instant> = None;
@@ -5013,6 +5132,10 @@ async fn run_turn(
                         continue;
                     }
                     break result;
+                }
+                Some(Inbound::Response { id, result }) if older_notes.contains_key(&id) => {
+                    let is_held = !turn.interrupted && result.as_ref().is_ok_and(takes_notes);
+                    session.settle_app_notes(older_notes.remove(&id), is_held);
                 }
                 Some(Inbound::Exited) | None => break Err(acp::AcpError::Closed),
                 Some(Inbound::Notification { method, .. }) if method == acp_wake::REPLAYED => {
@@ -5057,7 +5180,7 @@ async fn run_turn(
                         emit(vec![event]);
                         turn.context_used = used_tokens(&start.turn_thread);
                     } else {
-                        handle_inbound(&mut turn, &active, &session, &native_id, message, &emit).await;
+                        handle_inbound(&providers, &mut turn, &active, &session, &native_id, message, &emit).await;
                         if std::mem::take(&mut turn.compacted) {
                             forget_usage(&mut start);
                         }
@@ -5081,8 +5204,16 @@ async fn run_turn(
             }
             Some(steer) = steers.recv() => {
                 if turn.interrupted {
+                    session.settle_app_notes(steer.app_notes, false);
                     let _ = steer.sent.send(false);
                     continue;
+                }
+                let before = std::mem::replace(&mut app_notes, steer.app_notes);
+                match (prompt_id, before) {
+                    (Some(id), Some(before)) => {
+                        older_notes.insert(id, before);
+                    }
+                    (_, before) => session.settle_app_notes(before, false),
                 }
                 prompt = client
                     .request_in_order(
@@ -5116,15 +5247,17 @@ async fn run_turn(
                     }
                     while let Ok(message) = inbound.try_recv() {
                         if matches!(message, Inbound::Notification { .. }) {
-                            handle_inbound(&mut turn, &active, &session, &native_id, message, &emit).await;
+                            handle_inbound(&providers, &mut turn, &active, &session, &native_id, message, &emit).await;
                         }
                     }
                     let id = str_field(&lock(&session.payload), "id").unwrap_or_default().to_owned();
                     if providers.retire(&id, &session).await {
                         emit(vec![launch_phase(&session)]);
                     }
+                    emit(lock(&session.children).stop());
                 }
                 turn.interrupted = true;
+                active.progress.send_modify(|progress| progress.stopped = true);
                 if closes {
                     // The closed session has no prompt left to cancel.
                 } else if session.flavor.kind == acp_flavor::FlavorKind::Kiro
@@ -5208,7 +5341,7 @@ async fn run_turn(
             {
                 emit(vec![event]);
             } else {
-                handle_inbound(&mut turn, &active, &session, &native_id, message, &emit).await;
+                handle_inbound(&providers, &mut turn, &active, &session, &native_id, message, &emit).await;
                 if std::mem::take(&mut turn.compacted) {
                     forget_usage(&mut start);
                 }
@@ -5272,6 +5405,8 @@ async fn run_turn(
         if !session.gone.swap(true, Ordering::SeqCst) {
             emit(vec![launch_phase(&session)]);
         }
+        let failed = lock(&session.children).fail(Some(&mut turn), &native_id);
+        events.extend(failed);
         events.extend(turn.fail_open_tools());
         events.extend(turn.end_open_subagents("failed"));
         for mut carried in std::mem::take(&mut *lock(&session.carried)) {
@@ -5326,12 +5461,8 @@ async fn run_turn(
     events.extend(agent_mode_changes(&engine, &session, &start.started).await);
     let has_subagents = carries_subagents || turn.has_subagents();
     // Cancelled, refused or failed prompts may have been dropped: their notes go out again.
-    let took_notes = outcome.as_ref().is_ok_and(|result| {
-        !matches!(
-            result["stopReason"].as_str(),
-            Some("cancelled" | "refusal" | "error")
-        )
-    });
+    let took_notes = outcome.as_ref().is_ok_and(takes_notes);
+    session.settle_app_notes(app_notes, took_notes && !turn.interrupted);
     let ending = Ending {
         status,
         failure,
@@ -5469,6 +5600,8 @@ async fn conclude(
     lock(&session.wake).stopped = turn.interrupted;
     if let Some(live) = &session.agy {
         live.keep(turn, status == "completed");
+    } else if lock(&session.wake).ends == Some(acp_wake::EndOfWork::State) {
+        lock(&session.children).keep(turn, status == "completed");
     } else if status == "completed" && turn.has_running_subagents() {
         lock(&session.carried).push(turn);
     }
@@ -5606,9 +5739,10 @@ fn permission_answer(option: Option<String>) -> Value {
 }
 
 async fn handle_inbound(
+    providers: &Providers,
     turn: &mut AcpTurn,
     active: &ActiveTurn,
-    session: &Session,
+    session: &Arc<Session>,
     native_id: &str,
     message: Inbound,
     emit: &impl Fn(Vec<Event>),
@@ -5619,6 +5753,9 @@ async fn handle_inbound(
         _ => None,
     };
     let child = child.as_deref();
+    if let Some(events) = session.child_events(providers, Some(turn), &message) {
+        return emit(events);
+    }
     if child.is_some_and(|child| child != native_id && !turn.runs_session(child))
         && let Some(events) = session.carried_events(&message)
     {
@@ -5645,6 +5782,15 @@ async fn handle_inbound(
             if method == "session/update" {
                 let events = turn.on_session_update(native_id, &params);
                 emit(turn.without_stored_nodes(events));
+                if turn.has_subagents()
+                    && lock(&session.wake).ends == Some(acp_wake::EndOfWork::State)
+                    && matches!(
+                        str_field(&params["update"], "sessionUpdate"),
+                        Some("tool_call" | "tool_call_update")
+                    )
+                {
+                    emit(lock(&session.children).attach(turn, native_id));
+                }
             }
         }
         Inbound::Request { id, method, params } => match method.as_str() {

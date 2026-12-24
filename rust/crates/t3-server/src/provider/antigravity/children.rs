@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use indexmap::IndexMap;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
@@ -123,14 +124,14 @@ impl AcpTurn {
     pub(super) fn follow_children(
         &mut self,
         profile: PathBuf,
-        idle: HashMap<String, Subagent>,
+        idle: IndexMap<String, Subagent>,
     ) {
         self.subagents.profile = Some(profile);
         self.subagents.idle = idle;
     }
 
     /// The idle subagents a later turn takes over.
-    pub(super) fn take_idle_children(&mut self) -> HashMap<String, Subagent> {
+    pub(super) fn take_idle_children(&mut self) -> IndexMap<String, Subagent> {
         let mut idle = std::mem::take(&mut self.subagents.idle);
         let own: Vec<String> = self
             .subagents
@@ -140,7 +141,7 @@ impl AcpTurn {
             .map(|(id, _)| id.clone())
             .collect();
         for id in own {
-            if let Some(subagent) = self.subagents.by_task.remove(&id) {
+            if let Some(subagent) = self.subagents.by_task.shift_remove(&id) {
                 idle.insert(id, subagent);
             }
         }
@@ -362,7 +363,7 @@ impl AcpTurn {
         if self.subagents.profile.is_none() {
             return Vec::new();
         }
-        let Some(mut subagent) = self.subagents.by_task.remove(task_id) else {
+        let Some(mut subagent) = self.subagents.by_task.shift_remove(task_id) else {
             return Vec::new();
         };
         let mut events = Vec::new();
@@ -387,7 +388,7 @@ impl AcpTurn {
     pub(super) fn read_children(&mut self) -> (Vec<Event>, bool) {
         let now = Instant::now();
         let is_due = |child: &Subagent| child.follow.next.is_some_and(|next| next <= now);
-        let due = |children: &HashMap<String, Subagent>| {
+        let due = |children: &IndexMap<String, Subagent>| {
             let mut due: Vec<String> = children
                 .iter()
                 .filter(|(_, child)| is_due(child))
@@ -510,7 +511,7 @@ impl AcpTurn {
         }
         for id in idle.into_iter().filter(|id| at_work.contains(id)) {
             let child = self.subagents.idle.remove(&id);
-            let Some(mut child) = child.or_else(|| self.subagents.by_task.remove(&id)) else {
+            let Some(mut child) = child.or_else(|| self.subagents.by_task.shift_remove(&id)) else {
                 continue;
             };
             child.task["runId"] = json!(self.ctx.run_id);

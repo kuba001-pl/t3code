@@ -1,6 +1,8 @@
 //! What a thread's MCP apps told the model (`McpAppModelContext.ts`), sent with the next prompt or
 //! steer as quoted user input: an app writes it, so it is never an instruction.
 
+use std::collections::{BTreeMap, HashMap};
+
 use base64::Engine as _;
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
@@ -12,6 +14,119 @@ pub(crate) struct Note {
     pub(crate) key: String,
     pub(crate) text: String,
     updated_at: String,
+}
+
+impl Note {
+    fn quoted(&self) -> String {
+        let Self {
+            key,
+            text,
+            updated_at,
+        } = self;
+        format!("<external_{key} updated_at=\"{updated_at}\">{text}</external_{key}>")
+    }
+}
+
+type Held = BTreeMap<String, String>;
+
+/// The notes an ACP agent holds. A prompt offers the ones it lacks; they count as delivered once
+/// the agent took the prompt.
+#[derive(Default)]
+pub(crate) struct Ledger {
+    delivered: Held,
+    /// `delivered` and what the running turn's prompts carry, by the offer that set it.
+    offered: Option<(u64, Held)>,
+    /// The offer each note was last delivered with.
+    committed: HashMap<String, u64>,
+    offers: u64,
+    compactions: u64,
+}
+
+/// The notes one prompt carries.
+pub(crate) struct Offer {
+    notes: Vec<Note>,
+    before: Option<(u64, Held)>,
+    number: u64,
+    compactions: u64,
+}
+
+impl Ledger {
+    pub(crate) fn begin_turn(&mut self) {
+        self.offered = None;
+        self.committed.clear();
+    }
+
+    /// The agent lost its conversation, or the part with the notes.
+    pub(crate) fn forget(&mut self) {
+        self.begin_turn();
+        self.delivered.clear();
+        self.compactions += 1;
+    }
+
+    pub(crate) fn offer(&mut self, notes: Vec<Note>, is_command: bool) -> Option<Offer> {
+        let before = self.offered.clone();
+        let mut held = match &before {
+            Some((_, held)) => held.clone(),
+            None => self.delivered.clone(),
+        };
+        let mut notes = notes;
+        notes.retain(|note| held.get(&note.key) != Some(&note.text));
+        if is_command || notes.is_empty() {
+            return None;
+        }
+        let texts = notes.iter().map(|note| (note.key.clone(), note.text.clone()));
+        held.extend(texts);
+        self.offers += 1;
+        self.offered = Some((self.offers, held));
+        Some(Offer {
+            notes,
+            before,
+            number: self.offers,
+            compactions: self.compactions,
+        })
+    }
+
+    pub(crate) fn deliver(&mut self, offer: Offer) {
+        if offer.compactions != self.compactions {
+            return;
+        }
+        for note in offer.notes {
+            let last = self.committed.entry(note.key.clone()).or_default();
+            if *last < offer.number {
+                *last = offer.number;
+                self.delivered.insert(note.key, note.text);
+            }
+        }
+    }
+
+    /// The agent dropped the prompt, so the next one carries its notes again.
+    pub(crate) fn take_back(&mut self, offer: Offer) {
+        if self
+            .offered
+            .as_ref()
+            .is_some_and(|(number, _)| *number == offer.number)
+        {
+            self.offered = offer.before;
+        }
+    }
+}
+
+impl Offer {
+    pub(crate) fn blocks(&self) -> impl Iterator<Item = Value> + '_ {
+        let notes = self.notes.iter();
+        notes.map(|note| json!({"type": "text", "text": note.quoted()}))
+    }
+
+    /// The notes before `text`, for an agent whose steers are plain text.
+    pub(crate) fn before_text(&self, text: &str) -> String {
+        let notes: Vec<String> = self.notes.iter().map(Note::quoted).collect();
+        let notes = notes.join("\n");
+        if text.is_empty() {
+            notes
+        } else {
+            format!("{notes}\n\n{text}")
+        }
+    }
 }
 
 /// `McpAppModelContext.forProvider`: a failed read sends none.
@@ -138,15 +253,7 @@ pub(crate) fn add(content: &mut Value, notes: &[Note], seen: &Value) -> Option<i
     let blocks: Vec<Value> = notes
         .iter()
         .filter(|note| seen[&note.key] != sent[&note.key])
-        .map(|note| {
-            let Note {
-                key,
-                text,
-                updated_at,
-            } = note;
-            json!({"type": "text", "text":
-                format!("<external_{key} updated_at=\"{updated_at}\">{text}</external_{key}>")})
-        })
+        .map(|note| json!({"type": "text", "text": note.quoted()}))
         .collect();
     let command = content.as_str().is_some_and(|text| text.starts_with('/'));
     if blocks.is_empty() || command {
