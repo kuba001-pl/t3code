@@ -125,7 +125,12 @@ fn is_kept_image(value: &Value) -> bool {
 }
 
 /// `sanitizeToolValue`: `None` leaves the value out.
-fn sanitize(value: &Value, budget: &mut Budget, depth: usize, field: Option<&str>) -> Option<Value> {
+fn sanitize(
+    value: &Value,
+    budget: &mut Budget,
+    depth: usize,
+    field: Option<&str>,
+) -> Option<Value> {
     if depth > 12 || budget.nodes <= 0 {
         budget.nodes -= i64::from(depth <= 12);
         return None;
@@ -210,7 +215,10 @@ fn is_tool_update(update: &Value) -> bool {
     )
 }
 
-fn first_text<'a>(record: Option<&'a Value>, keys: &[&'static str]) -> Option<(&'static str, &'a str)> {
+fn first_text<'a>(
+    record: Option<&'a Value>,
+    keys: &[&'static str],
+) -> Option<(&'static str, &'a str)> {
     let record = record?;
     keys.iter().find_map(|key| {
         record[*key]
@@ -268,7 +276,8 @@ fn is_content_block(block: &Value) -> bool {
         Some("resource_link") => block["uri"].is_string() && block["name"].is_string(),
         Some("resource") => {
             let resource = &block["resource"];
-            resource["uri"].is_string() && (resource["text"].is_string() || resource["blob"].is_string())
+            resource["uri"].is_string()
+                && (resource["text"].is_string() || resource["blob"].is_string())
         }
         _ => false,
     }
@@ -277,14 +286,20 @@ fn is_content_block(block: &Value) -> bool {
 /// A content entry the shared adapter can read, with only the fields the protocol names.
 fn known_content(entry: &Value) -> Option<Value> {
     let (known, fields): (bool, &[&str]) = match entry["type"].as_str()? {
-        "content" => (is_content_block(&entry["content"]), &["type", "content", "_meta"]),
+        "content" => (
+            is_content_block(&entry["content"]),
+            &["type", "content", "_meta"],
+        ),
         "diff" => (
             entry["path"].is_string()
                 && entry["newText"].is_string()
                 && (entry["oldText"].is_null() || entry["oldText"].is_string()),
             &["type", "path", "oldText", "newText", "_meta"],
         ),
-        "terminal" => (entry["terminalId"].is_string(), &["type", "terminalId", "_meta"]),
+        "terminal" => (
+            entry["terminalId"].is_string(),
+            &["type", "terminalId", "_meta"],
+        ),
         _ => (false, &[]),
     };
     known.then(|| {
@@ -346,8 +361,10 @@ pub(crate) fn normalize_update(update: &mut Value) {
         };
         let mut kept = Vec::new();
         for entry in content.as_array().into_iter().flatten() {
-            let known = sanitize(entry, &mut budget, 0, None).and_then(|entry| known_content(&entry));
-            let paths = |content: Vec<&Value>| acp_permission::changed_paths(&json!({"content": content}));
+            let known =
+                sanitize(entry, &mut budget, 0, None).and_then(|entry| known_content(&entry));
+            let paths =
+                |content: Vec<&Value>| acp_permission::changed_paths(&json!({"content": content}));
             let same = paths(vec![entry]) == paths(known.iter().collect());
             kept.extend(known);
             // The size limits may drop an entry or cut its path; what is left is not the whole
@@ -513,17 +530,26 @@ fn image_path(value: Option<&Value>) -> Option<String> {
         ".avif", ".bmp", ".gif", ".ico", ".heic", ".heif", ".jfif", ".jpeg", ".jpg", ".png",
         ".svg", ".tif", ".tiff", ".webp",
     ];
-    let path = value?.as_str().filter(|path| js_len(path) <= TEXT_LIMIT)?.trim();
+    let path = value?
+        .as_str()
+        .filter(|path| js_len(path) <= TEXT_LIMIT)?
+        .trim();
     let lower = path.to_lowercase();
     if !IMAGES.iter().any(|extension| lower.ends_with(extension)) {
         return None;
     }
     if lower.starts_with("file://") {
         let url = reqwest::Url::parse(path).ok()?;
-        if url.host_str().is_some_and(|host| !host.is_empty() && host != "localhost") {
+        if url
+            .host_str()
+            .is_some_and(|host| !host.is_empty() && host != "localhost")
+        {
             return None;
         }
-        return url.to_file_path().ok().map(|path| path.display().to_string());
+        return url
+            .to_file_path()
+            .ok()
+            .map(|path| path.display().to_string());
     }
     let scheme = path.split_once(':').is_some_and(|(scheme, rest)| {
         let drive = scheme.len() == 1 && rest.starts_with(['/', '\\']);
@@ -577,7 +603,11 @@ pub(crate) fn normalize_tool(tool: &mut ToolState) {
         .map(|(_, command)| command.to_owned());
     let command = raw_command
         .clone()
-        .or_else(|| tool.command.clone().filter(|command| !command.trim().is_empty()))
+        .or_else(|| {
+            tool.command
+                .clone()
+                .filter(|command| !command.trim().is_empty())
+        })
         .map(|command| bound_command(command.trim(), TEXT_LIMIT));
     let cwd = [
         &input["Cwd"],
@@ -659,7 +689,9 @@ pub(crate) fn normalize_tool(tool: &mut ToolState) {
     }
     let before = tool.approval_command.take();
     if !tool.ended() {
-        let given = raw_input.as_ref().is_some_and(|input| !is_empty_record(input));
+        let given = raw_input
+            .as_ref()
+            .is_some_and(|input| !is_empty_record(input));
         tool.approval_command = match (raw_command, before) {
             (Some(raw), Some(before)) if is_truncated_head_of(&raw, &before) => Some(before),
             (Some(raw), _) => Some(raw),
@@ -671,9 +703,11 @@ pub(crate) fn normalize_tool(tool: &mut ToolState) {
     if let Some(title) = &tool.title {
         tool.title = Some(bound_text(title, TEXT_LIMIT));
     }
-    tool.detail = command
-        .clone()
-        .or_else(|| tool.detail.as_ref().map(|detail| bound_text(detail, TEXT_LIMIT)));
+    tool.detail = command.clone().or_else(|| {
+        tool.detail
+            .as_ref()
+            .map(|detail| bound_text(detail, TEXT_LIMIT))
+    });
     if command.is_some() {
         tool.command = command;
     }
@@ -684,7 +718,9 @@ pub(crate) fn normalize_tool(tool: &mut ToolState) {
 const SCHEDULES: [&str; 2] = ["Run schedule", "Running schedule"];
 
 fn is_schedule(tool: &ToolState) -> bool {
-    tool.title.as_deref().is_some_and(|title| SCHEDULES.contains(&title))
+    tool.title
+        .as_deref()
+        .is_some_and(|title| SCHEDULES.contains(&title))
 }
 
 /// The agent goes on running a command or a scheduled wake after its prompt ends, and replies by
@@ -765,19 +801,30 @@ fn question_label(option: &Value) -> String {
 
 /// `extractAntigravityUserInputQuestion`.
 pub(crate) fn question(params: &Value) -> Option<Value> {
-    let options = params["options"].as_array().filter(|options| !options.is_empty())?;
+    let options = params["options"]
+        .as_array()
+        .filter(|options| !options.is_empty())?;
     if !is_question(params) {
         return None;
     }
     let mut ids = HashSet::new();
     for option in options {
-        let id = option["optionId"].as_str().filter(|id| !id.trim().is_empty())?;
+        let id = option["optionId"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())?;
         if !ids.insert(id) {
             return None;
         }
     }
-    let title = params["toolCall"]["title"].as_str().unwrap_or_default().trim();
-    let title = if title.is_empty() { "Choose an option." } else { title };
+    let title = params["toolCall"]["title"]
+        .as_str()
+        .unwrap_or_default()
+        .trim();
+    let title = if title.is_empty() {
+        "Choose an option."
+    } else {
+        title
+    };
     let choices: Vec<Value> = options
         .iter()
         .map(|option| {
@@ -807,7 +854,9 @@ pub(crate) fn question_answer(params: &Value, answers: &Map<String, Value>) -> O
     let options = params["options"].as_array()?;
     let exact = options.iter().find(|option| option["optionId"] == value);
     let chosen = exact.or_else(|| {
-        let mut named = options.iter().filter(|option| question_label(option) == value);
+        let mut named = options
+            .iter()
+            .filter(|option| question_label(option) == value);
         named.next().filter(|_| named.next().is_none())
     })?;
     Some(json!({"outcome": {"outcome": "selected", "optionId": chosen["optionId"]}}))
@@ -844,12 +893,24 @@ pub(crate) fn approval_card(params: &Value, card: &mut Card, tracked: Option<&To
     let prompt = match call["kind"].as_str() {
         Some("edit" | "delete" | "move") => first_text(
             input,
-            &["TargetFile", "target_file", "AbsolutePath", "absolute_path", "Path"],
+            &[
+                "TargetFile",
+                "target_file",
+                "AbsolutePath",
+                "absolute_path",
+                "Path",
+            ],
         )
         .map(|(_, path)| path.to_owned()),
         Some("read") => first_text(
             input,
-            &["AbsolutePath", "absolute_path", "Path", "File", "DirectoryPath"],
+            &[
+                "AbsolutePath",
+                "absolute_path",
+                "Path",
+                "File",
+                "DirectoryPath",
+            ],
         )
         .map(|(_, path)| format!("Read {path}")),
         _ => None,
@@ -873,7 +934,10 @@ fn is_t3_request(params: &Value) -> bool {
         }
         tool == "tool_search" || acp_tools::is_t3_tool(tool)
     };
-    let title = params["toolCall"]["title"].as_str().unwrap_or_default().trim();
+    let title = params["toolCall"]["title"]
+        .as_str()
+        .unwrap_or_default()
+        .trim();
     let input = &params["toolCall"]["rawInput"];
     if let Some(proxied) = PROXIED_TITLE.captures(title) {
         return input["ServerName"] == "t3-code"
@@ -922,9 +986,11 @@ fn swarm_tool(name: &str) -> Option<&'static str> {
 /// The swarm tool agy's own title names ("Running swarm", "Run swarm?").
 fn titled_swarm_tool(tool: &ToolState) -> Option<&'static str> {
     let title = tool.title.as_deref()?.trim();
-    let name = title
-        .strip_prefix("Running ")
-        .or_else(|| title.strip_prefix("Run ").map(|name| name.strip_suffix('?').unwrap_or(name)))?;
+    let name = title.strip_prefix("Running ").or_else(|| {
+        title
+            .strip_prefix("Run ")
+            .map(|name| name.strip_suffix('?').unwrap_or(name))
+    })?;
     swarm_tool(name)
 }
 
@@ -970,7 +1036,11 @@ fn swarm_presentation(swarm: &Swarm, input: &Value) -> (&'static str, String) {
     };
     let text = |key: &str| input[key].as_str().unwrap_or_default().trim().to_owned();
     let titled = |plain: &str, value: &str, named: String| {
-        if value.is_empty() { plain.to_owned() } else { named }
+        if value.is_empty() {
+            plain.to_owned()
+        } else {
+            named
+        }
     };
     let title = match swarm.tool {
         "swarm" => {
@@ -1007,7 +1077,11 @@ fn swarm_presentation(swarm: &Swarm, input: &Value) -> (&'static str, String) {
                 }
                 Some("title") => {
                     let title = text("title");
-                    titled("Set swarm title", &title, format!("Set swarm title \"{title}\""))
+                    titled(
+                        "Set swarm title",
+                        &title,
+                        format!("Set swarm title \"{title}\""),
+                    )
                 }
                 Some("channel") => {
                     let (op, channel) = (text("op"), clean("channel", '#'));
@@ -1119,7 +1193,9 @@ pub(crate) fn subagent_output(tool: &ToolState) -> Option<String> {
 }
 
 pub(crate) fn swarm_child_session(tool: &ToolState) -> Option<String> {
-    let id = tool.data.get("rawOutput")?["conversation_id"].as_str()?.trim();
+    let id = tool.data.get("rawOutput")?["conversation_id"]
+        .as_str()?
+        .trim();
     (!id.is_empty()).then(|| id.to_owned())
 }
 
@@ -1276,7 +1352,11 @@ impl AskForm {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter_map(|option| option["value"].as_str().or_else(|| option["label"].as_str()))
+                    .filter_map(|option| {
+                        option["value"]
+                            .as_str()
+                            .or_else(|| option["label"].as_str())
+                    })
                     .map(str::to_owned)
                     .collect();
                 (id(question), values)
@@ -1312,7 +1392,9 @@ impl AskForm {
                 continue;
             };
             let described = field.get("description").is_some_and(|description| {
-                description.as_str().is_none_or(|text| !text.trim().is_empty())
+                description
+                    .as_str()
+                    .is_none_or(|text| !text.trim().is_empty())
             });
             let title = field["title"].as_str().unwrap_or_default().trim();
             if !described && !title.is_empty() {

@@ -475,7 +475,9 @@ pub(crate) fn inbox(profile: &Path, conversation_id: &str) -> Option<Vec<Message
                 .as_str()
                 .map(str::to_owned),
             priority: message["priority"].as_str().map(str::to_owned),
-            at: message["timestamp"].as_str().and_then(crate::time::parse_iso),
+            at: message["timestamp"]
+                .as_str()
+                .and_then(crate::time::parse_iso),
         });
     }
     Some(messages)

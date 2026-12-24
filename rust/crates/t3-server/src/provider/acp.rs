@@ -23,6 +23,9 @@ pub enum AcpError {
     Spawn(std::io::Error),
     #[error("the agent exited")]
     Closed,
+    /// Antigravity asked for a Google sign-in outside its sign-in flow.
+    #[error("Sign in to Antigravity in Settings before you continue.")]
+    SignInRequired,
     #[error("agent error {code}: {message}")]
     Rpc {
         code: i64,

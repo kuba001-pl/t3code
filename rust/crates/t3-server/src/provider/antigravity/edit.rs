@@ -332,7 +332,9 @@ fn diff_lines(old: &[&str], new: &[&str], max_edits: usize) -> Option<Vec<(Chang
             });
             let removed = removed.filter(|path| path.old < old.len());
             let mut path = match (removed, added.filter(|_| can_add)) {
-                (Some(removed), Some(added)) if removed.old < added.old => added.step(Change::Added),
+                (Some(removed), Some(added)) if removed.old < added.old => {
+                    added.step(Change::Added)
+                }
                 (Some(removed), _) => removed.step(Change::Removed),
                 (None, Some(added)) => added.step(Change::Added),
                 (None, None) => {
@@ -424,7 +426,11 @@ fn hunks_of(diff: &[(Change, usize)], old: &[&str], new: &[&str]) -> Vec<Hunk> {
 }
 
 /// `withAntigravityEditPatches`: gives each diff of an edit the patch its row and card show.
-pub(super) fn with_patches(content: Vec<Value>, data: &Map<String, Value>, pending: bool) -> Vec<Value> {
+pub(super) fn with_patches(
+    content: Vec<Value>,
+    data: &Map<String, Value>,
+    pending: bool,
+) -> Vec<Value> {
     content
         .into_iter()
         .map(|mut entry| {

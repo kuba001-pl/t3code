@@ -376,7 +376,9 @@ fn usage_failure(error: &AcpError) -> String {
     match error {
         AcpError::Rpc { code, .. } => format!("Codex could not read usage (JSON-RPC {code})."),
         AcpError::Spawn(_) => "Codex could not be started to read usage.".to_owned(),
-        AcpError::Closed => "Codex exited before it could report usage.".to_owned(),
+        AcpError::Closed | AcpError::SignInRequired => {
+            "Codex exited before it could report usage.".to_owned()
+        }
     }
 }
 

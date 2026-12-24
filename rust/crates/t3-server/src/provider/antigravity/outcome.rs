@@ -41,7 +41,10 @@ pattern!(
     r"(?s)Error (\d{3}), Message: ((?:(?!, Status: |Error \d{3}, Message: ).)+), Status: ([A-Z_]+|\d{3}[^,\n]*)"
 );
 // Antigravity 1.5 with a Google account writes "STATUS (code NNN): message".
-pattern!(STATUS_ERROR, r"(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): (\P{Cc}+)");
+pattern!(
+    STATUS_ERROR,
+    r"(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): (\P{Cc}+)"
+);
 // Newer builds attach the HTTP JSON body to the error step.
 pattern!(ERROR_JSON_START, r#"\{\s*"error"\s*:"#);
 pattern!(QUOTA_EXHAUSTED, r#"\breason"?\s*:\s*"?QUOTA_EXHAUSTED\b"#);
@@ -234,7 +237,9 @@ impl Watch {
             && session_id
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
-        let baseline = valid.then(|| baseline(profile, session_id, turn_start)).flatten();
+        let baseline = valid
+            .then(|| baseline(profile, session_id, turn_start))
+            .flatten();
         if valid && baseline.is_none() {
             eprintln!("antigravity: the session log could not be read before the prompt");
         }
@@ -371,25 +376,28 @@ fn balanced_object(text: &str) -> Option<&str> {
 
 /// Google wants the account verified: the link it gives for that, if any.
 fn verification(text: &str) -> Option<Option<String>> {
-    ERROR_JSON_START.find_iter(text).flatten().find_map(|start| {
-        let response: Value =
-            serde_json::from_str(balanced_object(&text[start.start()..])?).ok()?;
-        let error = &response["error"];
-        if error["code"] != 403 || error["status"] != "PERMISSION_DENIED" {
-            return None;
-        }
-        let info = error["details"].as_array()?.iter().find(|detail| {
-            detail["@type"] == "type.googleapis.com/google.rpc.ErrorInfo"
-                && detail["domain"] == "cloudcode-pa.googleapis.com"
-                && detail["reason"] == "VALIDATION_REQUIRED"
-                && (detail["metadata"].is_null() || detail["metadata"].is_object())
-        })?;
-        let url = info["metadata"]["validation_url"].as_str().map(str::trim);
-        Some(
-            url.filter(|url| url.len() <= 4_096 && matches(&VERIFICATION_URL, url))
-                .map(str::to_owned),
-        )
-    })
+    ERROR_JSON_START
+        .find_iter(text)
+        .flatten()
+        .find_map(|start| {
+            let response: Value =
+                serde_json::from_str(balanced_object(&text[start.start()..])?).ok()?;
+            let error = &response["error"];
+            if error["code"] != 403 || error["status"] != "PERMISSION_DENIED" {
+                return None;
+            }
+            let info = error["details"].as_array()?.iter().find(|detail| {
+                detail["@type"] == "type.googleapis.com/google.rpc.ErrorInfo"
+                    && detail["domain"] == "cloudcode-pa.googleapis.com"
+                    && detail["reason"] == "VALIDATION_REQUIRED"
+                    && (detail["metadata"].is_null() || detail["metadata"].is_object())
+            })?;
+            let url = info["metadata"]["validation_url"].as_str().map(str::trim);
+            Some(
+                url.filter(|url| url.len() <= 4_096 && matches(&VERIFICATION_URL, url))
+                    .map(str::to_owned),
+            )
+        })
 }
 
 fn failure(stop_reason: &str, step: Option<&LastStep>, now: Option<i64>) -> Option<Hidden> {
@@ -469,7 +477,11 @@ fn failure(stop_reason: &str, step: Option<&LastStep>, now: Option<i64>) -> Opti
             } else {
                 "There was a network issue connecting to Antigravity. Retry this turn."
             }),
-            code: Some(if idle { "STREAM_IDLE_TIMEOUT" } else { "NETWORK_ERROR" }),
+            code: Some(if idle {
+                "STREAM_IDLE_TIMEOUT"
+            } else {
+                "NETWORK_ERROR"
+            }),
             retryable: Some(true),
             ..Default::default()
         };
@@ -480,7 +492,11 @@ fn failure(stop_reason: &str, step: Option<&LastStep>, now: Option<i64>) -> Opti
     // error.
     let transient = http_status == "404" && reached_model;
     let failed = Failure {
-        class: Some(if rate_limited { "usage_limit" } else { "provider_error" }),
+        class: Some(if rate_limited {
+            "usage_limit"
+        } else {
+            "provider_error"
+        }),
         message: Some(message.trim()),
         code: Some(status),
         retryable: Some(

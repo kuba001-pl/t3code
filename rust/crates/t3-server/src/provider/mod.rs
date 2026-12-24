@@ -39,6 +39,8 @@ mod rollback;
 pub(crate) use native_fork::is_compaction_run;
 pub use rollback::RollbackTarget;
 mod agent_text;
+#[allow(dead_code)]
+pub(crate) mod antigravity;
 pub mod app_context;
 mod chatgpt_auth;
 pub mod chatgpt_broker;

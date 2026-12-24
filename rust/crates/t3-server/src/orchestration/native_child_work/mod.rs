@@ -191,9 +191,7 @@ pub fn read(
     thread_id: &str,
 ) -> Result<Value, ReadError> {
     let children = match request(connection, thread_id)? {
-        Some((instance_id, request)) => {
-            children(&profile_dir(state_dir, &instance_id), &request)?
-        }
+        Some((instance_id, request)) => children(&profile_dir(state_dir, &instance_id), &request)?,
         None => Vec::new(),
     };
     Ok(json!({"children": children}))

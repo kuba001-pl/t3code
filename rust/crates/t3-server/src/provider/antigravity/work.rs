@@ -85,7 +85,11 @@ impl Step {
     }
 
     pub(super) fn state(&self) -> String {
-        self.status.as_deref().unwrap_or_default().trim().to_uppercase()
+        self.status
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_uppercase()
     }
 
     pub(super) fn is_running(&self) -> bool {
@@ -101,7 +105,10 @@ impl Step {
     }
 
     fn planner_model(&self) -> Option<String> {
-        let model = self.model.as_deref().filter(|_| self.kind == "PLANNER_RESPONSE")?;
+        let model = self
+            .model
+            .as_deref()
+            .filter(|_| self.kind == "PLANNER_RESPONSE")?;
         Some(model.trim().to_owned()).filter(|model| !model.is_empty())
     }
 }
@@ -127,7 +134,12 @@ fn tail(profile: &Path, session: &str) -> Option<Tail> {
 
 fn last_step(profile: &Path, session: &str) -> Option<Step> {
     let tail = tail(profile, session)?;
-    Step::parse(tail.contents.trim_end_matches(['\n', '\r']).rsplit('\n').next()?)
+    Step::parse(
+        tail.contents
+            .trim_end_matches(['\n', '\r'])
+            .rsplit('\n')
+            .next()?,
+    )
 }
 
 /// `readAntigravityExecutedModel`: the model of the latest reply since the last user prompt.
@@ -144,7 +156,13 @@ pub(crate) fn executed_model(profile: &Path, session: &str) -> Option<String> {
 /// `readUnreadWakingInboxMessage`: whether a high-priority message waits unread; `None` when the
 /// inbox cannot be read in full.
 fn unread_wake(profile: &Path, session: &str) -> Option<bool> {
-    let folder = ["antigravity-acp", "brain", session, ".system_generated", "messages"];
+    let folder = [
+        "antigravity-acp",
+        "brain",
+        session,
+        ".system_generated",
+        "messages",
+    ];
     let Some(inbox) = records::managed_path(profile, &folder, false) else {
         return Some(false);
     };
@@ -180,7 +198,10 @@ fn unread_wake(profile: &Path, session: &str) -> Option<bool> {
             unreadable = true;
             continue;
         };
-        if message["id"].as_str().is_some_and(|id| receipts[id] == true) {
+        if message["id"]
+            .as_str()
+            .is_some_and(|id| receipts[id] == true)
+        {
             continue;
         }
         if message["priority"] == HIGH {
@@ -305,7 +326,11 @@ fn swarm(profile: &Path, session: &str) -> BTreeMap<String, Member> {
         .and_then(|path| records::json_file(&path))
         .unwrap_or_default();
     let mut members = BTreeMap::new();
-    for member in roster["members"].as_object().into_iter().flat_map(|all| all.values()) {
+    for member in roster["members"]
+        .as_object()
+        .into_iter()
+        .flat_map(|all| all.values())
+    {
         let field = |key: &str| member[key].as_str();
         let Some(id) = field("conversation_id")
             .filter(|id| *id != session && records::is_native_id(id))
@@ -506,7 +531,9 @@ regex!(
 /// The task a finish notice is from. Its header is the first `[Message] ` line, and the task sends
 /// it itself, so the sender is the task's id. The result after it can quote anything.
 fn finished_task(content: &str) -> Option<&str> {
-    let header = content.lines().find(|line| line.starts_with("[Message] "))?;
+    let header = content
+        .lines()
+        .find(|line| line.starts_with("[Message] "))?;
     let (fields, message) = header.split_once(" content=")?;
     let sender = fields
         .split(' ')
@@ -687,7 +714,11 @@ mod tests {
         let tasks = [("call-1".to_owned(), None)];
         let at_work = || !children_at_work(profile.0.path(), ROOT, &tasks).is_empty();
         assert!(!at_work());
-        profile.write(ROOT, &format!("subagents/{CHILD}.json"), "{\"state\":\"ALIVE\"}");
+        profile.write(
+            ROOT,
+            &format!("subagents/{CHILD}.json"),
+            "{\"state\":\"ALIVE\"}",
+        );
         let launch = json!({"sender": ROOT, "timestamp": "2026-12-24T10:00:00Z", "content": "Count",
             "sourceMetadata": {"tool": {"toolCall": {"id": "call-1", "name": "invoke_subagent",
                 "argumentsJson": "{\"Role\":\"Counter\",\"Prompt\":\"Count the files\"}"}}}});
@@ -702,13 +733,15 @@ mod tests {
                 prompt: "Count the files".into(),
             }]
         );
-        let report = json!({"sender": CHILD, "timestamp": "2026-12-24T10:01:00Z", "priority": HIGH});
+        let report =
+            json!({"sender": CHILD, "timestamp": "2026-12-24T10:01:00Z", "priority": HIGH});
         profile.message(ROOT, "r", &report);
         assert!(!at_work());
         assert!(pending_reply(profile.0.path(), ROOT));
         profile.write(ROOT, "messages/read.json", "{\"r\":true}");
         assert!(!pending_reply(profile.0.path(), ROOT));
-        let more = json!({"sender": ROOT, "timestamp": "2026-12-24T10:02:00Z", "content": "And folders"});
+        let more =
+            json!({"sender": ROOT, "timestamp": "2026-12-24T10:02:00Z", "content": "And folders"});
         profile.message(CHILD, "b", &more);
         assert!(at_work());
     }

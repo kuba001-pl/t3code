@@ -1360,6 +1360,7 @@ fn provider_failure(message: &str, code: Option<String>) -> Value {
 pub fn prompt_failure(kind: FlavorKind, error: &AcpError, exit_reason: &str) -> Value {
     match error {
         AcpError::Rpc { code, message, .. } => request_failure(kind, *code, message),
+        AcpError::SignInRequired => provider_failure(&error.to_string(), None),
         AcpError::Closed | AcpError::Spawn(_) => {
             provider_failure(&format!("The {exit_reason}"), None)
         }

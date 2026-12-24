@@ -200,7 +200,7 @@ pub(crate) fn failure(method: &str, error: &AcpError, closed_before: bool) -> Re
         AcpError::Rpc { message, .. } => message,
         AcpError::Closed if closed_before => "connection is closed",
         AcpError::Closed => HOST_EOF,
-        AcpError::Spawn(_) => "",
+        AcpError::Spawn(_) | AcpError::SignInRequired => "",
     };
     let mut failure = RequestError::from(if reason.is_empty() {
         format!("Muse {method} failed")
