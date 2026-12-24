@@ -121,3 +121,5 @@ fn open(kind: Kind, name: &str, bytes: Vec<u8>, fonts: &'static [&'static [u8]])
         Kind::Sqlite => sqlite::open(bytes),
     }
 }
+#[cfg(test)]
+mod fx;

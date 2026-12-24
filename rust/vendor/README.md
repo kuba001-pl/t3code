@@ -19,3 +19,9 @@ Patched third-party crates, wired in through `[patch.crates-io]` in `rust/Cargo.
   composer shows code as it is typed.
   Lines of text are as far apart as the line height says, not a rounded one, and a line with
   inline code is taller by as much as in a browser.
+  The spaces a row ends with hang, as below.
+- `gpui-pre` 0.3.16 (GPUI itself), without its examples, tests and benches: a space at the end of a
+  wrapped line hangs, as in a browser. GPUI moved the last word of a line to the next one when only
+  the space after it was too wide, and began the line with the space if there was no other word. A
+  line is centred without that space. The last line of a clamped text breaks between words before
+  its ellipsis.

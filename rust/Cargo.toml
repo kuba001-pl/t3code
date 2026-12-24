@@ -89,6 +89,8 @@ fff-notify-debouncer-full = { path = "vendor/fff-notify-debouncer-full" }
 # The text system refuses fallback faces without a Latin `m`, which drops colour emoji fonts from
 # a font's fallback list (emoji then render monochrome in DejaVu Sans). See vendor/README.md.
 gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
+# A space at the end of a wrapped line hangs instead of taking its word along. See vendor/README.md.
+gpui-pre = { path = "vendor/gpui-pre" }
 # Find in a thread draws a match in its own text colour, and never reads a phrase across two
 # paragraphs or table cells. See vendor/README.md.
 gpui-base = { path = "vendor/gpui-base" }

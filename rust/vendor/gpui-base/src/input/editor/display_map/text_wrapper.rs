@@ -58,7 +58,8 @@ pub enum WrappingIndent {
     Same,
 }
 
-/// Unmodified upstream character-first algorithm is the independent differential-test oracle.
+/// Upstream's character-first algorithm, with hanging spaces, is the independent
+/// differential-test oracle.
 #[cfg(test)]
 fn measured_wrap_boundaries(
     text: &str,
@@ -113,7 +114,10 @@ fn measured_wrap_boundaries(
             }
         }
         // An indivisible grapheme wider than the viewport still consumes a row.
-        let fitting_end = ends[first + low.max(1) - 1];
+        let mut fitting_end = ends[first + low.max(1) - 1];
+        while text[fitting_end..].starts_with(' ') {
+            fitting_end += 1;
+        }
         if fitting_end == text.len() {
             break;
         }
@@ -250,8 +254,10 @@ fn measured_wrap_ranges(
             if limit.is_some_and(|limit| end > limit) {
                 return None;
             }
+            // The spaces a row ends with hang, as in a browser.
+            let drawn = start + text[start..end].trim_end_matches(' ').len();
             Some(valid_widths.fits(
-                measure(start..end),
+                measure(start..drawn),
                 available,
                 if start == 0 { px(0.) } else { indent_width },
             ))
@@ -269,7 +275,10 @@ fn measured_wrap_ranges(
             // grapheme is consumed even when it is wider than the available viewport.
             let count =
                 fitting_count(ends.len() - first, |ix| fits(ends.get(first + ix), None)).unwrap();
-            let fitting_end = ends.get(first + count.max(1) - 1);
+            let mut fitting_end = ends.get(first + count.max(1) - 1);
+            while text[fitting_end..].starts_with(' ') {
+                fitting_end += 1;
+            }
             if fitting_end == text.len() {
                 break;
             }
