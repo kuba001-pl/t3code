@@ -24,9 +24,15 @@ pub fn open(bytes: &[u8]) -> Opened {
     }
     let size =
         [snapshot.width_emu, snapshot.height_emu].map(|side| (side as f32 / EMU_PER_PIXEL).max(1.));
-    let pages = snapshot.slides.into_iter().map(|slide| OfficePage {
+    // The snapshot leaves the hidden flags out; the parsed slides have them.
+    let hidden = |index| {
+        let slide = deck.slides().get(index);
+        slide.and_then(|slide| slide.hidden).unwrap_or_default()
+    };
+    let pages = snapshot.slides.iter().enumerate();
+    let pages = pages.map(|(index, slide)| OfficePage {
         size,
-        hidden: slide.hidden.unwrap_or_default(),
+        hidden: hidden(index),
         notes: Some(slide.notes.trim().to_owned()).filter(|notes| !notes.is_empty()),
     });
     let reply = Reply::Office {

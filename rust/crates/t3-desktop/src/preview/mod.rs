@@ -733,17 +733,22 @@ fn notice(text: impl Into<SharedString>, theme: &Theme) -> Div {
         .child(text.into())
 }
 
-/// `FILE_SURFACE_SUBHEADER_CLASS` around what a document holds.
+/// `FILE_SURFACE_SUBHEADER_CLASS` in the panel: lower than a toolbar, without its line.
+fn subheader(bar: Div) -> Div {
+    bar.h(dp(28.))
+        .mb(dp(12.))
+        .border_color(gpui_kit::transparent_black())
+}
+
+/// The subheader with what a document holds.
 fn details(theme: &Theme) -> Div {
-    div()
+    subheader(div())
         .flex()
         .flex_none()
         .items_center()
         .gap_2()
-        .h(dp(40.))
         .px_3()
         .border_b_1()
-        .border_color(border(theme))
         .bg(theme.background)
         .text_xs()
         .line_height(dp(16.))

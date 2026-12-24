@@ -970,6 +970,7 @@ impl Sidebar {
             } else {
                 theme.sidebar_foreground
             },
+            receded: recede && !forward,
             faded: recede && !forward && works(session, thread),
             project,
             project_title: project.map_or("", |project| self.project_name(project)),
@@ -1028,7 +1029,7 @@ impl Sidebar {
             icon_size(),
             theme,
         );
-        let mut items = sample_items(session, thread, mark, theme);
+        let mut items = sample_items(session, thread, mark, look.receded, theme);
         items.title.text.clone_from(&look.title);
         items.title.weight = look.weight;
         items.title.color = look.color;
@@ -1787,7 +1788,8 @@ struct Look<'a> {
     title: String,
     weight: FontWeight,
     color: gpui_kit::Hsla,
-    /// A row at work steps further back until the pointer is on it.
+    /// A row with nothing new steps back until the pointer is on it, one at work further.
+    receded: bool,
     faded: bool,
     project: Option<&'a ProjectShell>,
     project_title: &'a str,
@@ -1866,6 +1868,7 @@ pub fn sample_items(
     session: &Session,
     thread: &ThreadShell,
     project_icon: AnyElement,
+    receded: bool,
     theme: &Theme,
 ) -> row_layout::Items {
     let machine = session.machine(thread.server);
@@ -1897,6 +1900,9 @@ pub fn sample_items(
             div()
                 .flex_none()
                 .opacity(0.6)
+                .when(receded, |mark| {
+                    mark.text_color(theme.sidebar_muted_foreground.opacity(0.75))
+                })
                 .child(provider_icon(
                     &thread.provider_instance_id,
                     machine,

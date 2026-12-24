@@ -525,7 +525,7 @@ fn sample_row(
     let hovered = view.rows.hovered == Some(index);
     let receded = !active && !hovered && crate::sidebar::recedes(session, thread);
     let mark = project_icon(Some(project), &project.title, icon_size(), theme);
-    let mut items = crate::sidebar::sample_items(session, thread, mark, theme);
+    let mut items = crate::sidebar::sample_items(session, thread, mark, receded, theme);
     items.project_name.clone_from(&project.title);
     if !active && crate::sidebar::recedes(session, thread) {
         items.title.weight = gpui_kit::FontWeight::NORMAL;

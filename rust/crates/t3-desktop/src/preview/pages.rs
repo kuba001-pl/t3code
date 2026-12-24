@@ -490,14 +490,14 @@ impl Render for PagesView {
         let turner = self.slides.then(|| {
             self.page = self.current();
             let label = tr!("Slide {page} of {count}", page = self.page + 1, count);
-            pager(
+            super::subheader(pager(
                 [t("Previous slide"), t("Next slide")],
                 [self.page > 0, self.page + 1 < count],
                 div().flex_1().text_center().child(label),
                 &theme,
                 cx,
                 Self::turn,
-            )
+            ))
         });
         let view = cx.entity().downgrade();
         let (pages, places) = (self.pages.clone(), self.places.clone());
