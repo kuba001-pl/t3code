@@ -310,7 +310,7 @@ fn link_one(link: &Path, target: &Path) -> io::Result<()> {
         };
     }
     match linked {
-        Some(old)
+        Some(ref old)
             if link
                 .parent()
                 .is_some_and(|parent| parent.join(old) == target) =>

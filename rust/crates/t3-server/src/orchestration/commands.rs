@@ -1268,7 +1268,9 @@ pub(super) fn stamp_run(
         "createdBy": message_actor(command),
         "creationSource": creation_source,
         "senderThreadId": command.extra.get("senderThreadId"),
-        "notification": command.extra.get("notification"),
+        // A resume's notice is T3's own; the person who asked for it starts new work.
+        "notification": command.extra.get("notification")
+            .filter(|_| !command.extra.contains_key("manualContinuationOfRunId")),
         "delegatedCompletion": command.extra.get("delegatedCompletion"),
     });
     if let Some(started) = super::delivery::wake_work_started_at(
