@@ -132,7 +132,10 @@ impl Wake {
             && params["update"]["sessionUpdate"] == "usage_update"
             && !self.buffer.is_empty()
         {
-            self.buffer.push(message.clone());
+            self.buffer.push(Inbound::Notification {
+                method: method.clone(),
+                params: params.clone(),
+            });
         }
     }
 

@@ -287,13 +287,6 @@ impl State {
     }
 }
 
-/// What came of a session's start.
-pub(super) struct Started {
-    /// Another account than the last known one: its limits are not this one's.
-    pub other_account: bool,
-    pub reads_usage: bool,
-}
-
 impl Card {
     pub(super) fn new(enabled: bool, auth: &Auth, modes_file: PathBuf, cached: &Value) -> Self {
         let saved = std::fs::read_to_string(&modes_file)
@@ -461,7 +454,8 @@ impl Card {
         next
     }
 
-    /// `onSessionStarted`. `account` is what [`Self::account`] said before anything was read.
+    /// `onSessionStarted`: whether the account's limits are to be read. `account` is what
+    /// [`Self::account`] said before anything was read.
     pub(super) fn session_started(
         &self,
         version: Option<&str>,
@@ -471,13 +465,10 @@ impl Card {
         account: u64,
         email: Option<&str>,
         generates_text: bool,
-    ) -> Started {
+    ) -> bool {
         let mut held = lock(&self.state);
         if !self.enabled {
-            return Started {
-                other_account: false,
-                reads_usage: false,
-            };
+            return false;
         }
         let model = match model_option(&setup.config_options) {
             Some(option) if option["type"] == "select" => option["currentValue"].as_str(),
@@ -494,12 +485,9 @@ impl Card {
         let no_usage = usage.is_null() || !usage["unavailable"].is_null();
         let usage_denied = usage["needsUsageAccess"] == true;
         let other_account = is_other_account(&held.draft["auth"], email);
-        let started = Started {
-            other_account,
-            reads_usage: other_account || no_usage,
-        };
+        let reads_usage = other_account || no_usage;
         if held.account != account && held.draft["auth"]["status"] == "unauthenticated" {
-            return started;
+            return reads_usage;
         }
         let now = now_iso();
         let has_auto = setup
@@ -540,7 +528,7 @@ impl Card {
         }
         drop(held);
         self.remember_modes(&previous_modes, &modes);
-        started
+        reads_usage
     }
 
     fn remember_modes(&self, previous: &Value, next: &Value) {

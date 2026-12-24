@@ -1325,7 +1325,7 @@ impl SteerBoundary {
 /// an "Other" text field `qN_other`, the question in the field's title and the keys in lexical
 /// order (q1, q10, q2).
 #[derive(Clone, Debug)]
-pub(crate) struct AskForm {
+pub struct AskForm {
     pub questions: Vec<Value>,
     /// The offered values of each multi-select whose typed answers have a field of their own.
     typed: HashMap<String, HashSet<String>>,

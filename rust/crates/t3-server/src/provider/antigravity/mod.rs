@@ -36,6 +36,7 @@ use super::status_flavors::compare_versions;
 pub(super) use protocol::{
     AskForm, approval_card, approval_options, asks, normalize_tool, question, question_answer,
 };
+pub(super) use prompt::attachment_blocks;
 pub(super) use children::{Follow, update_of as subagent_update};
 pub(crate) use runtime::{Instance, Instances};
 pub(crate) use profile::{BROWSER_COMMAND, browser_line};

@@ -78,7 +78,7 @@ fn decode(bytes: &[u8]) -> Option<String> {
 }
 
 /// The native blocks, in the attachments' order. `takes` is the agent's `promptCapabilities`.
-pub(super) fn attachment_blocks(
+pub(in super::super) fn attachment_blocks(
     dir: &Path,
     attachments: &[Value],
     takes: &Value,

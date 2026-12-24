@@ -22,7 +22,7 @@ use crate::orchestration::str_field;
 use crate::time::{now_iso, now_ms};
 
 pub(in super::super) struct Live {
-    pub(super) instance: Arc<Instance>,
+    pub(in super::super) instance: Arc<Instance>,
     pub(super) held: Held,
     cwd: PathBuf,
     /// The folders agy may read through T3.

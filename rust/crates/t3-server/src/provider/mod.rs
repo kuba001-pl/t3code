@@ -178,6 +178,7 @@ use self::acp_adapter::{AcpTurn, PendingRequest, TurnContext};
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::commands::{self, canonical_provider_thread, checkpoint_capture_effect};
 use crate::orchestration::engine::{CommitError, Engine, Published, Refusal};
+use crate::orchestration::goal_command::{self, GoalCommand};
 use crate::orchestration::lost_runtime::{self, Released};
 use crate::orchestration::manual_resume;
 use crate::orchestration::mutations::canonical_thread;
@@ -2423,7 +2424,7 @@ impl Providers {
         model: &str,
         relaunch: bool,
     ) -> Result<(Arc<Session>, Value), ProviderError> {
-        let flavor = self.flavor(driver, instance_id).await?;
+        let mut flavor = self.flavor(driver, instance_id).await?;
         let credential = start
             .prepare_mcp(self, false)
             .await
@@ -2432,140 +2433,37 @@ impl Providers {
         let cwd = PathBuf::from(&start.cwd);
         let mut env = flavor.env.clone();
         env.extend(context.process_env.iter().cloned());
-        let spawn = || {
-            AcpClient::spawn_with(&acp::Spawn {
-                command: &flavor.command,
-                args: &flavor.args,
-                cwd: &cwd,
-                env: env.clone(),
-                env_remove: Vec::new(),
-                clean_env: false,
-                watch: None,
-                jsonrpc_member: true,
-                log_label: "acp agent",
-            })
-        };
-        // What an agent that dies or wants a sign-in while its session opens fails it with.
-        let opened = async |client: &AcpClient, result: Result<Value, acp::AcpError>| match result {
-            Ok(value) => Ok(value),
-            Err(acp::AcpError::Closed) => Err(ProviderError::Known(format!(
-                "The provider session could not be opened: the {}",
-                client.exit_reason().await
-            ))),
-            Err(acp::AcpError::Rpc { code: -32000, .. }) => {
-                Err(ProviderError::Known(failure::SIGN_IN.to_owned()))
-            }
-            Err(error) => Err(error.into()),
-        };
-        let (mut client, mut inbound) = spawn()?;
-        // A session that fails to open takes its agent down with it.
-        let mut killer = KillOnDrop(Some(client.clone()));
-        let answer = client
-            .request("initialize", flavor.initialize_params())
-            .await;
-        let mut initialize = opened(&client, answer).await?;
-        let mut servers = context.session_servers(&initialize);
         // A provider thread that already has a native session resumes it.
         let resume = start.provider_thread["nativeThreadRef"]["nativeId"]
             .as_str()
             .map(str::to_owned);
-        let extra_directories = |initialize: &Value| {
-            if initialize["agentCapabilities"]["sessionCapabilities"]["additionalDirectories"]
-                .is_null()
-            {
-                Vec::new()
-            } else {
-                start.workspace.extra_roots.clone()
-            }
-        };
-        let reopen_method = |initialize: &Value| {
-            let can_load = initialize["agentCapabilities"]["loadSession"] == true;
-            if !can_load
-                && !initialize["agentCapabilities"]["sessionCapabilities"]["resume"].is_null()
-            {
-                "session/resume"
-            } else {
-                "session/load"
-            }
-        };
-        let resumed = match resume.as_ref().filter(|_| !relaunch) {
-            Some(native_id) => {
-                let method = reopen_method(&initialize);
-                let params = flavor.session_params(
-                    json!({"sessionId": native_id, "cwd": start.cwd}),
-                    servers.clone(),
-                    &extra_directories(&initialize),
-                );
-                Some(
-                    signed_in_request(&client, &flavor, &initialize, method, params)
-                        .await
-                        .map(|result| (native_id.clone(), result)),
-                )
-            }
-            None => None,
-        };
-        let (native_id, setup) = match resumed {
-            Some(Ok(resumed)) => resumed,
-            resumed => {
-                // A native session that no longer loads leaves this agent behind: a new agent
-                // starts a new session, and a turn on the lost one fails with the load error.
-                let load_failure = match resumed {
-                    Some(Err(error)) => {
-                        if let Some(old) = killer.0.take() {
-                            old.kill().await;
-                        }
-                        (client, inbound) = spawn()?;
-                        killer.0 = Some(client.clone());
-                        let answer = client
-                            .request("initialize", flavor.initialize_params())
-                            .await;
-                        initialize = opened(&client, answer).await?;
-                        servers = context.session_servers(&initialize);
-                        Some(error)
-                    }
-                    _ => None,
+        let opened = match self.status.antigravity(instance_id) {
+            Some(instance) if driver == "antigravity" => {
+                let opening = antigravity::live::Opening {
+                    cwd: &start.cwd,
+                    extra_roots: &start.workspace.extra_roots,
+                    attachments: self.engine.config.attachments_dir(),
+                    env,
+                    context: &context,
+                    resume,
+                    relaunch,
                 };
-                let params = flavor.session_params(
-                    json!({"cwd": start.cwd}),
-                    servers.clone(),
-                    &extra_directories(&initialize),
-                );
-                let answer =
-                    signed_in_request(&client, &flavor, &initialize, "session/new", params).await;
-                let result = opened(&client, answer).await?;
-                let native_id = str_field(&result, "sessionId")
-                    .ok_or_else(|| failed("session/new returned no sessionId"))?
-                    .to_owned();
-                if let Some(error) = load_failure
-                    && resume.as_deref() != Some(native_id.as_str())
-                {
-                    return Err(ProviderError::ResumeLost(error.to_string()));
-                }
-                // A replacement agent starts a session, then activates the thread's own
-                // (`restartAcpRuntime`, then `activateSession`).
-                match resume.filter(|old| relaunch && *old != native_id) {
-                    Some(old) => {
-                        let loaded = client
-                            .request(
-                                reopen_method(&initialize),
-                                flavor.session_params(
-                                    json!({"sessionId": old, "cwd": start.cwd}),
-                                    servers.clone(),
-                                    &extra_directories(&initialize),
-                                ),
-                            )
-                            .await?;
-                        let mut setup = result;
-                        if let (Value::Object(setup), Value::Object(loaded)) = (&mut setup, loaded)
-                        {
-                            setup.extend(loaded);
-                        }
-                        (old, setup)
-                    }
-                    None => (native_id, result),
-                }
+                antigravity::live::open(instance, &mut flavor, opening).await?
             }
+            _ => open_agent(start, &flavor, &context, env, resume, relaunch).await?,
         };
+        let Opened {
+            client,
+            mut inbound,
+            mut killer,
+            initialize,
+            setup,
+            native_id,
+            servers,
+            extra_directories,
+            env,
+            agy,
+        } = opened;
         let config = client.config.clone();
         let mcp_over_acp = match (&context.endpoint, &context.authorization) {
             (Some(endpoint), Some(authorization))
@@ -2640,6 +2538,10 @@ impl Providers {
             acp_flavor::ConfigureError::Acp(error) => error.into(),
             acp_flavor::ConfigureError::ModelRejected => ProviderError::Known(model_refused(model)),
         })?;
+        let mut capabilities = flavor.capabilities(&initialize, &setup);
+        if let Some(live) = &agy {
+            capabilities["turns"]["supportsNativeGoals"] = json!(live.instance.has_goals());
+        }
         let now = now_iso();
         let payload = json!({
             "id": provider_session_id,
@@ -2648,7 +2550,7 @@ impl Providers {
             "status": "ready",
             "cwd": start.cwd,
             "model": model,
-            "capabilities": flavor.capabilities(&initialize, &setup),
+            "capabilities": capabilities,
             "createdAt": now,
             "updatedAt": now,
             "lastError": null,
@@ -2669,7 +2571,7 @@ impl Providers {
             thread_id: start.thread_id.clone(),
             configured: tokio::sync::Mutex::new(Some(Configured::of(start))),
             mcp_servers: servers,
-            extra_directories: extra_directories(&initialize),
+            extra_directories,
             active: Mutex::new(None),
             idle_thread: tokio::sync::Mutex::new(None),
             payload: Mutex::new(payload.clone()),
@@ -2682,6 +2584,7 @@ impl Providers {
             _mcp_lease: lease,
             mcp_over_acp,
             terminals,
+            agy,
             can_close: !initialize["agentCapabilities"]["sessionCapabilities"]["close"].is_null(),
             wake: Mutex::new(acp_wake::Wake {
                 ends,
@@ -4731,6 +4634,174 @@ async fn signed_in_request(
         .request("authenticate", json!({"methodId": method_id}))
         .await?;
     client.request(method, params).await
+}
+
+/// Launches an ACP agent and opens the thread's session: its own, or a new one.
+async fn open_agent(
+    start: &RunStartContext,
+    flavor: &acp_flavor::Flavor,
+    context: &acp_flavor::McpContext,
+    env: Vec<(String, String)>,
+    resume: Option<String>,
+    relaunch: bool,
+) -> Result<Opened, ProviderError> {
+    let cwd = PathBuf::from(&start.cwd);
+    let spawn = || {
+        AcpClient::spawn_with(&acp::Spawn {
+            command: &flavor.command,
+            args: &flavor.args,
+            cwd: &cwd,
+            env: env.clone(),
+            env_remove: Vec::new(),
+            clean_env: false,
+            watch: None,
+            jsonrpc_member: true,
+            log_label: "acp agent",
+        })
+    };
+    // What an agent that dies or wants a sign-in while its session opens fails it with.
+    let opened = async |client: &AcpClient, result: Result<Value, acp::AcpError>| match result {
+        Ok(value) => Ok(value),
+        Err(acp::AcpError::Closed) => Err(ProviderError::Known(format!(
+            "The provider session could not be opened: the {}",
+            client.exit_reason().await
+        ))),
+        Err(acp::AcpError::Rpc { code: -32000, .. }) => {
+            Err(ProviderError::Known(failure::SIGN_IN.to_owned()))
+        }
+        Err(error) => Err(error.into()),
+    };
+    let (mut client, mut inbound) = spawn()?;
+    let mut killer = KillOnDrop(Some(client.clone()));
+    let answer = client
+        .request("initialize", flavor.initialize_params())
+        .await;
+    let mut initialize = opened(&client, answer).await?;
+    let mut servers = context.session_servers(&initialize);
+    let extra_directories = |initialize: &Value| {
+        if initialize["agentCapabilities"]["sessionCapabilities"]["additionalDirectories"]
+            .is_null()
+        {
+            Vec::new()
+        } else {
+            start.workspace.extra_roots.clone()
+        }
+    };
+    let reopen_method = |initialize: &Value| {
+        let can_load = initialize["agentCapabilities"]["loadSession"] == true;
+        if !can_load
+            && !initialize["agentCapabilities"]["sessionCapabilities"]["resume"].is_null()
+        {
+            "session/resume"
+        } else {
+            "session/load"
+        }
+    };
+    let resumed = match resume.as_ref().filter(|_| !relaunch) {
+        Some(native_id) => {
+            let method = reopen_method(&initialize);
+            let params = flavor.session_params(
+                json!({"sessionId": native_id, "cwd": start.cwd}),
+                servers.clone(),
+                &extra_directories(&initialize),
+            );
+            Some(
+                signed_in_request(&client, flavor, &initialize, method, params)
+                    .await
+                    .map(|result| (native_id.clone(), result)),
+            )
+        }
+        None => None,
+    };
+    let (native_id, setup) = match resumed {
+        Some(Ok(resumed)) => resumed,
+        resumed => {
+            // A native session that no longer loads leaves this agent behind: a new agent
+            // starts a new session, and a turn on the lost one fails with the load error.
+            let load_failure = match resumed {
+                Some(Err(error)) => {
+                    if let Some(old) = killer.0.take() {
+                        old.kill().await;
+                    }
+                    (client, inbound) = spawn()?;
+                    killer.0 = Some(client.clone());
+                    let answer = client
+                        .request("initialize", flavor.initialize_params())
+                        .await;
+                    initialize = opened(&client, answer).await?;
+                    servers = context.session_servers(&initialize);
+                    Some(error)
+                }
+                _ => None,
+            };
+            let params = flavor.session_params(
+                json!({"cwd": start.cwd}),
+                servers.clone(),
+                &extra_directories(&initialize),
+            );
+            let answer =
+                signed_in_request(&client, flavor, &initialize, "session/new", params).await;
+            let result = opened(&client, answer).await?;
+            let native_id = str_field(&result, "sessionId")
+                .ok_or_else(|| failed("session/new returned no sessionId"))?
+                .to_owned();
+            if let Some(error) = load_failure
+                && resume.as_deref() != Some(native_id.as_str())
+            {
+                return Err(ProviderError::ResumeLost(error.to_string()));
+            }
+            // A replacement agent starts a session, then activates the thread's own
+            // (`restartAcpRuntime`, then `activateSession`).
+            match resume.filter(|old| relaunch && *old != native_id) {
+                Some(old) => {
+                    let loaded = client
+                        .request(
+                            reopen_method(&initialize),
+                            flavor.session_params(
+                                json!({"sessionId": old, "cwd": start.cwd}),
+                                servers.clone(),
+                                &extra_directories(&initialize),
+                            ),
+                        )
+                        .await?;
+                    let mut setup = result;
+                    if let (Value::Object(setup), Value::Object(loaded)) = (&mut setup, loaded)
+                    {
+                        setup.extend(loaded);
+                    }
+                    (old, setup)
+                }
+                None => (native_id, result),
+            }
+        }
+    };
+    Ok(Opened {
+        client,
+        inbound,
+        killer,
+        extra_directories: extra_directories(&initialize),
+        initialize,
+        setup,
+        native_id,
+        servers,
+        env,
+        agy: None,
+    })
+}
+
+/// An agent with an open session, before T3 configures it.
+struct Opened {
+    client: Arc<AcpClient>,
+    inbound: mpsc::UnboundedReceiver<Inbound>,
+    /// A session that fails to open takes its agent down with it.
+    killer: KillOnDrop,
+    initialize: Value,
+    setup: Value,
+    native_id: String,
+    servers: Value,
+    extra_directories: Vec<String>,
+    env: Vec<(String, String)>,
+    agy: Option<Arc<antigravity::live::Live>>,
 }
 
 /// Kills an agent whose session setup failed (disarmed once the session is live).

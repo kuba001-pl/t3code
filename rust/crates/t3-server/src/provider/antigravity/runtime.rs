@@ -146,11 +146,6 @@ impl Instances {
         instance
     }
 
-    /// The instance as it was last built.
-    pub(crate) fn known(&self, id: &str) -> Option<Arc<Instance>> {
-        lock(&self.built).get(id).cloned()
-    }
-
     pub(crate) fn remove(&self, id: &str) {
         if let Some(old) = lock(&self.built).remove(id) {
             old.retire();
@@ -732,7 +727,7 @@ impl Instance {
     }
 
     /// `onSessionStarted`.
-    pub(crate) async fn session_started(
+    pub(super) async fn session_started(
         self: &Arc<Self>,
         initialize: &Value,
         setup: &Value,
@@ -749,7 +744,7 @@ impl Instance {
             self.reset_usage();
             lock(&self.usage).clearing += 1;
         }
-        let started = self.card.session_started(
+        let reads_usage = self.card.session_started(
             initialize["agentInfo"]["version"].as_str(),
             &ConfigState::from_setup(setup),
             cwd,
@@ -770,13 +765,13 @@ impl Instance {
                     instance.read_usage(false);
                 }
             });
-        } else if started.reads_usage {
+        } else if reads_usage {
             self.read_usage(false);
         }
     }
 
     /// `onConfigOptionsUpdated`.
-    pub(crate) fn models_changed(&self, options: &[Value], seen: Seen) {
+    pub(super) fn models_changed(&self, options: &[Value], seen: Seen) {
         if self.card.options_changed(options, seen) {
             self.announce();
         }
