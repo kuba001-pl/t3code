@@ -13,10 +13,15 @@ use crate::settings::{Page, SettingsView, page_section, title};
 use crate::theme::Theme;
 use crate::ui::Tipped as _;
 
-const CLEANUP_UNSUPPORTED: &str = "Update the selected environments to use storage cleanup, or choose a machine that supports it.";
+pub const CLEANUP_UNSUPPORTED: &str = "Update the selected environments to use storage cleanup, or choose a machine that supports it.";
 
 /// `StorageCleanupUnavailable`: the notice above an empty group.
-pub fn cleanup_unavailable(id: &str, heading: &str, theme: &Theme) -> AnyElement {
+pub fn cleanup_unavailable(
+    id: &str,
+    heading: &str,
+    reason: &'static str,
+    theme: &Theme,
+) -> AnyElement {
     widgets::section(
         id.to_owned(),
         heading.to_owned(),
@@ -31,7 +36,7 @@ pub fn cleanup_unavailable(id: &str, heading: &str, theme: &Theme) -> AnyElement
                     .text_sm()
                     .line_height(dp(20.))
                     .text_color(theme.muted_foreground)
-                    .child(t(CLEANUP_UNSUPPORTED)),
+                    .child(t(reason)),
             )
             .child(widgets::group(Vec::new(), theme).h(dp(2.))),
         theme,
@@ -84,7 +89,10 @@ pub fn render(
         );
     let background = vec![
         Row::new(title("background-activity"))
-            .reset(Some(info.into_any_element()))
+            .reset(crate::settings::lock::Saved {
+                marks: Some(info.into_any_element()),
+                locked: view.lock("backgroundActivityProfile", cx),
+            })
             .description(description)
             .control(view.select(
                 "background-activity",
@@ -108,7 +116,12 @@ pub fn render(
             cx,
         ),
     ];
-    let storage = super::storage::sections(view, theme, window, cx);
+    // What a machine cleans up is not a project's to say.
+    let storage = if view.in_project() {
+        Vec::new()
+    } else {
+        super::storage::sections(view, theme, window, cx)
+    };
     let diagnostics = vec![
         Row::new(title("diagnostics"))
             .description(t(

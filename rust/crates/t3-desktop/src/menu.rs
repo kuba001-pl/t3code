@@ -25,7 +25,6 @@ use gpui_kit::{
 
 pub use keys::{List, Name, Surface, TYPING, reachable, typed_row};
 
-use crate::i18n::t;
 use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::ui::{Tipped as _, icon, popup};
@@ -343,7 +342,7 @@ fn open_sub<T: HasSubmenus>(
 }
 
 /// A filter option: value, label and glyph.
-pub type Choice = (&'static str, &'static str, &'static str);
+pub type Choice = (&'static str, crate::i18n::Word, &'static str);
 
 /// `PullRequestFilterRadioSubmenu`: radio choices under a group label; the trigger leads with
 /// the current choice's glyph and trails its label.
@@ -385,7 +384,7 @@ impl PickRow {
     pub fn choice(&(value, label, icon_name): &Choice) -> Self {
         Self {
             value: Some(value.to_owned()),
-            ..Self::all(t(label), icon_name)
+            ..Self::all(label.shown(), icon_name)
         }
     }
 
@@ -417,7 +416,10 @@ pub fn pick_rows<T: 'static>(
             return row_over(id, gpui_kit::transparent_black(), theme.foreground)
                 .children(mark)
                 .child(div().min_w_0().truncate().child(option.label))
-                .child(div().flex_none().child("· Unavailable"))
+                .when(ticks, |row| {
+                    let word = crate::i18n::meaning(0x6160_bfe9_a5c8_03d3, "Unavailable");
+                    row.child(div().flex_none().child(format!("· {word}")))
+                })
                 .opacity(0.64)
                 .cursor_default()
                 .tip(reason)

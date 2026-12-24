@@ -222,7 +222,13 @@ impl AudioView {
     }
 
     fn button(&self, at: usize, glyph: &'static str, inks: &Inks) -> Stateful<Div> {
-        let (hover, ring) = (inks.hover, inks.ink.opacity(0.87));
+        let hover = inks.hover;
+        self.plain_button(at, glyph, inks)
+            .hover(move |style| style.bg(hover))
+    }
+
+    fn plain_button(&self, at: usize, glyph: &'static str, inks: &Inks) -> Stateful<Div> {
+        let ring = inks.ink.opacity(0.87);
         div()
             .id(("audio-button", at))
             .track_focus(&self.focus[at])
@@ -234,7 +240,6 @@ impl AudioView {
             .size(px(32.))
             .rounded_full()
             .cursor_pointer()
-            .hover(move |style| style.bg(hover))
             .focus_visible(move |style| style.shadow(vec![css_shadow(ring, 0., 0., 1.)]))
             .child(icon(glyph, px(20.), inks.ink))
     }
@@ -248,8 +253,7 @@ impl AudioView {
             "media-muted"
         };
         let mute = self
-            .button(3, glyph, inks)
-            .hover(|style| style)
+            .plain_button(3, glyph, inks)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.player.update(cx, Player::toggle_muted);
             }));

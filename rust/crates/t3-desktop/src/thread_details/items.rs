@@ -302,7 +302,7 @@ impl Render for Dragged {
             .bg(theme.popover)
             .shadow_md()
             .map(crate::ui::css_blur)
-            .text_size(dp(13.))
+            .text_size(px(13.))
             .font_weight(gpui_kit::FontWeight::MEDIUM)
             .text_color(theme.foreground.opacity(0.8))
             .child(icon("grip-vertical", dp(12.), theme.muted_foreground))

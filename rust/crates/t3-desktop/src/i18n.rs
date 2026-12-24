@@ -255,6 +255,27 @@ pub fn meaning(id: u64, english: &'static str) -> &'static str {
     catalog().get(&id).copied().unwrap_or(english)
 }
 
+/// A text in a table built before the language is known: read by its own id if it has one.
+#[derive(Clone, Copy)]
+pub struct Word(u64, &'static str);
+
+impl Word {
+    pub const fn plain(english: &'static str) -> Self {
+        Self(0, english)
+    }
+
+    pub const fn meaning(id: u64, english: &'static str) -> Self {
+        Self(id, english)
+    }
+
+    pub fn shown(self) -> &'static str {
+        match self {
+            Self(0, english) => t(english),
+            Self(id, english) => meaning(id, english),
+        }
+    }
+}
+
 /// A piece of a message: its text, and the number of the markup around it (1 is the first).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Piece {

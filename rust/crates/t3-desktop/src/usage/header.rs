@@ -303,8 +303,8 @@ impl UsageView {
             .pl(dp(8.))
             .pr(dp(4.))
             .rounded(dp(6.))
-            .text_xs()
-            .line_height(dp(16.))
+            .text_sm()
+            .line_height(dp(20.))
             .text_color(theme.secondary_label)
             .when(self.filter == Some(filter), |trigger| {
                 trigger.bg(hover).text_color(ink)

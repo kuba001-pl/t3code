@@ -172,7 +172,7 @@ fn discovery_row(
             &format!("offer-{kind}"),
             checked,
             move |this, cx| {
-                this.update_server(
+                this.update_machines(
                     json!({ "offeredSourceControlProviders": { kind_key.clone(): !checked } }),
                     cx,
                 );
@@ -324,11 +324,14 @@ pub fn render(
         Value::Null => Value::from("last"),
         method => method,
     };
+    let project = view.in_project();
     let repositories = vec![
         Row::new(t("Automatically pull"))
-            .description(
-                t("Keeps the default branch current when the checkout has no local changes or commits. Projects can override it."),
-            )
+            .description(if project {
+                t("Keeps this project's default branch current when the checkout has no local changes or commits.")
+            } else {
+                t("Keeps the default branch current when the checkout has no local changes or commits. Projects can override it.")
+            })
             .reset(view.reset_for("default-auto-pull", "defaultAutoPull", theme, cx))
             .control({
                 let on = view.bool("defaultAutoPull", cx);
@@ -349,9 +352,11 @@ pub fn render(
             cx,
         ),
         Row::new(title("pull-request-merge-method"))
-            .description(
-                t("Pull requests start with this method. Last selected reuses whatever you chose most recently on this device."),
-            )
+            .description(if project {
+                t("Pull requests in this project start with this method.")
+            } else {
+                t("Pull requests start with this method. Last selected reuses whatever you chose most recently on this device.")
+            })
             .reset(view.reset_for("default-merge-method", "pullRequestMergeMethod", theme, cx))
             .control(view.select(
                 "default-merge-method",
@@ -673,12 +678,23 @@ fn saved(
     theme: &Theme,
     cx: &mut Context<SettingsView>,
 ) -> crate::settings::lock::Saved {
-    let mut saved = view.reset_for(id, "sourceControlWritingStyle", theme, cx);
+    const STYLE: &str = "sourceControlWritingStyle";
+    let mut saved = view.reset_for(id, STYLE, theme, cx);
+    let project = view.in_project();
+    let plain = if project {
+        &view.machines_value(STYLE, cx)
+    } else {
+        plain
+    };
     let changed = fields.iter().any(|field| style[*field] != plain[*field]);
     let plain = plain.clone();
     saved.marks = (changed && saved.locked.is_none()).then(|| {
         widgets::reset_button(SharedString::from(format!("{id}-reset")), theme)
-            .tip(t("Reset to default"))
+            .tip(if project {
+                t("Reset to inherited value")
+            } else {
+                t("Reset to default")
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 let fields: Vec<_> = fields
@@ -686,6 +702,9 @@ fn saved(
                     .map(|field| (*field, plain[*field].clone()))
                     .collect();
                 save_style(this, &fields, cx);
+                if this.in_project() && this.value(STYLE, cx) == plain {
+                    this.update_project(&serde_json::Map::new(), &[STYLE], cx);
+                }
             }))
             .into_any_element()
     });
@@ -730,9 +749,9 @@ fn own_model(
     });
     Row::new(title(id))
         .description(description)
-        .reset(crate::settings::lock::Saved {
-            marks: None,
-            locked: view.reset_for(id, key, theme, cx).locked,
+        .reset(match view.reset_for(id, key, theme, cx) {
+            saved if view.in_project() => saved,
+            saved => crate::settings::lock::only_locked(saved.locked),
         })
         .control(
             div()

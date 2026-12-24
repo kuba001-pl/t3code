@@ -537,7 +537,7 @@ pub fn thread_card(title: String, lines: Vec<gpui_kit::AnyElement>, theme: &Them
         )
 }
 
-pub fn thread_card_line(mark: impl gpui_kit::IntoElement, text: impl gpui_kit::IntoElement) -> Div {
+pub fn thread_card_line(mark: impl IntoElement, text: impl IntoElement) -> Div {
     div()
         .flex()
         .min_w_0()
@@ -717,7 +717,7 @@ pub fn scroll_fades(
     handle: &gpui_kit::ScrollHandle,
     size: f32,
     background: Hsla,
-) -> impl gpui_kit::IntoElement {
+) -> impl IntoElement {
     let handle = handle.clone();
     let edges = move || (-handle.offset().y, handle.max_offset().y);
     edge_fades(edges, size, background)
@@ -728,7 +728,7 @@ pub fn edge_fades(
     edges: impl Fn() -> (Pixels, Pixels) + 'static,
     size: f32,
     background: Hsla,
-) -> impl gpui_kit::IntoElement {
+) -> impl IntoElement {
     gpui_kit::canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
@@ -1026,7 +1026,7 @@ pub fn resizable(
 
 type SizedField = Box<dyn FnOnce(Option<Pixels>) -> gpui_kit::AnyElement>;
 
-#[derive(gpui_kit::IntoElement)]
+#[derive(IntoElement)]
 pub struct Resizable {
     id: &'static str,
     limits: (f32, f32),
@@ -1034,7 +1034,7 @@ pub struct Resizable {
 }
 
 impl gpui_kit::RenderOnce for Resizable {
-    fn render(self, window: &mut gpui_kit::Window, cx: &mut App) -> impl gpui_kit::IntoElement {
+    fn render(self, window: &mut gpui_kit::Window, cx: &mut App) -> impl IntoElement {
         let Self {
             id,
             limits: (min, max),

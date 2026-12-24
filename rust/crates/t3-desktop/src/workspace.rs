@@ -2488,8 +2488,15 @@ impl Render for Workspace {
                 if this.palette.is_some() {
                     this.close_palette(false, window, cx);
                 }
-                this.thread_view_entity
-                    .update(cx, |view, cx| view.open_find(window, cx));
+                match (this.session.read(cx).page, this.pull_requests.clone()) {
+                    (crate::session::Page::Chat, _) => this
+                        .thread_view_entity
+                        .update(cx, |view, cx| view.open_find(window, cx)),
+                    (crate::session::Page::PullRequests, Some(view)) => {
+                        view.update(cx, |view, cx| view.find(window, cx));
+                    }
+                    _ => {}
+                }
             }))
             .on_action(cx.listener(|this, go: &navigation::Go, window, cx| {
                 this.go(&go.0, window, cx);

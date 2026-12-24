@@ -33,6 +33,8 @@ pub fn render(
 ) -> Vec<AnyElement> {
     let enabled = view.bool("enableDeviceSupport", cx);
     let agent = view.bool("enableAgentDeviceAccess", cx);
+    // The hub and its sources are the machine's; a project only says whether its agents use them.
+    let project = view.in_project();
     // `deviceEnvironment.configure`: the switches change the hub through `device.configure`,
     // which saves the settings and starts or stops it.
     let configure = |input: Value| {
@@ -74,6 +76,7 @@ pub fn render(
                     theme,
                 )),
         )
+        .reset(view.reset_for("device-hub", "enableDeviceSupport", theme, cx))
         .control(view.switch(
             "device-hub",
             enabled,
@@ -106,7 +109,13 @@ pub fn render(
                     theme,
                 )),
         )
-        .control(if enabled {
+        .reset(view.reset_for("agent-device-access", "enableAgentDeviceAccess", theme, cx))
+        .control(if project {
+            let set = move |this: &mut SettingsView, cx: &mut Context<SettingsView>| {
+                this.update(vec![("enableAgentDeviceAccess", (!agent).into())], cx);
+            };
+            view.switch("agent-device-access", agent, set, theme, cx)
+        } else if enabled {
             view.switch(
                 "agent-device-access",
                 agent,
@@ -215,7 +224,7 @@ pub fn render(
             &label,
             Some("SSH"),
             host["target"].as_str().unwrap_or_default(),
-            Some(actions),
+            Some(widgets::usable("ssh-actions-held", actions, !project)),
             theme,
         ));
     }
@@ -242,7 +251,7 @@ pub fn render(
                 host["label"].as_str().unwrap_or_default(),
                 Some("Expo"),
                 &eas_limits(&host),
-                Some(actions),
+                Some(widgets::usable("eas-actions-held", actions, !project)),
                 theme,
             ));
         }
@@ -253,7 +262,11 @@ pub fn render(
         Some(
             div()
                 .relative()
-                .child(add)
+                .child(widgets::usable(
+                    "device-add-source-held",
+                    add.into_any_element(),
+                    !project,
+                ))
                 .children(popup)
                 .into_any_element(),
         ),

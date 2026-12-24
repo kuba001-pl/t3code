@@ -31,7 +31,7 @@ pub fn plain(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
         .gap(dp(10.))
         .px(dp(11.))
         .rounded(radius())
-        .text_size(dp(13.))
+        .text_size(px(13.))
         .line_height(dp(18.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground.opacity(0.8))

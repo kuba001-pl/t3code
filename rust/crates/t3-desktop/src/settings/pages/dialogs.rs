@@ -322,7 +322,7 @@ fn usage_source(
             Value::from(text(this, "dialog-key").trim()),
         );
         entry.insert("enabled".into(), Value::Bool(true));
-        this.update_server(json!({ "usageLimitSources": { id: entry } }), cx);
+        this.update_machines(json!({ "usageLimitSources": { id: entry } }), cx);
         wizard::close(this, cx);
     };
     let header = wizard::header(
@@ -874,7 +874,7 @@ fn generator_wizard(
                                         } else {
                                             config
                                         };
-                                        this.update_server(
+                                        this.update_machines(
                                             json!({ "textGenerators": { id.clone(): entry } }),
                                             cx,
                                         );

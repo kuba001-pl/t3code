@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use super::{Choice, choices};
 use crate::i18n::t;
 use crate::prefs::dp;
+use crate::settings::lock::only_locked;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section, title};
 use crate::theme::Theme;
@@ -92,11 +93,14 @@ pub fn render(
         ),
     ];
 
-    let new_threads = vec![
+    let project = view.in_project();
+    let mut new_threads = vec![
         Row::new(t("Model"))
-            .description(t(
-                "Default model for new threads, selected automatically. Projects can override it.",
-            ))
+            .description(if project {
+                t("Model for new threads in this project.")
+            } else {
+                t("Default model for new threads, selected automatically. Projects can override it.")
+            })
             .reset(view.reset_for("default-model", "defaultModelSelection", theme, cx))
             .control(view.model_picker("default-model", "defaultModelSelection", false, theme, cx))
             .render(theme),
@@ -109,7 +113,11 @@ pub fn render(
             .render(theme),
         view.select_row(
             "default-permissions",
-            t("Default permissions for new threads. Projects can override them."),
+            if project {
+                t("Permissions for new threads in this project.")
+            } else {
+                t("Default permissions for new threads. Projects can override them.")
+            },
             "defaultRuntimeMode",
             permission_choices(),
             160.,
@@ -117,9 +125,11 @@ pub fn render(
             cx,
         ),
         Row::new(t("Workspace"))
-            .description(t(
-                "Where new threads start. Projects and their t3.json can override it.",
-            ))
+            .description(if project {
+                t("Where new threads in this project start.")
+            } else {
+                t("Where new threads start. Projects and their t3.json can override it.")
+            })
             .reset(view.reset_for("new-threads", "defaultThreadEnvMode", theme, cx))
             .control(view.select(
                 "new-threads",
@@ -139,7 +149,11 @@ pub fn render(
             .render(theme),
     ];
 
-    let snooze = vec![snooze_presets(view, theme, window, cx)];
+    if project {
+        // The fallback applies to every project of a machine.
+        new_threads.remove(1);
+    }
+    let snooze = (!project).then(|| vec![snooze_presets(view, theme, window, cx)]);
 
     let usage_limits = vec![
         view.switch_row(
@@ -209,6 +223,7 @@ pub fn render(
         auto_settle.push(
             Row::new(title("days-before-auto-settle"))
                 .description(t("Any new activity un-settles a thread automatically."))
+                .reset(only_locked(view.lock("sidebarAutoSettleAfterDays", cx)))
                 .control(field)
                 .render(theme),
         );
@@ -225,6 +240,12 @@ pub fn render(
                     .description(
                         t("Inactivity does not settle threads with a pull request. Merge and close still do."),
                     )
+                    .reset(view.reset_for(
+                        "keep-threads-with-pr",
+                        "sidebarAutoSettleKeepPullRequests",
+                        theme,
+                        cx,
+                    ))
                     .control({
                         let keep = view.bool("sidebarAutoSettleKeepPullRequests", cx);
                         view.switch(
@@ -324,10 +345,12 @@ pub fn render(
         view.advanced("text-generation", advanced, theme, cx),
     ];
 
-    vec![
+    let mut sections = vec![
         page_section("new-projects", t("New projects"), new_projects, theme),
         page_section("project-defaults", t("New threads"), new_threads, theme),
-        page_section("snooze", t("Snooze"), snooze, theme),
+    ];
+    sections.extend(snooze.map(|rows| page_section("snooze", t("Snooze"), rows, theme)));
+    sections.extend([
         page_section("usage-limits", t("Usage limits"), usage_limits, theme),
         page_section("auto-settle", t("Auto-settle"), auto_settle, theme),
         page_section(
@@ -336,7 +359,8 @@ pub fn render(
             text_generation,
             theme,
         ),
-    ]
+    ]);
+    sections
 }
 
 /// Snooze presets as the editor holds them.

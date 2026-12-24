@@ -3027,7 +3027,7 @@ fn telemetry_export(
                     .px(dp(30.))
                     .pt_2()
                     .pb_8()
-                    .child(view.scope_sentence(theme, cx))
+                    .child(view.scope_sentence(theme, window, cx))
                     .child(
                         div()
                             .mt_8()

@@ -12,10 +12,12 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::config::{ProviderStatus, ServerProvider};
+use t3_client::t3_protocol::shell::ServerKey;
 
 use crate::i18n::{shown, t};
 use crate::prefs::dp;
 use crate::settings::lock::area;
+use crate::settings::value_source::layer;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
@@ -74,6 +76,9 @@ pub fn driver_label(driver: &str) -> String {
         .unwrap_or(driver)
         .to_owned()
 }
+
+const INSTANCES: &str = "providerInstances";
+const PROJECT_PROVIDERS: &str = "projectProviderInstanceOverrides";
 
 /// `resolveProviderInstanceEnabled`.
 pub fn instance_enabled(instance: &Value) -> bool {
@@ -722,7 +727,19 @@ fn list_row(
     theme: &Theme,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
-    let enabled = instance_enabled(&row.instance);
+    let on_machine = instance_enabled(&row.instance);
+    // Per project, the switch says whether its threads may use the provider.
+    let project = (view.project_scope(cx).into_iter().next()).filter(|(server, _)| {
+        view.host
+            .read(cx)
+            .machine(*server)
+            .supports(PROJECT_PROVIDERS)
+    });
+    let own = (project.as_ref()).and_then(|(server, _)| {
+        let own = view.projects_own(*server, INSTANCES, cx)?;
+        own[&row.id]["enabled"].as_bool()
+    });
+    let enabled = own.unwrap_or(on_machine) && row.driver != "grok";
     let key = status_key(live, enabled);
     let (headline, detail) = summary(live, enabled);
     let needs_attention = matches!(key, StatusKey::Warning | StatusKey::Error);
@@ -751,14 +768,24 @@ fn list_row(
     let switch = view.switch(
         &format!("provider-enable-{}", row.id),
         enabled,
-        move |this, cx| {
-            let next = with_field(&instance, "enabled", Some(Value::Bool(!enabled)));
-            persist_instance(this, &id, next, cx);
+        {
+            let project = project.is_some();
+            move |this, cx| {
+                if project {
+                    allow_in_project(this, &id, Some(!enabled), cx);
+                    return;
+                }
+                let next = with_field(&instance, "enabled", Some(Value::Bool(!enabled)));
+                persist_instance(this, &id, next, cx);
+            }
         },
         theme,
         cx,
     );
-    let read_only = view.session.read(cx).grants.deny("providers:manage");
+    let source = own.map(|own| project_source(view, &row.id, own, on_machine, theme, cx));
+    let grants = &view.session.read(cx).grants;
+    let read_only =
+        grants.deny("providers:manage") || project.is_some() && grants.deny("settings:write");
     let switch = area(
         SharedString::from(format!("provider-switch-{}", row.id)),
         switch,
@@ -872,8 +899,111 @@ fn list_row(
                 .flex_none()
                 .items_center()
                 .h(dp(20.))
-                .when(grok, |cell| cell.opacity(0.64))
-                .child(switch),
+                .gap_1()
+                .children(source)
+                .child(div().when(grok, |cell| cell.opacity(0.64)).child(switch)),
+        )
+        .into_any_element()
+}
+
+/// `buildProviderInstanceOverridePatch`: lets the project use a provider or not, or, with `None`,
+/// leaves it to the machine.
+fn allow_in_project(
+    view: &mut SettingsView,
+    id: &str,
+    allowed: Option<bool>,
+    cx: &mut Context<SettingsView>,
+) {
+    let change = |_: &SettingsView, _: ServerKey, own: &mut serde_json::Map<String, Value>| {
+        let held = own.remove(INSTANCES);
+        let mut instances = match held {
+            Some(Value::Object(held)) => held,
+            _ => serde_json::Map::new(),
+        };
+        match allowed {
+            Some(allowed) => {
+                instances.insert(id.to_owned(), json!({ "enabled": allowed }));
+            }
+            None => {
+                instances.remove(id);
+            }
+        }
+        if !instances.is_empty() {
+            own.insert(INSTANCES.into(), instances.into());
+        }
+    };
+    view.change_project(change, cx);
+}
+
+/// `ProjectOverrideInheritance` and the button that takes the project's own choice away.
+fn project_source(
+    view: &SettingsView,
+    id: &str,
+    own: bool,
+    on_machine: bool,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let word = |on: bool| {
+        let word = if on {
+            crate::i18n::meaning(0x6354_a335_c8a4_32c8, "On")
+        } else {
+            crate::i18n::meaning(0x90fc_5f40_ed8b_2f39, "Off")
+        };
+        word.to_owned()
+    };
+    let menu = SharedString::from(format!("provider-{id}-source"));
+    let open = view.open_menu.as_ref() == Some(&menu);
+    let hover = theme.accent;
+    let mark = div()
+        .id(menu.clone())
+        .map(|mark| widgets::tabbed(mark, theme))
+        .flex()
+        .size(dp(20.))
+        .items_center()
+        .justify_center()
+        .rounded(dp(6.))
+        .cursor_pointer()
+        .when(open, |mark| mark.bg(hover))
+        .hover(move |style| style.bg(hover))
+        .child(icon("layers", dp(12.), theme.primary))
+        .when(!open, |mark| {
+            let summary =
+                crate::i18n::meaning(0xe141_c498_16ed_7a1f, "Overridden for this project");
+            mark.tip(summary)
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.toggle_menu(menu.clone(), cx);
+        }));
+    let project = crate::i18n::meaning(0x4bdc_6635_3acf_e160, "Project");
+    let device = crate::i18n::meaning(0x7362_e558_5220_163d, "Device");
+    let layers = open.then(|| {
+        let popup = crate::menu::popover(theme)
+            .id("provider-source-popup")
+            .w(dp(320.))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
+            .child(
+                div()
+                    .px_3()
+                    .py(dp(10.))
+                    .child(layer(project, word(own), true, true, theme))
+                    .child(layer(device, word(on_machine), false, true, theme)),
+            );
+        deferred(div().absolute().top(dp(24.)).right_0().child(popup)).with_priority(1)
+    });
+    let instance = id.to_owned();
+    div()
+        .flex()
+        .items_center()
+        .child(div().relative().child(mark).children(layers))
+        .child(
+            widgets::reset_button(SharedString::from(format!("provider-{id}-inherit")), theme)
+                .tip(t("Reset to the device setting"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    allow_in_project(this, &instance, None, cx);
+                })),
         )
         .into_any_element()
 }

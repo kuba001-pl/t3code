@@ -28,7 +28,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use crate::bridge;
-use crate::i18n::t;
+use crate::i18n::{Word, t};
 use crate::list_states;
 use crate::menu;
 use crate::palette::search::normalize;
@@ -45,19 +45,31 @@ use t3_client::t3_protocol::shell::{ProjectShell, ServerKey, ThreadShell};
 
 const PAGE_SIZE: u64 = 50;
 const STATE_OPTIONS: [menu::Choice; 3] = [
-    ("open", "Open", "circle-dot"),
-    ("closed", "Closed", "circle-check"),
-    ("all", "All", "layers"),
+    (
+        "open",
+        Word::meaning(0x0b5f_d614_f5e2_d41c, "Open"),
+        "circle-dot",
+    ),
+    (
+        "closed",
+        Word::meaning(0xaafd_11c2_573b_140b, "Closed"),
+        "circle-check",
+    ),
+    ("all", Word::meaning(0x8093_4a4c_6acd_ae70, "All"), "layers"),
 ];
 const INVOLVEMENT_OPTIONS: [menu::Choice; 4] = [
-    ("all", "Everyone", "users"),
-    ("assigned", "Assigned to me", "user-check"),
-    ("authored", "Opened by me", "pen-line"),
-    ("mentioned", "Mentioning me", "at-sign"),
+    ("all", Word::plain("Everyone"), "users"),
+    ("assigned", Word::plain("Assigned to me"), "user-check"),
+    ("authored", Word::plain("Opened by me"), "pen-line"),
+    ("mentioned", Word::plain("Mentioning me"), "at-sign"),
 ];
 const SORT_OPTIONS: [menu::Choice; 2] = [
-    ("updated", "Recently updated", "clock"),
-    ("created", "Newest", "calendar-arrow-down"),
+    ("updated", Word::plain("Recently updated"), "clock"),
+    (
+        "created",
+        Word::meaning(0xb09a_d1ea_73a1_d76c, "Newest"),
+        "calendar-arrow-down",
+    ),
 ];
 /// `VISIBLE_CHOICES` of the label and assignee pickers.
 const VISIBLE_CHOICES: usize = 30;
@@ -1612,6 +1624,17 @@ pub fn page_button(
     label: Option<&str>,
     theme: &Theme,
 ) -> Stateful<Div> {
+    let lead = icon(icon_name, dp(16.), theme.muted_foreground).mx(dp(-2.));
+    marked_button(id, lead, label, theme)
+}
+
+/// [`page_button`] led by any mark.
+pub fn marked_button(
+    id: impl Into<ElementId>,
+    lead: impl IntoElement,
+    label: Option<&str>,
+    theme: &Theme,
+) -> Stateful<Div> {
     let hover = if theme.is_dark() {
         fade(theme.input, 0.64)
     } else {
@@ -1638,7 +1661,7 @@ pub fn page_button(
         .text_color(theme.foreground)
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .child(icon(icon_name, dp(16.), theme.muted_foreground).mx(dp(-2.)))
+        .child(lead)
         .children(label.map(|label| SharedString::from(label.to_owned())))
 }
 
@@ -4714,27 +4737,42 @@ impl Render for IssuesView {
             .child(self.header(true, &theme, cx))
             .child(
                 div()
-                    .id("issues-list-scroll")
+                    .relative()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.list_scroll)
                     .child(
-                        // `WorkspacePageContainer min-h-full`, so an empty state centres in the rest.
                         div()
-                            .flex()
-                            .flex_col()
-                            .w_full()
-                            .max_w(dp(1164.))
-                            .mx_auto()
-                            .min_h_full()
-                            .gap_4()
-                            .px(dp(30.))
-                            .pt(dp(24.))
-                            .pb_12()
-                            .child(self.toolbar(narrow, facet_focused, search_focused, &theme, cx))
-                            .child(self.list_body(&theme, now, cx)),
-                    ),
+                            .id("issues-list-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.list_scroll)
+                            .child(
+                                // `WorkspacePageContainer min-h-full`, so an empty state centres in the rest.
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .w_full()
+                                    .max_w(dp(1164.))
+                                    .mx_auto()
+                                    .min_h_full()
+                                    .gap_4()
+                                    .px(dp(30.))
+                                    .pt(dp(24.))
+                                    .pb_12()
+                                    .child(self.toolbar(
+                                        narrow,
+                                        facet_focused,
+                                        search_focused,
+                                        &theme,
+                                        cx,
+                                    ))
+                                    .child(self.list_body(&theme, now, cx)),
+                            ),
+                    )
+                    .child(crate::ui::top_fade(theme.background)),
             );
         div()
             .relative()

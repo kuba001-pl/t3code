@@ -24,8 +24,8 @@ use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
 use gpui_kit::Focusable as _;
 
 use crate::diff::view::{addition_foreground, compact_count};
-use crate::i18n::t;
-use crate::issues::{avatar, label_chip, page_button};
+use crate::i18n::{Word, t};
+use crate::issues::{avatar, label_chip, marked_button, page_button};
 use crate::list_states;
 use crate::menu;
 use crate::pr_detail::render::{amber, emerald};
@@ -66,6 +66,10 @@ enum Menu {
     Filters,
     Views,
     Host,
+    /// The ones in the header while the page is scrolled.
+    State,
+    Involvement,
+    HeaderHost,
 }
 
 pub struct PullRequestsView {
@@ -116,6 +120,10 @@ pub struct PullRequestsView {
     panel_open: bool,
     slide: crate::motion::Slide<()>,
     scroll: ScrollHandle,
+    /// The toolbar is scrolled away, and the header has its filters and its search (`condensed`).
+    condensed: bool,
+    /// The header's search is a field rather than a button (`searchOpen`).
+    search_open: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -128,6 +136,20 @@ impl PullRequestsView {
     pub fn focus_search(&self, window: &mut Window, cx: &mut App) {
         let handle = self.search.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
+    }
+
+    /// Mod+F: the search that is in view.
+    pub fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let away = self.panel_open
+            && (self.detail.as_ref()).is_some_and(|detail| detail.read(cx).maximized);
+        if away || self.menu.is_some() {
+            return;
+        }
+        self.search_open = self.condensed;
+        self.focus_search(window, cx);
+        self.search
+            .update(cx, |search, cx| search.select_all(window, cx));
+        cx.notify();
     }
 
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -211,6 +233,8 @@ impl PullRequestsView {
             panel_open: false,
             slide: crate::motion::Slide::default(),
             scroll: ScrollHandle::new(),
+            condensed: false,
+            search_open: false,
             _subscriptions: subscriptions,
         };
         // The page opens with its search focused (`PullRequestSearchInput autoFocus`).
@@ -823,6 +847,11 @@ impl PullRequestsView {
         cx.notify();
     }
 
+    /// The search shows in the header: opened there, or holding a query.
+    fn search_in_header(&self, cx: &App) -> bool {
+        self.condensed && (self.search_open || !self.search.read(cx).value().is_empty())
+    }
+
     fn menu_popup(
         &self,
         menu: Menu,
@@ -844,7 +873,37 @@ impl PullRequestsView {
             }
             Menu::Filters => self.filters_menu(theme, facet_focused, cx),
             Menu::Views => crate::saved_views::menu_rows(self, theme, cx),
-            Menu::Host => {
+            Menu::State => {
+                let options = STATE_OPTIONS.iter().map(menu::PickRow::choice).collect();
+                let pick = |this: &mut Self, state: Option<String>, cx: &mut Context<Self>| {
+                    let held = (STATE_OPTIONS.iter()).find(|held| Some(held.0) == state.as_deref());
+                    this.state = held.unwrap_or(&STATE_OPTIONS[0]).0;
+                    this.load(cx);
+                };
+                menu::pick_rows(
+                    "header-state",
+                    options,
+                    Some(self.state),
+                    false,
+                    theme,
+                    cx,
+                    pick,
+                )
+            }
+            Menu::Involvement => {
+                let options = (INVOLVEMENT_OPTIONS.iter())
+                    .map(menu::PickRow::choice)
+                    .collect();
+                let pick = |this: &mut Self, who: Option<String>, cx: &mut Context<Self>| {
+                    let held =
+                        (INVOLVEMENT_OPTIONS.iter()).find(|held| Some(held.0) == who.as_deref());
+                    this.involvement = held.unwrap_or(&INVOLVEMENT_OPTIONS[0]).0;
+                    this.load(cx);
+                };
+                let held = Some(self.involvement);
+                menu::pick_rows("header-involvement", options, held, false, theme, cx, pick)
+            }
+            Menu::Host | Menu::HeaderHost => {
                 let (options, host) = (self.host_choices(), self.host.as_deref());
                 let pick = |this: &mut Self, host, cx: &mut Context<Self>| {
                     this.host = host;
@@ -869,6 +928,119 @@ impl PullRequestsView {
             .into_any_element()
     }
 
+    /// The search field; `typed` false draws it without its text, which is in the header then.
+    fn search_field(&self, height: f32, focused: bool, typed: bool, theme: &Theme) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .h(dp(height))
+            .pl(dp(9.))
+            .rounded(radius())
+            .border_1()
+            .border_color(if focused { theme.ring } else { theme.input })
+            .bg(field_bg(theme))
+            .shadow(crate::issues::field_shadow(focused, theme))
+            .text_sm()
+            .child(icon("search", dp(16.), theme.muted_foreground))
+            .when(typed, |field| {
+                field.child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(&self.search)
+                            .appearance(false)
+                            .h(dp(height - 2.))
+                            .pl(dp(5.))
+                            .pr(dp(11.)),
+                    ),
+                )
+            })
+    }
+
+    /// `PullRequestCompactFilterMenu` in the header.
+    fn header_filter(
+        &self,
+        menu: Menu,
+        id: &'static str,
+        label: SharedString,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let open = self.menu == Some(menu);
+        let (hover, bright) = (theme.accent, theme.foreground);
+        let button = div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap(dp(6.))
+            .h(dp(28.))
+            .px(dp(10.))
+            .rounded(radius())
+            .text_sm()
+            .line_height(dp(20.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if open { bright } else { theme.muted_foreground })
+            .when(open, |button| button.bg(hover))
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover).text_color(bright))
+            .child(div().min_w_0().truncate().child(label))
+            .child(icon("chevron-down", dp(12.), theme.muted_foreground.opacity(0.7)).mx(dp(-2.)))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.over_trigger = *hovered;
+                cx.notify();
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(menu, cx)));
+        div()
+            .relative()
+            .min_w_0()
+            .child(button)
+            .children(open.then(|| {
+                deferred(
+                    div()
+                        .absolute()
+                        .top(dp(32.))
+                        .left_0()
+                        .child(self.menu_popup(menu, theme, false, cx)),
+                )
+                .with_priority(1)
+            }))
+    }
+
+    /// What the header shows of the toolbar once that is scrolled away.
+    fn header_filters(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let label = |options: &[FilterOption], value: &str| {
+            let held = options.iter().find(|option| option.0 == value);
+            SharedString::from(held.unwrap_or(&options[0]).1.shown())
+        };
+        let hosts = self.host_choices();
+        let host = (hosts.len() > 2).then(|| {
+            let held = hosts.iter().find(|choice| choice.value == self.host);
+            let label = held.unwrap_or(&hosts[0]).label.clone();
+            self.header_filter(Menu::HeaderHost, "pr-header-host", label, theme, cx)
+        });
+        div()
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap(dp(6.))
+            .child(
+                self.header_filter(
+                    Menu::State,
+                    "pr-header-state",
+                    label(&STATE_OPTIONS, self.state),
+                    theme,
+                    cx,
+                )
+                .flex_none(),
+            )
+            .child(self.header_filter(
+                Menu::Involvement,
+                "pr-header-involvement",
+                label(&INVOLVEMENT_OPTIONS, self.involvement),
+                theme,
+                cx,
+            ))
+            .children(host)
+    }
+
     fn toolbar(
         &self,
         theme: &Theme,
@@ -877,6 +1049,7 @@ impl PullRequestsView {
         search_focused: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let in_header = self.search_in_header(cx);
         let filter_count = self.filter_count();
         let (views_name, modified) = self.saved.trigger(&self.view_preferences());
         let views_label: SharedString = if modified {
@@ -884,6 +1057,10 @@ impl PullRequestsView {
         } else {
             views_name
         };
+        // Only the glyph of a picked host, as `iconOnly`.
+        let picked_host = (self.host.is_some())
+            .then(|| self.host_choices().into_iter())
+            .and_then(|mut choices| choices.find(|choice| choice.value == self.host));
         let menu_button = |menu: Menu,
                            id: &'static str,
                            icon_name: &'static str,
@@ -895,34 +1072,41 @@ impl PullRequestsView {
                 .relative()
                 .flex_none()
                 .child(
-                    page_button(id, icon_name, Some(&label), theme)
-                        .when(open, |button| button.bg(theme.accent))
-                        .when(menu == Menu::Filters && filter_count > 0, |button| {
-                            button.child(
-                                div()
-                                    .px(dp(6.))
-                                    .rounded_full()
-                                    .bg(theme.muted)
-                                    .text_xs()
-                                    .line_height(dp(16.))
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_color(theme.muted_foreground)
-                                    .child(filter_count.to_string()),
-                            )
-                        })
-                        .when(chevron, |button| {
-                            button.child(
-                                icon("chevron-down", dp(12.), theme.muted_foreground.opacity(0.7))
-                                    .mx(dp(-2.)),
-                            )
-                        })
-                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                            this.over_trigger = *hovered;
-                            cx.notify();
-                        }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_menu(menu, cx);
-                        })),
+                    match &picked_host {
+                        Some(host) if menu == Menu::Host => {
+                            let mark = (host.mark)(theme.muted_foreground);
+                            let tip = format!("{}: {}", t("Filter by provider"), host.label);
+                            marked_button(id, mark, None, theme).tip(tip)
+                        }
+                        _ => page_button(id, icon_name, Some(&label), theme),
+                    }
+                    .when(open, |button| button.bg(theme.accent))
+                    .when(menu == Menu::Filters && filter_count > 0, |button| {
+                        button.child(
+                            div()
+                                .px(dp(6.))
+                                .rounded_full()
+                                .bg(theme.muted)
+                                .text_xs()
+                                .line_height(dp(16.))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(theme.muted_foreground)
+                                .child(filter_count.to_string()),
+                        )
+                    })
+                    .when(chevron, |button| {
+                        button.child(
+                            icon("chevron-down", dp(12.), theme.muted_foreground.opacity(0.7))
+                                .mx(dp(-2.)),
+                        )
+                    })
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.over_trigger = *hovered;
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_menu(menu, cx);
+                    })),
                 )
                 .children(open.then(|| {
                     deferred(
@@ -949,35 +1133,11 @@ impl PullRequestsView {
             .items_center()
             .gap_2()
             .child(
-                div()
-                    .flex()
+                self.search_field(34., search_focused && !in_header, !in_header, theme)
                     .when(narrow, Styled::w_full)
                     .when(!narrow, |search| {
                         search.flex_1().flex_basis(px(0.)).min_w_0()
-                    })
-                    .items_center()
-                    .h(dp(34.))
-                    .pl(dp(9.))
-                    .rounded(radius())
-                    .border_1()
-                    .border_color(if search_focused {
-                        theme.ring
-                    } else {
-                        theme.input
-                    })
-                    .bg(field_bg(theme))
-                    .shadow(crate::issues::field_shadow(search_focused, theme))
-                    .text_sm()
-                    .child(icon("search", dp(16.), theme.muted_foreground))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.search)
-                                .appearance(false)
-                                .h(dp(32.))
-                                .pl(dp(5.))
-                                .pr(dp(11.)),
-                        ),
-                    ),
+                    }),
             )
             .child(menu_button(
                 Menu::Sort,
@@ -1007,7 +1167,7 @@ impl PullRequestsView {
                 Menu::Host,
                 "pr-host",
                 "plug-2",
-                self.host_label(),
+                crate::i18n::meaning(0xab01_f9bb_26df_7457, "All").into(),
                 false,
                 cx,
             ))
@@ -1387,6 +1547,11 @@ impl Render for PullRequestsView {
             .focus_handle(cx)
             .is_focused(window);
         let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
+        // Until the search has scrolled out of view: `pt-6` and the field's row.
+        self.condensed = -self.scroll.offset().y > dp(24. + 34.);
+        let typed = !self.search.read(cx).value().is_empty();
+        self.search_open = self.condensed && search_focused && (self.search_open || typed);
+        let in_header = self.search_in_header(cx);
         let groups = self.groups();
         let sections: Vec<AnyElement> = groups
             .iter()
@@ -1445,12 +1610,56 @@ impl Render for PullRequestsView {
                     .pr(dp(13.))
                     .child(
                         div()
+                            .flex()
                             .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(dp(12.))
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child(t("Pull requests")),
+                            .when(!in_header, |row| {
+                                row.child(div().min_w_0().truncate().child(t("Pull requests")))
+                            })
+                            .when(self.condensed, |row| {
+                                row.when(!in_header, |row| {
+                                    row.child(div().text_color(theme.icon_muted).child("/"))
+                                })
+                                .child(self.header_filters(&theme, cx))
+                            }),
                     )
+                    .when(self.condensed, |header| {
+                        let search = if in_header {
+                            self.search_field(30., search_focused, true, &theme)
+                                .w(dp(224.))
+                                .min_w(dp(96.))
+                                .into_any_element()
+                        } else {
+                            header_button("pr-header-search", "search", &theme)
+                                .tip(t("Search pull requests"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.search_open = true;
+                                    this.focus_search(window, cx);
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        };
+                        let busy = self.pending > 0;
+                        header
+                            .child(search)
+                            .child(
+                                header_button("pr-header-refresh", "refresh-cw", &theme)
+                                    .ml(dp(6.))
+                                    .tip(t("Refresh pull requests"))
+                                    .when(busy, |button| button.opacity(0.64).cursor_default())
+                                    .when(!busy, |button| {
+                                        button.on_click(
+                                            cx.listener(|this, _, _, cx| this.refresh(cx)),
+                                        )
+                                    }),
+                            )
+                            .child(div().w(dp(12.)))
+                    })
                     .when(panel.is_none(), |header| {
                         let available = self.detail.is_some();
                         let hover = theme.accent;
@@ -1490,25 +1699,41 @@ impl Render for PullRequestsView {
             )
             .child(
                 div()
-                    .id("pr-list-scroll")
+                    .relative()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .w_full()
-                            .max_w(dp(1164.))
-                            .mx_auto()
-                            .gap_4()
-                            .px(dp(30.))
-                            .pt(dp(24.))
-                            .pb_8()
-                            .child(self.toolbar(&theme, narrow, facet_focused, search_focused, cx))
-                            .child(self.list_body(sections, &theme, cx)),
-                    ),
+                            .id("pr-list-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .w_full()
+                                    .max_w(dp(1164.))
+                                    .mx_auto()
+                                    .min_h_full()
+                                    .gap_4()
+                                    .px(dp(30.))
+                                    .pt(dp(24.))
+                                    .pb_12()
+                                    .child(self.toolbar(
+                                        &theme,
+                                        narrow,
+                                        facet_focused,
+                                        search_focused,
+                                        cx,
+                                    ))
+                                    .child(self.list_body(sections, &theme, cx)),
+                            ),
+                    )
+                    .child(crate::ui::top_fade(theme.background)),
             );
         div()
             .flex()
@@ -1535,48 +1760,92 @@ impl Render for PullRequestsView {
     }
 }
 
+/// `size="icon-sm" variant="ghost"`.
+fn header_button(id: &'static str, icon_name: &'static str, theme: &Theme) -> Stateful<Div> {
+    let hover = theme.accent;
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(dp(28.))
+        .rounded(radius())
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .child(icon(icon_name, dp(16.), theme.muted_foreground))
+}
+
 /// `PullRequestFilterOption`: value, label, glyph.
 type FilterOption = menu::Choice;
 type AuthorFacet = (Value, usize, usize);
 
 /// `STATE_TABS`.
 const STATE_OPTIONS: [FilterOption; 4] = [
-    ("all", "All", "layers"),
-    ("open", "Open", "git-pull-request-arrow"),
-    ("closed", "Closed", "git-pull-request-closed"),
-    ("merged", "Merged", "git-merge"),
+    ("all", Word::meaning(0x904b_a7dd_648e_09c0, "All"), "layers"),
+    (
+        "open",
+        Word::meaning(0xc25a_f012_d8b6_0677, "Open"),
+        "git-pull-request-arrow",
+    ),
+    (
+        "closed",
+        Word::meaning(0xbcdb_d67c_1aa3_3eca, "Closed"),
+        "git-pull-request-closed",
+    ),
+    ("merged", Word::plain("Merged"), "git-merge"),
 ];
 /// `INVOLVEMENT_TABS`.
 const INVOLVEMENT_OPTIONS: [FilterOption; 3] = [
-    ("all", "All", "layers"),
-    ("reviewing", "Reviewing", "eye"),
-    ("authored", "Authored", "pen-line"),
+    ("all", Word::meaning(0x904b_a7dd_648e_09c0, "All"), "layers"),
+    ("reviewing", Word::plain("Reviewing"), "eye"),
+    (
+        "authored",
+        Word::meaning(0x5fda_b46e_b9ca_236f, "Authored"),
+        "pen-line",
+    ),
 ];
 const SORT_OPTIONS: [FilterOption; 7] = [
-    ("ready", "Merge readiness", "list-checks"),
-    ("blocked", "Blocked on me", "user-lock"),
-    ("updated", "Recently updated", "clock"),
-    ("newest", "Newest shown", "calendar-arrow-down"),
-    ("oldest", "Oldest shown", "calendar-arrow-up"),
-    ("largest", "Largest shown", "maximize-2"),
-    ("smallest", "Smallest shown", "minimize-2"),
+    ("ready", Word::plain("Merge readiness"), "list-checks"),
+    ("blocked", Word::plain("Blocked on me"), "user-lock"),
+    ("updated", Word::plain("Recently updated"), "clock"),
+    ("newest", Word::plain("Newest shown"), "calendar-arrow-down"),
+    ("oldest", Word::plain("Oldest shown"), "calendar-arrow-up"),
+    ("largest", Word::plain("Largest shown"), "maximize-2"),
+    ("smallest", Word::plain("Smallest shown"), "minimize-2"),
 ];
 const DRAFT_OPTIONS: [FilterOption; 3] = [
-    ("all", "All", "layers"),
-    ("only", "Drafts only", "git-pull-request-draft"),
-    ("hide", "Hide drafts", "eye-off"),
+    ("all", Word::meaning(0x904b_a7dd_648e_09c0, "All"), "layers"),
+    ("only", Word::plain("Drafts only"), "git-pull-request-draft"),
+    ("hide", Word::plain("Hide drafts"), "eye-off"),
 ];
 const REVIEW_OPTIONS: [FilterOption; 5] = [
-    ("all", "All", "layers"),
-    ("approved", "Approved", "circle-check"),
-    ("changes-requested", "Changes requested", "circle-x"),
-    ("review-required", "Review required", "circle-dashed"),
-    ("none", "No reviews", "circle-slash"),
+    ("all", Word::meaning(0x904b_a7dd_648e_09c0, "All"), "layers"),
+    (
+        "approved",
+        Word::meaning(0x7618_2af1_ca82_e194, "Approved"),
+        "circle-check",
+    ),
+    (
+        "changes-requested",
+        Word::plain("Changes requested"),
+        "circle-x",
+    ),
+    (
+        "review-required",
+        Word::plain("Review required"),
+        "circle-dashed",
+    ),
+    ("none", Word::plain("No reviews"), "circle-slash"),
 ];
 const CHECKS_OPTIONS: [FilterOption; 3] = [
-    ("all", "All", "layers"),
-    ("passing", "Passing", "circle-check"),
-    ("failing", "Failing", "circle-x"),
+    ("all", Word::meaning(0x904b_a7dd_648e_09c0, "All"), "layers"),
+    ("passing", Word::plain("Passing"), "circle-check"),
+    (
+        "failing",
+        Word::meaning(0xb234_3e2c_b202_2cae, "Failing"),
+        "circle-x",
+    ),
 ];
 
 /// How many loaded matches come before the host's answers (`HOSTED_CHOICE_ROOM`).
@@ -2183,16 +2452,6 @@ impl PullRequestsView {
         ))
         .chain(choices)
         .collect()
-    }
-
-    fn host_label(&self) -> SharedString {
-        let choices = self.host_choices().into_iter();
-        let picked = choices.into_iter().find(|choice| choice.value == self.host);
-        match (picked, &self.host) {
-            (Some(choice), _) => choice.label,
-            (None, Some(host)) => host.clone().into(),
-            (None, None) => crate::i18n::meaning(0x904b_a7dd_648e_09c0, "All").into(),
-        }
     }
 
     fn server_submenu(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {

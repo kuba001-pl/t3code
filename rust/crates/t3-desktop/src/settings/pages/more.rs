@@ -402,7 +402,12 @@ pub fn archived(
             theme,
         )],
         Some(Load::Ready(snapshot)) => {
-            let threads = snapshot["threads"].as_array().cloned().unwrap_or_default();
+            let mut threads = snapshot["threads"].as_array().cloned().unwrap_or_default();
+            let server = view.session.read(cx).key;
+            threads.retain(|thread| {
+                let project = thread["projectId"].as_str().unwrap_or_default();
+                view.shows_project(server, project, cx)
+            });
             if threads.is_empty() {
                 return vec![page_empty(
                     "archive",

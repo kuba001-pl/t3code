@@ -244,6 +244,56 @@ impl Page {
     }
 }
 
+/// `PROJECT_SCOPED_SERVER_SETTING_KEYS` without the two kept per name.
+const PROJECT_KEYS: [&str; 27] = [
+    "worktreeCleanup",
+    "defaultModelSelection",
+    "defaultRuntimeMode",
+    "defaultThreadEnvMode",
+    "newWorktreesStartFromOrigin",
+    "worktreeSubmodules",
+    "defaultAutoPull",
+    "defaultProjectScripts",
+    "enableAgentBrowserAccess",
+    "enableAgentDeviceAccess",
+    "textGenerationModelSelection",
+    "threadTitleInstructions",
+    "sourceControlWriterModelSelection",
+    "reviewGuideModelSelection",
+    "reviewGuideInstructions",
+    "sourceControlWritingStyle",
+    "removeAgentCreditsOnMerge",
+    "branchNamingMode",
+    "branchNamePrefix",
+    "branchNameInstructions",
+    "pullRequestMergeMethod",
+    "sidebarAutoSettleOnMerge",
+    "sidebarAutoSettleAfterDays",
+    "sidebarAutoSettleKeepPullRequests",
+    "continueThreadsAfterServerUpdate",
+    "responseStreamingMode",
+    "speechProjectCustomWords",
+];
+
+/// `isNullableProjectSettingsOverride`: these keep `null` as a value of the project's own.
+const NULLABLE_IN_PROJECT: [&str; 5] = [
+    "defaultModelSelection",
+    "sourceControlWriterModelSelection",
+    "reviewGuideModelSelection",
+    "pullRequestMergeMethod",
+    "sidebarAutoSettleAfterDays",
+];
+
+pub fn is_project_key(key: &str) -> bool {
+    PROJECT_KEYS.contains(&key)
+}
+
+/// "Setting not saved", with why.
+fn refuse(reason: impl Into<String>, cx: &mut gpui_kit::App) {
+    let toast = crate::toast::Toast::new(crate::toast::Kind::Warning, t("Setting not saved"));
+    crate::toast::show(toast.description(reason.into()), cx);
+}
+
 /// A press and the click it ends in are closer than this.
 const SAME_CLICK: Duration = Duration::from_millis(500);
 
@@ -730,7 +780,6 @@ impl SettingsView {
     }
 
     fn close_editors(&mut self) {
-        self.selected_project = None;
         self.open_menu = None;
         self.recording = None;
         self.inputs.clear();
@@ -768,7 +817,6 @@ impl SettingsView {
         };
         if self.page != page {
             self.page = page;
-            // Project scopes elsewhere write project overrides, which this client doesn't edit.
             self.close_editors();
             self.scroll.set_offset(point(px(0.), px(0.)));
             if !self.follow_scope(cx) {
@@ -827,34 +875,43 @@ impl SettingsView {
         for (key, value) in server {
             object.insert(key.to_owned(), value);
         }
-        if self.projects_open() {
-            self.update_project(&object, &[], cx);
-            return;
-        }
         self.update_server(Value::Object(object), cx);
     }
 
-    fn projects_open(&self) -> bool {
-        self.page == Page::Projects && self.selected_project.is_some()
+    /// Whether the page is about one project: its settings then override the machines'.
+    pub(crate) fn in_project(&self) -> bool {
+        self.selected_project.is_some() && !self.page.device_only()
+    }
+
+    /// Whether a project's own row belongs to the project the page is about, or to any while it
+    /// is about them all.
+    pub(crate) fn shows_project(&self, server: ServerKey, id: &str, cx: &gpui_kit::App) -> bool {
+        !self.in_project()
+            || (self.project_scope(cx).iter()).any(|(at, member)| *at == server && member == id)
+    }
+
+    /// What a pressed "All projects" or a project's row does.
+    pub(crate) fn pick_project(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        self.selected_project = id;
+        self.close_editors();
+        cx.notify();
     }
 
     /// The connected checkouts of the project the page is about, the picked one first: its
     /// settings are kept per checkout, over the machine's.
     pub(crate) fn project_scope(&self, cx: &gpui_kit::App) -> Vec<(ServerKey, String)> {
-        let Some(id) = self
-            .selected_project
-            .as_ref()
-            .filter(|_| self.projects_open())
-        else {
+        let Some(id) = self.selected_project.as_ref().filter(|_| self.in_project()) else {
             return Vec::new();
         };
+        let one = (self.page.single_environment()).then(|| self.session.read(cx).key);
+        let one = self.scope.or(one);
         let host = self.host.read(cx);
         let group = crate::project_groups::groups(host, cx)
             .into_iter()
             .find(|group| group.contains(id));
         let mut members: Vec<(ServerKey, String)> = (group.iter())
             .flat_map(|group| &group.members)
-            .filter(|member| self.scope.is_none_or(|scope| member.server == scope))
+            .filter(|member| one.is_none_or(|one| member.server == one))
             .filter(|member| host.machine(member.server).is_connected())
             .map(|member| (member.server, member.id.clone()))
             .collect();
@@ -870,13 +927,32 @@ impl SettingsView {
         cleared: &[&str],
         cx: &mut Context<Self>,
     ) {
+        let change = |_: &Self, _: ServerKey, own: &mut serde_json::Map<String, Value>| {
+            for (key, value) in set {
+                if value.is_null() && !NULLABLE_IN_PROJECT.contains(&key.as_str()) {
+                    // Inheriting: this one has no value that is `null`.
+                    own.remove(key);
+                } else {
+                    own.insert(key.clone(), value.clone());
+                }
+            }
+            own.retain(|key, _| !cleared.contains(&key.as_str()));
+        };
+        self.change_project(change, cx);
+    }
+
+    /// Changes each checkout's own entry of the project the page is about.
+    pub(crate) fn change_project(
+        &mut self,
+        change: impl Fn(&Self, ServerKey, &mut serde_json::Map<String, Value>),
+        cx: &mut Context<Self>,
+    ) {
         let mut patches: Vec<(ServerKey, serde_json::Map<String, Value>)> = Vec::new();
         for (server, id) in self.project_scope(cx) {
             let settings = &self.host.read(cx).machine(server).server_settings;
             let own = settings["projectSettingsOverrides"][&id].as_object();
             let mut own = own.cloned().unwrap_or_default();
-            own.extend(set.clone());
-            own.retain(|key, _| !cleared.contains(&key.as_str()));
+            change(self, server, &mut own);
             let entry = if own.is_empty() {
                 Value::Null
             } else {
@@ -890,7 +966,12 @@ impl SettingsView {
             }
         }
         if patches.is_empty() {
-            self.update_server(Value::Object(set.clone()), cx);
+            refuse(
+                t(
+                    "Connect the selected checkouts, or update their environments, to save a project override.",
+                ),
+                cx,
+            );
             return;
         }
         for (server, entries) in patches {
@@ -901,7 +982,7 @@ impl SettingsView {
 
     /// The machines a change on this page is written to.
     pub fn targets(&self, cx: &gpui_kit::App) -> Vec<ServerKey> {
-        if self.projects_open() {
+        if self.in_project() {
             let mut servers: Vec<ServerKey> = Vec::new();
             for (server, _) in self.project_scope(cx) {
                 if !servers.contains(&server) {
@@ -933,6 +1014,19 @@ impl SettingsView {
     /// `server.updateSettings` with a raw patch (deep-merged by the server), on every machine in
     /// scope (`updateScopedSettings`).
     pub fn update_server(&mut self, patch: Value, cx: &mut Context<Self>) {
+        if self.in_project()
+            && let Some(patch) = patch.as_object()
+        {
+            if patch.keys().all(|key| is_project_key(key)) {
+                self.update_project(patch, &[], cx);
+            } else {
+                refuse(
+                    t("This setting is environment-wide and cannot be overridden by a project."),
+                    cx,
+                );
+            }
+            return;
+        }
         let targets = self.targets(cx);
         if targets.is_empty() {
             let session = self.session.read(cx);
@@ -943,14 +1037,15 @@ impl SettingsView {
                 ),
                 None => t("Connect an environment to save this setting.").into(),
             };
-            crate::toast::show(
-                crate::toast::Toast::new(crate::toast::Kind::Warning, t("Setting not saved"))
-                    .description(description),
-                cx,
-            );
+            refuse(description, cx);
             return;
         }
         self.save_on(targets, patch, cx, |_, _, _| {});
+    }
+
+    /// [`Self::update_server`] for what machines keep whichever project is picked.
+    pub fn update_machines(&mut self, patch: Value, cx: &mut Context<Self>) {
+        self.save_on(self.targets(cx), patch, cx, |_, _, _| {});
     }
 
     /// Writes a patch to the given machines, shown at once and put back where one refuses it;
@@ -1503,19 +1598,17 @@ impl SettingsView {
                 );
             }
             let selected = self.search_index.min(results.len().saturating_sub(1));
-            body.extend(results.into_iter().enumerate().map(|(index, item)| {
+            let rows = results.into_iter().enumerate().map(|(index, item)| {
                 let page = Page::from_path(&item.to).unwrap_or(Page::General);
                 let item_ref: &'static SearchItem = item;
                 div()
                     .id(SharedString::from(format!("settings-result-{}", item.id)))
                     .flex()
-                    .items_center()
                     .gap_2()
-                    .min_h(dp(40.))
-                    .px_2()
-                    .py_1()
+                    .px(dp(10.))
+                    .py_2()
                     .rounded(radius())
-                    .when(index == selected, |row| row.bg(theme.sidebar_row_active))
+                    .when(index == selected, |row| row.bg(theme.sidebar_row_selected))
                     .cursor_pointer()
                     .on_mouse_move(cx.listener(move |this, _, _, cx| {
                         if this.search_index != index {
@@ -1526,15 +1619,11 @@ impl SettingsView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_result(item_ref, window, cx);
                     }))
-                    .child(icon(
+                    .child(div().flex().items_center().h(dp(20.)).child(icon(
                         page.icon(),
                         dp(16.),
-                        if index == selected {
-                            theme.sidebar_foreground
-                        } else {
-                            theme.sidebar_icon
-                        },
-                    ))
+                        theme.sidebar_icon,
+                    )))
                     .child(
                         div()
                             .flex()
@@ -1554,7 +1643,7 @@ impl SettingsView {
                             .child(
                                 div()
                                     .text_size(dp(11.))
-                                    .line_height(dp(14.))
+                                    .line_height(dp(16.))
                                     .text_color(fade(theme.sidebar_muted_foreground, 0.75))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
@@ -1562,8 +1651,15 @@ impl SettingsView {
                                     .child(page.nav_label()),
                             ),
                     )
-                    .into_any_element()
-            }));
+            });
+            body.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(rows)
+                    .into_any_element(),
+            );
         } else {
             let mut groups = div().flex().flex_col().gap_4();
             for (index, (heading, hidden, pages)) in self.nav_pages(cx).into_iter().enumerate() {
@@ -1775,21 +1871,13 @@ impl SettingsView {
 impl SettingsView {
     /// `SettingsScopeSentence`: "Applying settings for [All projects] across [All environments]",
     /// or "on [environment]" once one is picked or the page edits one environment.
-    fn scope_sentence(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let session = self.session.read(cx);
+    fn scope_sentence(
+        &mut self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let on = self.scope.is_some() || self.page.single_environment();
-        let projects: Vec<(String, String)> = session
-            .shell
-            .projects
-            .iter()
-            .map(|project| (project.id.clone(), project.title.clone()))
-            .collect();
-        let project_ids: Vec<String> = projects.iter().map(|(id, _)| id.clone()).collect();
-        let selected_project = self
-            .selected_project
-            .as_ref()
-            .and_then(|selected| projects.iter().find(|(id, _)| id == selected))
-            .map(|(_, title)| title.clone());
         let muted = theme.muted_foreground;
         let word = |text: String| {
             div()
@@ -1799,71 +1887,6 @@ impl SettingsView {
                 .text_color(muted)
                 .child(text)
         };
-        let menu = |this: &Self,
-                    id: &'static str,
-                    label: String,
-                    options: Vec<(String, bool, bool)>,
-                    cx: &mut Context<Self>| {
-            let menu_id = SharedString::from(id);
-            let open = this.open_menu.as_ref() == Some(&menu_id);
-            let trigger = scope_trigger(id, None, label, theme, cx);
-            let popup = open.then(|| {
-                let rows: Vec<AnyElement> = options
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (label, selected, enabled))| {
-                        let row = widgets::menu_item(
-                            SharedString::from(format!("{id}-{index}")),
-                            None,
-                            label,
-                            selected,
-                            true,
-                            theme,
-                        );
-                        if enabled {
-                            let project_ids = project_ids.clone();
-                            row.on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_menu = None;
-                                this.selected_project = index
-                                    .checked_sub(1)
-                                    .and_then(|at| project_ids.get(at).cloned());
-                                this.inputs.clear();
-                                this.scratch.clear();
-                                cx.notify();
-                            }))
-                            .into_any_element()
-                        } else {
-                            row.opacity(0.64).into_any_element()
-                        }
-                    })
-                    .collect();
-                gpui_kit::deferred(
-                    div().absolute().top(dp(32.)).left_0().child(
-                        crate::menu::surface(theme)
-                            .id(SharedString::from(format!("{id}-popup")))
-                            .w(dp(320.))
-                            .on_mouse_down_out(
-                                cx.listener(|this, _, _, cx| this.pressed_outside(cx)),
-                            )
-                            .children(rows),
-                    ),
-                )
-                .with_priority(1)
-            });
-            div().relative().child(trigger).children(popup)
-        };
-        // A project scope manages that project on the Projects page; elsewhere it would write
-        // project overrides, which this client doesn't edit yet.
-        let on_projects = self.page == Page::Projects;
-        let mut project_options = vec![(
-            t("All projects").to_owned(),
-            selected_project.is_none(),
-            true,
-        )];
-        project_options.extend(projects.into_iter().map(|(id, title)| {
-            let selected = self.selected_project.as_ref() == Some(&id);
-            (title, selected, on_projects)
-        }));
         // Each language puts the two menus where its sentence has them.
         const MENUS: [char; 2] = ['\u{e000}', '\u{e001}'];
         let sentence = if on {
@@ -1882,10 +1905,7 @@ impl SettingsView {
                 parts.push(word(words.to_owned()).into_any_element());
             }
             if piece.ends_with(MENUS[0]) {
-                let label = selected_project.clone();
-                let label = label.unwrap_or_else(|| t("All projects").into());
-                let options = project_options.clone();
-                parts.push(menu(self, "scope-project", label, options, cx).into_any_element());
+                parts.push(self.scope_projects(theme, window, cx));
             } else if piece.ends_with(MENUS[1]) {
                 parts.push(self.scope_environments(theme, cx));
             }
@@ -1901,17 +1921,226 @@ impl SettingsView {
             .into_any_element()
     }
 
+    /// The projects the page can be about, by name (`useSettingsProjectGroups`), with what tells
+    /// two of one name apart.
+    pub(crate) fn project_choices(&self, cx: &gpui_kit::App) -> Vec<ProjectChoice> {
+        let host = self.host.read(cx);
+        let several = host.machines.len() > 1;
+        let mut choices: Vec<(ProjectChoice, String)> = crate::project_groups::groups(host, cx)
+            .into_iter()
+            .filter(|group| {
+                let mut members = group.members.iter();
+                (self.scope).is_none_or(|scope| members.any(|member| member.server == scope))
+            })
+            .map(|group| {
+                let mut machines: Vec<String> = Vec::new();
+                for member in &group.members {
+                    let machine = host.machine(member.server);
+                    let label = machine.environment_label();
+                    let shown = match machine.address() {
+                        Some(address) => format!("{label} · {address}"),
+                        None => label.to_owned(),
+                    };
+                    if !machines.contains(&shown) {
+                        machines.push(shown);
+                    }
+                }
+                let picked = (self.selected_project.as_ref()).is_some_and(|id| group.contains(id));
+                let choice = ProjectChoice {
+                    project: group.representative.clone(),
+                    archived: group.is_archived(),
+                    label: group.label,
+                    place: String::new(),
+                    picked,
+                };
+                (choice, machines.join(", "))
+            })
+            .collect();
+        choices.sort_by_cached_key(|(choice, _)| normalize(&choice.label));
+        let names: Vec<(String, String)> = (choices.iter())
+            .map(|(choice, machines)| (choice.label.clone(), machines.clone()))
+            .collect();
+        let listed = choices.into_iter().map(|(mut choice, machines)| {
+            let root = choice.project.workspace_root.clone();
+            let alike = names.iter().filter(|(name, _)| *name == choice.label);
+            let twins = alike.clone().filter(|(_, on)| *on == machines).count() > 1;
+            choice.place = match (alike.count() > 1, twins) {
+                (false, _) if several => root,
+                (false, _) => String::new(),
+                (true, true) => format!("{machines} · {root}"),
+                (true, false) => machines,
+            };
+            choice
+        });
+        listed.collect()
+    }
+
+    /// `ProjectScopeMenu`: a menu, or with more than six projects a list to search.
+    fn scope_projects(
+        &mut self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const ID: &str = "scope-project";
+        const SEARCH: &str = "scope-project-search";
+        const SEARCHED_FROM: usize = 7;
+        let choices = self.project_choices(cx);
+        let picked = choices.iter().find(|choice| choice.picked);
+        let label = match picked {
+            Some(choice) => choice.label.clone(),
+            None if self.selected_project.is_some() => t("Unavailable project").into(),
+            None => t("All projects").into(),
+        };
+        let mark = |choice: &ProjectChoice| {
+            let project = Some(&choice.project);
+            crate::project_icon::project_icon(project, &choice.label, dp(14.), theme)
+        };
+        let leading = picked.map(mark).map(IntoElement::into_any_element);
+        let trigger = scope_trigger(ID, leading, label, theme, cx);
+        if self.open_menu.as_deref() != Some(ID) {
+            self.inputs.remove(SEARCH);
+            return div().relative().child(trigger).into_any_element();
+        }
+        let searched = choices.len() >= SEARCHED_FROM;
+        let field = searched.then(|| {
+            let placeholder = t("Search projects");
+            let fresh = !self.inputs.contains_key(SEARCH);
+            let input = self.input(SEARCH, placeholder, "", window, cx);
+            if fresh {
+                let typed = cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                });
+                self.field_subscriptions.push(typed);
+            }
+            input
+        });
+        let query = field.as_ref().map(|input| input.read(cx).value());
+        let query = normalize(query.unwrap_or_default().trim());
+        let none = self.selected_project.is_none();
+        let row =
+            |id: SharedString, content: AnyElement, checked: bool, project, cx: &Context<Self>| {
+                crate::menu::radio_row(id, content, checked, theme)
+                    .children(crate::menu::tick(checked, theme))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let project: &Option<String> = &project;
+                        this.pick_project(project.clone(), cx);
+                    }))
+                    .into_any_element()
+            };
+        let mut rows = Vec::new();
+        if normalize(t("All projects")).contains(&query) {
+            let all = div().flex_1().min_w_0().truncate().child(t("All projects"));
+            let all = all.into_any_element();
+            rows.push(row("scope-project-all".into(), all, none, None, cx));
+            if !searched && !choices.is_empty() {
+                rows.push(crate::menu::separator(theme).into_any_element());
+            }
+        }
+        for choice in &choices {
+            let found = format!("{} {}", choice.label, choice.place);
+            if !normalize(&found).contains(&query) {
+                continue;
+            }
+            let archived = t("Archived");
+            let mut place: Vec<&str> = choice.archived.then_some(archived).into_iter().collect();
+            place.extend((!choice.place.is_empty()).then_some(choice.place.as_str()));
+            let place = place.join(" · ");
+            let line = div().flex().h(dp(20.)).items_center();
+            let content = div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_start()
+                .gap_2()
+                .child(line.child(mark(choice)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().truncate().child(choice.label.clone()))
+                        .when(!place.is_empty(), |text| {
+                            text.child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .line_height(dp(16.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(place),
+                            )
+                        }),
+                );
+            let id = choice.project.id.clone();
+            let name = SharedString::from(format!("scope-project-{id}"));
+            let content = content.into_any_element();
+            rows.push(row(name, content, choice.picked, Some(id), cx));
+        }
+        let popup = match field {
+            Some(input) => {
+                let handle = input.read(cx).focus_handle(cx);
+                let focused = handle.is_focused(window);
+                let empty = rows.is_empty().then(|| {
+                    div()
+                        .p_2()
+                        .text_center()
+                        .text_sm()
+                        .line_height(dp(20.))
+                        .text_color(theme.muted_foreground)
+                        .child(t("No matches found."))
+                });
+                let list = crate::menu::List::new("scope-project-list");
+                crate::menu::panel(theme)
+                    .searched_by(handle, !query.is_empty())
+                    .id("scope-project-popup")
+                    .w(dp(320.))
+                    .child(crate::menu::search_field_sized(
+                        &input, focused, None, theme,
+                    ))
+                    .children(empty)
+                    .when(!rows.is_empty(), |popup| {
+                        popup.child(list.max_h(dp(288.)).p_1().children(rows))
+                    })
+            }
+            None => crate::menu::surface(theme)
+                .id("scope-project-popup")
+                .w(dp(298.))
+                .children(rows),
+        };
+        let popup = popup.on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)));
+        div()
+            .relative()
+            .child(trigger)
+            .child(
+                gpui_kit::deferred(div().absolute().top(dp(32.)).left_0().child(popup))
+                    .with_priority(1),
+            )
+            .into_any_element()
+    }
+
     /// `EnvironmentScopeMenu`.
     fn scope_environments(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         const ID: &str = "scope-environment";
         let host = self.host.read(cx);
         let single = self.page.single_environment();
         let picked = (single || self.scope.is_some()).then(|| self.session.read(cx).key);
-        let machines = host.listed_machines();
+        let mut machines = host.listed_machines();
+        if self.in_project()
+            && let Some(id) = &self.selected_project
+        {
+            let groups = crate::project_groups::groups(host, cx);
+            if let Some(group) = groups.iter().find(|group| group.contains(id)) {
+                let members = &group.members;
+                machines.retain(|machine| members.iter().any(|m| m.server == machine.key));
+            }
+        }
         let shown = picked.map(|key| host.machine(key));
         let trigger = scope_trigger(
             ID,
-            shown.map(Machine::icon),
+            shown.map(|machine| {
+                icon(machine.icon(), dp(14.), theme.muted_foreground).into_any_element()
+            }),
             shown.map_or_else(
                 || t("All environments").into(),
                 |machine| host.distinct_label(machine),
@@ -1972,16 +2201,24 @@ impl SettingsView {
     }
 }
 
+/// A project the page can be about.
+pub(crate) struct ProjectChoice {
+    pub project: t3_client::t3_protocol::shell::ProjectShell,
+    pub label: String,
+    pub archived: bool,
+    /// Its folder or machines, where the name alone would not do.
+    pub place: String,
+    pub picked: bool,
+}
+
 /// A scope menu's button (`Button variant="outline" size="sm"`).
 fn scope_trigger(
     id: &'static str,
-    leading: Option<&'static str>,
+    leading: Option<AnyElement>,
     label: String,
     theme: &Theme,
     cx: &Context<SettingsView>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let leading =
-        leading.map(|name| icon(name, dp(14.), theme.muted_foreground).into_any_element());
     widgets::outline_button_with(id, leading, label, false, theme)
         .child(
             icon("chevron-down", dp(14.), fade(theme.muted_foreground, 0.7))
@@ -2115,7 +2352,7 @@ impl Render for SettingsView {
         widgets::set_place(column / dp(1.));
         let mut content = pages::render(self, &theme, window, cx);
         if !self.page.device_only() {
-            content.insert(0, self.scope_sentence(&theme, cx));
+            content.insert(0, self.scope_sentence(&theme, window, cx));
         }
         // `shadow-2xl/40`.
         let shadow = crate::ui::css_shadow(gpui_kit::black().opacity(0.4), 25., 50., -12.);
@@ -2205,6 +2442,7 @@ impl Render for SettingsView {
                                                     .children(content),
                                             ),
                                     )
+                                    .child(crate::ui::top_fade(theme.background))
                                     .child(crate::ui::scrollbar(
                                         &self.scroll,
                                         "settings-content-area",

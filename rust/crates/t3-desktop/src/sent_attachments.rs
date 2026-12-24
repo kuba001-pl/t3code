@@ -403,7 +403,7 @@ impl SentAttachments {
                         .flex_wrap()
                         .gap_2()
                         .mb_2()
-                        .max_w(dp(210.))
+                        .max_w(px(210.))
                         .children(
                             (0..self.images.len())
                                 .map(|index| tile(self.cell(index, corners, theme))),

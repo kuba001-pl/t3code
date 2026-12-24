@@ -72,7 +72,11 @@ pub fn browser(
 ) -> Vec<AnyElement> {
     let agent_access = vec![view.switch_row(
         "agent-browser-access",
-        t("Allow agents to use the shared browser. Projects can override it."),
+        if view.in_project() {
+            t("Allow agents in this project to use the shared browser. Applies when the agent session next starts.")
+        } else {
+            t("Allow agents to use the shared browser. Projects can override it.")
+        },
         "enableAgentBrowserAccess",
         theme,
         cx,
@@ -253,7 +257,6 @@ pub fn browser(
         ],
         theme,
     )];
-    let _ = Value::Null;
     vec![
         page_section(
             "browser-agent-access",

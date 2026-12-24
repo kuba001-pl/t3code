@@ -487,7 +487,7 @@ impl Card {
     }
 
     /// `ThemePreviewCircle` 12px wide and without its border: the blur takes most of it.
-    pub fn dot(&self, mode: Appearance, cx: &mut gpui_kit::App) -> gpui_kit::Div {
+    pub fn dot(&self, mode: Appearance, cx: &mut gpui_kit::App) -> Div {
         let dark = mode == Appearance::Dark;
         let saved = match (&self.saved, self.id.as_deref()) {
             (Some(saved), _) => Some(saved.clone()),
@@ -523,7 +523,7 @@ impl Card {
             .rounded_full()
             .shadow(vec![gpui_kit::BoxShadow {
                 color: gpui_kit::black().opacity(shade),
-                offset: gpui_kit::point(px(0.), px(1.)),
+                offset: point(px(0.), px(1.)),
                 blur_radius: px(2.),
                 spread_radius: px(0.),
                 inset: false,
@@ -722,7 +722,10 @@ fn theme_card(
             div()
                 .id(SharedString::from(format!("theme-orb-{slug}-{key}")))
                 .relative()
-                .size(dp(68.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(68.))
                 .flex_none()
                 .cursor_pointer()
                 .tip(if dark {
@@ -736,9 +739,7 @@ fn theme_card(
                 }))
                 .child(
                     div()
-                        .absolute()
-                        .left(dp(6.))
-                        .top(dp(6.))
+                        .flex_none()
                         .size(dp(56.))
                         .rounded_full()
                         .border_2()
@@ -781,7 +782,6 @@ fn theme_card(
         .flex_col()
         .flex_1()
         .min_w_0()
-        .h(dp(126.))
         .rounded(dp(12.))
         .border_1()
         .border_color(widgets::fade(theme.border, 0.7))
@@ -804,6 +804,7 @@ fn theme_card(
                 .gap_2()
                 .px(dp(12.))
                 .pt(dp(8.))
+                .pb(dp(12.))
                 .child(
                     div()
                         .min_w_0()

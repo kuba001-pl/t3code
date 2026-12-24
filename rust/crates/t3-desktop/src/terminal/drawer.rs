@@ -1841,7 +1841,7 @@ impl TerminalDrawer {
                     div()
                         .id(SharedString::from(format!("group-{}", group.id)))
                         .flex()
-                        .h(dp(22.))
+                        .h(px(22.))
                         .w_full()
                         .cursor_pointer()
                         .items_center()
@@ -1978,7 +1978,7 @@ impl TerminalDrawer {
             .child(
                 div()
                     .flex()
-                    .h(dp(22.))
+                    .h(px(22.))
                     .items_stretch()
                     .justify_end()
                     .border_b_1()

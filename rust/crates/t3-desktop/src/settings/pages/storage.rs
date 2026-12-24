@@ -4,14 +4,16 @@
 use gpui_kit::component::input::{Input, InputEvent};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Focusable as _, InteractiveElement, IntoElement, MouseButton,
+    AnyElement, App, Context, Focusable as _, InteractiveElement, IntoElement, MouseButton,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::{Value, json};
 
+use super::maintenance::CLEANUP_UNSUPPORTED;
 use super::{choices, diagnostics};
 use crate::i18n::{counted, t};
 use crate::prefs::dp;
+use crate::settings::lock::only_locked;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView, page_section, store, title};
 use crate::theme::Theme;
@@ -26,8 +28,146 @@ const FIRST_DAYS: i64 = 8;
 const DISMISSED: &str = "database-storage-notice-dismissed";
 const GIB: f64 = (1u64 << 30) as f64;
 
+const POLICY: &str = "worktreeCleanup";
+
+/// The rules on a machine: `resolveWorktreeCleanup` over what else it cleans up.
+fn rules(view: &SettingsView, machine: ServerKey, cx: &App) -> Value {
+    let mut rules = view.value_on(machine, STORAGE, cx);
+    let policy = view.value_on(machine, POLICY, cx);
+    match policy["mode"].as_str() {
+        Some("custom") => {
+            if let (Some(rules), Some(own)) = (rules.as_object_mut(), policy["rules"].as_object()) {
+                rules.extend(own.clone());
+            }
+        }
+        Some("off") => {
+            for key in ["worktreeAfterDays", "worktreeSettledAfterDays"] {
+                rules[key] = Value::Null;
+            }
+            for key in ["worktreeOnMerge", "worktreeOnDelete", "worktreeUnchanged"] {
+                rules[key] = false.into();
+            }
+        }
+        _ => {}
+    }
+    rules
+}
+
+/// The rules the page shows, those of the machine it reads from.
+fn shown(view: &SettingsView, cx: &App) -> Value {
+    let project = view.project_scope(cx).into_iter().next();
+    let machine = project.map_or_else(|| view.session.read(cx).key, |(machine, _)| machine);
+    rules(view, machine, cx)
+}
+
+/// A machine's worktree rules with one changed, as a policy of its own.
+fn policy(
+    view: &SettingsView,
+    machine: ServerKey,
+    change: Option<(&str, &Value)>,
+    cx: &App,
+) -> Value {
+    let mut all = rules(view, machine, cx);
+    if let Some((key, value)) = change {
+        all[key] = value.clone();
+    }
+    if let Some(all) = all.as_object_mut() {
+        all.retain(|key, _| key.starts_with("worktree"));
+    }
+    json!({ "mode": "custom", "rules": all })
+}
+
 fn save(view: &mut SettingsView, key: &str, value: Value, cx: &mut Context<SettingsView>) {
-    view.update_server(json!({ STORAGE: { key: value } }), cx);
+    let ours = key.starts_with("worktree");
+    if ours && view.in_project() {
+        customize(view, Some((key, value)), cx);
+        return;
+    }
+    let targets = view.targets(cx);
+    let (own, plain): (Vec<_>, Vec<_>) = (targets.into_iter())
+        .partition(|target| ours && !view.value_on(*target, POLICY, cx).is_null());
+    for target in own {
+        let policy = policy(view, target, Some((key, &value)), cx);
+        let patch = json!({ STORAGE: { key: value }, POLICY: policy });
+        view.save_on(vec![target], patch, cx, |_, _, _| {});
+    }
+    if !plain.is_empty() {
+        view.save_on(plain, json!({ STORAGE: { key: value } }), cx, |_, _, _| {});
+    }
+}
+
+/// Gives the project rules of its own, the ones it follows now with `change`.
+fn customize(
+    view: &mut SettingsView,
+    change: Option<(&str, Value)>,
+    cx: &mut Context<SettingsView>,
+) {
+    let targets = view.targets(cx);
+    let policies: Vec<(ServerKey, Value)> = (targets.into_iter())
+        .map(|target| {
+            let change = change.as_ref().map(|(key, value)| (*key, value));
+            (target, policy(view, target, change, cx))
+        })
+        .collect();
+    let change =
+        |_: &SettingsView, machine: ServerKey, own: &mut serde_json::Map<String, Value>| {
+            if let Some((_, policy)) = policies.iter().find(|(target, _)| *target == machine) {
+                own.insert(POLICY.into(), policy.clone());
+            }
+        };
+    view.change_project(change, cx);
+}
+
+/// "Automatic worktree cleanup": whether a project follows its machines, cleans up by its own
+/// rules, or not at all.
+fn project_policy(
+    view: &SettingsView,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> (AnyElement, bool) {
+    let targets = view.targets(cx);
+    let mode = |target: &ServerKey| {
+        let own = view.projects_own(*target, POLICY, cx);
+        let mode = own.as_ref().and_then(|own| own["mode"].as_str());
+        mode.unwrap_or("inherit").to_owned()
+    };
+    let modes: Vec<String> = targets.iter().map(mode).collect();
+    let mixed = modes.iter().any(|mode| *mode != modes[0]);
+    let mode = modes.first().map_or("inherit", String::as_str).to_owned();
+    let current = if mixed {
+        Value::from(t("Mixed"))
+    } else {
+        Value::from(mode.clone())
+    };
+    let row = Row::new(t("Automatic worktree cleanup"))
+        .description(match mode.as_str() {
+            "off" => t("Keep this project's worktrees until you delete them manually."),
+            "custom" => t("Use these rules for this project."),
+            _ => t("Use each machine's worktree cleanup settings."),
+        })
+        .reset(view.reset_for("project-worktree-cleanup", POLICY, theme, cx))
+        .control(view.select(
+            "project-worktree-cleanup",
+            &current,
+            choices(&[
+                ("inherit", t("Inherit")),
+                ("off", crate::i18n::meaning(0x8e73_b883_d41d_4102, "Off")),
+                (
+                    "custom",
+                    crate::i18n::meaning(0xd292_627e_33bc_2cc2, "Custom"),
+                ),
+            ]),
+            160.,
+            theme,
+            cx,
+            |this, value, cx| match value.as_str() {
+                Some("custom") => customize(this, None, cx),
+                Some("off") => this.update(vec![(POLICY, json!({ "mode": "off" }))], cx),
+                _ => this.update_project(&serde_json::Map::new(), &[POLICY], cx),
+            },
+        ))
+        .render(theme);
+    (row, !mixed && mode == "custom")
 }
 
 /// `ruleStatus`.
@@ -35,7 +175,7 @@ fn mixed(view: &SettingsView, key: &str, cx: &Context<SettingsView>) -> bool {
     let targets = view.targets(cx);
     let mut values = targets
         .iter()
-        .map(|target| view.value_on(*target, STORAGE, cx)[key].clone());
+        .map(|target| rules(view, *target, cx)[key].clone());
     let first = values.next();
     values.any(|value| Some(&value) != first.as_ref())
 }
@@ -49,7 +189,20 @@ fn rule_row(
     theme: &Theme,
     cx: &Context<SettingsView>,
 ) -> AnyElement {
-    let mut row = Row::new(title).description(description).control(control);
+    let locked = if view.in_project() {
+        None
+    } else {
+        let whole = if key.starts_with("worktree") {
+            POLICY
+        } else {
+            STORAGE
+        };
+        (view.lock(whole, cx)).or_else(|| view.lock(&format!("{STORAGE}.{key}"), cx))
+    };
+    let mut row = Row::new(title)
+        .description(description)
+        .reset(only_locked(locked))
+        .control(control);
     if mixed(view, key, cx) {
         row = row.status(t("Mixed across selected machines"));
     }
@@ -64,7 +217,7 @@ fn rule_switch(
     theme: &Theme,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
-    let on = view.value(STORAGE, cx)[key] == true;
+    let on = shown(view, cx)[key] == true;
     let toggle = move |this: &mut SettingsView, cx: &mut Context<SettingsView>| {
         save(this, key, Value::Bool(!on), cx);
     };
@@ -85,7 +238,7 @@ fn settle(
     entered: bool,
     cx: &mut Context<SettingsView>,
 ) {
-    let saved = view.value(STORAGE, cx)[key].as_i64();
+    let saved = shown(view, cx)[key].as_i64();
     let draft = view.scratch.remove(&draft_key(key));
     let typed = text.trim().parse::<i64>().ok();
     let days = match &draft {
@@ -115,7 +268,7 @@ fn retention(
     window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
-    let saved = view.value(STORAGE, cx)[key].as_i64();
+    let saved = shown(view, cx)[key].as_i64();
     let draft = view
         .scratch
         .get(&draft_key(key))
@@ -283,8 +436,23 @@ pub fn worktrees(
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
     let heading = t("Cleanup");
+    let project = view.in_project();
+    let unavailable = |reason| {
+        super::maintenance::cleanup_unavailable("storage-worktrees", heading, reason, theme)
+    };
+    if project && !supported(view, "projectWorktreeCleanup", cx) {
+        return unavailable("Update the selected machines to configure project worktree cleanup.");
+    }
     if !supported(view, STORAGE, cx) {
-        return super::maintenance::cleanup_unavailable("storage-worktrees", heading, theme);
+        return unavailable(CLEANUP_UNSUPPORTED);
+    }
+    let mut first = None;
+    if project {
+        let (row, custom) = project_policy(view, theme, cx);
+        if !custom {
+            return page_section("storage-worktrees", heading, vec![row], theme);
+        }
+        first = Some(row);
     }
     let inactive = retention(view, "worktreeAfterDays", 1, theme, window, cx);
     let mut rows = vec![
@@ -345,12 +513,13 @@ pub fn worktrees(
         more.push(keep_when(view, theme, cx));
     }
     rows.push(view.advanced("storage-worktrees", more, theme, cx));
+    rows.splice(0..0, first);
     page_section("storage-worktrees", heading, rows, theme)
 }
 
 fn keep_when(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) -> AnyElement {
     const KEY: &str = "worktreeKeepWhen";
-    let kept = view.value(STORAGE, cx)[KEY].clone();
+    let kept = shown(view, cx)[KEY].clone();
     let differs = mixed(view, KEY, cx);
     let description = match kept.as_str() {
         Some("any-local-files") => t("Includes ignored files, except node_modules."),
@@ -420,7 +589,12 @@ pub fn sections(
         vec![page_section("storage-artifacts", heading, rows, theme)]
     } else {
         let id = "storage-artifacts";
-        vec![super::maintenance::cleanup_unavailable(id, heading, theme)]
+        vec![super::maintenance::cleanup_unavailable(
+            id,
+            heading,
+            CLEANUP_UNSUPPORTED,
+            theme,
+        )]
     };
     if supported(view, STORAGE, cx) {
         sections.extend(cleanup(view, theme, cx));

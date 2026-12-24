@@ -280,6 +280,17 @@ pub fn render(
         window,
         cx,
     );
+    // `ResolvedSettingsScope`'s label: the project and the checkouts in scope.
+    let project = view.in_project().then(|| {
+        let choices = view.project_choices(cx);
+        let name = choices.into_iter().find(|choice| choice.picked);
+        let name = name.map(|choice| choice.label).unwrap_or_default();
+        let session = view.session.read(cx);
+        match view.scope {
+            Some(_) => format!("{name} / {}", session.environment_label()),
+            None => format!("{name} / {}", t("All checkouts")),
+        }
+    });
     let shortcut_modes = [
         ("auto", t("Auto"), t("Tap to toggle, hold to talk")),
         (
@@ -385,10 +396,23 @@ pub fn render(
             group(
                 "Dictionary",
                 vec![
-                    Row::new(t("Shared dictionary"))
-                        .description(t("Used by everyone who dictates on this environment."))
-                        .children(div().pb_2().child(shared_field))
-                        .render(theme),
+                    Row::new(if project.is_some() {
+                        t("Project dictionary")
+                    } else {
+                        t("Shared dictionary")
+                    })
+                    .description(match project {
+                        Some(label) => tr!("Used by everyone who dictates in {label}.", label),
+                        None => t("Used by everyone who dictates on this environment.").into(),
+                    })
+                    .reset(view.reset_for(
+                        "speech-project-dictionary",
+                        "speechProjectCustomWords",
+                        theme,
+                        cx,
+                    ))
+                    .children(div().pb_2().child(shared_field))
+                    .render(theme),
                 ],
                 theme,
             ),

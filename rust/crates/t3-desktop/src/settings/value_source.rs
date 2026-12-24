@@ -103,6 +103,16 @@ impl SettingsView {
         }
     }
 
+    /// What the project the page is about inherits for a setting.
+    pub(super) fn machines_value(&self, key: &str, cx: &gpui_kit::App) -> Value {
+        let server = self.project_scope(cx).first().map(|(server, _)| *server);
+        let server = server.unwrap_or_else(|| self.session.read(cx).key);
+        match &self.host.read(cx).machine(server).server_settings[key] {
+            Value::Null => store::default_of(key),
+            value => value.clone(),
+        }
+    }
+
     /// What the project the page is about sets for itself on a machine, if anything.
     pub(super) fn projects_own(
         &self,
@@ -389,7 +399,13 @@ impl SettingsView {
 }
 
 /// One place a value can come from; `wins` marks the one it does.
-fn layer(name: &'static str, value: String, wins: bool, set: bool, theme: &Theme) -> AnyElement {
+pub(super) fn layer(
+    name: &'static str,
+    value: String,
+    wins: bool,
+    set: bool,
+    theme: &Theme,
+) -> AnyElement {
     let muted = theme.muted_foreground;
     let ink = match (wins, set) {
         (true, _) => theme.foreground,

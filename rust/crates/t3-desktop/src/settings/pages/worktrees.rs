@@ -17,8 +17,9 @@ pub fn render(
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     let mut creation = Vec::new();
+    let project = view.in_project();
     // `WorktreesDirectoryRow` only where every environment supports a custom location.
-    if view.capability("worktreesDirectory", cx) {
+    if !project && view.capability("worktreesDirectory", cx) {
         let directory = view.str("worktreesDirectory", cx);
         let field = view.text_field(
             "worktrees-directory",
@@ -51,7 +52,11 @@ pub fn render(
     ));
     let submodules = view.select_row(
         "worktree-submodules",
-        t("How new worktrees populate git submodules. Projects and their t3.json can override it."),
+        if project {
+            t("How new worktrees in this project populate git submodules.")
+        } else {
+            t("How new worktrees populate git submodules. Projects and their t3.json can override it.")
+        },
         "worktreeSubmodules",
         choices(&[
             ("recursive", t("Recursive")),

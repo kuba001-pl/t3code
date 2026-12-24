@@ -94,9 +94,9 @@ pub fn page(
             let tasks: Vec<Value> = all
                 .iter()
                 .filter(|task| {
-                    view.selected_project
-                        .as_deref()
-                        .is_none_or(|project| task["projectId"].as_str() == Some(project))
+                    let server = view.session.read(cx).key;
+                    let project = task["projectId"].as_str().unwrap_or_default();
+                    view.shows_project(server, project, cx)
                 })
                 .cloned()
                 .collect();

@@ -159,7 +159,10 @@ pub(super) fn page(
                 .into_any_element(),
         ];
     };
-    let mut sections = vec![overview(view, project, &shown, theme, window, cx)];
+    let mut sections = vec![
+        find_setting(theme),
+        overview(view, project, &shown, theme, window, cx),
+    ];
     sections.push(page_section(
         "project-defaults",
         t("New threads"),
@@ -201,7 +204,42 @@ pub(super) fn page(
         vec![danger(&shown, theme, cx)],
         theme,
     ));
-    sections
+    // This page's sections stand 24px apart, not 32.
+    let sections = div()
+        .flex()
+        .flex_col()
+        .gap_6()
+        .mt(dp(-8.))
+        .children(sections);
+    vec![sections.into_any_element()]
+}
+
+/// `Alert variant="info"`: the page's settings are not all a project has.
+fn find_setting(theme: &Theme) -> AnyElement {
+    let ink: gpui_kit::Hsla = rgb(crate::theme::INFO).into();
+    div()
+        .flex()
+        .items_start()
+        .gap_2()
+        .px(dp(14.))
+        .py(dp(12.))
+        .rounded(crate::theme::radius_xl())
+        .border_1()
+        .border_color(ink.opacity(0.32))
+        .bg(ink.opacity(0.04))
+        .child(div().flex().h(dp(20.)).items_center().child(icon("info", dp(16.), ink)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .line_height(dp(20.))
+                .text_color(theme.muted_foreground)
+                .child(t(
+                    "Can't find a setting? Keep this project picked above and hop to any other settings page.",
+                )),
+        )
+        .into_any_element()
 }
 
 fn overview(
@@ -451,7 +489,10 @@ fn new_threads(
                     Value::Null => Value::from("local"),
                     mode => mode,
                 },
-                choices(&[("local", "Current checkout"), ("worktree", "New worktree")]),
+                choices(&[
+                    ("local", t("Current checkout")),
+                    ("worktree", t("New worktree")),
+                ]),
                 160.,
                 theme,
                 cx,

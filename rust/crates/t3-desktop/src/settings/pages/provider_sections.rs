@@ -190,7 +190,7 @@ fn usage_providers(
                                 tr!("Remove {}?", _ = remove_label),
                                 t("The saved connection and its credentials are removed from this environment."),
                                 move |this, cx| {
-                                    this.update_server(
+                                    this.update_machines(
                                         json!({ "usageLimitSources": { id.clone(): null } }),
                                         cx,
                                     );
@@ -374,7 +374,7 @@ fn text_generators(
                             tr!("Remove {}?", _ = remove_name),
                             tr!("This deletes the API key stored on {}. Anything set to use this generator falls back to the text generation model.", _ = environment),
                             move |this, cx| {
-                                this.update_server(
+                                this.update_machines(
                                     json!({ "textGenerators": { id.clone(): null } }),
                                     cx,
                                 );
@@ -406,7 +406,7 @@ fn text_generators(
                     } else {
                         next
                     };
-                    this.update_server(json!({ "textGenerators": { id.clone(): entry } }), cx);
+                    this.update_machines(json!({ "textGenerators": { id.clone(): entry } }), cx);
                 }
             },
             theme,
@@ -492,6 +492,14 @@ fn advanced(
             }))
             .into_any_element()
     });
+    let locked = |view: &SettingsView, key: &str, marks: Option<AnyElement>, cx: &gpui_kit::App| {
+        let locked = view.lock(key, cx);
+        crate::settings::lock::Saved {
+            marks: marks.filter(|_| locked.is_none()),
+            locked,
+        }
+    };
+    let reset = locked(view, "backgroundActivity", reset, cx);
     let stepper = view.number_stepper("provider-health-interval", seconds, 0, 30, window, cx, {
         let activity = activity.clone();
         move |this, next, cx| {
@@ -560,6 +568,7 @@ fn advanced(
             }))
             .into_any_element()
     });
+    let compact_reset = locked(view, "idleCompaction", compact_reset, cx);
     let compact = Row::new(crate::settings::title("compact-idle-threads"))
         .description(t("When to compact an idle Claude thread over 200,000 tokens: after you return, just before its prompt cache expires, or never. Each Claude provider can override this."))
         .reset(compact_reset)

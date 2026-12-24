@@ -26,21 +26,20 @@ pub fn projects(
     window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
-    let chosen = view.selected_project.as_ref().and_then(|id| {
-        view.session
-            .read(cx)
-            .shell
-            .projects
-            .iter()
-            .find(|project| project.id.clone() == *id)
-            .cloned()
+    let chosen = view.selected_project.clone().and_then(|id| {
+        // The checkout the page reads from: the picked one where it is in scope.
+        let member = view.project_scope(cx).into_iter().next();
+        let id = member.map_or(id, |(_, member)| member);
+        let host = view.host.read(cx);
+        let mut projects = host.shell.projects.iter();
+        projects.find(|project| project.id == id).cloned()
     });
     if let Some(project) = chosen {
         return super::project::page(view, &project, theme, window, cx);
     }
     let session = view.session.read(cx);
     let environment = session.environment_label().to_owned();
-    let projects = session.shell.projects.clone();
+    let projects = view.project_choices(cx);
     let choose = div()
         .flex()
         .flex_col()
@@ -103,21 +102,25 @@ pub fn projects(
     .into_any_element();
     let rows: Vec<AnyElement> = projects
         .into_iter()
-        .map(|project| {
+        .map(|choice| {
+            let project = choice.project;
             let (id, title, root) = (
                 project.id.clone(),
-                project.title.clone(),
+                choice.label,
                 project.workspace_root.clone(),
             );
+            let root = if choice.archived {
+                let archived = t("Archived");
+                format!("{archived} · {root}")
+            } else {
+                root
+            };
             let hover = theme.accent;
             let select_id = id.clone();
             div()
                 .id(SharedString::from(format!("project-row-{id}")))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected_project = Some(select_id.clone());
-                    this.inputs.clear();
-                    this.scratch.clear();
-                    cx.notify();
+                    this.pick_project(Some(select_id.clone()), cx);
                 }))
                 .flex()
                 .items_center()

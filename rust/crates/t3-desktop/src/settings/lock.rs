@@ -24,6 +24,14 @@ pub struct Saved {
     pub locked: Option<SharedString>,
 }
 
+/// A row without marks after its title.
+pub fn only_locked(locked: Option<SharedString>) -> Saved {
+    Saved {
+        marks: None,
+        locked,
+    }
+}
+
 impl From<Option<AnyElement>> for Saved {
     fn from(marks: Option<AnyElement>) -> Self {
         Self {
@@ -51,7 +59,8 @@ impl SettingsView {
     /// Why no machine in scope lets this app change the setting, or `None` when it can.
     pub fn lock(&self, key: &str, cx: &App) -> Option<SharedString> {
         if store::is_client_key(key) {
-            return None;
+            let device = "Saved on this device. Select All projects to change it.";
+            return self.in_project().then(|| t(device).into());
         }
         let targets = self.targets(cx);
         let host = self.host.read(cx);
@@ -73,14 +82,16 @@ impl SettingsView {
             .filter(|machine| machine.grants.deny("settings:write"))
             .map(crate::session::Machine::environment_label)
             .collect();
-        (!refusing.is_empty()).then(|| {
+        if !refusing.is_empty() {
             let names = refusing.join(", ");
-            tr!(
+            let reason = tr!(
                 "This connection lacks permission to change settings on {environments}.",
                 environments = names
-            )
-            .into()
-        })
+            );
+            return Some(reason.into());
+        }
+        (self.in_project() && !super::is_project_key(key))
+            .then(|| t("Environment-wide setting. Select an environment to change it.").into())
     }
 }
 

@@ -104,7 +104,7 @@ pub(super) fn rows(
                 div()
                     .relative()
                     .flex_1()
-                    .h(dp(3.))
+                    .h(px(3.))
                     .rounded_full()
                     .bg(track)
                     .when(percent > 0., |bar| {
@@ -123,10 +123,10 @@ pub(super) fn rows(
                     .children(gauge.tick.map(|at| {
                         div()
                             .absolute()
-                            .top(dp(-3.))
+                            .top(px(-3.))
                             .left(relative(at / 100.))
                             .w(px(1.))
-                            .h(dp(9.))
+                            .h(px(9.))
                             .bg(theme.foreground.opacity(0.75))
                     }))
             });
