@@ -39,7 +39,6 @@ mod rollback;
 pub(crate) use native_fork::is_compaction_run;
 pub use rollback::RollbackTarget;
 mod agent_text;
-#[allow(dead_code)]
 pub(crate) mod antigravity;
 pub mod app_context;
 mod chatgpt_auth;
@@ -379,6 +378,8 @@ struct Session {
     mcp_over_acp: Option<Arc<mcp_bridge::McpOverAcp>>,
     /// Commands Devin runs through T3.
     terminals: Option<Arc<acp_terminals::ClientTerminals>>,
+    /// What an Antigravity session holds beside the protocol.
+    agy: Option<Arc<antigravity::live::Live>>,
     /// The agent advertises `session/close`, so stopping closes the session first.
     can_close: bool,
     /// Kiro names each prompt (`forkFromTurn.nativeTurnId`).
@@ -462,7 +463,7 @@ impl Session {
 
     /// `compactViaAdvertisedCommand`: registry agents take `/compact` when they list it.
     async fn lists_compact(&self) -> bool {
-        if !self.flavor.kind.is_registry() {
+        if !self.flavor.kind.is_registry() && self.agy.is_none() {
             return false;
         }
         let mut listed = self.compact_command.subscribe();
@@ -476,6 +477,7 @@ impl Session {
         lock(&self.wake).pending()
             || !lock(&self.held_prompts).is_empty()
             || !lock(&self.carried).is_empty()
+            || self.agy.as_ref().is_some_and(|live| live.works())
     }
 
     /// `offerContinuationRun`.
@@ -515,6 +517,7 @@ impl Session {
     ) {
         if let Inbound::Request { id, method, params } = &request
             && method == "session/request_permission"
+            && self.agy.is_none()
             && let Some(last) = last
             && let Err(option) = AcpTurn::new(last).begin_approval(id.clone(), params)
         {
@@ -581,6 +584,20 @@ impl Session {
             return events;
         }
         let native_id = self.native_id();
+        if let Some(live) = &self.agy {
+            if lock(&self.wake).stopped {
+                // What the agent still says after a Stop is dropped.
+            } else if let Some(events) = live.released_update(&message) {
+                if let Inbound::Notification { params, .. } = &message
+                    && acp_wake::calls_for_run(&params["update"])
+                {
+                    self.offer_run(providers);
+                }
+                return events;
+            } else {
+                lock(&self.wake).keep_end_of_reply(&native_id, &message);
+            }
+        }
         if let Some(event) = idle_thread_update(idle, &native_id, &message) {
             return vec![event];
         }
@@ -714,12 +731,21 @@ struct ActiveTurn {
     ended: tokio::sync::watch::Sender<bool>,
     /// The turn wrote what it reports before a force stop settles the run.
     exit_reported: tokio::sync::watch::Sender<bool>,
+    /// Commands the agent said it waits for, or no longer does (`awaitBackgroundTasks`).
+    waits: mpsc::UnboundedSender<BackgroundWait>,
+}
+
+struct BackgroundWait {
+    awaited: bool,
+    /// Whether the turn runs anything such a wait can mean.
+    matched: tokio::sync::oneshot::Sender<bool>,
 }
 
 /// Hears whether an ACP v2 agent closed its session; dropped when the turn is only cancelled.
 type StopAnswer = tokio::sync::oneshot::Sender<Result<(), ProviderError>>;
 
 struct PromptSteer {
+    message_id: String,
     blocks: Vec<Value>,
     sent: tokio::sync::oneshot::Sender<bool>,
 }
@@ -1321,6 +1347,10 @@ struct TurnStart {
     waking: bool,
     /// The message to a registry agent that starts with `/compact` (`isCompactCommand`).
     compact_command: Option<String>,
+    /// How many updates of the agent's own work the run takes over.
+    replays: usize,
+    /// The run was offered for such work.
+    offered: bool,
 }
 
 const HANDOFF_TOO_LARGE: &str = "handoff_budget_exhausted";
@@ -1905,8 +1935,16 @@ impl Providers {
             "completedAt": null,
         });
         let mut turn_thread = started.provider_thread.clone();
-        turn_thread["pendingBackgroundTasks"] = json!([]);
         turn_thread["goal"] = Value::Null;
+        if session.agy.is_none() {
+            turn_thread["pendingBackgroundTasks"] = json!([]);
+        } else if lock(&session.payload)["capabilities"]["turns"]["supportsNativeGoals"] == true
+            && let Some(GoalCommand::Set(objective)) =
+                goal_command::parse(&start.raw_text, start.attachments.len())
+        {
+            // ACP reports no goal state: a native /goal runs as long as the prompt that set it.
+            turn_thread["goal"] = json!({"objective": objective, "status": "active"});
+        }
         turn_thread["updatedAt"] = json!(turn_started);
         // What the agent sent before it took the settings belongs to no turn.
         session.client.caught_up().await;
@@ -1977,6 +2015,7 @@ impl Providers {
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let (interrupt_tx, interrupt_rx) = mpsc::unbounded_channel();
         let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+        let (wait_tx, wait_rx) = mpsc::unbounded_channel();
         let active = Arc::new(ActiveTurn {
             provider_turn_id,
             inbound: inbound_tx,
@@ -1987,11 +2026,16 @@ impl Providers {
             pending: Mutex::new(HashMap::new()),
             ended: tokio::sync::watch::channel(false).0,
             exit_reported: tokio::sync::watch::channel(false).0,
+            waits: wait_tx,
         });
+        let (mut replays, mut offered) = (0, false);
         {
             let mut wake = lock(&session.wake);
             wake.stopped = false;
             if waking {
+                offered = wake.offered;
+                let is_update = |kept: &&Inbound| matches!(kept, Inbound::Notification { .. });
+                replays = wake.buffer.iter().filter(is_update).count();
                 for message in std::mem::take(&mut wake.buffer) {
                     let _ = active.inbound.send(message);
                 }
@@ -2015,12 +2059,27 @@ impl Providers {
             provider_turn,
             native_prompt_id: None,
             waking,
-            compact_command: (session.flavor.kind.is_registry() && start.attachments.is_empty())
+            replays,
+            offered,
+            compact_command: ((session.flavor.kind.is_registry() || session.agy.is_some())
+                && start.attachments.is_empty())
                 .then(|| start.raw_text.trim())
                 .filter(|text| text.split_whitespace().next() == Some("/compact"))
                 .map(str::to_owned),
         };
         session.turns.fetch_add(1, Ordering::Relaxed);
+        if let Some(live) = session.agy.clone() {
+            let inputs = antigravity::turn::Inputs {
+                inbound: inbound_rx,
+                interrupts: interrupt_rx,
+                steers: steer_rx,
+                waits: wait_rx,
+            };
+            let turn =
+                antigravity::turn::run(self.clone(), session, live, active, inputs, turn, prompt);
+            tokio::spawn(turn);
+            return Ok(());
+        }
         tokio::spawn(run_turn(
             self.clone(),
             session,
@@ -2294,9 +2353,16 @@ impl Providers {
         let dir = self.engine.config.attachments_dir();
         let text = &attachments::text_with_paths(user_text, &start.attachments, &dir);
         // Without image prompts the saved path in the text is how the agent reaches the image.
-        let images = if session.image_prompts {
+        let natives = if let Some(live) = &session.agy {
+            antigravity::attachment_blocks(&dir, &start.attachments, &live.takes)?
+        } else if session.image_prompts {
             attachments::native_images(&dir, &start.attachments)
                 .map_err(|error| error.detail(false))?
+                .into_iter()
+                .map(|image| {
+                    json!({"type": "image", "data": image.data, "mimeType": image.mime_type})
+                })
+                .collect()
         } else {
             Vec::new()
         };
@@ -2326,12 +2392,14 @@ impl Providers {
             instructions::acp_prompt_with_instructions(text, &state, previous_state.as_ref());
         let send_notes = !slash && previous_notes.as_deref() != Some(notes.as_str());
         let mut blocks = Vec::new();
-        if !wrapped.is_empty() {
-            blocks.push(json!({"type": "text", "text": wrapped}));
+        let shown = match &session.agy {
+            Some(_) => opencode::trim_message_text(&wrapped),
+            None => wrapped.clone(),
+        };
+        if !shown.is_empty() {
+            blocks.push(json!({"type": "text", "text": shown}));
         }
-        blocks.extend(images.into_iter().map(
-            |image| json!({"type": "image", "data": image.data, "mimeType": image.mime_type}),
-        ));
+        blocks.extend(natives);
         if blocks.is_empty() {
             return Err("ACP turn requires non-empty text or attachments".into());
         }
@@ -2666,6 +2734,13 @@ impl Providers {
                     None => message,
                 };
                 let root = session.native_id();
+                let message = match &session.agy {
+                    Some(live) => match live.route(&session.client, &root, message).await {
+                        Some(message) => message,
+                        None => continue,
+                    },
+                    None => message,
+                };
                 let message = match &mut copilot {
                     Some(copilot) => match copilot.route(&root, message) {
                         acp_copilot::Routed::Message(message) => message,
@@ -2783,9 +2858,25 @@ impl Providers {
                     if let Some(bridge) = &session.mcp_over_acp {
                         bridge.dispose().await;
                     }
-                    if !session.gone.swap(true, Ordering::SeqCst) {
-                        let event = launch_phase(&session);
-                        if let Err(error) = providers.engine.write(vec![event], Vec::new()).await {
+                    if let Some(live) = &session.agy {
+                        live.note_exit();
+                    }
+                    // An Antigravity turn writes the exit itself, once it has ended.
+                    let by_turn = session.agy.is_some() && lock(&session.active).is_some();
+                    if !by_turn && !session.gone.swap(true, Ordering::SeqCst) {
+                        let mut events = vec![launch_phase(&session)];
+                        if let Some(live) = &session.agy {
+                            events.extend(live.end_work("failed"));
+                            let mut idle = session.idle_thread.lock().await;
+                            events.extend(
+                                idle.as_mut().and_then(antigravity::live::forget_tasks),
+                            );
+                            *lock(&session.wake) = acp_wake::Wake {
+                                ends: Some(acp_wake::EndOfWork::Settled),
+                                ..Default::default()
+                            };
+                        }
+                        if let Err(error) = providers.engine.write(events, Vec::new()).await {
                             eprintln!("provider: failed to record the agent's exit: {error}");
                         }
                     }
@@ -2939,6 +3030,27 @@ impl Providers {
         let follows_state = lock(&session.wake).ends == Some(acp_wake::EndOfWork::State);
         if follows_state {
             session.confirm_close().await?;
+        }
+        if let Some(live) = &session.agy {
+            if !session.works_on() {
+                return Ok(());
+            }
+            self.retire(provider_session_id, &session).await;
+            session.end().await;
+            let mut events = vec![launch_phase(&session)];
+            events.extend(live.end_work("interrupted"));
+            *lock(&session.wake) = acp_wake::Wake {
+                ends: Some(acp_wake::EndOfWork::Settled),
+                stopped: true,
+                ..Default::default()
+            };
+            lock(&session.held_prompts).clear();
+            return self
+                .engine
+                .write(events, Vec::new())
+                .await
+                .map(drop)
+                .map_err(|error| failed(error.to_string()));
         }
         // Work that outlived its turn runs in the agent, so Stop retires it; the next turn
         // launches a new one.
@@ -3098,13 +3210,19 @@ impl Providers {
             )
             .await;
         }
-        if !session.steers_with_prompt {
+        if !session.steers_with_prompt && !session.agy.as_ref().is_some_and(|live| live.steers) {
             return Err(format!(
                 "Provider session cannot steer turn {provider_turn_id} in place."
             ));
         }
         let mut blocks = vec![json!({"type": "text", "text": text})];
-        if session.image_prompts {
+        if let Some(live) = &session.agy {
+            blocks.extend(antigravity::attachment_blocks(
+                attachments_dir,
+                &message.attachments,
+                &live.takes,
+            )?);
+        } else if session.image_prompts {
             let images = attachments::native_images(attachments_dir, &message.attachments)
                 .map_err(|error| error.detail(false))?;
             blocks.extend(images.into_iter().map(
@@ -3112,7 +3230,11 @@ impl Providers {
             ));
         }
         let (sent, taken) = tokio::sync::oneshot::channel();
-        let _ = active.steer.send(PromptSteer { blocks, sent });
+        let _ = active.steer.send(PromptSteer {
+            message_id: message.message_id.clone(),
+            blocks,
+            sent,
+        });
         match taken.await {
             Ok(true) => Ok(()),
             _ => Err(inactive()),
@@ -3347,6 +3469,16 @@ impl Providers {
                 let _ = tx.send((matched, None));
                 answer
             }
+            None if let Some(matched) = self.antigravity_wait(&session, awaited).await => {
+                let (tx, answer) = tokio::sync::oneshot::channel();
+                let matched = if matched {
+                    task_ids.to_vec()
+                } else {
+                    Vec::new()
+                };
+                let _ = tx.send((matched, None));
+                answer
+            }
             // Other live sessions have no wait this port can mark.
             None if self.is_live(&session).await => return Err(("unsupported", None)),
             None => return Err(("unavailable", None)),
@@ -3360,6 +3492,18 @@ impl Providers {
         }
         let unmatched: Vec<&String> = task_ids.iter().filter(|id| !matched.contains(id)).collect();
         Ok(json!({"matched": matched, "unmatched": unmatched}))
+    }
+
+    /// Whether an Antigravity turn runs a command such a wait can mean; `None` for others.
+    async fn antigravity_wait(&self, provider_session_id: &str, awaited: bool) -> Option<bool> {
+        let session = self.sessions.lock().await.get(provider_session_id).cloned()?;
+        session.agy.as_ref()?;
+        let Some(active) = lock(&session.active).clone() else {
+            return Some(false);
+        };
+        let (matched, answer) = tokio::sync::oneshot::channel();
+        let _ = active.waits.send(BackgroundWait { awaited, matched });
+        Some(answer.await.unwrap_or(false))
     }
 
     /// `ProviderTurnControlService.applyThreadTitle`: best effort, for the thread's active provider
@@ -5143,7 +5287,7 @@ async fn conclude(
     inbound: &mut mpsc::UnboundedReceiver<Inbound>,
     writer: Writer,
     mut start: TurnStart,
-    mut turn: AcpTurn,
+    turn: AcpTurn,
     ending: Ending,
 ) {
     let engine = providers.engine.clone();
@@ -5225,7 +5369,9 @@ async fn conclude(
     let mut idle_thread = session.idle_thread.lock().await;
     *lock(&session.active) = None;
     let mut record = start.turn_thread.clone();
-    record["status"] = json!("idle");
+    if record["status"] != "error" {
+        record["status"] = json!("idle");
+    }
     let metadata = record["nativeMetadata"].as_object().cloned();
     let mut idle = IdleThread {
         record,
@@ -5233,7 +5379,9 @@ async fn conclude(
         last: Some(turn.ctx.clone()),
     };
     lock(&session.wake).stopped = turn.interrupted;
-    if status == "completed" && turn.has_running_subagents() {
+    if let Some(live) = &session.agy {
+        live.keep(turn, status == "completed");
+    } else if status == "completed" && turn.has_running_subagents() {
         lock(&session.carried).push(turn);
     }
     let leaves_subagents = !lock(&session.carried).is_empty();
@@ -5242,6 +5390,9 @@ async fn conclude(
         .store(leaves_subagents, Ordering::SeqCst);
     let mut late = Vec::new();
     while let Ok(message) = inbound.try_recv() {
+        if let Inbound::Response { id, .. } = &message {
+            lock(&session.held_prompts).remove(id);
+        }
         late.extend(session.idle_message(providers, &mut idle, message));
     }
     *idle_thread = Some(idle);

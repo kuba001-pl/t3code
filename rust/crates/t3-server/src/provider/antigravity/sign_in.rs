@@ -378,12 +378,13 @@ impl SignIn {
 
     async fn hint(&self, flow_id: &str, after: Duration, message: &str) {
         tokio::time::sleep(after).await;
-        let mut inner = lock(&self.inner);
-        let is_current = inner.flow.as_ref().is_some_and(|flow| flow.id == flow_id);
-        if is_current && inner.shown.state["phase"] == "starting" {
-            self.patch(&mut inner, json!({"message": message}));
+        {
+            let mut inner = lock(&self.inner);
+            let is_current = inner.flow.as_ref().is_some_and(|flow| flow.id == flow_id);
+            if is_current && inner.shown.state["phase"] == "starting" {
+                self.patch(&mut inner, json!({"message": message}));
+            }
         }
-        drop(inner);
         std::future::pending::<()>().await;
     }
 

@@ -124,6 +124,26 @@ impl Wake {
         }
     }
 
+    /// A reply can end before the run it calls for starts; its end is given to that run with it.
+    pub fn keep_end_of_reply(&mut self, root: &str, message: &Inbound) {
+        if let Inbound::Notification { method, params } = message
+            && method == "session/update"
+            && str_field(params, "sessionId") == Some(root)
+            && params["update"]["sessionUpdate"] == "usage_update"
+            && !self.buffer.is_empty()
+        {
+            self.buffer.push(message.clone());
+        }
+    }
+
+    /// Whether what is kept is worth a run by itself.
+    pub fn calls_for_run(&self) -> bool {
+        self.buffer.iter().any(|message| match message {
+            Inbound::Notification { params, .. } => calls_for_run(&params["update"]),
+            _ => false,
+        })
+    }
+
     /// Whether a question asked while no run is open gets a run of its own.
     pub fn takes_requests(&self) -> bool {
         matches!(self.ends, Some(EndOfWork::State | EndOfWork::Settled)) && !self.stopped
@@ -187,7 +207,7 @@ fn is_chatter(update: &Value) -> bool {
 }
 
 /// `acpPostSettleContinuationOfferEvidence`: a reply or a tool that ended.
-fn calls_for_run(update: &Value) -> bool {
+pub(super) fn calls_for_run(update: &Value) -> bool {
     match str_field(update, "sessionUpdate") {
         Some("agent_message_chunk") => true,
         Some("tool_call" | "tool_call_update") => {

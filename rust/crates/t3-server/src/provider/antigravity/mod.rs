@@ -8,6 +8,7 @@ mod client_files;
 mod configure;
 mod edit;
 pub(crate) mod install;
+pub(super) mod live;
 mod outcome;
 pub(crate) mod profile;
 mod profile_mcp;
@@ -19,6 +20,7 @@ mod sign_in;
 mod skills;
 mod text;
 mod transcript;
+pub(super) mod turn;
 mod usage;
 mod work;
 

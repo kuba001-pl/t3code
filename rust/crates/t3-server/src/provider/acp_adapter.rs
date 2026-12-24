@@ -529,18 +529,22 @@ impl AcpTurn {
 
     /// `reportProviderRetry`.
     pub fn on_retry(&mut self, message: &str, class: &str) -> Vec<Event> {
+        let failure = Failure {
+            class: Some(class),
+            message: Some(message),
+            retryable: Some(true),
+            ..Failure::default()
+        };
+        self.on_failed_attempt(failure.build())
+    }
+
+    pub(super) fn on_failed_attempt(&mut self, failure: Value) -> Vec<Event> {
         if self.interrupted {
             return Vec::new();
         }
         let previous = self.retry.take();
         let retry = Retry {
-            failure: Failure {
-                class: Some(class),
-                message: Some(message),
-                retryable: Some(true),
-                ..Failure::default()
-            }
-            .build(),
+            failure,
             attempt: previous.as_ref().map_or(0, |retry| retry.attempt) + 1,
             started_at: previous.map_or_else(now_iso, |retry| retry.started_at),
         };
@@ -1002,23 +1006,7 @@ impl AcpTurn {
         } else {
             call["kind"].as_str()
         };
-        let paths = acp_permission::changed_paths(call);
-        let paths = match tracked {
-            Some(tracked) => acp_permission::merge_paths(paths, tracked.changed_paths.clone()),
-            None => paths,
-        };
-        let mut allowed = acp_permission::disposition(
-            self.ctx.flavor,
-            &self.ctx.runtime_mode,
-            (&self.ctx.cwd, &self.ctx.extra_roots),
-            kind,
-            &paths,
-            &options,
-        ) == Disposition::Allow;
-        if self.ctx.flavor == FlavorKind::Antigravity {
-            allowed = !antigravity::asks(&self.ctx.runtime_mode, params, allowed);
-        }
-        if allowed {
+        if self.allows(params, tracked, kind, &options) {
             // Allow-always can persist beyond the session.
             return Err(select_option(&options, "allow_once")
                 .or_else(|| select_option(&options, "allow_always")));
@@ -1086,6 +1074,43 @@ impl AcpTurn {
             },
             events,
         ))
+    }
+
+    /// Whether policy answers a permission request, whose call has what the agent said of it before.
+    fn allows(
+        &self,
+        params: &Value,
+        tracked: Option<&ToolState>,
+        kind: Option<&str>,
+        options: &[Value],
+    ) -> bool {
+        let paths = acp_permission::changed_paths(&params["toolCall"]);
+        let paths = match tracked {
+            Some(tracked) => acp_permission::merge_paths(paths, tracked.changed_paths.clone()),
+            None => paths,
+        };
+        let allowed = acp_permission::disposition(
+            self.ctx.flavor,
+            &self.ctx.runtime_mode,
+            (&self.ctx.cwd, &self.ctx.extra_roots),
+            kind,
+            &paths,
+            options,
+        ) == Disposition::Allow;
+        if self.ctx.flavor == FlavorKind::Antigravity {
+            !antigravity::asks(&self.ctx.runtime_mode, params, allowed)
+        } else {
+            allowed
+        }
+    }
+
+    /// Whether an Antigravity permission request shows a card: a question, or an approval.
+    pub(super) fn needs_answer(&self, params: &Value) -> bool {
+        let tracked = self.tool(params["toolCall"]["toolCallId"].as_str().unwrap_or_default());
+        let params = acp_permission::with_tracked_call(params, tracked);
+        let options = params["options"].as_array().cloned().unwrap_or_default();
+        antigravity::question(&params).is_some()
+            || !self.allows(&params, tracked, params["toolCall"]["kind"].as_str(), &options)
     }
 
     /// `elicitation/create` in form mode; `None` declines a form that cannot be asked.
