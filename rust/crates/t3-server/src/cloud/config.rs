@@ -242,8 +242,10 @@ pub fn remove_link(secrets: &SecretStore) -> io::Result<()> {
 
 /// Removes every name it can and reports the first failure.
 fn remove_all(secrets: &SecretStore, names: &[&str]) -> io::Result<()> {
-    names
-        .iter()
-        .map(|name| secrets.remove(name))
-        .fold(Ok(()), |all, one| all.and(one))
+    let mut all = Ok(());
+    for name in names {
+        let removed = secrets.remove(name);
+        all = all.and(removed);
+    }
+    all
 }

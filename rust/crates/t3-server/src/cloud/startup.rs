@@ -389,12 +389,12 @@ async fn restore_link(state: SharedState) {
                 start_confirmed(connect).await;
             }
             Some(Registration::RecoveryRequired(config)) => {
-                connect.runtime.request_recovery(config)
+                connect.runtime.request_recovery(config);
             }
-            Some(Registration::NotLinked) if desired.is_some() => {
-                if reconcile(&state).await == Some(LinkMode::Managed) {
-                    register_after_link(&state, started).await;
-                }
+            Some(Registration::NotLinked)
+                if desired.is_some() && reconcile(&state).await == Some(LinkMode::Managed) =>
+            {
+                register_after_link(&state, started).await;
             }
             _ => {}
         }

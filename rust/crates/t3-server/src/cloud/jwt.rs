@@ -191,12 +191,7 @@ fn media_type(value: &str) -> String {
 
 /// `verifyRelayJwt`: the claims of a token signed by `key` that is what `expected` says, with a
 /// minute of tolerance for the clocks.
-pub fn verify(
-    key: &str,
-    token: &str,
-    expected: &Expected<'_>,
-    now_ms: i64,
-) -> Option<Map<String, Value>> {
+pub fn verify(key: &str, token: &str, expected: &Expected<'_>, now_ms: i64) -> Option<Value> {
     let key = public_key(key)?;
     let parsed = parse(token)?;
     if parsed.header.get("alg")? != EDDSA {
@@ -235,7 +230,8 @@ pub fn verify(
         && time("nbf")?.is_none_or(|nbf| nbf <= now + CLOCK_TOLERANCE_S)
         && issued <= now + CLOCK_TOLERANCE_S
         && now - issued - CLOCK_TOLERANCE_S <= expected.max_age_s;
-    (text("iss")? == Some(expected.issuer) && for_us && typed && live).then_some(claims)
+    (text("iss")? == Some(expected.issuer) && for_us && typed && live)
+        .then_some(Value::Object(claims))
 }
 
 #[cfg(test)]

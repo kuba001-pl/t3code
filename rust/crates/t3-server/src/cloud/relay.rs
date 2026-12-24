@@ -24,8 +24,12 @@ pub enum Rejection {
     Unavailable,
 }
 
+/// Boxed: it is part of the result of nearly everything here.
 #[derive(Debug, Clone)]
-pub struct RelayError {
+pub struct RelayError(Box<Failure>);
+
+#[derive(Debug, Clone)]
+pub struct Failure {
     pub rejection: Rejection,
     pub message: String,
     /// How long the relay asked callers to wait.
@@ -38,10 +42,18 @@ pub struct RelayError {
     client_error: Option<String>,
 }
 
+impl std::ops::Deref for RelayError {
+    type Target = Failure;
+
+    fn deref(&self) -> &Failure {
+        &self.0
+    }
+}
+
 impl RelayError {
     /// `relayRequestError`: the request never got a usable answer.
     fn unavailable(reason: &str) -> Self {
-        Self {
+        Self(Box::new(Failure {
             rejection: Rejection::Unavailable,
             message: format!(
                 "Could not complete the T3 Connect relay request. {reason} Check this machine's \
@@ -51,7 +63,13 @@ impl RelayError {
             tag: None,
             details: Value::Null,
             client_error: None,
-        }
+        }))
+    }
+
+    fn of_client(reason: &str, client_error: String) -> Self {
+        let mut error = Self::unavailable(reason);
+        error.0.client_error = Some(client_error);
+        error
     }
 
     /// The error as Node logs it.
@@ -94,9 +112,9 @@ pub async fn request<T>(
     decode: impl FnOnce(&Value) -> Option<T>,
 ) -> Result<T, RelayError> {
     let sent = format!("{method} {url}");
-    let undecodable = |status: u16| RelayError {
-        client_error: Some(format!("Decode error ({status} {sent})")),
-        ..RelayError::unavailable("The relay request failed (DecodeError).")
+    let undecodable = |status: u16| {
+        let error = format!("Decode error ({status} {sent})");
+        RelayError::of_client("The relay request failed (DecodeError).", error)
     };
     let mut request = http.request(method, url).header("accept", "*/*");
     if let Some(token) = token {
@@ -108,9 +126,9 @@ pub async fn request<T>(
             .body(payload.to_string());
     }
     let exchange = async {
-        let response = request.send().await.map_err(|_| RelayError {
-            client_error: Some(format!("Transport error ({sent})")),
-            ..RelayError::unavailable("The relay request failed (TransportError).")
+        let response = request.send().await.map_err(|_| {
+            let error = format!("Transport error ({sent})");
+            RelayError::of_client("The relay request failed (TransportError).", error)
         })?;
         let status = response.status().as_u16();
         let headers = response.headers().clone();
@@ -169,14 +187,14 @@ fn refused(status: u16, headers: &reqwest::header::HeaderMap, body: &[u8]) -> Re
     let retry_after = header("retry-after")
         .filter(|_| rejection == Rejection::Unavailable && status != 401)
         .and_then(|value| parse_retry_after(value, time::now_ms()));
-    RelayError {
+    RelayError(Box::new(Failure {
         client_error: None,
         rejection,
         message,
         retry_after,
         tag: tag.map(str::to_owned),
         details: if known.is_some() { error } else { Value::Null },
-    }
+    }))
 }
 
 /// `Retry-After`: delay-seconds or an HTTP date.

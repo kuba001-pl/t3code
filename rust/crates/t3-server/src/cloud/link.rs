@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use reqwest::Method;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -199,7 +199,7 @@ impl Signed {
 
 /// A relay's signed request, once it has been verified and spent.
 struct Verified {
-    claims: Map<String, Value>,
+    claims: Value,
     issuer: String,
     nonce: String,
     now_ms: i64,
@@ -975,7 +975,7 @@ impl Connect {
         .await
         .map_err(|error| ConnectError::Internal {
             message: "Could not update T3 Connect webhook settings.",
-            cause: Some(error.message),
+            cause: Some(error.message.clone()),
         })?
         .map(|_| ())
         .ok_or(ConnectError::BadRequest(NOT_LINKED))
@@ -1070,7 +1070,7 @@ impl Connect {
             .await
             .map_err(|error| ConnectError::Internal {
                 message: UPDATE_LIVE_ACTIVITY,
-                cause: Some(error.message),
+                cause: Some(error.message.clone()),
             })?;
         Ok(json!({"ok": updated.unwrap_or(false)}))
     }
@@ -1244,7 +1244,7 @@ impl Connect {
 }
 
 /// Whether verified claims are a `RelayCloud…ProofPayload` that asks for exactly `scope`.
-fn is_request_of(claims: &Map<String, Value>, kind: Signed, scope: &str, now: i64) -> bool {
+fn is_request_of(claims: &Value, kind: Signed, scope: &str, now: i64) -> bool {
     let filled = |name: &str| claims.get(name).and_then(text);
     let whole = |name: &str| {
         let value = claims.get(name).and_then(Value::as_f64);
