@@ -1300,7 +1300,14 @@ fn editor(
         if needs_attention {
             status = status.children(status_dot(key, theme));
         }
-        status = status.child(tr!("Authenticated as {account}", account = email));
+        status = status.child(super::provider_setup::account_sentence(
+            view,
+            &format!("{id}-status"),
+            &tr!("Authenticated as {account}", account = super::provider_setup::ACCOUNT),
+            &email,
+            theme,
+            cx,
+        ));
         if let Some(label) = live.and_then(auth_label) {
             status = status.child(format!("· {label}"));
         }

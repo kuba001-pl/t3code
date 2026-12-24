@@ -333,9 +333,12 @@ impl Session {
             .into_iter()
             .filter_map(|value| serde_json::from_value::<ModelSelection>(value).ok())
             .find(|model| {
-                machine
-                    .usable_providers()
-                    .any(|provider| provider.instance_id == model.instance_id)
+                machine.providers.iter().any(|provider| {
+                    provider.instance_id == model.instance_id
+                        && machine.has_on(provider, Some(project))
+                        && provider.installed
+                        && !provider.models.is_empty()
+                })
             })
     }
 

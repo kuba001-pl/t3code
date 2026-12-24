@@ -29,19 +29,21 @@ pub fn option(value: &Value) -> Option<&str> {
 
 /// `RedactedSensitiveText`: the account scrambled until clicked.
 pub fn redact(account: &str) -> String {
-    const ALPHABET: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    account
-        .chars()
-        .map(|c| {
-            hash = (hash ^ c as u64).wrapping_mul(0x1000_0000_01b3);
-            if c.is_ascii_alphanumeric() {
-                ALPHABET[(hash % ALPHABET.len() as u64) as usize] as char
-            } else {
-                c
-            }
-        })
-        .collect()
+    const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+    let mut state = 0x811c_9dc5_u32;
+    for unit in account.encode_utf16() {
+        state = (state ^ u32::from(unit)).wrapping_mul(0x0100_0193);
+    }
+    let scramble = |c| {
+        if matches!(c, '@' | '.' | '-' | '_') {
+            return c;
+        }
+        state = (state ^ (state >> 13)).wrapping_mul(0x85eb_ca6b);
+        state = (state ^ (state >> 16)).wrapping_mul(0xc2b2_ae35);
+        let at = state.cast_signed().unsigned_abs() as usize % ALPHABET.len();
+        char::from(ALPHABET[at])
+    };
+    account.chars().map(scramble).collect()
 }
 
 fn status_line(item: &Value, is_vcs: bool, revealed: bool) -> String {

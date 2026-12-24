@@ -99,12 +99,10 @@ fn choose(candidates: &[Candidate]) -> Option<ServerKey> {
 
 /// Whether new work with this model can run on the machine.
 fn runs(machine: &Machine, project: &ProjectId, model: &ModelSelection, driver: &str) -> bool {
-    let settings = &machine.server_settings;
-    let own = &settings["projectSettingsOverrides"][project]["providerInstances"];
     machine.providers.iter().any(|provider| {
         provider.instance_id == model.instance_id
             && provider.driver == driver
-            && (own[&provider.instance_id]["enabled"].as_bool()).unwrap_or(provider.enabled)
+            && machine.has_on(provider, Some(project))
             && provider.installed
             && provider.status != ProviderStatus::Error
             && provider.auth.status != "unauthenticated"

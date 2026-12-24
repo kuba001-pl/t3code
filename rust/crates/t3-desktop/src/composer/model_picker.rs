@@ -280,7 +280,7 @@ impl Composer {
         let session = self.session.read(cx);
         let current = self.effective_model(cx);
         let pickable = session.favorites.iter().any(|(provider, model)| {
-            let mut providers = session.providers.iter();
+            let mut providers = session.project_providers(cx);
             providers
                 .find(|usable| usable.instance_id == *provider && ready(usable))
                 .is_some_and(|usable| {
@@ -364,7 +364,11 @@ impl Composer {
         let starred = |(provider, model): &(&ServerProvider, &ServerProviderModel)| {
             session.is_favorite(&provider.instance_id, &model.slug)
         };
-        let usable = || session.providers.iter().filter(|provider| ready(provider));
+        let usable = || {
+            session
+                .project_providers(cx)
+                .filter(|provider| ready(provider))
+        };
         let query = self.picker_search.read(cx).value().trim().to_lowercase();
         if !query.is_empty() {
             let mut found: Vec<_> = usable()
@@ -451,9 +455,13 @@ impl Composer {
     }
 
     /// The rail's tabs under Favorites, and whether each can be opened.
-    fn rail_tabs<'a>(&self, session: &'a Session) -> Vec<(&'a ServerProvider, bool)> {
-        let providers = session.providers.iter().filter(|provider| provider.enabled);
-        providers
+    fn rail_tabs<'a>(
+        &self,
+        session: &'a Session,
+        cx: &App,
+    ) -> Vec<(&'a ServerProvider, bool)> {
+        session
+            .project_providers(cx)
             .map(|provider| (provider, ready(provider) || offers_setup(provider)))
             .collect()
     }
@@ -471,7 +479,7 @@ impl Composer {
         let session = self.session.read(cx);
         let tabs: Vec<String> = std::iter::once(FAVORITES_TAB.to_owned())
             .chain(
-                self.rail_tabs(session)
+                self.rail_tabs(session, cx)
                     .into_iter()
                     .filter(|(_, opens)| *opens)
                     .map(|(provider, _)| provider.instance_id.clone()),
@@ -838,7 +846,7 @@ impl Composer {
             "left" if self.picker_search.read(cx).value().is_empty() => {
                 let session = self.session.read(cx);
                 let tab = self.tab(cx);
-                let mut tabs = self.rail_tabs(session).into_iter();
+                let mut tabs = self.rail_tabs(session, cx).into_iter();
                 let at = tabs.position(|(provider, _)| Some(&provider.instance_id) == tab.as_ref());
                 self.picker.rail_at = at.map_or(0, |at| at + 1);
                 let rail = self.picker.rail.clone();
@@ -873,7 +881,7 @@ impl Composer {
         // Favorites, the providers, "Add provider".
         let tabs: Vec<Option<(String, bool)>> = std::iter::once(Some((FAVORITES_TAB.into(), true)))
             .chain(
-                self.rail_tabs(session)
+                self.rail_tabs(session, cx)
                     .into_iter()
                     .map(|(provider, opens)| Some((provider.instance_id.clone(), opens))),
             )
@@ -974,7 +982,7 @@ impl Composer {
                     }
                 })
         };
-        let tabs = self.rail_tabs(session);
+        let tabs = self.rail_tabs(session, cx);
         let last = tabs.len() + 1;
         let providers = tabs
             .into_iter()
@@ -1272,7 +1280,7 @@ impl Composer {
             .collect();
         let tab = self.tab(cx);
         let favorites = tab.as_deref() == Some(FAVORITES_TAB);
-        let setups: Vec<&ServerProvider> = (session.providers.iter())
+        let setups: Vec<&ServerProvider> = (session.project_providers(cx))
             .filter(|provider| {
                 !searching
                     && offers_setup(provider)

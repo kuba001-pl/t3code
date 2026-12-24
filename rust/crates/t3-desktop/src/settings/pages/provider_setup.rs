@@ -21,6 +21,52 @@ use crate::ui::Tipped as _;
 /// What `useEnvironmentQuery` shows for a failed request.
 const REQUEST_FAILED: &str = "The environment request failed.";
 
+/// Stands for the account in a translated sentence until [`account_sentence`] puts it there.
+pub(super) const ACCOUNT: &str = "\u{1}";
+
+/// A sentence around an account address, scrambled until it is clicked (`RedactedSensitiveText`).
+pub(super) fn account_sentence(
+    view: &SettingsView,
+    id: &str,
+    sentence: &str,
+    account: &str,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> gpui_kit::Div {
+    let (before, after) = sentence.split_once(ACCOUNT).unwrap_or((sentence, ""));
+    let fold = format!("reveal-account-{id}");
+    let revealed = view.unfolded.contains(&fold);
+    let hover = theme.foreground;
+    div()
+        .flex()
+        .flex_wrap()
+        .items_baseline()
+        .min_w_0()
+        .child(before.to_owned())
+        .child(
+            div()
+                .id(SharedString::from(fold.clone()))
+                .font_family(crate::prefs::mono_font())
+                .text_size(dp(11.))
+                .line_height(dp(16.5))
+                .text_color(theme.muted_foreground)
+                .cursor_pointer()
+                .hover(move |style| style.text_color(hover))
+                .child(if revealed {
+                    account.to_owned()
+                } else {
+                    super::source_control::redact(account)
+                })
+                .tip(if revealed {
+                    t("Click to hide email")
+                } else {
+                    t("Click to reveal email")
+                })
+                .on_click(cx.listener(move |view, _, _, cx| view.toggle_fold(&fold, cx))),
+        )
+        .children((!after.is_empty()).then(|| after.to_owned()))
+}
+
 fn setup(live: Option<&ServerProvider>) -> &Value {
     live.and_then(|live| live.extra.get("setup"))
         .unwrap_or(&Value::Null)
@@ -504,7 +550,8 @@ fn authentication(
     let credentials = live.driver == "antigravity"
         && matches!(auth_type, Some("gemini-api-key" | "agent-platform"));
     let interaction = auth["interaction"]["type"].as_str();
-    let description = if active {
+    let mut account = None;
+    let description: String = if active {
         match phase.as_str() {
             "starting" => auth["message"]
                 .as_str()
@@ -533,7 +580,10 @@ fn authentication(
             .map(str::trim)
             .filter(|email| !email.is_empty())
         {
-            Some(email) => tr!("Signed in as {}", _ = email),
+            Some(email) => {
+                account = Some(email.to_owned());
+                tr!("Signed in as {}", _ = ACCOUNT)
+            }
             None => t("Signed in.").into(),
         }
     } else if discovering {
@@ -774,8 +824,12 @@ fn authentication(
         .and_then(Value::as_str)
         .map(str::to_owned)
         .or_else(|| query_error.then(|| t(REQUEST_FAILED).to_owned()));
+    let description = match account {
+        Some(account) => account_sentence(view, id, &description, &account, theme, cx),
+        None => div().child(description),
+    };
     let mut row = Row::new(t("Account"))
-        .description(description)
+        .description_element(description)
         .control(controls);
     if phase == "failed"
         && let Some(message) = auth["message"].as_str()

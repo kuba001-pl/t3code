@@ -906,7 +906,7 @@ fn provider_note(session: &crate::session::Session, saved: &Value) -> Option<Str
         return Some(t("This provider is not available on this environment.").to_owned());
     };
     let name = crate::composer::model_picker::provider_name(provider);
-    if !provider.enabled {
+    if !session.has_on(provider, None) {
         return Some(tr!("{provider} is turned off.", provider = name));
     }
     (provider.availability.as_deref() == Some("unavailable"))

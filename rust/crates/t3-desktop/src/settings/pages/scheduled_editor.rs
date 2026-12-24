@@ -924,8 +924,9 @@ fn default_model(view: &SettingsView, project: Option<&ProjectEntry>, cx: &gpui_
 /// The selection a save sends: the draft's when its provider is still on, else the default.
 fn active_model(view: &SettingsView, project: Option<&ProjectEntry>, cx: &gpui_kit::App) -> Value {
     let draft = view.scratch.get(MODEL).cloned().unwrap_or(Value::Null);
-    let enabled = view.session.read(cx).providers.iter().any(|provider| {
-        provider.enabled && draft["instanceId"].as_str() == Some(&provider.instance_id)
+    let session = view.session.read(cx);
+    let enabled = session.providers.iter().any(|provider| {
+        session.has_on(provider, None) && draft["instanceId"].as_str() == Some(&provider.instance_id)
     });
     if !draft.is_null() && enabled {
         draft

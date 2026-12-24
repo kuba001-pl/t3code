@@ -543,7 +543,7 @@ impl Composer {
             extra.get(key).and_then(serde_json::Value::as_bool) == Some(true)
         };
         let candidates: Vec<mentions::ModelCandidate> = session
-            .usable_providers()
+            .runnable_providers(cx)
             .flat_map(|provider| {
                 let provider_name = provider
                     .display_name
@@ -1296,7 +1296,7 @@ impl Composer {
         let usable = |model: &ModelSelection| {
             session.providers.is_empty()
                 || session
-                    .usable_providers()
+                    .runnable_providers(cx)
                     .any(|provider| provider.instance_id == model.instance_id)
         };
         let picked = session.picks(cx).and_then(|picks| picks.model.as_ref());
@@ -1306,7 +1306,7 @@ impl Composer {
         if let Selection::Thread(_) = session.selection
             && let Some(detail) = &session.thread.read(cx).detail
             && session
-                .usable_providers()
+                .runnable_providers(cx)
                 .any(|provider| provider.instance_id == detail.thread.model_selection.instance_id)
         {
             return Some(detail.thread.model_selection.clone());
@@ -2307,7 +2307,7 @@ impl Composer {
     /// `showProviderUnavailable`: the machine has answered, and nothing there can take a turn.
     fn lacks_provider(&self, cx: &App) -> bool {
         let session = self.session.read(cx);
-        !session.server_config.is_null() && session.usable_providers().next().is_none()
+        !session.server_config.is_null() && session.runnable_providers(cx).next().is_none()
     }
 
     /// What stands in the model picker's place then: the way to the first provider that can be

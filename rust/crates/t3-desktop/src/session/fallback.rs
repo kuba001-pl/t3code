@@ -106,12 +106,10 @@ impl Session {
         let out = provider(machine, &default)?;
         let window = exhausted(out, &default.model, now)?;
         let instead = provider(machine, &selection)?;
-        let own = &settings["projectSettingsOverrides"][project]["providerInstances"];
-        let usable = instead.enabled
+        let usable = machine.has_on(instead, Some(project))
             && instead.installed
             && instead.auth.status != "unauthenticated"
             && instead.availability.as_deref() != Some("unavailable")
-            && own[&selection.instance_id]["enabled"] != false
             && exhausted(instead, &selection.model, now).is_none();
         usable.then(|| Fallback {
             model: model_name(instead, &selection.model),

@@ -274,20 +274,23 @@ impl Machine {
         self.server_settings["threadGroupsEnabled"] == Value::Bool(true)
     }
 
-    /// Providers a turn can use: enabled, installed and with models.
+    /// Whether the settings leave the provider on, here or in one project. A status keeps saying
+    /// so for a while after it was turned off, and names providers only one project uses.
+    pub fn has_on(&self, provider: &ServerProvider, project: Option<&ProjectId>) -> bool {
+        is_on(&self.server_settings, provider, project)
+    }
+
+    /// Providers a turn can use: on, installed and with models.
     pub fn usable_providers(&self) -> impl Iterator<Item = &ServerProvider> {
         self.providers.iter().filter(|provider| {
-            provider.enabled && provider.installed && !provider.models.is_empty()
+            self.has_on(provider, None) && provider.installed && !provider.models.is_empty()
         })
     }
 
     /// The model new work starts with when none is saved
     /// (`resolveProjectDefaultProviderModelSelection`).
     pub fn automatic_model(&self, project: Option<&ProjectId>) -> Option<ModelSelection> {
-        let own = project.map(|project| {
-            &self.server_settings["projectSettingsOverrides"][project]["providerInstances"]
-        });
-        automatic_model(&self.providers, own.unwrap_or(&Value::Null))
+        automatic_model(&self.providers, |provider| self.has_on(provider, project))
     }
 
     /// Applies one config event; whether anything a view reads changed.
@@ -995,13 +998,50 @@ impl Session {
     }
 }
 
+/// `resolveProjectProviderInstanceEnabled`.
+fn is_on(settings: &Value, provider: &ServerProvider, project: Option<&ProjectId>) -> bool {
+    if settings.is_null() {
+        return provider.enabled;
+    }
+    let id = provider.instance_id.as_str();
+    let instance = &settings["providerInstances"][id];
+    if instance["driver"] == "grok" {
+        return false;
+    }
+    let own = project
+        .and_then(|project| {
+            settings["projectSettingsOverrides"][project]["providerInstances"][id]["enabled"]
+                .as_bool()
+        });
+    let of_config = instance["config"]["enabled"].as_bool();
+    own.unwrap_or_else(|| {
+        if instance.is_null() {
+            return matches!(id, "codex" | "claudeAgent");
+        }
+        let off_at_first = [
+            "cursor",
+            "fx",
+            "kiro",
+            "muse",
+            "pi",
+            "opencode",
+            "antigravity",
+        ];
+        of_config != Some(false)
+            && instance["enabled"]
+                .as_bool()
+                .or(of_config)
+                .unwrap_or_else(|| !off_at_first.iter().any(|driver| instance["driver"] == *driver))
+    })
+}
+
 /// The first driver's instances go before any other's, and each driver's default instance first.
-fn automatic_model(providers: &[ServerProvider], own: &Value) -> Option<ModelSelection> {
+fn automatic_model(
+    providers: &[ServerProvider],
+    on: impl Fn(&ServerProvider) -> bool,
+) -> Option<ModelSelection> {
     let selectable = |provider: &ServerProvider| {
-        own[&provider.instance_id]["enabled"]
-            .as_bool()
-            .unwrap_or(provider.enabled)
-            && provider.availability.as_deref() != Some("unavailable")
+        on(provider) && provider.availability.as_deref() != Some("unavailable")
     };
     let healthy = |provider: &ServerProvider| {
         let backends = provider.extra.get("subProviders").and_then(Value::as_array);
@@ -1050,4 +1090,47 @@ fn automatic_model(providers: &[ServerProvider], own: &Value) -> Option<ModelSel
         .filter(|provider| provider.driver == *first)
         .collect();
     pick(&group).or_else(|| pick(&order))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn provider(id: &str, driver: &str, models: &[&str]) -> ServerProvider {
+        let models: Vec<_> = (models.iter())
+            .map(|slug| json!({"slug": slug, "name": slug, "isCustom": false, "capabilities": null}))
+            .collect();
+        serde_json::from_value(json!({
+            "instanceId": id, "driver": driver, "enabled": true, "installed": true,
+            "version": null, "status": "ready", "auth": {"status": "unknown"},
+            "checkedAt": "2026-12-24T00:00:00.000Z", "models": models,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_automatic_model_skips_providers_the_settings_turned_off() {
+        let providers = [
+            provider("codex", "codex", &["gpt"]),
+            provider("work", "claudeAgent", &["opus"]),
+            provider("claudeAgent", "claudeAgent", &["sonnet"]),
+        ];
+        let settings = json!({
+            "providerInstances": {
+                "codex": {"driver": "codex", "enabled": false},
+                "work": {"driver": "claudeAgent"},
+            },
+            "projectSettingsOverrides": {
+                "own": {"providerInstances": {"codex": {"enabled": true}}},
+            },
+        });
+        let pick = |project: Option<&ProjectId>| {
+            automatic_model(&providers, |provider| is_on(&settings, provider, project))
+                .map(|model| model.model)
+        };
+        assert_eq!(pick(None).as_deref(), Some("sonnet"));
+        assert_eq!(pick(Some(&"own".to_owned())).as_deref(), Some("gpt"));
+    }
 }
