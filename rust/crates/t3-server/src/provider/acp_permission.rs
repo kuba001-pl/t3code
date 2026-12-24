@@ -270,7 +270,7 @@ fn path_key(path: &str) -> &str {
 }
 
 /// `extractPermissionFilePaths`.
-fn file_paths(call: &Value) -> Vec<String> {
+pub(super) fn file_paths(call: &Value) -> Vec<String> {
     let mut seen: Vec<String> = Vec::new();
     let mut entries: Vec<String> = Vec::new();
     let path_of = |value: &Value| {

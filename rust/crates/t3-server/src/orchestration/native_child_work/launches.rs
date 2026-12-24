@@ -3,14 +3,14 @@
 use serde_json::Value;
 
 /// T3's title for a batch whose launch text it never saw.
-pub(super) const UNNAMED_BATCH: &str = "Antigravity subagent batch";
+pub(crate) const UNNAMED_BATCH: &str = "Antigravity subagent batch";
 const TOOL_TEXT_LIMIT: usize = 8_000;
 const TRUNCATED: &str = "[Earlier output truncated]\n\n";
 /// The tool input is untrusted; a huge count must not allocate a launch per requested worker.
 const MAX_SWARM_LAUNCHES: usize = 64;
 
 #[derive(Clone)]
-pub(super) struct Launch {
+pub(crate) struct Launch {
     pub role: String,
     pub prompt: String,
 }
@@ -27,7 +27,7 @@ fn launch(value: &Value) -> Option<Launch> {
 }
 
 /// `invoke_subagent`, one child per call or a batch, or a `swarm` call that adds workers.
-pub(super) fn of_tool_input(input: &Value) -> Option<Vec<Launch>> {
+pub(crate) fn of_tool_input(input: &Value) -> Option<Vec<Launch>> {
     let batch = input
         .get("Subagents")
         .and_then(Value::as_array)
@@ -98,7 +98,7 @@ fn swarm_add(input: &Value) -> Option<Vec<Launch>> {
 
 /// `describeAntigravitySubagentLaunches`: a batch's stored title and prompt, whose texts were
 /// bounded when T3 stored them.
-pub(super) fn describe(launches: &[Launch]) -> super::Batch {
+pub(crate) fn describe(launches: &[Launch]) -> super::Batch {
     let bounded: Vec<Launch> = launches
         .iter()
         .map(|launch| Launch {
