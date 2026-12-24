@@ -303,7 +303,7 @@ impl Sidebar {
                     .when(count.is_none(), |slot| slot.ml(dp(-10.)))
                     .group_hover(group.clone(), |slot| slot.min_w(dp(16.)).ml_0())
                     .children(count.map(|count| {
-                        div()
+                        crate::prefs::tabular(div())
                             .text_xs()
                             .text_color(muted)
                             .group_hover(group.clone(), |style| style.opacity(0.))
@@ -357,7 +357,7 @@ impl Sidebar {
             .relative()
             .flex_none()
             .mb(px(1.))
-            .when(at > 0, |header| header.mt(dp(8.)))
+            .mt(dp(8.))
             .child(row)
             .child(add)
             .into_any_element()
@@ -397,7 +397,7 @@ impl Sidebar {
                         }))
                 })
                 .into_any_element(),
-            None => div()
+            None => crate::prefs::tabular(div())
                 .child(time::relative(
                     t3_client::store::activity_timestamp(thread),
                     rows.now,
@@ -428,7 +428,13 @@ impl Sidebar {
                 .line_height(dp(20.))
                 .font_weight(look.weight)
                 .text_color(look.color)
-                .child(look.title),
+                .child(look.title.clone()),
+        };
+        let (beside, under) = if lines {
+            let mut items = self.row_items(session, thread, &look, theme);
+            super::row_layout::under_heading(&mut items, &self.layout, false, theme)
+        } else {
+            (Vec::new(), None)
         };
         let strained = super::pressure::note(session.machine(thread.server), &thread.id)
             .map(|_| icon("triangle-alert", dp(12.), theme.warning_foreground));
@@ -439,25 +445,15 @@ impl Sidebar {
             .gap(dp(10.))
             .children(look.draft.then(|| draft_mark(theme)))
             .child(title)
+            .children(beside)
             .children(strained)
             .when(!lines, |line| {
-                let issue = session.issue_badge(thread, theme);
-                line.children(issue.map(|(glyph, tone, text)| {
-                    let badge = div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_1()
-                        .text_xs()
-                        .text_color(tone)
-                        .child(icon(glyph, dp(12.), tone))
-                        .child(text);
-                    self.list_badge("issue", thread, badge.into_any_element())
-                }))
+                line.children(self.line_badges(session, thread, theme))
             })
             .child(slot);
         let surface = self
             .surface(look.active, look.draft, menu_open, None, theme)
+            .when(look.faded, |card| card.opacity(0.7))
             // Lines the titles up with the folder's name.
             .pl(dp(36.))
             .pr(dp(10.));
@@ -465,10 +461,7 @@ impl Sidebar {
             .flex_none()
             .mb(px(1.))
             .child(if lines {
-                surface
-                    .py(dp(6.))
-                    .child(line.h(dp(24.)))
-                    .child(self.meta_line(session, thread, false, theme))
+                surface.py(dp(6.)).child(line.h(dp(24.))).children(under)
             } else {
                 surface.child(line.h(dp(36.)))
             })

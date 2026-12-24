@@ -310,7 +310,10 @@ fn navigation_entries(
         .description(
             t("Choose which links appear in the sidebar. Settings always stays visible. Saved on this device."),
         )
-        .reset(reset)
+        .reset(crate::settings::lock::Saved {
+            marks: reset,
+            locked: view.device_lock(true),
+        })
         .control(div().relative().child(trigger).children(popup))
         .render(theme)
 }

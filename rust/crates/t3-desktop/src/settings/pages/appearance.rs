@@ -1,6 +1,6 @@
 //! `AppearanceSettingsPanel`: color scheme, themes, interface, typography.
 
-use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, BorderStyle, Bounds, ContentMask, Context, Corners, Div,
@@ -14,6 +14,7 @@ use crate::i18n::t;
 use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{ConfirmAction, SettingsEvent, SettingsView, page_section, store, title};
+use crate::sidebar::row_layout::Layout;
 use crate::theme::{Appearance, AppearanceMode, Theme};
 use crate::theme_editor::Session;
 use crate::theme_palette as palette;
@@ -954,7 +955,7 @@ fn panel_preview(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
 }
 
 impl SettingsView {
-    /// A 0..n slider with the web's `output` beside it; commits on release.
+    /// `settings-slider` with its `output` beside it. Every step it is moved applies at once.
     #[allow(clippy::too_many_arguments)]
     fn slider_control(
         &mut self,
@@ -964,6 +965,7 @@ impl SettingsView {
         max: f32,
         step: f32,
         unit: &'static str,
+        label: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -982,11 +984,12 @@ impl SettingsView {
                     &state,
                     window,
                     move |this, _, event: &SliderEvent, _, cx| {
-                        if let SliderEvent::Release(
-                            gpui_kit::component::slider::SliderValue::Single(value),
-                        ) = event
-                        {
-                            this.update(vec![(key, Value::from(value.round() as i64))], cx);
+                        let SliderEvent::Change(SliderValue::Single(value)) = event else {
+                            return;
+                        };
+                        let value = Value::from(value.round() as i64);
+                        if this.value(key, cx) != value {
+                            this.update(vec![(key, value)], cx);
                         }
                     },
                 ));
@@ -1009,7 +1012,7 @@ impl SettingsView {
             .child(
                 div()
                     .flex_none()
-                    .min_w(px(output_width))
+                    .min_w(dp(output_width))
                     .px_2()
                     .py_1()
                     .rounded(dp(6.))
@@ -1022,13 +1025,7 @@ impl SettingsView {
                     .text_color(theme.foreground)
                     .child(text),
             )
-            .child(
-                div().flex_1().min_w_0().child(
-                    Slider::new(&state)
-                        .bg(theme.primary)
-                        .text_color(theme.background),
-                ),
-            )
+            .child(widgets::range(&state, label, &theme, window, cx))
             .into_any_element()
     }
 }
@@ -1188,6 +1185,7 @@ pub fn render(
         200.,
         5.,
         "%",
+        t("Contrast"),
         window,
         cx,
     );
@@ -1198,6 +1196,7 @@ pub fn render(
         100.,
         5.,
         "%",
+        t("Glass opacity"),
         window,
         cx,
     );
@@ -1208,6 +1207,7 @@ pub fn render(
         400.,
         25.,
         "ms",
+        t("Panel animation duration"),
         window,
         cx,
     );
@@ -1287,10 +1287,21 @@ pub fn render(
             .render(theme),
         Row::new(title("sidebar-row-layout"))
             .description(t("Choose what sidebar thread cards show, and where."))
+            .reset((!Layout::of(cx).is_default()).then(|| {
+                widgets::reset_button("sidebar-row-layout-reset", theme)
+                    .tip(t("Reset to default"))
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        Layout::default().save(cx);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }))
             .control(
                 widgets::outline_button("sidebar-row-layout", None, t("Customize"), false, theme)
                     .w(dp(160.))
-                    .opacity(0.64),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        super::wizard::open(this, super::row_layout::DIALOG, cx);
+                    })),
             )
             .render(theme),
         view.select_row(

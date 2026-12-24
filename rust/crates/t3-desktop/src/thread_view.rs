@@ -1165,7 +1165,7 @@ fn render_row(
                     .border_b_1()
                     .border_color(theme.border.opacity(0.6))
                     .child(
-                        div()
+                        crate::prefs::tabular(div())
                             .flex()
                             .items_center()
                             .h(dp(24.))
@@ -2431,7 +2431,7 @@ fn fold_row(
         .border_b_1()
         .border_color(theme.border.opacity(0.6))
         .child(
-            div()
+            crate::prefs::tabular(div())
                 .id(ElementId::from(button))
                 .group(group.clone())
                 .flex()

@@ -36,6 +36,7 @@ mod provider_models;
 mod provider_sections;
 mod provider_setup;
 pub mod providers;
+pub mod row_layout;
 pub mod source_control;
 mod source_control_hosts;
 mod storage;

@@ -3394,7 +3394,7 @@ impl Palette {
             }))
             .when_some(item.timestamp.clone(), |row, stamp| {
                 row.child(
-                    div()
+                    crate::prefs::tabular(div())
                         .flex_none()
                         .min_w(dp(48.))
                         .flex()
@@ -3530,7 +3530,12 @@ impl Render for Palette {
             .max(viewport * 0.1)
             .max(dp(16.));
         let dark = theme.is_dark();
-        let backdrop = crate::ui::backdrop(&theme);
+        // Opened from the settings, the picker is a nested dialog, which has no backdrop.
+        let backdrop = if self.picking_icon().is_some() {
+            gpui_kit::transparent_black()
+        } else {
+            crate::ui::backdrop(&theme)
+        };
         let border = if dark {
             gpui_kit::white().opacity(0.08)
         } else {

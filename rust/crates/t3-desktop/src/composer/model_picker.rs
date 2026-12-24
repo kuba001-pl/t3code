@@ -254,6 +254,14 @@ impl Machine {
 }
 
 impl Composer {
+    /// Closes the picker for a menu that takes the focus from it.
+    pub fn leave_picker(&mut self, cx: &mut Context<Self>) {
+        self.picker_open = false;
+        self.picker.menu = None;
+        self.close_permissions(cx);
+        cx.notify();
+    }
+
     /// Opening focuses the model search, as the web does; closing gives focus back to the editor.
     pub fn set_picker_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.picker_open = open;
@@ -1746,6 +1754,11 @@ impl Composer {
         let hover = theme.foreground.opacity(0.09);
         let (mode_label, mode_icon) = crate::ui::runtime_mode_label(self.runtime_modes(cx).0);
         let permissions_open = self.picker_permissions.read(cx).open;
+        let mode_ink = if permissions_open {
+            theme.foreground
+        } else {
+            theme.muted_foreground
+        };
         let line = theme.border.opacity(0.7);
         div()
             .id("model-picker")
@@ -1806,7 +1819,7 @@ impl Composer {
                                     .px_2()
                                     .rounded(dp(6.))
                                     .text_xs()
-                                    .text_color(theme.muted_foreground)
+                                    .text_color(mode_ink)
                                     .cursor_pointer()
                                     .when(permissions_open, |button| button.bg(hover))
                                     .hover(move |style| style.bg(hover))
@@ -1819,9 +1832,9 @@ impl Composer {
                                         let menu = this.picker_permissions.clone();
                                         this.toggle_permissions(&menu, window, cx);
                                     }))
-                                    .child(icon(mode_icon, dp(14.), theme.muted_foreground))
+                                    .child(icon(mode_icon, dp(14.), mode_ink))
                                     .child(mode_label)
-                                    .child(icon("chevron-up", dp(12.), theme.muted_foreground)),
+                                    .child(icon("chevron-up", dp(12.), mode_ink)),
                             )
                             .when(permissions_open, |anchor| {
                                 anchor.child(

@@ -316,43 +316,14 @@ fn page_empty(
     tiles: Vec<AnyElement>,
     theme: &Theme,
 ) -> AnyElement {
-    let card = |offset: f32, rotate: bool| {
-        div()
-            .absolute()
-            .left(px(offset))
-            .top_0()
-            .size(dp(35.))
-            .rounded(dp(6.))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.card)
-            .when(rotate, |card| card.opacity(0.8))
-    };
     div()
         .flex()
         .flex_col()
+        .flex_1()
         .items_center()
-        .pt(dp(207.))
-        .child(
-            div()
-                .relative()
-                .size(dp(36.))
-                .child(card(-7., true))
-                .child(card(8., true))
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(dp(6.))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.card)
-                        .child(icon(icon_name, dp(18.), theme.foreground)),
-                ),
-        )
+        .justify_center()
+        .pt(dp(80.))
+        .child(crate::ui::empty_media(icon_name, theme))
         .child(
             div()
                 .mt(dp(28.))

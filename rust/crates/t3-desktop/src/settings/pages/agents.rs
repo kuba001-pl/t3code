@@ -355,6 +355,11 @@ pub(super) fn action_rows(
                     .child(t("Add action")),
             )
             .description(description)
+            .reset(if project == DEFAULTS {
+                crate::settings::lock::Saved::from(None)
+            } else {
+                view.reset_for("project-actions", "defaultProjectScripts", theme, cx)
+            })
             .control(
                 widgets::outline_button_with(
                     "project-add-action",

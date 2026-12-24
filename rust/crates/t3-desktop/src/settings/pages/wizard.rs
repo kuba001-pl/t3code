@@ -27,6 +27,7 @@ pub fn close(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
         return;
     }
     view.links.close();
+    view.rows = super::row_layout::Editor::default();
     view.scratch.retain(|key, _| !key.starts_with("dialog"));
     view.inputs.retain(|key, _| !key.starts_with("dialog-"));
     if view.alone {
@@ -52,6 +53,7 @@ pub fn overlay(
     let kind = kind(view)?;
     let card = match kind.as_str() {
         "add-provider" => super::add_provider::render(view, theme, window, cx),
+        super::row_layout::DIALOG => super::row_layout::dialog(view, theme, window, cx),
         "theme-remove" => super::theme_collection::remove_dialog(view, theme, cx),
         other => super::dialogs::render(other, view, theme, window, cx)?,
     };
@@ -76,7 +78,7 @@ pub fn overlay(
                         return;
                     }
                     cx.stop_propagation();
-                    if this.open_menu.take().is_some() {
+                    if this.rows.cancel() || this.open_menu.take().is_some() {
                         cx.notify();
                     } else {
                         close(this, cx);
@@ -138,7 +140,7 @@ pub fn alert_card(
         .flex()
         .flex_col()
         .w_full()
-        .max_w(px(max_width))
+        .max_w(dp(max_width))
         .max_h_full()
         .rounded(radius_2xl())
         .border_1()

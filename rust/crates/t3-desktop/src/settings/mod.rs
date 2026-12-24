@@ -657,6 +657,7 @@ pub struct SettingsView {
     /// The Environments map: where it is looked at from, and what is picked on it.
     pub map: pages::environments_map::State,
     pub links: pages::links::State,
+    pub rows: pages::row_layout::Editor,
     pub leaving: bool,
     /// Only the open dialog shows, over the chat, and closing it closes everything.
     pub alone: bool,
@@ -736,6 +737,7 @@ impl SettingsView {
             nested_scrolls: HashMap::new(),
             map: pages::environments_map::State::default(),
             links: pages::links::State::default(),
+            rows: pages::row_layout::Editor::default(),
             leaving: false,
             alone: false,
             focus,
@@ -2433,6 +2435,8 @@ impl Render for SettingsView {
                                                 div()
                                                     .flex()
                                                     .flex_col()
+                                                    .flex_none()
+                                                    .min_h_full()
                                                     .w_full()
                                                     .max_w(dp(848.))
                                                     .mx_auto()

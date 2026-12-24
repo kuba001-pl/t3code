@@ -41,6 +41,23 @@ impl From<Option<AnyElement>> for Saved {
     }
 }
 
+/// The settings of this app whose rows say `devicePreference`; the others stay usable.
+const DEVICE_KEYS: [&str; 13] = [
+    "boringSidebarEnabled",
+    "boringSidebarMultilineRows",
+    "browserAutoShowFloatingPreview",
+    "browserCustomSearchUrl",
+    "browserDefaultAppearance",
+    "browserDefaultViewport",
+    "browserDefaultZoomFactor",
+    "browserLinkTarget",
+    "browserRecordingFrameRate",
+    "browserRecordingShowKeyPresses",
+    "browserRecordingShowMousePresses",
+    "browserSearchEngine",
+    "resizeImageAttachments",
+];
+
 /// `isManagedSettingPath`.
 fn is_managed(policy: &Value, path: &str) -> bool {
     let inside = |inner: &str, outer: &str| {
@@ -56,11 +73,16 @@ fn is_managed(policy: &Value, path: &str) -> bool {
 }
 
 impl SettingsView {
+    /// `devicePreference`: such a row is read-only while a project is picked, on every page.
+    pub fn device_lock(&self, device: bool) -> Option<SharedString> {
+        let picked = device && self.selected_project.is_some();
+        picked.then(|| t("Saved on this device. Select All projects to change it.").into())
+    }
+
     /// Why no machine in scope lets this app change the setting, or `None` when it can.
     pub fn lock(&self, key: &str, cx: &App) -> Option<SharedString> {
         if store::is_client_key(key) {
-            let device = "Saved on this device. Select All projects to change it.";
-            return self.in_project().then(|| t(device).into());
+            return self.device_lock(DEVICE_KEYS.contains(&key));
         }
         let targets = self.targets(cx);
         let host = self.host.read(cx);

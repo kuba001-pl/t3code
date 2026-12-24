@@ -10,9 +10,10 @@ mod folders;
 mod groups;
 mod hover_card;
 mod pressure;
+pub mod row_layout;
 mod scope;
 mod search;
-mod status;
+pub mod status;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -71,6 +72,8 @@ pub struct Sidebar {
     picked: scope::Picked,
     scope_menu: Option<scope::ScopeMenu>,
     found: search::Search,
+    /// What the rows show, and where (`sidebarRowLayout`).
+    layout: row_layout::Layout,
     /// `project_groups::shared_names`, rebuilt with the shelves.
     project_names: HashMap<ProjectId, String>,
     /// Rebuilds the shelves at the next snooze wake.
@@ -351,6 +354,7 @@ impl Sidebar {
             picked: scope::Picked::default(),
             scope_menu: None,
             found: search::Search::default(),
+            layout: row_layout::Layout::default(),
             project_names: HashMap::new(),
             wake_timer: None,
             tick: None,
@@ -781,49 +785,12 @@ impl Sidebar {
     ) -> AnyElement {
         let hint = self.list_row(Listed::Thread(thread.id.clone()), cx);
         let look = self.look(session, thread, theme, cx);
-        let now_ms = time::now_ms();
-        let status = status::of(session, thread, now_ms, theme);
-        let woke = status.as_ref().is_some_and(|status| status.woke.is_some());
-        let label = match status {
-            Some(status) => {
-                let label = div()
-                    .id("status")
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(status.color)
-                    .child(icon(status.icon, dp(16.), status.color))
-                    .child(status.label)
-                    .children((status.since).map(|since| self.row_duration(since, now_ms)));
-                match status.woke {
-                    Some(woke) => {
-                        let id = thread.id.clone();
-                        label
-                            .cursor_pointer()
-                            .hover(|label| label.underline())
-                            .tip(t("Dismiss Woke notification"))
-                            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation()
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.session.update(cx, |session, cx| {
-                                    session.acknowledge_woke(id.clone(), woke.clone(), cx);
-                                });
-                            }))
-                            .into_any_element()
-                    }
-                    None => label.into_any_element(),
-                }
-            }
-            None => div()
-                .text_color(theme.secondary_label)
-                .child(time::relative(
-                    t3_client::store::activity_timestamp(thread),
-                    now,
-                ))
-                .into_any_element(),
+        let place = row_layout::slot(&self.layout);
+        let status = status::of(session, thread, time::now_ms(), theme);
+        let woke = place.status && status.as_ref().is_some_and(|status| status.woke.is_some());
+        let label = match status.filter(|_| place.status) {
+            Some(status) => Some(self.status_label(thread, status, 16., cx)),
+            None => place.time.then(|| activity_time(thread, now, theme)),
         };
         let menu_open = self.snooze_menu.as_ref() == Some(&thread.id);
         let show_controls = menu_open || self.hovered.as_ref() == Some(&thread.id);
@@ -831,84 +798,52 @@ impl Sidebar {
             show_controls.then(|| self.row_controls(thread, section, menu_open, false, theme, cx));
         let lifted = self.lifted(&thread.id);
         let badge = lifted.map(|lifted| lifted.badge(theme));
-        let trailing =
-            div()
-                .relative()
-                .flex()
-                .flex_none()
-                .h(dp(20.))
-                .items_stretch()
-                .justify_end()
-                .text_xs()
-                .when(!show_controls || woke, |slot| {
-                    slot.child(badge.unwrap_or_else(|| {
-                        div().flex().items_center().child(label).into_any_element()
-                    }))
-                })
-                .children(controls);
-        let trailing = hinted(trailing, hint.filter(|_| !menu_open), theme);
+        let trailing = div()
+            .relative()
+            .flex()
+            .flex_none()
+            .h(dp(20.))
+            .items_stretch()
+            .justify_end()
+            .text_xs()
+            .when(!show_controls || woke, |slot| {
+                slot.children(badge.or_else(|| {
+                    let label = label?;
+                    Some(div().flex().items_center().child(label).into_any_element())
+                }))
+            })
+            .children(controls);
+        let marks = row_layout::Marks {
+            draft: look.draft.then(|| draft_mark(theme).into_any_element()),
+            pin: lifted
+                .map_or(section == Section::Pinned, |row| row.shows_pin)
+                .then(|| self.pin_mark(thread, lifted.is_some(), theme, cx)),
+            pressure: pressure_mark(session, thread, theme),
+            slot: hinted(trailing, hint.filter(|_| !menu_open), theme),
+        };
+        let mut items = self.row_items(session, thread, &look, theme);
+        items.title.input = self.rename_input(thread, theme, cx);
+        if !place.time {
+            let status = status::of(session, thread, time::now_ms(), theme);
+            items.time = Some(match status {
+                Some(status) => self.status_label(thread, status, 14., cx),
+                None => activity_time(thread, now, theme),
+            });
+        }
         self.row_shell(thread, cx)
             .py(dp(2.))
             .mb(px(1.))
             .when(lifted.is_some_and(|row| row.in_group), |row| {
                 row.pl(dp(20.))
             })
-            .child(
+            .child(row_layout::card(
                 self.surface(look.active, look.draft, menu_open, lifted, theme)
-                    .flex()
-                    .flex_col()
-                    .h(dp(78.))
-                    .px(dp(10.))
-                    .py(dp(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(dp(6.))
-                            .h(dp(20.))
-                            .children(look.draft.then(|| draft_mark(theme)))
-                            .child(project_icon(
-                                look.project,
-                                look.project.map_or("", |project| &project.title),
-                                icon_size(),
-                                theme,
-                            ))
-                            .when(
-                                lifted.map_or(section == Section::Pinned, |row| row.shows_pin),
-                                |line| {
-                                    line.child(self.pin_mark(thread, lifted.is_some(), theme, cx))
-                                },
-                            )
-                            .children(
-                                pressure::note(session.machine(thread.server), &thread.id).map(
-                                    |_| icon("triangle-alert", dp(12.), theme.warning_foreground),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(theme.secondary_label)
-                                    .child(look.project_title.to_owned()),
-                            )
-                            .child(trailing),
-                    )
-                    .child(match self.rename_input(thread, theme, cx) {
-                        Some(input) => input.mt_1().flex_none().w_full(),
-                        None => div()
-                            .mt_1()
-                            .h(dp(20.))
-                            .truncate()
-                            .text_sm()
-                            .line_height(dp(20.))
-                            .font_weight(look.weight)
-                            .text_color(look.color)
-                            .child(look.title),
-                    })
-                    .child(self.meta_line(session, thread, false, theme)),
-            )
+                    .when(look.faded, |card| card.opacity(0.7)),
+                items,
+                marks,
+                &self.layout,
+                theme,
+            ))
             .into_any_element()
     }
 
@@ -988,32 +923,7 @@ impl Sidebar {
                 .shadow_lg()
                 .map(crate::ui::css_blur);
         }
-        let (rest, hover) = if draft {
-            (theme.warning.opacity(0.04), theme.warning.opacity(0.08))
-        } else {
-            (gpui_kit::transparent_black(), theme.sidebar_row_hover)
-        };
-        div().rounded(dp(6.)).cursor_pointer().when_else(
-            active,
-            |row| {
-                row.bg(theme.sidebar_row_active)
-                    // An inset ring, which takes no room as a border would.
-                    .when(!theme.is_dark(), |row| {
-                        row.relative().child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .rounded(dp(6.))
-                                .border_1()
-                                .border_color(theme.sidebar_border.opacity(0.7)),
-                        )
-                    })
-            },
-            |row| {
-                row.bg(if menu_open { hover } else { rest })
-                    .hover(move |style| style.bg(hover))
-            },
-        )
+        row_surface(active, draft, menu_open, theme)
     }
 
     fn project_name<'a>(&'a self, project: &'a ProjectShell) -> &'a str {
@@ -1029,18 +939,9 @@ impl Sidebar {
         cx: &App,
     ) -> Look<'a> {
         let active = is_open(session, thread);
-        // `shouldRecedeThreadListRow`: busy rows, and read rows with nothing new (an approval
-        // the user has seen included), step back.
-        let recede = !active
-            && match session.shell.family.indicator(thread) {
-                ThreadIndicator::Idle
-                | ThreadIndicator::Working
-                | ThreadIndicator::Waiting
-                | ThreadIndicator::Preparing => true,
-                ThreadIndicator::Approval => !unseen_completion(thread),
-                _ => false,
-            }
-            && snooze::woke_at(thread, time::now_ms()).is_none();
+        let recede = !active && recedes(session, thread);
+        let forward = self.hovered.as_ref() == Some(&thread.id)
+            || self.lifted(&thread.id).is_some_and(|row| row.hovered);
         let project = session
             .shell
             .projects
@@ -1060,27 +961,55 @@ impl Sidebar {
                 FontWeight::MEDIUM
             },
             // A receded title comes forward under the pointer (`group-hover:text-foreground`).
-            color: if recede
-                && self.hovered.as_ref() != Some(&thread.id)
-                && !self.lifted(&thread.id).is_some_and(|row| row.hovered)
-            {
+            color: if recede && !forward {
                 theme.sidebar_foreground.opacity(0.75)
             } else {
                 theme.sidebar_foreground
             },
+            faded: recede && !forward && works(session, thread),
             project,
             project_title: project.map_or("", |project| self.project_name(project)),
         }
     }
 
-    /// The row's last line: the machine, the linked pull request and issue, the provider.
-    fn meta_line(
+    /// A row's status in its colour, with how long it has been; a wake is dismissed by a click.
+    fn status_label(
+        &self,
+        thread: &ThreadShell,
+        status: status::Status,
+        size: f32,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let label = status::face(&status, size)
+            .children((status.since).map(|since| self.row_duration(since, time::now_ms())));
+        let Some(woke) = status.woke else {
+            return label.into_any_element();
+        };
+        let id = thread.id.clone();
+        label
+            .cursor_pointer()
+            .hover(|label| label.underline())
+            .tip(t("Dismiss Woke notification"))
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation()
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.session.update(cx, |session, cx| {
+                    session.acknowledge_woke(id.clone(), woke.clone(), cx);
+                });
+            }))
+            .into_any_element()
+    }
+
+    /// What the thread has for each item a row can show, but for the time.
+    fn row_items(
         &self,
         session: &Session,
         thread: &ThreadShell,
-        outline: bool,
+        look: &Look,
         theme: &Theme,
-    ) -> gpui_kit::Div {
+    ) -> row_layout::Items {
         // Answers are keyed by the project's repository; "No project" has none to match.
         let machine = session.machine(thread.server);
         let scratch = session
@@ -1089,34 +1018,77 @@ impl Sidebar {
             .is_some_and(|(root, scratch)| {
                 root.trim_end_matches('/') == scratch.trim_end_matches('/')
             });
-        let mut badges = self.link_badges(session, thread, !scratch, theme);
-        // An outline row ends with the pull request, a card with the issue.
-        if outline {
-            badges.reverse();
-        }
-        div()
-            .mt(dp(2.))
-            .flex()
-            .items_center()
-            .gap(dp(6.))
-            .h(dp(16.))
-            .text_xs()
-            .text_color(theme.secondary_label)
-            .child(icon(machine.icon(), dp(14.), theme.icon_muted))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(machine.environment_label().to_owned()),
-            )
-            .children(badges)
-            .child(div().opacity(0.6).child(provider_icon(
-                &thread.provider_instance_id,
-                machine,
-                dp(14.),
-                theme,
-            )))
+        let mark = project_icon(
+            look.project,
+            look.project.map_or("", |project| &project.title),
+            icon_size(),
+            theme,
+        );
+        let mut items = sample_items(session, thread, mark, theme);
+        items.title.text.clone_from(&look.title);
+        items.title.weight = look.weight;
+        items.title.color = look.color;
+        look.project_title.clone_into(&mut items.project_name);
+        items.terminals = self.terminals_badge(session, thread, theme);
+        items.pull_request = self.pull_request_badge(session, thread, !scratch, theme);
+        items.issues = self.issues_badge(session, thread, theme);
+        items
+    }
+
+    /// `ThreadTerminalStatusButton`: a program runs in one of the thread's terminals.
+    fn terminals_badge(
+        &self,
+        session: &Session,
+        thread: &ThreadShell,
+        theme: &Theme,
+    ) -> Option<AnyElement> {
+        let running = session.running_terminals().get(&thread.id)?;
+        let terminal = running.first()?.clone();
+        let (session, thread) = (self.session.clone(), thread.id.clone());
+        let label = tr!(
+            "{count} terminal processes running. Open terminal",
+            count = running.len()
+        );
+        Some(
+            div()
+                .id(SharedString::from(format!("thread-terminals-{thread}")))
+                .flex_none()
+                .cursor_pointer()
+                .hover(|badge| badge.opacity(0.8))
+                .child(icon("terminal", dp(14.), running_ink(theme)))
+                .tip(label)
+                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation()
+                })
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    session.update(cx, |_, cx| {
+                        cx.emit(crate::session::OpenTerminal {
+                            thread: thread.clone(),
+                            terminal: terminal.clone(),
+                        });
+                    });
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// The badges a one-line row keeps at its end.
+    fn line_badges(
+        &self,
+        session: &Session,
+        thread: &ThreadShell,
+        theme: &Theme,
+    ) -> Vec<AnyElement> {
+        use row_layout::Item;
+        let shows = |item| row_layout::shows(&self.layout, item);
+        let terminals = shows(Item::Terminals)
+            .then(|| self.terminals_badge(session, thread, theme))
+            .flatten();
+        let issues = shows(Item::Issues)
+            .then(|| self.issues_badge(session, thread, theme))
+            .flatten();
+        terminals.into_iter().chain(issues).collect()
     }
 
     /// A Snoozed or Settled row (the web's `slim` variant): the dimmed project mark, the title
@@ -1156,7 +1128,7 @@ impl Sidebar {
         } else if section == Section::Snoozed {
             snooze_label(snooze::snoozed_until(thread).unwrap_or_default(), theme)
         } else {
-            div()
+            crate::prefs::tabular(div())
                 .flex()
                 .items_center()
                 .text_xs()
@@ -1200,6 +1172,7 @@ impl Sidebar {
                             })
                             .child(title),
                     })
+                    .children(self.line_badges(session, thread, theme))
                     .child(hinted(
                         div()
                             .flex()
@@ -1273,22 +1246,7 @@ impl Sidebar {
         theme: &Theme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let muted = theme.muted_foreground;
-        let foreground = theme.foreground;
-        let control = |id: &'static str, glyph: &'static str, size: f32| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap_1()
-                .px(dp(6.))
-                .rounded(dp(6.))
-                .cursor_pointer()
-                .text_xs()
-                .text_color(muted)
-                .hover(move |style| style.text_color(foreground))
-                .child(icon(glyph, dp(size), muted))
-        };
+        let control = |id, glyph, size| row_control(id, glyph, size, theme);
         let thread_id = thread.id.clone();
         let session = self.session.clone();
         let machine = session.read(cx).machine(thread.server);
@@ -1487,84 +1445,71 @@ impl Sidebar {
 
     /// `ThreadPullRequestBadgeControl` and `ThreadLinkedIssueBadgeControl` on the row's second
     /// line: the state glyph and the number (or `+n` for several).
-    fn link_badges(
+    fn pull_request_badge(
         &self,
         session: &Session,
         thread: &ThreadShell,
-        live_prs: bool,
+        live: bool,
         theme: &Theme,
-    ) -> Vec<AnyElement> {
-        let badge = |glyph: &'static str, tone: gpui_kit::Hsla, text: String| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_1()
-                .text_xs()
-                .text_color(tone)
-                .child(icon(glyph, dp(12.), tone))
-                .child(text)
-                .into_any_element()
+    ) -> Option<AnyElement> {
+        let crate::session::PrBadge {
+            glyph,
+            tone,
+            text,
+            url,
+        } = session.pr_badge(thread, live, theme)?;
+        // One pull request opens it (`handlePrClick`): in the row's right panel while a
+        // thread is shown, else on the git host. Several open the Linked items list.
+        let Some(url) = url else {
+            return Some(self.list_badge("pr", thread, link_badge(glyph, tone, text)));
         };
-        let mut badges = Vec::new();
-        if let Some(pr) = session.pr_badge(thread, live_prs, theme) {
-            let crate::session::PrBadge {
-                glyph,
-                tone,
-                text,
-                url,
-            } = pr;
-            // One pull request opens it (`handlePrClick`): in the row's right panel while a
-            // thread is shown, else on the git host. Several open the Linked items list.
-            match url {
-                Some(url) => {
-                    let thread_id = thread.id.clone();
-                    let session = self.session.clone();
-                    badges.push(
-                        div()
-                            .id(SharedString::from(format!("thread-pr-badge-{thread_id}")))
-                            .cursor_pointer()
-                            // `InlineButton`: underlined on hover.
-                            .hover(Styled::underline)
-                            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(move |event, _, cx| {
-                                cx.stop_propagation();
-                                let keys = event.modifiers();
-                                let external =
-                                    keys.platform || keys.control || keys.shift || keys.alt;
-                                let in_app = crate::settings::store::client_value(
-                                    "pullRequestLinksOpenInApp",
-                                    cx,
-                                ) != Value::Bool(false);
-                                let on_thread = {
-                                    let session = session.read(cx);
-                                    session.page == crate::session::Page::Chat
-                                        && matches!(session.selection, Selection::Thread(_))
-                                };
-                                if in_app && !external && on_thread {
-                                    session.update(cx, |_, cx| {
-                                        cx.emit(crate::session::OpenPullRequest {
-                                            thread_id: thread_id.clone(),
-                                            url: url.clone(),
-                                        });
-                                    });
-                                } else {
-                                    cx.open_url(&url);
-                                }
-                            })
-                            .child(badge(glyph, tone, text))
-                            .into_any_element(),
-                    );
-                }
-                None => badges.push(self.list_badge("pr", thread, badge(glyph, tone, text))),
-            }
-        }
-        if let Some((glyph, tone, text)) = session.issue_badge(thread, theme) {
-            badges.push(self.list_badge("issue", thread, badge(glyph, tone, text)));
-        }
-        badges
+        let thread_id = thread.id.clone();
+        let session = self.session.clone();
+        Some(
+            div()
+                .id(SharedString::from(format!("thread-pr-badge-{thread_id}")))
+                .cursor_pointer()
+                // `InlineButton`: underlined on hover.
+                .hover(Styled::underline)
+                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |event, _, cx| {
+                    cx.stop_propagation();
+                    let keys = event.modifiers();
+                    let external = keys.platform || keys.control || keys.shift || keys.alt;
+                    let in_app =
+                        crate::settings::store::client_value("pullRequestLinksOpenInApp", cx)
+                            != Value::Bool(false);
+                    let on_thread = {
+                        let session = session.read(cx);
+                        session.page == crate::session::Page::Chat
+                            && matches!(session.selection, Selection::Thread(_))
+                    };
+                    if in_app && !external && on_thread {
+                        session.update(cx, |_, cx| {
+                            cx.emit(crate::session::OpenPullRequest {
+                                thread_id: thread_id.clone(),
+                                url: url.clone(),
+                            });
+                        });
+                    } else {
+                        cx.open_url(&url);
+                    }
+                })
+                .child(link_badge(glyph, tone, text))
+                .into_any_element(),
+        )
+    }
+
+    fn issues_badge(
+        &self,
+        session: &Session,
+        thread: &ThreadShell,
+        theme: &Theme,
+    ) -> Option<AnyElement> {
+        let (glyph, tone, text) = session.issue_badge(thread, theme)?;
+        Some(self.list_badge("issue", thread, link_badge(glyph, tone, text)))
     }
 
     /// A badge that opens the thread's Linked items list (`onOpenList`).
@@ -1779,6 +1724,58 @@ impl Sidebar {
     }
 }
 
+/// One of the buttons a row shows under the pointer.
+pub fn row_control(
+    id: &'static str,
+    glyph: &'static str,
+    size: f32,
+    theme: &Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let (muted, foreground) = (theme.muted_foreground, theme.foreground);
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_1()
+        .px(dp(6.))
+        .rounded(dp(6.))
+        .cursor_pointer()
+        .text_xs()
+        .text_color(muted)
+        .hover(move |style| style.text_color(foreground))
+        .child(icon(glyph, dp(size), muted))
+}
+
+/// A row's fill at rest, open and under the pointer.
+pub fn row_surface(active: bool, draft: bool, menu_open: bool, theme: &Theme) -> gpui_kit::Div {
+    let (rest, hover) = if draft {
+        (theme.warning.opacity(0.04), theme.warning.opacity(0.08))
+    } else {
+        (gpui_kit::transparent_black(), theme.sidebar_row_hover)
+    };
+    div().rounded(dp(6.)).cursor_pointer().when_else(
+        active,
+        |row| {
+            row.bg(theme.sidebar_row_active)
+                // An inset ring, which takes no room as a border would.
+                .when(!theme.is_dark(), |row| {
+                    row.relative().child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(dp(6.))
+                            .border_1()
+                            .border_color(theme.sidebar_border.opacity(0.7)),
+                    )
+                })
+        },
+        |row| {
+            row.bg(if menu_open { hover } else { rest })
+                .hover(move |style| style.bg(hover))
+        },
+    )
+}
+
 /// How a row shows its thread's title and project.
 struct Look<'a> {
     active: bool,
@@ -1786,8 +1783,32 @@ struct Look<'a> {
     title: String,
     weight: FontWeight,
     color: gpui_kit::Hsla,
+    /// A row at work steps further back until the pointer is on it.
+    faded: bool,
     project: Option<&'a ProjectShell>,
     project_title: &'a str,
+}
+
+/// `shouldRecedeThreadListRow`: busy rows, and read rows with nothing new (an approval the user
+/// has seen included), step back.
+pub fn recedes(session: &Session, thread: &ThreadShell) -> bool {
+    let quiet = match session.shell.family.indicator(thread) {
+        ThreadIndicator::Idle
+        | ThreadIndicator::Working
+        | ThreadIndicator::Waiting
+        | ThreadIndicator::Preparing => true,
+        ThreadIndicator::Approval => !unseen_completion(thread),
+        _ => false,
+    };
+    quiet && snooze::woke_at(thread, time::now_ms()).is_none()
+}
+
+pub fn works(session: &Session, thread: &ThreadShell) -> bool {
+    let indicator = session.shell.family.indicator(thread);
+    matches!(
+        indicator,
+        ThreadIndicator::Working | ThreadIndicator::Preparing
+    )
 }
 
 /// `draftIndicator`: the thread has text its composer has not sent.
@@ -1799,9 +1820,94 @@ fn draft_mark(theme: &Theme) -> impl IntoElement {
         .child(icon("square-pen", dp(12.), theme.warning_foreground))
 }
 
+/// `text-teal-600 dark:text-teal-300/90`.
+fn running_ink(theme: &Theme) -> gpui_kit::Hsla {
+    if theme.is_dark() {
+        gpui_kit::Hsla::from(gpui_kit::rgb(0x0046_ecd5)).opacity(0.9)
+    } else {
+        gpui_kit::rgb(0x0000_9689).into()
+    }
+}
+
+pub fn activity_time(thread: &ThreadShell, now: i64, theme: &Theme) -> AnyElement {
+    crate::prefs::tabular(div())
+        .text_color(theme.secondary_label)
+        .child(time::relative(
+            t3_client::store::activity_timestamp(thread),
+            now,
+        ))
+        .into_any_element()
+}
+
+fn pressure_mark(session: &Session, thread: &ThreadShell, theme: &Theme) -> Option<AnyElement> {
+    pressure::note(session.machine(thread.server), &thread.id)?;
+    Some(icon("triangle-alert", dp(12.), theme.warning_foreground).into_any_element())
+}
+
+fn link_badge(glyph: &'static str, tone: gpui_kit::Hsla, text: String) -> AnyElement {
+    crate::prefs::tabular(div())
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(dp(2.))
+        .text_xs()
+        .text_color(tone)
+        .child(icon(glyph, dp(12.), tone))
+        .child(text)
+        .into_any_element()
+}
+
+/// A thread's items without anything to click, as the layout editor's samples show them.
+pub fn sample_items(
+    session: &Session,
+    thread: &ThreadShell,
+    project_icon: AnyElement,
+    theme: &Theme,
+) -> row_layout::Items {
+    let machine = session.machine(thread.server);
+    let tasks = thread.extra.get("pendingBackgroundTasks");
+    let tasks = tasks.and_then(Value::as_array).into_iter().flatten();
+    let badge = session.pr_badge(thread, false, theme);
+    row_layout::Items {
+        title: row_layout::Title {
+            text: thread.title.clone(),
+            weight: FontWeight::MEDIUM,
+            color: theme.sidebar_foreground,
+            input: None,
+        },
+        project_icon: Some(project_icon),
+        project_name: String::new(),
+        machine: (machine.icon(), machine.environment_label().to_owned()),
+        branch: thread.branch.clone(),
+        // `formatWorktreePathForDisplay`: the folder's name.
+        worktree: thread.worktree_path.as_deref().map(|path| {
+            let name = path.trim_end_matches('/').rsplit('/').next();
+            name.unwrap_or(path).to_owned()
+        }),
+        terminals: None,
+        subagents: tasks.filter(|task| task["kind"] == "subagent").count(),
+        pull_request: badge.map(|badge| link_badge(badge.glyph, badge.tone, badge.text)),
+        issues: (session.issue_badge(thread, theme))
+            .map(|(glyph, tone, text)| link_badge(glyph, tone, text)),
+        provider: Some(
+            div()
+                .flex_none()
+                .opacity(0.6)
+                .child(provider_icon(
+                    &thread.provider_instance_id,
+                    machine,
+                    dp(14.),
+                    theme,
+                ))
+                .into_any_element(),
+        ),
+        time: None,
+    }
+}
+
 /// When a snoozed thread wakes.
 fn snooze_label(until: &str, theme: &Theme) -> AnyElement {
-    div()
+    crate::prefs::tabular(div())
         .flex()
         .items_center()
         .gap_1()
@@ -1834,6 +1940,7 @@ impl Render for Sidebar {
         let theme = theme(cx).clone();
         self.refresh_shelves(cx);
         self.refresh_search(cx);
+        self.layout = row_layout::Layout::of(cx);
         let open = match &self.session.read(cx).selection {
             Selection::Thread(id) => Some(id.clone()),
             _ => None,

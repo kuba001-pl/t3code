@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
-use gpui_kit::{App, Font, FontFeatures, Pixels, SharedString, px};
+use gpui_kit::{App, Font, FontFeatures, Pixels, SharedString, Styled, px};
 use serde_json::Value;
 
 use crate::assets::{MONO_FONT, UI_FONT};
@@ -73,6 +73,11 @@ pub fn font_features(own: &[(&str, u32)]) -> FontFeatures {
     let whole = whole.then(|| ("wpix".to_owned(), 1));
     let own = own.iter().map(|(tag, value)| ((*tag).to_owned(), *value));
     FontFeatures(Arc::new(own.chain(whole).collect()))
+}
+
+/// `tabular-nums`.
+pub fn tabular<E: Styled>(element: E) -> E {
+    element.font_features(font_features(&[("tnum", 1)]))
 }
 
 /// `letter-spacing` in ems, as a font feature of the vendored text system.

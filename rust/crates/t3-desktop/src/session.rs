@@ -189,6 +189,8 @@ pub struct Session {
     pub observed_prs: HashMap<String, PrObservation>,
     /// The state of each thread's first linked issue, by [`issue_key`]; `None` until it answers.
     issue_states: HashMap<String, Option<Value>>,
+    /// The terminals in which a program runs, by thread; the terminal drawer keeps it.
+    running_terminals: HashMap<ThreadId, Vec<String>>,
     tasks: Option<tasks::Tasks>,
     pub sign_ins: crate::mcp_sign_in::Held,
     /// Project favicons being fetched, by `project_icon::favicon_key`.
@@ -291,6 +293,14 @@ impl EventEmitter<OpenPullRequest> for Session {}
 pub struct OpenLinkedItems(pub ThreadId);
 
 impl EventEmitter<OpenLinkedItems> for Session {}
+
+/// A row's running terminal: the workspace opens the thread with that terminal showing.
+pub struct OpenTerminal {
+    pub thread: ThreadId,
+    pub terminal: String,
+}
+
+impl EventEmitter<OpenTerminal> for Session {}
 
 /// A thread's "Open run": the workspace shows the workflow run the thread is a step of.
 pub struct OpenWorkflowRun(pub ServerKey, pub String);
@@ -419,6 +429,7 @@ impl Session {
             copies: HashMap::new(),
             observed_prs: HashMap::new(),
             issue_states: HashMap::new(),
+            running_terminals: HashMap::new(),
             tasks: None,
             sign_ins: crate::mcp_sign_in::Held::default(),
             undo: None,
@@ -2287,6 +2298,21 @@ impl Session {
     }
 
     /// `ThreadLinkedIssueBadgeControl`: the glyph, its ink and the key, or the count of several.
+    pub fn running_terminals(&self) -> &HashMap<ThreadId, Vec<String>> {
+        &self.running_terminals
+    }
+
+    pub fn set_running_terminals(
+        &mut self,
+        running: HashMap<ThreadId, Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.running_terminals = running;
+        // The sidebar draws again only when a version moves.
+        self.config_version += 1;
+        cx.notify();
+    }
+
     pub fn issue_badge(
         &self,
         thread: &ThreadShell,

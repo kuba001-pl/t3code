@@ -87,7 +87,7 @@ impl RenderOnce for CopyAction {
 }
 
 pub fn sent_at(iso: &str, theme: &Theme) -> Stateful<gpui_kit::Div> {
-    div()
+    crate::prefs::tabular(div())
         .id(SharedString::from(format!("sent-at/{iso}")))
         .flex_none()
         .text_xs()

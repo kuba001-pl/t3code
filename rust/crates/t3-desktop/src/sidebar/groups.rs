@@ -7,7 +7,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
     Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, point,
-    px,
+    px, relative,
 };
 use t3_client::status::{Family, ThreadIndicator, unseen_completion};
 use t3_client::t3_protocol::common::ThreadId;
@@ -401,8 +401,11 @@ impl Sidebar {
                 .line_height(dp(20.))
                 .font_weight(look.weight)
                 .text_color(look.color)
-                .child(look.title),
+                .child(look.title.clone()),
         };
+        let mut items = self.row_items(session, thread, &look, theme);
+        let (beside, under) =
+            super::row_layout::under_heading(&mut items, &self.layout, true, theme);
         // The rail and its elbow share pixels, so they are drawn in one opaque mix.
         let line = theme
             .sidebar
@@ -446,6 +449,7 @@ impl Sidebar {
             .when(in_group, |row| row.pl(dp(20.)).child(rail))
             .child(
                 self.surface(look.active, look.draft, menu_open, lifted, theme)
+                    .when(look.faded, |card| card.opacity(0.7))
                     .flex()
                     .flex_col()
                     .pl(dp(12.))
@@ -466,6 +470,17 @@ impl Sidebar {
                             ))
                             .children(look.draft.then(|| draft_mark(theme)))
                             .child(title)
+                            .when(!beside.is_empty(), |line| {
+                                line.child(
+                                    div()
+                                        .flex()
+                                        .min_w_0()
+                                        .max_w(relative(0.4))
+                                        .items_center()
+                                        .gap(dp(6.))
+                                        .children(beside),
+                                )
+                            })
                             .when(
                                 is_pinned(thread) && lifted.is_none_or(|row| row.shows_pin),
                                 |line| {
@@ -482,7 +497,7 @@ impl Sidebar {
                                     .children(trailing),
                             ),
                     )
-                    .child(self.meta_line(session, thread, true, theme)),
+                    .children(under),
             )
             .into_any_element()
     }

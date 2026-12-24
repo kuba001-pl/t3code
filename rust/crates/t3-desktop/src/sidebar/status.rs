@@ -1,7 +1,7 @@
 //! A row's status in place of its time (`SidebarThreadRow`'s `topStatus`): what the thread is
 //! doing, how long it has been, and that it woke from a snooze.
 
-use gpui_kit::{Context, Hsla, Styled};
+use gpui_kit::{Context, FontWeight, Hsla, InteractiveElement, ParentElement, Styled, div};
 use serde_json::Value;
 use t3_client::ConnectionStatus;
 use t3_client::status::ThreadIndicator;
@@ -9,12 +9,13 @@ use t3_client::t3_protocol::shell::ThreadShell;
 
 use super::Sidebar;
 use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::theme::Theme;
-use crate::ui::indicator_style;
+use crate::ui::{icon, indicator_style};
 use crate::{snooze, time};
 
-pub(super) struct Status {
+pub struct Status {
     pub label: &'static str,
     pub icon: &'static str,
     pub color: Hsla,
@@ -60,12 +61,20 @@ pub(super) fn away(session: &Session, thread: &ThreadShell) -> Option<&'static s
     }
 }
 
-pub(super) fn of(
-    session: &Session,
-    thread: &ThreadShell,
-    now_ms: i64,
-    theme: &Theme,
-) -> Option<Status> {
+/// The status's glyph and words.
+pub fn face(status: &Status, size: f32) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id("status")
+        .flex()
+        .items_center()
+        .gap_1()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(status.color)
+        .child(icon(status.icon, dp(size), status.color))
+        .child(status.label)
+}
+
+pub fn of(session: &Session, thread: &ThreadShell, now_ms: i64, theme: &Theme) -> Option<Status> {
     let indicator = session.shell.family.indicator(thread);
     let asks = matches!(
         indicator,
@@ -122,7 +131,7 @@ fn unseen(thread: &ThreadShell, woke: &str) -> bool {
 }
 
 /// `formatWorkingDurationLabel`.
-pub(super) fn duration(elapsed_ms: i64) -> String {
+pub fn duration(elapsed_ms: i64) -> String {
     let seconds = (elapsed_ms / 1000).max(0);
     let minutes = seconds / 60;
     if seconds < 60 {
@@ -153,7 +162,7 @@ impl Sidebar {
         self.next_tick.set(Some(
             self.next_tick.get().map_or(next, |held| held.min(next)),
         ));
-        gpui_kit::div()
+        crate::prefs::tabular(div())
             .flex_none()
             .child(duration(elapsed))
             .into_any_element()

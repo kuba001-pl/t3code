@@ -152,6 +152,8 @@ impl Workspace {
         if answered || !self.composer.read(cx).shows_strip(cx) {
             return;
         }
+        self.composer
+            .update(cx, |composer, cx| composer.leave_picker(cx));
         self.branch_toolbar.update(cx, |strip, cx| match command {
             "composer.host" => strip.toggle_run_on(window, cx),
             "composer.workspace" if strip.offers_workspaces(cx) => strip.toggle_menu(window, cx),
@@ -516,6 +518,28 @@ impl Workspace {
                 session.update(cx, |session, cx| session.select_thread(thread_id, cx));
                 this.right_panel
                     .update(cx, |panel, cx| panel.open_pull_request(&reference, cx));
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, session, event: &crate::session::OpenTerminal, window, cx| {
+                let thread = event.thread.clone();
+                session.update(cx, |session, cx| session.select_thread(thread, cx));
+                let panel = this
+                    .terminal
+                    .read(cx)
+                    .panel_of(&event.thread, &event.terminal);
+                if let Some(surface) = panel {
+                    this.right_panel.update(cx, |panel, cx| {
+                        panel.open(crate::right_panel::Surface::Terminal(surface), cx);
+                    });
+                } else {
+                    this.terminal.update(cx, |drawer, cx| {
+                        drawer.reveal(&event.terminal, window, cx);
+                    });
+                }
             },
         )
         .detach();

@@ -145,7 +145,8 @@ impl SettingsView {
         let customized = targets
             .iter()
             .any(|target| self.value_on(*target, key, cx) != default);
-        let project = !self.project_scope(cx).is_empty();
+        // What no project can override says nothing about one.
+        let project = !self.project_scope(cx).is_empty() && super::is_project_key(key);
         let own =
             project && (targets.iter()).any(|target| self.projects_own(*target, key, cx).is_some());
         let inherited;

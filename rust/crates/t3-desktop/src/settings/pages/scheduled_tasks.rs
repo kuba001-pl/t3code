@@ -169,46 +169,13 @@ pub fn page(
 
 /// `PageEmptyState className="py-8"` with the calendar icon stack.
 fn empty_state(theme: &Theme) -> AnyElement {
-    let card = |left: f32| {
-        div()
-            .absolute()
-            .top_0()
-            .left(px(left))
-            .size(dp(35.))
-            .rounded(dp(6.))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.card)
-    };
     div()
         .flex()
         .flex_col()
         .items_center()
         .gap(dp(28.))
         .py_8()
-        .child(
-            div()
-                .relative()
-                .w(dp(50.))
-                .h(dp(36.))
-                .child(card(0.))
-                .child(card(15.))
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left(dp(7.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(dp(36.))
-                        .rounded(dp(6.))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.card)
-                        .child(icon("calendar-clock", dp(18.), theme.foreground)),
-                ),
-        )
+        .child(crate::ui::empty_media("calendar-clock", theme))
         .child(
             div()
                 .flex()

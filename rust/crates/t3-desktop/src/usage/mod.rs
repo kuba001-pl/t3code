@@ -33,6 +33,7 @@ use self::merge::{CONTRACT_VERSIONS, Reading, Usage, is_compatible, merge};
 use self::prices::PriceDialog;
 use crate::i18n::t;
 use crate::prefs::dp;
+use crate::prefs::tabular;
 use crate::session::{Machine, Session};
 use crate::settings::store::{client_value, set_client};
 use crate::theme::Theme;
@@ -365,11 +366,6 @@ fn provider_mark(kind: &str, size: f32, theme: &Theme) -> AnyElement {
             .into_any_element();
     }
     crate::ui::driver_icon(driver_of(kind), px(size), theme)
-}
-
-/// `tabular-nums`.
-fn tabular<E: Styled>(element: E) -> E {
-    element.font_features(crate::prefs::font_features(&[("tnum", 1)]))
 }
 
 /// `font-medium` at the base size.

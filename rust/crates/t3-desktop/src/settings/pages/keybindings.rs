@@ -14,6 +14,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use crate::i18n::{shown, t};
+use crate::keybindings::key_parts;
 use crate::menu;
 use crate::prefs::dp;
 use crate::settings::lock::area;
@@ -97,36 +98,6 @@ pub fn command_label(command: &str) -> String {
         || command.to_owned(),
         |name| tr!("Run Script: {name}", name),
     )
-}
-
-/// A key part as the web's `Kbd` shows it.
-fn key_caps(input: &str) -> Vec<String> {
-    let mac = cfg!(target_os = "macos");
-    input
-        .split('+')
-        .map(|part| {
-            match (part, mac) {
-                ("mod" | "meta", true) => "⌘",
-                ("mod", false) | ("ctrl", _) => "Ctrl",
-                ("meta", false) => "Super",
-                ("shift", true) => "⇧",
-                ("shift", false) => "Shift",
-                ("alt", true) => "⌥",
-                ("alt", false) => "Alt",
-                ("esc", _) => "Esc",
-                ("space", _) => "Space",
-                ("arrowup", _) => "↑",
-                ("arrowdown", _) => "↓",
-                ("arrowleft", _) => "←",
-                ("arrowright", _) => "→",
-                ("enter", _) => "Enter",
-                ("tab", _) => "Tab",
-                ("backspace", _) => "Backspace",
-                _ => return part.to_uppercase(),
-            }
-            .to_owned()
-        })
-        .collect()
 }
 
 #[derive(Clone)]
@@ -802,7 +773,7 @@ fn new_row(
             shortcuts
                 .entry(row.command.as_str())
                 .or_default()
-                .push((key_caps(&row.key).join("+"), row.when.clone()));
+                .push((key_parts(&row.key).join("+"), row.when.clone()));
         }
         let field = view.inputs.get("kb-new-command-search");
         let field = field.map(|input| gpui_kit::Focusable::focus_handle(input.read(cx), cx));
@@ -898,7 +869,7 @@ fn new_row(
                         menu::List::new("kb-new-command-list")
                             .flex()
                             .flex_col()
-                            .max_h(dp(320.))
+                            .max_h(dp(325.))
                             .p_1()
                             .when(empty, |list| {
                                 list.child(
@@ -1242,7 +1213,7 @@ fn keybinding_row(
             })
             .when(!row.unassigned, |pill| {
                 pill.children(
-                    key_caps(&row.key)
+                    key_parts(&row.key)
                         .into_iter()
                         .map(|cap| widgets::kbd(cap, theme)),
                 )

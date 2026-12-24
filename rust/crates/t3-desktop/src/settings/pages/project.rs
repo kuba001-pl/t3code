@@ -709,11 +709,11 @@ fn small_button(
     label: &str,
     theme: &Theme,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let glyph = icon_name.map(|name| icon(name, dp(14.), theme.foreground).into_any_element());
+    let glyph =
+        icon_name.map(|name| icon(name, dp(14.), theme.muted_foreground).into_any_element());
     widgets::outline_button_with(id.into(), glyph, label.to_owned(), true, theme)
         .h(dp(24.))
         .px(dp(7.))
-        .gap_1()
         .text_xs()
         .rounded(dp(6.))
 }
@@ -1707,7 +1707,8 @@ pub(super) fn icon_dialog(
                         .h(dp(24.))
                         .px(dp(11.))
                         .rounded(dp(6.))
-                        .text_xs()
+                        .text_sm()
+                        .line_height(dp(20.))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(if on {
                             theme.foreground

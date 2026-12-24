@@ -1,11 +1,12 @@
 //! The settings building blocks, measured from the web app at 1200x800 (`settingsLayout.tsx`,
 //! `SettingsGroup.tsx`, `ui/switch.tsx`, `ui/select.tsx`, `ui/button.tsx`, `ui/badge.tsx`).
 
+use gpui_kit::base::slider::{SliderIndicator, SliderState, SliderThumb, SliderTrack};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, BoxShadow, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled,
-    div, point, px,
+    AnyElement, App, BoxShadow, Div, ElementId, Entity, FontWeight, Hsla, InteractiveElement,
+    IntoElement, ParentElement, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled, Window, div, point, px, relative,
 };
 
 use crate::prefs::dp;
@@ -36,6 +37,112 @@ pub fn over(top: Hsla, bottom: Hsla) -> Hsla {
 /// `bg-sidebar` behind the settings navigation.
 pub fn nav_bg(theme: &Theme) -> Hsla {
     theme.settings_nav
+}
+
+/// `settings-slider`: the thumb's whole width stays on the track, so its centre runs from half a
+/// thumb after the start to half a thumb before the end.
+pub fn range(
+    state: &Entity<SliderState>,
+    label: &'static str,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    let focus = window
+        .use_keyed_state(("range-focus", state.entity_id()), cx, |_, cx| {
+            cx.focus_handle()
+        })
+        .read(cx)
+        .clone();
+    let part = state.read(cx).percentage().end;
+    let ringed = focus.is_focused(window) && window.last_input_was_keyboard();
+    let bar = || div().absolute().top(dp(9.)).h(dp(6.)).rounded_full();
+    let shade = theme.foreground;
+    let face = div()
+        .id("range-face")
+        .absolute()
+        .inset_0()
+        .rounded_full()
+        .border(px(2.))
+        .border_color(theme.primary)
+        .bg(theme.background)
+        .shadow(vec![crate::ui::css_shadow(shade.opacity(0.12), 1., 2., 0.)])
+        .group_hover("range", move |face| {
+            face.inset(dp(-0.64)).shadow(vec![crate::ui::css_shadow(
+                shade.opacity(0.2),
+                1.,
+                3.,
+                0.,
+            )])
+        })
+        .group_active("range", |face| face.inset(dp(0.48)))
+        .when(ringed, |face| {
+            face.p(px(1.)).child(
+                div()
+                    .size_full()
+                    .rounded_full()
+                    .border(px(2.))
+                    .border_color(theme.ring),
+            )
+        });
+    let slider = gpui_kit::base::Slider::new(state)
+        .track_focus(&focus.tab_stop(true))
+        .accessibility_label(label)
+        .w_full()
+        .cursor_pointer();
+    let slider = slider.child(
+        SliderTrack::new(state)
+            .relative()
+            .w_full()
+            .h(dp(24.))
+            .child(
+                bar()
+                    .left_0()
+                    .right_0()
+                    .bg(theme.muted_foreground.opacity(0.22)),
+            )
+            .child(
+                SliderIndicator::new(state)
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(dp(8.))
+                    .right(dp(8.))
+                    .child(
+                        bar()
+                            .left(dp(-8.))
+                            .right(relative(1. - part))
+                            .rounded_r_none()
+                            .bg(theme.primary),
+                    ),
+            )
+            .child(
+                bar()
+                    .left_0()
+                    .right_0()
+                    .border_1()
+                    .border_color(theme.border.opacity(0.55)),
+            )
+            // Beside the indicator rather than in it, to lie over the track's outline.
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(dp(8.))
+                    .right(dp(8.))
+                    .child(
+                        SliderThumb::new(state)
+                            .absolute()
+                            .top(dp(4.))
+                            .left(relative(part))
+                            .ml(dp(-8.))
+                            .size(dp(16.))
+                            .child(face),
+                    ),
+            ),
+    );
+    div().group("range").flex_1().min_w_0().child(slider)
 }
 
 /// `shadow-xs/5`.

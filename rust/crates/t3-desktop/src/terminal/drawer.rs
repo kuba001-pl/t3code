@@ -799,6 +799,28 @@ impl TerminalDrawer {
             _ => {}
         }
         self.metadata_seq = seq;
+        let mut running: Vec<_> = (self.metadata.iter())
+            .filter(|(_, summary)| summary.running_subprocess)
+            .map(|((thread, terminal), summary)| (summary.seq, thread, terminal))
+            .collect();
+        running.sort_unstable();
+        let mut by_thread: HashMap<ThreadId, Vec<String>> = HashMap::new();
+        for (_, thread, terminal) in running {
+            let terminals = by_thread.entry(thread.clone()).or_default();
+            terminals.push(terminal.clone());
+        }
+        if *self.session.read(cx).running_terminals() != by_thread {
+            self.session.update(cx, |session, cx| {
+                session.set_running_terminals(by_thread, cx);
+            });
+        }
+    }
+
+    /// The right panel's tab that holds one of a thread's terminals.
+    pub fn panel_of(&self, thread_id: &str, terminal: &str) -> Option<SharedString> {
+        let mut surfaces = self.panels.get(thread_id).into_iter().flatten();
+        let holds = |surface: &&PanelTerminals| surface.terminals.iter().any(|id| id == terminal);
+        surfaces.find(holds).map(|surface| surface.id.clone())
     }
 
     /// The label a tab shows: the server's (a running program's name) once it differs from the

@@ -449,7 +449,7 @@ pub fn key_parts(spec: &str) -> Vec<String> {
     spec.split('+')
         .map(|part| {
             match (part, mac) {
-                ("mod", true) => "⌘",
+                ("mod" | "meta", true) => "⌘",
                 ("mod" | "ctrl", false) => "Ctrl",
                 ("ctrl", true) => "⌃",
                 ("shift", true) => "⇧",

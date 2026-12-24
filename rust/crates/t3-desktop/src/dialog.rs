@@ -549,6 +549,7 @@ pub fn render(
                         .children(confirm.description.clone().map(|description| {
                             div()
                                 .text_sm()
+                                .line_height(dp(20.))
                                 .text_color(theme.muted_foreground)
                                 .child(description)
                         })),

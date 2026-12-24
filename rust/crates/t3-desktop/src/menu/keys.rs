@@ -431,10 +431,20 @@ impl RenderOnce for List {
             move |_, _, _| NAMING.with_borrow(|names| names.borrow_mut().list = Some(own)),
             |_, (), _, _| {},
         );
-        self.0
+        let list = self
+            .0
             .overflow_y_scroll()
             .track_scroll(&scroll)
-            .child(probe.absolute().size_0())
+            .child(probe.absolute().size_0());
+        // `ScrollArea scrollFade` on the popup's glass.
+        let glass = crate::ui::theme(cx).glass;
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .child(list)
+            .child(crate::ui::scroll_fades(&scroll, 24., glass))
     }
 }
 

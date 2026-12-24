@@ -145,6 +145,9 @@ pub fn browser(
         .description(
             t("Show the floating preview when an agent opens a browser or device unless the agent says otherwise, and when you close the right panel."),
         )
+        .reset(crate::settings::lock::only_locked(
+            view.lock("browserAutoShowFloatingPreview", cx),
+        ))
         .control(view.switch(
             "browser-auto-show",
             auto_show,

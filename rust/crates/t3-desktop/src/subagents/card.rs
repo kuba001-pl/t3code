@@ -199,7 +199,7 @@ impl Card {
                 row.child(div().flex_none().text_xs().text_color(ink).child(label))
             })
             .child(
-                div()
+                crate::prefs::tabular(div())
                     .flex_none()
                     .text_xs()
                     .text_color(theme.muted_foreground)
@@ -370,7 +370,7 @@ impl Cards {
                     ),
             )
             .child(
-                div()
+                crate::prefs::tabular(div())
                     .flex_none()
                     .text_xs()
                     .text_color(theme.muted_foreground)

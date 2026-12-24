@@ -82,7 +82,7 @@ impl Elapsed {
 impl Render for Elapsed {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let elapsed = (time::now_ms() - self.since).max(1_000);
-        div()
+        crate::prefs::tabular(div())
             .flex_none()
             .child(time::format_duration(elapsed as f64 / 1_000.))
     }

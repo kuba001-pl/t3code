@@ -122,7 +122,7 @@ impl ThreadDetails {
                 _ => ("circle", muted.opacity(0.4), muted),
             };
             let took = step["durationMs"].as_f64().map(|ms| {
-                div()
+                crate::prefs::tabular(div())
                     .flex_none()
                     .text_size(dp(10.))
                     .line_height(dp(16.))
