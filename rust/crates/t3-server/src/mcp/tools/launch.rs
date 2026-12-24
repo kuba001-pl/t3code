@@ -693,11 +693,14 @@ pub async fn launch(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
         .or_else(|| caller_shell.as_ref().map(|s| s["modelSelection"].clone()))
         .or_else(|| project_defaults.map(|d| d.default_model_selection.clone()))
         .filter(|s| !s.is_null());
-    let Some(model_selection) = model_selection else {
-        return Err(invalid(
+    // A base ref that does not exist is refused before a missing model or a refused mode.
+    let mut refused = model_selection.is_none().then(|| {
+        invalid(
             "Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models.",
-        ));
-    };
+        )
+    });
+    let model_selection =
+        model_selection.unwrap_or_else(|| json!({"instanceId": "none", "model": "none"}));
     let instance = str_field(&model_selection, "instanceId")
         .unwrap_or_default()
         .to_owned();
@@ -715,11 +718,14 @@ pub async fn launch(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
             .and_then(|p| p["supportedRuntimeModes"].as_array())
             .cloned()
             .unwrap_or_default();
-        started_runtime_mode = resolve_runtime_mode(
+        match resolve_runtime_mode(
             &started_runtime_mode,
             text("runtimeMode"),
             Some((&instance, &supported)),
-        )?;
+        ) {
+            Ok(mode) => started_runtime_mode = mode,
+            Err(refusal) => refused = refused.or(Some(refusal)),
+        }
     }
     let title = args["title"].as_str().unwrap_or_default();
     let mut launch = Map::new();
@@ -795,6 +801,9 @@ pub async fn launch(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
             refusal.message,
             worktree_check_hint(refusal.name, requested_branch.as_deref(), start_from_origin)
         )));
+    }
+    if let Some(refused) = refused {
+        return Err(refused);
     }
     if !attachments.is_empty() {
         return Err(failure(

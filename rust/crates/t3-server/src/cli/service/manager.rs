@@ -19,9 +19,9 @@ const LAUNCHD_LABEL: &str = "com.t3tools.t3code.service";
 const PLIST_FILE: &str = "com.t3tools.t3code.service.plist";
 const UNIT_ENV: &str = "T3_BOOT_SERVICE_UNIT";
 const LOG_FILE: &str = "boot-service.log";
-const STATE_FILE: &str = "service-state.json";
+pub const STATE_FILE: &str = "service-state.json";
 const RESTART_PENDING_FILE: &str = ".restart-pending";
-const RESTART_MARKER_FILE: &str = "desktop-update-restart";
+pub const RESTART_MARKER_FILE: &str = "desktop-update-restart";
 pub const RESTORE_OOMD_WATCH: &str = include_str!("restore_oomd_watch.sh");
 
 /// Longer than systemd's and launchd's own 90 s, so a stop never races the shutdown.

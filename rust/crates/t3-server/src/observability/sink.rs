@@ -17,7 +17,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// `RotatingFileSink`: `<file>.1` is the newest backup. A rotation cut off half-way is journalled
 /// beside the file, so the next writer finishes or undoes it. Node uses the same names.
-struct RotatingFile {
+pub(crate) struct RotatingFile {
     path: PathBuf,
     max_bytes: u64,
     max_files: u32,
@@ -26,7 +26,7 @@ struct RotatingFile {
 }
 
 impl RotatingFile {
-    fn open(path: PathBuf, max_bytes: u64, max_files: u32) -> std::io::Result<Self> {
+    pub(crate) fn open(path: PathBuf, max_bytes: u64, max_files: u32) -> std::io::Result<Self> {
         if let Some(directory) = path.parent() {
             std::fs::create_dir_all(directory)?;
         }
@@ -206,7 +206,7 @@ impl RotatingFile {
         Ok(())
     }
 
-    fn write(&mut self, chunk: &[u8]) -> std::io::Result<()> {
+    pub(crate) fn write(&mut self, chunk: &[u8]) -> std::io::Result<()> {
         let written = self.write_chunk(chunk);
         if written.is_err() {
             self.size = self.read_size().unwrap_or(self.size);

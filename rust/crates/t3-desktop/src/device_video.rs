@@ -90,7 +90,7 @@ enum Local {
 
 /// Follows the device's frames until the panel drops them, preferring shared memory.
 pub async fn run(base: Url, token: String, device: String, target: Arc<Target>, frames: Frames) {
-    let client = reqwest::Client::new();
+    let client = t3_client::http::client();
     loop {
         if frames.is_closed() {
             return;

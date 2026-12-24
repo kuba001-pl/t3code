@@ -41,6 +41,18 @@ pub async fn fetch_descriptor(base: &Url) -> Result<EnvironmentDescriptor, HttpR
     decode(response).await
 }
 
+/// `reqwest::Client::new()`, which panics on a machine without CA certificates even where only
+/// plain HTTP is spoken. This one trusts nobody there, so an `https:` request fails as an
+/// ordinary untrusted-certificate error.
+pub fn client() -> reqwest::Client {
+    reqwest::Client::builder().build().unwrap_or_else(|_| {
+        reqwest::Client::builder()
+            .tls_certs_only([])
+            .build()
+            .expect("an HTTP client that trusts nobody")
+    })
+}
+
 /// Exchanges a pairing credential (the `token=` fragment of a pairing link) for a bearer token.
 pub async fn pair(
     base: &Url,
@@ -50,7 +62,7 @@ pub async fn pair(
     let mut request = TokenExchangeRequest::pairing(credential);
     request.client_label = client_label.map(str::to_owned);
     request.client_device_type = Some("desktop".into());
-    let response = reqwest::Client::new()
+    let response = client()
         .post(endpoint(base, OAUTH_TOKEN_PATH)?)
         .form(&request)
         .send()
@@ -60,7 +72,7 @@ pub async fn pair(
 
 /// `GET /api/auth/session` with a bearer token: who the token is and which scopes it holds.
 pub async fn auth_session(base: &Url, token: &str) -> Result<AuthSessionState, HttpRequestError> {
-    let response = reqwest::Client::new()
+    let response = client()
         .get(endpoint(base, AUTH_SESSION_PATH)?)
         .bearer_auth(token)
         .send()
@@ -76,7 +88,7 @@ pub async fn post_json(
     path: &str,
     body: &serde_json::Value,
 ) -> Result<serde_json::Value, HttpRequestError> {
-    let response = reqwest::Client::new()
+    let response = client()
         .post(endpoint(base, path)?)
         .bearer_auth(token)
         .json(body)

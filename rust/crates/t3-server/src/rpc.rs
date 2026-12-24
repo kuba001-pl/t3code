@@ -305,7 +305,10 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
     match tag {
         "server.probe" => success(json!({"serverTime": crate::time::now_iso()})),
         "server.getConfig" => {
-            let mut config = server_config::build_config(&state.config_inputs(session), false);
+            let mut config = {
+                let found = state.discovery.for_config().await;
+                server_config::build_config(&state.config_inputs(session, found), false)
+            };
             if let Some(providers) = config["providers"].as_array_mut() {
                 let status = &state.orchestrator.providers.status;
                 status.attach_workspaces(providers);

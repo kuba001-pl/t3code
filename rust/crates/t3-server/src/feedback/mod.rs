@@ -238,7 +238,7 @@ static LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
 /// Serializes answers from their claim through settling their card.
 static ANSWERING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
 
-fn username() -> Option<String> {
+pub fn username() -> Option<String> {
     use std::os::unix::fs::MetadataExt as _;
     let uid = std::fs::metadata("/proc/self").ok()?.uid().to_string();
     std::fs::read_to_string("/etc/passwd")

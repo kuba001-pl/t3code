@@ -22,7 +22,7 @@ pub(super) fn ms(value: &Value) -> Option<i64> {
 }
 
 /// `isSnoozed` (`ProjectionStore`), as the sidebar decides it.
-pub(super) fn is_snoozed(shell: &Value, now_ms: i64) -> bool {
+pub(crate) fn is_snoozed(shell: &Value, now_ms: i64) -> bool {
     let Some(until) = ms(&shell["snoozedUntil"]) else {
         return false;
     };
@@ -48,7 +48,7 @@ pub(super) fn is_snoozed(shell: &Value, now_ms: i64) -> bool {
 }
 
 /// `backgroundWorkHoldsCompletion`.
-fn background_holds_completion(tasks: &Value) -> bool {
+pub(crate) fn background_holds_completion(tasks: &Value) -> bool {
     tasks.as_array().is_some_and(|tasks| {
         tasks.iter().any(|task| {
             task["awaited"] == true

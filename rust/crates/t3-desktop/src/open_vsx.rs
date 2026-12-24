@@ -280,7 +280,7 @@ async fn detail(
 
 /// `searchOpenVsxThemes`: up to eight themes that can be imported.
 pub async fn search(query: String, sort: Sort) -> Result<Vec<Extension>, String> {
-    let client = reqwest::Client::new();
+    let client = t3_client::http::client();
     let mut url = url::Url::parse(&format!("{API}/-/search")).map_err(|error| error.to_string())?;
     url.query_pairs_mut()
         .append_pair("query", &query)
@@ -730,7 +730,7 @@ fn checked_contributions(manifest: &Value) -> Result<Vec<&Value>, String> {
 
 /// `importOpenVsxThemeExtension`.
 pub async fn import(extension: Extension) -> Result<Vec<Value>, String> {
-    let client = reqwest::Client::new();
+    let client = t3_client::http::client();
     let manifest = get(
         &client,
         &extension.manifest_url,

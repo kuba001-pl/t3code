@@ -7,10 +7,13 @@
 //! interrupt) and ACP providers.
 
 pub mod auth;
+pub mod bootstrap;
 pub mod browser;
 pub mod cli;
+pub mod cloud;
 pub mod config;
 pub mod device;
+pub mod discovery;
 mod dpop;
 pub mod environment;
 pub mod feedback;
@@ -22,6 +25,7 @@ mod html_render;
 pub mod http;
 pub mod http_client;
 pub mod http_compression;
+mod lan;
 pub mod mcp;
 pub mod mcp_oauth;
 pub mod node_runtime;
@@ -32,6 +36,7 @@ pub mod peer;
 pub mod persistence;
 mod project_http;
 pub mod provider;
+mod request_log;
 pub mod review;
 pub mod rpc;
 pub mod scheduled_tasks;
@@ -89,6 +94,9 @@ pub struct AppState {
     pub finder: orchestration::find::Finder,
     pub settle_scripts: orchestration::settle_scripts::SettleScripts,
     pub traces: observability::Traces,
+    pub connect: Arc<cloud::Connect>,
+    pub discovery: Arc<discovery::Discovery>,
+    pub event_loop: Arc<observability::event_loop::EventLoopMonitor>,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -97,10 +105,17 @@ impl AppState {
     /// `ServerEnvironment.getDescriptor`: `environmentName` renames this environment live, and
     /// empty means the machine's name.
     pub fn descriptor(&self) -> Value {
-        environment::named(&self.machine_descriptor, &self.host.settings.get())
+        let mut descriptor =
+            environment::named(&self.machine_descriptor, &self.host.settings.get());
+        environment::add_runtime_fields(&mut descriptor, &self.connect.secrets);
+        descriptor
     }
 
-    pub fn config_inputs(&self, session: &auth::Session) -> server_config::ConfigInputs<'_> {
+    pub fn config_inputs(
+        &self,
+        session: &auth::Session,
+        found: discovery::Found,
+    ) -> server_config::ConfigInputs<'_> {
         server_config::ConfigInputs {
             config: &self.config,
             descriptor: self.descriptor(),
@@ -108,6 +123,8 @@ impl AppState {
             client: session.settings_client,
             upload_route: session.upload_route,
             scratch_root: workspace::projects::scratch_root(&self.db),
+            found,
+            last_stall: self.event_loop.latest_noticeable_stall(),
         }
     }
 
