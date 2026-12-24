@@ -15,6 +15,7 @@ mod session_files;
 mod sign_in;
 mod skills;
 mod text;
+mod transcript;
 mod usage;
 mod work;
 

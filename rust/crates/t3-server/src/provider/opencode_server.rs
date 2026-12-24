@@ -37,7 +37,7 @@ pub struct Conn {
     /// The owned process's exit code once it exits; a configured server never does.
     pub exited: watch::Receiver<Option<i32>>,
     /// `T3CODE_OPENCODE_PROBE_TIMEOUT_MS`.
-    longer_probes: Option<Duration>,
+    longer_probes: Option<String>,
 }
 
 /// An HTTP failure: the status (0 when the server was not reached) and the decoded body.
@@ -108,9 +108,7 @@ impl Conn {
             }),
             http,
             exited: watch::channel(None).1,
-            longer_probes: launch
-                .env_value("T3CODE_OPENCODE_PROBE_TIMEOUT_MS")
-                .map(str::to_owned),
+            longer_probes: launch.env_value("T3CODE_OPENCODE_PROBE_TIMEOUT_MS"),
         })
     }
 

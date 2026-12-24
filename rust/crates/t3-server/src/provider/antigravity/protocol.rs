@@ -199,7 +199,7 @@ fn sanitize(
     }
 }
 
-fn sanitized(value: &Value) -> Option<Value> {
+pub(super) fn sanitized(value: &Value) -> Option<Value> {
     let mut budget = Budget {
         nodes: 512,
         text: 64_000,
