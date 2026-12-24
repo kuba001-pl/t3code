@@ -323,6 +323,14 @@ impl Providers {
                 .await?;
                 decode_reply(&request, "OpenCode", &text)
             }
+            "antigravity" => {
+                let instance = self
+                    .status
+                    .antigravity(&chosen)
+                    .ok_or_else(|| "Antigravity text generation failed.".to_owned())?;
+                let text = instance.generate_text(&selection, &request.prompt).await?;
+                decode_reply(&request, "Antigravity", &text)
+            }
             "cursor" => super::agent_text::cursor(self, &chosen, &entry, &selection, &request)
                 .await
                 .map_err(GenError::from),

@@ -3475,7 +3475,13 @@ async fn run_turn(
         }
     }
     *lock(&session.subagents) = std::mem::take(&mut turn.subagents);
-    if session.process_gone.load(Ordering::Relaxed) {
+    // Without a result the CLI exited; the next turn resumes the session in a new process.
+    let was_gone = session
+        .process_gone
+        .fetch_or(result.is_none(), Ordering::Relaxed);
+    let is_gone = was_gone || result.is_none();
+    if is_gone {
+        *lock(&session.phase) = Some("launch");
         // With no CLI left, the session shows the next turn's launch (`nextTurnLaunches`).
         let at = finished
             .iter()
@@ -3525,8 +3531,7 @@ async fn run_turn(
         .clone()
         .filter(|_| status == "completed");
     *lock(&session.settled) = Some(turn);
-    let exited = result.is_none() && !session.process_gone.load(Ordering::Relaxed);
-    if exited || session.process_gone.load(Ordering::Relaxed) {
+    if is_gone || session.process_gone.load(Ordering::Relaxed) {
         let events = session.end_subagents(status == "interrupted");
         if !events.is_empty()
             && let Err(error) = engine.write(events, Vec::new()).await
@@ -3534,26 +3539,15 @@ async fn run_turn(
             eprintln!("claude: failed to end the closed CLI's subagents: {error}");
         }
     }
-    if exited {
-        // The CLI exited: the next turn resumes the session in a new process.
-        lock(&session.mcp).take();
-        providers
-            .claude
-            .by_session
-            .lock()
-            .await
-            .remove(&provider_session_id);
-    } else {
-        read_between_turns(
-            providers.clone(),
-            session.clone(),
-            started.thread_id.clone(),
-            started.run_id.clone(),
-            generation,
-            status == "completed" && session.suggests,
-        );
-        schedule_idle_stop(providers.clone(), session, provider_session_id, generation);
-    }
+    read_between_turns(
+        providers.clone(),
+        session.clone(),
+        started.thread_id.clone(),
+        started.run_id.clone(),
+        generation,
+        status == "completed" && session.suggests,
+    );
+    schedule_idle_stop(providers.clone(), session, provider_session_id, generation);
 }
 
 /// `claudeFocusRequestedPanePlugin`: the Claude Code mod that waits for the user in its own

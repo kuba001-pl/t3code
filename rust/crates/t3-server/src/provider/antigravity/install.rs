@@ -811,6 +811,18 @@ impl Installation {
             .map_err(|error| or_failed(error, "resolve", COULD_NOT_READ))
     }
 
+    /// `resolveCompatiblePath`: the `agy` on the PATH when this release can run it.
+    pub(crate) async fn compatible_path(&self, env: &Env) -> Option<Executable> {
+        match self.resolve_path(env).await? {
+            OnPath::Compatible(executable) => Some(executable),
+            OnPath::Incompatible(_) => None,
+        }
+    }
+
+    pub(crate) fn state(&self) -> Value {
+        lock(&self.state).wire()
+    }
+
     /// `acquire`: [`Self::resolve`], kept in place until the lease ends.
     pub(crate) async fn acquire(
         self: &Arc<Self>,

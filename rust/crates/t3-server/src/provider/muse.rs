@@ -775,11 +775,6 @@ pub(crate) async fn start_turn(
         schedule_idle_stop(providers.clone(), session, provider_session_id, generation);
         return Ok(());
     }
-    providers
-        .engine()
-        .write(handoffs.marked(&start, run_id, "inline"), Vec::new())
-        .await
-        .map_err(|error| failed(error.to_string()))?;
     let catalog = catalog(providers, &instance_id);
     let continuation = start.provider_continuation;
     let compact = !continuation && start.text.trim().to_lowercase() == "/compact";
@@ -955,9 +950,10 @@ pub(crate) async fn start_turn(
                 let workspace_roots: Vec<String> = std::iter::once(session.workspace_root.clone())
                     .chain(extra_roots)
                     .collect();
+                let shown = handoffs.prompt(&start.text);
                 let mut params = json!({
                     "input": input,
-                    "displayText": if start.text.is_empty() { "Image attachment" } else { start.text.as_str() },
+                    "displayText": if shown.is_empty() { "Image attachment" } else { shown.as_str() },
                     // Resumed sessions retain old roots; pin edits to the current checkouts.
                     "workspaceRoots": workspace_roots,
                     "ifBusy": "queue",
@@ -996,6 +992,9 @@ pub(crate) async fn start_turn(
             }
         }
     };
+    if admitted.is_ok() {
+        opening.extend(handoffs.marked(&start, run_id, "inline"));
+    }
     providers
         .engine()
         .write(opening, Vec::new())

@@ -110,15 +110,13 @@ impl Conn {
             exited: watch::channel(None).1,
             longer_probes: launch
                 .env_value("T3CODE_OPENCODE_PROBE_TIMEOUT_MS")
-                .and_then(|value| value.trim().parse().ok())
-                .filter(|millis| *millis <= 2_147_483_647)
-                .map(Duration::from_millis),
+                .map(str::to_owned),
         })
     }
 
     /// `resolveProviderProbeTimeoutMs`: a setting for slow machines only extends a deadline.
     pub(super) fn probe_timeout(&self, default: Duration) -> Duration {
-        self.longer_probes.map_or(default, |own| own.max(default))
+        super::status::probe_timeout(default, self.longer_probes.as_deref())
     }
 
     fn endpoint(&self, path: &str, query: &[(&str, &str)]) -> String {

@@ -159,6 +159,7 @@ pub mod stream_json;
 pub mod streaming;
 pub mod suggestions;
 pub mod text_generation;
+pub(crate) mod vendor_install;
 pub(crate) mod vendor_path;
 pub(crate) mod workspace_snapshots;
 
@@ -220,6 +221,9 @@ pub enum ProviderError {
     /// The provider has no resume of its own and there is nothing to send it (`resume-unsupported`).
     #[error("This provider cannot resume without a new message. Send a message to continue.")]
     ResumeUnsupported,
+    /// The start settled turns an earlier stop had left open: it begins again and reads them so.
+    #[error("The start has to begin again.")]
+    CutTurnSettled,
     /// An interrupt cancelled the start before it reached the running transition.
     #[error("The run was interrupted before its provider start.")]
     StartCancelled,
@@ -1348,6 +1352,7 @@ impl Providers {
             return;
         };
         auth::warm(self);
+        setup::follow_installs(self);
         let _guard = runtime.enter();
         self.status.follow_reports();
         let providers = self.clone();
@@ -1432,6 +1437,9 @@ impl Providers {
             None => self.start_with(&driver, start, run_id).await,
         };
         match started {
+            Err(ProviderError::CutTurnSettled) => {
+                return Box::pin(self.start_turn(run_id, will_retry)).await;
+            }
             Err(ProviderError::ResumeLost(reason)) => {
                 eprintln!(
                     "provider: recovering {driver} context in a fresh native session: {reason}"

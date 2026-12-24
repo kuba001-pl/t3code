@@ -10,11 +10,12 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use super::antigravity::install::Installation;
 use super::lock;
 
 const LATEST_VERSION_TIMEOUT: Duration = Duration::from_secs(4);
@@ -40,8 +41,10 @@ pub(crate) struct UpdateAction {
 }
 
 /// How the installer itself names its latest installable version (`lookupLatestVersion`).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) enum Lookup {
+    /// Google's channel for `agy`.
+    Antigravity(Arc<Installation>),
     /// `runProbe` whose trimmed stdout is the version (`mise latest`).
     MiseLatest {
         mise: String,
@@ -87,7 +90,7 @@ pub(crate) enum Lookup {
 }
 
 /// `ProviderMaintenanceCapabilities`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Capabilities {
     pub package_name: Option<String>,
     pub update: Option<UpdateAction>,
@@ -98,6 +101,16 @@ pub(crate) struct Capabilities {
     pub latest_version_cache_key: Option<String>,
     pub install_path: Option<String>,
     pub manual_command: Option<String>,
+    /// `managedUpdate`: T3's own installer brings the latest version.
+    pub managed: Option<Arc<Installation>>,
+    /// `requireVerifiedLatestVersion`: no update without knowing which version it brings.
+    pub verifies_latest: bool,
+}
+
+impl Capabilities {
+    pub fn can_update(&self) -> bool {
+        self.update.is_some() || self.managed.is_some()
+    }
 }
 
 /// `ProviderMaintenanceResolutionContext`.
@@ -377,6 +390,11 @@ struct HomebrewOwnership {
     cask: bool,
     name: String,
     prefix: String,
+}
+
+/// `homebrewOwnershipFromCommandPath` finds an owner.
+pub(crate) fn is_homebrew_path(real: &str) -> bool {
+    homebrew_ownership(real).is_some()
 }
 
 fn homebrew_ownership(real: &str) -> Option<HomebrewOwnership> {
@@ -792,6 +810,7 @@ impl Lookup {
                 Lookup::Pnpm { package, env } => pnpm_latest(package, env).await,
                 Lookup::Bun { package, env } => bun_latest(package, env).await,
                 Lookup::VitePlus { package, env } => vite_plus_latest(package, env).await,
+                Lookup::Antigravity(installation) => installation.channel_version().await,
                 Lookup::PlainHttp(url) => {
                     let text = http_text(url).await?;
                     let text = text.trim();
@@ -1640,11 +1659,17 @@ pub(crate) fn advisory(
     checked_at: Value,
     capabilities: &Capabilities,
 ) -> Value {
+    let is_behind = |current: &str, latest: &str| {
+        // The managed runtime can only move to the release on offer, so any other is behind it.
+        if capabilities.managed.is_some() {
+            current != latest
+        } else {
+            super::status_flavors::compare_versions(current, latest).is_lt()
+        }
+    };
     let (status, message) = match (current, latest) {
-        (Some(current), Some(latest))
-            if super::status_flavors::compare_versions(current, latest).is_lt() =>
-        {
-            let message = if capabilities.update.is_none() {
+        (Some(current), Some(latest)) if is_behind(current, latest) => {
+            let message = if !capabilities.can_update() {
                 match &capabilities.install_path {
                     Some(path) => format!(
                         "Version {latest} is out. T3 Code runs {path}; update it with the app or tool that installed it."
@@ -1669,7 +1694,7 @@ pub(crate) fn advisory(
         "currentVersion": current,
         "latestVersion": latest,
         "updateCommand": update_command,
-        "canUpdate": capabilities.update.is_some(),
+        "canUpdate": capabilities.can_update(),
         "canInstallVersion": targeted_update(capabilities, "0.0.0").is_some(),
         "checkedAt": checked_at,
         "message": message,

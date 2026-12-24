@@ -25,7 +25,7 @@ use super::profile::{Auth, Env};
 use super::sign_in::SignIn;
 use super::{session_files, skills, usage};
 use crate::orchestration::native_child_work::profile_dir;
-use crate::server_config::ServerConfig;
+use crate::config::ServerConfig;
 
 /// `USAGE_REFRESH_INTERVAL_MS`: each read launches agy.
 const USAGE_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -450,7 +450,6 @@ impl Instance {
         }
         let account = self.card.account();
         let limit = super::super::status::probe_timeout(
-            "antigravity",
             HEALTH_CHECK_TIMEOUT,
             super::profile::value(&self.env, "T3CODE_ANTIGRAVITY_PROBE_TIMEOUT_MS"),
         );
@@ -539,19 +538,21 @@ impl Instance {
             ));
         }
         let (installed, offered) = (installed?, offered?);
-        // The managed runtime can only move to the release on offer, so any other is behind it.
-        let is_current = installed == offered;
-        let message = "Install the update now or review provider settings.";
-        Some(json!({
-            "status": if is_current { "current" } else { "behind_latest" },
-            "currentVersion": installed,
-            "latestVersion": offered,
-            "updateCommand": null,
-            "canUpdate": true,
-            "canInstallVersion": false,
-            "checkedAt": checked_at,
-            "message": if is_current { Value::Null } else { json!(message) },
-        }))
+        let managed = self.managed_maintenance(Some(offered.clone()));
+        Some(maintenance::advisory(
+            Some(&installed),
+            Some(&offered),
+            checked_at,
+            &managed,
+        ))
+    }
+
+    fn managed_maintenance(&self, offered: Option<String>) -> Capabilities {
+        Capabilities {
+            latest_version: Some(offered),
+            managed: Some(self.installation.clone()),
+            ..Capabilities::default()
+        }
     }
 
     /// `resolveAntigravityPathMaintenance`: only Google's own standalone install updates itself.
@@ -565,7 +566,7 @@ impl Instance {
             .iter()
             .any(|path| maintenance::is_nix_store_path(path))
             || maintenance::is_homebrew_path(&shown)
-            || super::super::codex_managed::is_launcher(&real);
+            || super::super::codex_installation::is_launcher(&real);
         let homes = [
             Some(self.user_home.clone()),
             fs::canonicalize(&self.user_home).ok(),
@@ -594,25 +595,28 @@ impl Instance {
                 lock_key: format!("antigravity-path:{}", maintenance::normalize(&shown)),
                 env: Some(env),
             }),
+            latest_version: Some(None),
+            lookup: Some(maintenance::Lookup::Antigravity(self.installation.clone())),
             latest_version_cache_key: Some("antigravity-cli-manifest".to_owned()),
+            verifies_latest: true,
             ..Capabilities::default()
         }
     }
 
     /// `resolveMaintenance`: how this instance updates now.
-    pub(crate) async fn maintenance(&self) -> Updates {
+    pub(crate) async fn maintenance(&self) -> Capabilities {
         if !self.binary.is_empty() {
-            return Updates::Command(Capabilities::default());
+            return Capabilities::default();
         }
         if self.enabled
             && let Ok(executable) = self.installation.resolve("", &self.env).await
             && matches!(executable.source, Source::Path)
         {
-            return Updates::Command(self.path_maintenance(&executable.path));
+            return self.path_maintenance(&executable.path);
         }
         match self.installation.versions().await {
-            (Some(_), offered) => Updates::Managed(offered),
-            _ => Updates::Command(Capabilities::default()),
+            (Some(_), offered) => self.managed_maintenance(offered),
+            _ => Capabilities::default(),
         }
     }
 
@@ -881,12 +885,4 @@ impl Instance {
             _ => REFRESH_FAILED.to_owned(),
         })
     }
-}
-
-/// How an instance is brought up to date.
-pub(crate) enum Updates {
-    /// With a command, or by hand when there is none.
-    Command(Capabilities),
-    /// By T3's installer, to this version.
-    Managed(Option<String>),
 }

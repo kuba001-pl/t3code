@@ -1009,21 +1009,6 @@ pub(crate) async fn start_turn(
             *held = Some(providers.mcp.hold(credential));
         }
     }
-    // A thread binding to the session announces it at once; a turn on a bound thread
-    // republishes it once the thread has loaded.
-    if attached {
-        let payload = canonical_session(session.reported_payload());
-        engine
-            .write(
-                session_events(&start.thread_id, DRIVER, &instance_id, &payload, true),
-                Vec::new(),
-            )
-            .await
-            .map_err(|error| failed(error.to_string()))?;
-    }
-    if super::background_compaction::nothing_to_compact(providers, &start, run_id, None).await? {
-        return Ok(());
-    }
     let native = start.provider_thread["nativeThreadRef"]["nativeId"]
         .as_str()
         .map(str::to_owned);
@@ -1043,6 +1028,24 @@ pub(crate) async fn start_turn(
     if cut_turns.first().is_some_and(|turn| holds(turn)) {
         cut_turns.clear();
     }
+    // Asking whether Cursor kept a stopped request opens the agent without saying so.
+    let is_silent = !cut_turns.is_empty();
+    // A thread binding to the session announces it at once; a turn on a bound thread
+    // republishes it once the thread has loaded.
+    if attached {
+        let payload = canonical_session(session.reported_payload());
+        let mut events = session_events(&start.thread_id, DRIVER, &instance_id, &payload, true);
+        if is_silent {
+            events.truncate(1);
+        }
+        engine
+            .write(events, Vec::new())
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+    }
+    if super::background_compaction::nothing_to_compact(providers, &start, run_id, None).await? {
+        return Ok(());
+    }
     let mut emitted = Vec::new();
     let agent = open_agent(
         providers,
@@ -1050,26 +1053,11 @@ pub(crate) async fn start_turn(
         &start,
         native.as_deref(),
         store_cwd,
-        // Asking whether Cursor kept a stopped request opens the agent without saying so.
-        cut_turns.is_empty(),
+        !is_silent,
         &mut emitted,
     )
     .await
     .map_err(|error| start.load_failure(error))?;
-    if !attached {
-        let payload = canonical_session(session.reported_payload());
-        emitted.extend(session_events(
-            &start.thread_id,
-            DRIVER,
-            &instance_id,
-            &payload,
-            false,
-        ));
-    }
-    engine
-        .write(emitted, Vec::new())
-        .await
-        .map_err(|error| failed(error.to_string()))?;
     let checkpointed = async |run_id: Option<&str>| {
         let mut frame = json!({"type": "runCheckpointed"});
         if let Some(run_id) = run_id {
@@ -1089,7 +1077,22 @@ pub(crate) async fn start_turn(
     }
     if lost > 0 {
         providers.drop_cut_turns(&start, lost).await?;
+        return Err(ProviderError::CutTurnSettled);
     }
+    if !attached || is_silent {
+        let payload = canonical_session(session.reported_payload());
+        emitted.extend(session_events(
+            &start.thread_id,
+            DRIVER,
+            &instance_id,
+            &payload,
+            false,
+        ));
+    }
+    engine
+        .write(emitted, Vec::new())
+        .await
+        .map_err(|error| failed(error.to_string()))?;
     let handoffs = providers
         .prepare_handoffs(&start, &agent.agent_id, true, false)
         .await?;

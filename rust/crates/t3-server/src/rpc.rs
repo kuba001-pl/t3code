@@ -448,9 +448,10 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             }
         }
         "server.refreshProviders" => {
-            let providers =
-                crate::provider::workspace_snapshots::refresh_providers(state, &payload).await;
-            success(json!({"providers": providers}))
+            match crate::provider::workspace_snapshots::refresh_providers(state, &payload).await {
+                Ok(providers) => success(json!({"providers": providers})),
+                Err(error) => Reply::Exit(fail(error)),
+            }
         }
         "orchestration.subscribeShell" => {
             let Some(options) = shell_stream::Options::decode(&payload) else {
