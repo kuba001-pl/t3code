@@ -365,8 +365,7 @@ impl Tagger {
                 .ok()?
                 .clone()?
                 .ok()?;
-            if text.split('
-').all(|line| line.trim().is_empty()) {
+            if text.split('\n').all(|line| line.trim().is_empty()) {
                 return Some(text.to_owned());
             }
             let mut request = json!({

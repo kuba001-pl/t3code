@@ -5,7 +5,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 use t3_speech_native::transcribe::{
     Device, DeviceType, Error, Feature, Model, Placement, RunOptions, Stream, Transcribe,
-    VadSession, Window,
+    VadScores, VadSession, Window,
 };
 
 use super::audio::{AudioConfig, FRAME, SpeechAudio};
@@ -203,22 +203,21 @@ impl Recording {
 
     /// Scores the new audio with Silero; none when its answer does not fit the recording.
     fn score(&mut self, vad: &mut VadSession, pcm: Option<&[f32]>, is_final: bool) -> Option<()> {
-        let mut take = |scores: t3_speech_native::transcribe::VadScores, frames: usize| {
-            let probs: Vec<f64> = scores.probs.iter().map(|p| f64::from(*p)).collect();
-            let end = usize::try_from(scores.first_frame).ok()? + probs.len();
-            (self.audio.score(scores.first_frame, &probs) && end == frames).then_some(())
-        };
         if let Some(pcm) = pcm {
-            let scores = vad.feed(pcm).ok()?;
-            let samples = self.audio.samples();
-            take(scores, samples / FRAME)?;
+            let frames = self.audio.samples() / FRAME;
+            self.take_scores(&vad.feed(pcm).ok()?, frames)?;
         }
         if is_final {
-            let scores = vad.flush().ok()?;
-            let samples = self.audio.samples();
-            take(scores, samples.div_ceil(FRAME))?;
+            let frames = self.audio.samples().div_ceil(FRAME);
+            self.take_scores(&vad.flush().ok()?, frames)?;
         }
         Some(())
+    }
+
+    fn take_scores(&mut self, scores: &VadScores, frames: usize) -> Option<()> {
+        let probs: Vec<f64> = scores.probs.iter().map(|p| f64::from(*p)).collect();
+        let end = usize::try_from(scores.first_frame).ok()? + probs.len();
+        (self.audio.score(scores.first_frame, &probs) && end == frames).then_some(())
     }
 
     fn feed(

@@ -341,6 +341,9 @@ async fn supervise(
         let text = text[from..].trim();
         (!text.is_empty()).then(|| text.to_owned())
     });
+    let mut kill = async || {
+        let _ = killed.wait_for(|killed| *killed).await;
+    };
     let messages = async {
         while let Ok(message) = Message::receive(&mut stdout).await {
             shared.receive(message);
@@ -348,14 +351,14 @@ async fn supervise(
     };
     tokio::select! {
         () = messages => {}
-        _ = killed.wait_for(|killed| *killed) => {
+        () = kill() => {
             let _ = child.start_kill();
         }
     }
     // A worker that closed its output has nothing more to say; it may still have to be stopped.
     let status = tokio::select! {
         status = child.wait() => status,
-        _ = killed.wait_for(|killed| *killed) => {
+        () = kill() => {
             let _ = child.start_kill();
             child.wait().await
         }

@@ -30,3 +30,12 @@ pub(crate) fn words(text: &str) -> impl Iterator<Item = &str> {
 pub(crate) fn single_spaced(text: &str) -> String {
     words(text).collect::<Vec<_>>().join(" ")
 }
+
+/// A number as JSON has it from JavaScript: without a fraction when it has none.
+pub(crate) fn number(value: f64) -> serde_json::Value {
+    if value.fract() == 0.0 && value.abs() < 9e15 {
+        serde_json::json!(value as i64)
+    } else {
+        serde_json::json!(value)
+    }
+}
