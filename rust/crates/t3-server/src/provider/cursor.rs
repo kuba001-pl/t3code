@@ -125,6 +125,7 @@ struct Interrupted {
     agent: String,
     run_id: String,
     text: String,
+    message: Value,
     runtime_instructions: Option<String>,
 }
 
@@ -169,6 +170,9 @@ pub struct CursorSession {
     live: Mutex<Option<Arc<LiveAgent>>>,
     told: Mutex<Option<Told>>,
     interrupted: Mutex<Option<Interrupted>>,
+    /// The agent whose last run was a native resume: that run may stop before it checkpoints,
+    /// though the request it continued is still in the history.
+    resumed: Mutex<Option<String>>,
     blocked: Mutex<BTreeSet<String>>,
     startup_phase: Mutex<Option<String>>,
     active: Mutex<Option<Arc<ActiveTurn>>>,
@@ -841,6 +845,13 @@ fn resolve_user_message(
     })
 }
 
+/// How a stopped turn goes on without a message.
+enum Resume {
+    /// Cursor kept the request; the instructions it was sent with.
+    Native(Option<String>),
+    Replay(Interrupted),
+}
+
 /// A started SDK run.
 struct SentRun {
     send_id: u64,
@@ -855,6 +866,7 @@ async fn send(
     message: &Value,
     options: Value,
     summarize: bool,
+    resume: bool,
 ) -> Result<SentRun, WorkerFailure> {
     let send_id = live.worker.next_id();
     let items = live.worker.register_run(send_id);
@@ -865,12 +877,16 @@ async fn send(
         "message": message,
         "options": options,
         "summarize": summarize,
-        "resume": false,
+        "resume": resume,
         "listenBackgroundShells": true,
     });
     match live
         .worker
-        .request_with_id(send_id, frame, "run.start")
+        .request_with_id(
+            send_id,
+            frame,
+            if resume { "run.resume" } else { "run.start" },
+        )
         .await
     {
         Ok(started) => Ok(SentRun {
@@ -935,6 +951,7 @@ fn new_session(start: &RunStartContext, provider_session_id: &str) -> Arc<Cursor
         live: Mutex::new(None),
         told: Mutex::new(None),
         interrupted: Mutex::new(None),
+        resumed: Mutex::new(None),
         blocked: Mutex::new(BTreeSet::new()),
         startup_phase: Mutex::new(None),
         active: Mutex::new(None),
@@ -1084,18 +1101,40 @@ pub(crate) async fn start_turn(
     let interrupted = lock(&session.interrupted)
         .clone()
         .filter(|previous| previous.agent == agent.agent_id);
-    let dropped = match interrupted {
-        Some(previous) => {
-            let checkpointed = agent
-                .request(
-                    json!({"type": "runCheckpointed", "runId": previous.run_id}),
-                    "agent.run.get",
-                )
-                .await
-                .is_ok_and(|result| result == true);
-            (!checkpointed).then_some(previous)
+    let checkpointed = async |run_id: Option<&str>| {
+        let mut frame = json!({"type": "runCheckpointed"});
+        if let Some(run_id) = run_id {
+            frame["runId"] = json!(run_id);
         }
-        None => None,
+        agent
+            .request(frame, "agent.run.get")
+            .await
+            .is_ok_and(|result| result == true)
+    };
+    let dropped = match interrupted.clone() {
+        Some(previous) if !checkpointed(Some(&previous.run_id)).await => Some(previous),
+        _ => None,
+    };
+    // Cursor continues from its latest checkpoint, which only holds a stopped request once that
+    // run checkpointed; an earlier stop replays the request it dropped.
+    let resume = if !handoffs.resumes_natively(&start, true) {
+        None
+    } else if let Some(dropped) = dropped.clone() {
+        Some(Resume::Replay(dropped))
+    } else if interrupted.is_some()
+        || lock(&session.resumed).as_deref() == Some(agent.agent_id.as_str())
+        || checkpointed(None).await
+    {
+        Some(Resume::Native(
+            interrupted.and_then(|previous| previous.runtime_instructions),
+        ))
+    } else {
+        return super::record_failed_start(
+            &engine,
+            &started,
+            &ProviderError::ResumeUnsupported.to_string(),
+        )
+        .await;
     };
     let raw_text = handoffs.prompt(&start.text);
     let initially_blocked: BTreeSet<String> = lock(&session.blocked).clone();
@@ -1117,18 +1156,31 @@ pub(crate) async fn start_turn(
                 .as_ref()
                 .is_some_and(|(_, caps)| caps.iter().any(|c| c == "preview")),
         };
-        let prepared = match resolve_user_message(
-            providers,
-            &start,
-            &raw_text,
-            tools,
-            &delivered,
-            dropped.as_ref().map(|previous| previous.text.as_str()),
-        ) {
-            Ok(prepared) => prepared,
-            Err(detail) => break Err(detail),
+        let prepared = match &resume {
+            // A replay resends the stopped request as written, T3 instructions included.
+            Some(Resume::Replay(stopped)) => Prepared {
+                message: stopped.message.clone(),
+                prompt: Some(stopped.text.clone()),
+                runtime_instructions: stopped.runtime_instructions.clone(),
+            },
+            Some(Resume::Native(instructions)) => Prepared {
+                message: json!(""),
+                prompt: None,
+                runtime_instructions: instructions.clone(),
+            },
+            None => match resolve_user_message(
+                providers,
+                &start,
+                &raw_text,
+                tools,
+                &delivered,
+                dropped.as_ref().map(|previous| previous.text.as_str()),
+            ) {
+                Ok(prepared) => prepared,
+                Err(detail) => break Err(detail),
+            },
         };
-        let compacted = prepared.prompt.is_none();
+        let compacted = resume.is_none() && prepared.prompt.is_none();
         // Every inline server goes only here, read again each turn: Cursor checks an agent's
         // own servers against team MCP policy on every run.
         let mut turn_servers = super::cursor_skills::workspace_mcp_servers(
@@ -1152,7 +1204,8 @@ pub(crate) async fn start_turn(
         if !turn_servers.is_empty() {
             options["mcpServers"] = Value::Object(turn_servers);
         }
-        match send(&agent, &prepared.message, options, compacted).await {
+        let native = matches!(resume, Some(Resume::Native(_)));
+        match send(&agent, &prepared.message, options, compacted, native).await {
             Ok(run) => break Ok((run, prepared, tools, compacted)),
             Err(error) => {
                 let blocked = error.blocked_mcp_servers();
@@ -1179,20 +1232,28 @@ pub(crate) async fn start_turn(
     if !notice_servers.is_empty() {
         *lock(&session.blocked) = skipped;
     }
-    *lock(&session.told) = Some(Told {
-        agent: agent.agent_id.clone(),
-        orchestration: !compacted && (delivered.orchestration || tools.mcp),
-        device: !compacted && tools.device,
-        browser: !compacted && tools.browser,
-        background_wait: !compacted && (delivered.background_wait || tools.mcp),
-        runtime: if compacted {
-            None
-        } else {
-            delivered.runtime.clone()
-        },
-    });
+    // A resume sends no new instructions.
+    if resume.is_none() {
+        *lock(&session.told) = Some(Told {
+            agent: agent.agent_id.clone(),
+            orchestration: !compacted && (delivered.orchestration || tools.mcp),
+            device: !compacted && tools.device,
+            browser: !compacted && tools.browser,
+            background_wait: !compacted && (delivered.background_wait || tools.mcp),
+            runtime: if compacted {
+                None
+            } else {
+                delivered.runtime.clone()
+            },
+        });
+    }
     if !compacted {
-        *lock(&session.interrupted) = None;
+        // A native resume still continues the stopped request.
+        let native = matches!(resume, Some(Resume::Native(_)));
+        *lock(&session.resumed) = native.then(|| agent.agent_id.clone());
+        if !native {
+            *lock(&session.interrupted) = None;
+        }
     }
     let app_thread = {
         let thread_id = start.thread_id.clone();
@@ -1502,6 +1563,7 @@ async fn run_turn(
             agent: turn.agent_id.clone(),
             run_id: turn.native_run_id.clone(),
             text: prompt.clone(),
+            message: turn.message.clone(),
             runtime_instructions: if turn.compacted {
                 None
             } else {

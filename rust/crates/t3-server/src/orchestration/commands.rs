@@ -1570,6 +1570,8 @@ pub fn decide_message_dispatch(
             });
         }
     }
+    let resume = super::manual_resume::without_text(command);
+    let command = resume.as_ref().unwrap_or(command);
     let extra = |key: &str| command.extra.get(key).and_then(Value::as_str);
     if let Some(source) = extra("manualContinuationOfRunId") {
         super::limit_recovery::check_manual(

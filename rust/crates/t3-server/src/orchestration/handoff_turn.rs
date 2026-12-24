@@ -135,7 +135,7 @@ impl Records {
     }
 
     /// Attempts whose provider turn reached the provider (`isDeliveredProviderTurn`).
-    fn accepted_attempt_ids(&self) -> HashSet<&str> {
+    pub fn accepted_attempt_ids(&self) -> HashSet<&str> {
         self.provider_turns
             .iter()
             .filter(|turn| turn["promptDropped"] != json!(true))

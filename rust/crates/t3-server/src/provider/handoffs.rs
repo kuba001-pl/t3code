@@ -8,6 +8,7 @@ use serde_json::Value;
 use super::{ProviderError, Providers, RunStartContext, failed};
 use crate::orchestration::handoff::{self, Delivery, Planned};
 use crate::orchestration::handoff_turn::{self as turn, Records};
+use crate::orchestration::manual_resume;
 use crate::orchestration::sink::Event;
 use crate::orchestration::start_note;
 use crate::orchestration::str_field;
@@ -27,6 +28,8 @@ pub(crate) struct Handoffs {
     pub note: String,
     /// The native thread the prompt goes to.
     pub native_thread_id: String,
+    /// The run resumes a stopped turn and has no message of its own.
+    resume: bool,
 }
 
 impl Handoffs {
@@ -134,10 +137,34 @@ impl Handoffs {
         self.with_context(text, None)
     }
 
+    /// Whether the provider continues its stopped turn by itself. A resume that has to tell the
+    /// agent something is an ordinary prompt; `inline`: the prompt carries the history.
+    pub fn resumes_natively(&self, start: &RunStartContext, inline: bool) -> bool {
+        self.resume
+            && start.attachments.is_empty()
+            && self
+                .context(
+                    self.delivery
+                        .as_ref()
+                        .filter(|_| inline)
+                        .map(Delivery::context),
+                )
+                .is_empty()
+    }
+
     fn with_context(&self, text: &str, history: Option<String>) -> String {
         if handoff::is_slash_command("user", text) {
             return text.to_owned();
         }
+        let text = if self.resume && text.is_empty() {
+            manual_resume::RESUME_PROMPT
+        } else {
+            text
+        };
+        handoff::with_inline_context(&self.context(history), text)
+    }
+
+    fn context(&self, history: Option<String>) -> String {
         let side_chat = self
             .side_chat
             .as_ref()
@@ -147,8 +174,13 @@ impl Handoffs {
             .flatten()
             .filter(|part| !part.is_empty())
             .collect();
-        handoff::with_inline_context(&context.join("\n\n"), text)
+        context.join("\n\n")
     }
+}
+
+/// The drivers with a resume of their own (`ProviderAdapterV2SessionRuntime.resumeTurn`).
+fn resumes_turns(driver: &str) -> bool {
+    matches!(driver, "codex" | "claudeAgent" | "cursor" | "opencode")
 }
 
 impl Providers {
@@ -196,10 +228,11 @@ impl Providers {
         let text = start.text.clone();
         let recover = start.recover;
         let attachments = start.attachments.clone();
+        let resume = start.resume;
         let model = self.model_context(start);
         let native = native.to_owned();
         let native_thread_id = native.clone();
-        let (events, recovery_item, planned, context_usage, side_chat, note) = self
+        let (events, recovery_item, planned, context_usage, side_chat, note, carries) = self
             .engine
             .write_raw(move |connection| {
                 let records = Records::load(connection, &thread_id)?;
@@ -276,14 +309,25 @@ impl Providers {
                     can_inject,
                     &delivered,
                 );
-                let carried = usage.carried.unwrap_or(Value::Null);
-                Ok(((events, item, planned, carried, side_chat, note), None))
+                let carries = !handoffs.is_empty()
+                    || !attachments.is_empty()
+                    || side_chat.is_some()
+                    || !note.is_empty();
+                let usage = usage.carried.unwrap_or(Value::Null);
+                Ok((
+                    (events, item, planned, usage, side_chat, note, carries),
+                    None,
+                ))
             })
             .await?;
         self.engine
             .write(events, Vec::new())
             .await
             .map_err(|error| failed(error.to_string()))?;
+        let driver = str_field(&start.provider_thread, "driver").unwrap_or_default();
+        if resume && !carries && !resumes_turns(driver) {
+            return Err(ProviderError::ResumeUnsupported);
+        }
         let delivery = match planned.map_err(failed)? {
             Planned::Nothing => None,
             Planned::Deliver(delivery) => Some(delivery),
@@ -295,6 +339,7 @@ impl Providers {
             side_chat,
             note,
             native_thread_id,
+            resume,
         })
     }
 }

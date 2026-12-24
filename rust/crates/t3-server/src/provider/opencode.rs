@@ -2337,7 +2337,12 @@ pub(crate) async fn start_turn(
         session_id,
         turn_id,
         prompt_id,
-        text: handoffs.prompt(&start.text),
+        // OpenCode goes on with the conversation it has when a prompt brings nothing.
+        text: if handoffs.resumes_natively(&start, true) {
+            String::new()
+        } else {
+            handoffs.prompt(&start.text)
+        },
         attachments: start.attachments.clone(),
         directory: start.cwd.clone(),
     };

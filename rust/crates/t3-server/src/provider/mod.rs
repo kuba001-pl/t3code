@@ -53,6 +53,7 @@ mod claude_compaction;
 mod claude_echo;
 mod claude_fork;
 mod claude_goals;
+mod claude_history;
 mod claude_launch;
 mod claude_memory_undo;
 mod claude_modes;
@@ -176,6 +177,7 @@ use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::commands::{self, canonical_provider_thread, checkpoint_capture_effect};
 use crate::orchestration::engine::{CommitError, Engine, Published, Refusal};
 use crate::orchestration::lost_runtime::{self, Released};
+use crate::orchestration::manual_resume;
 use crate::orchestration::mutations::canonical_thread;
 use crate::orchestration::sink::{Effect, Event, read_payload};
 use crate::orchestration::start_note;
@@ -213,6 +215,9 @@ pub enum ProviderError {
     /// `ProviderAdapterInterruptTimeoutError`: the agent may still be running.
     #[error("{0}")]
     Unresponsive(String),
+    /// The provider has no resume of its own and there is nothing to send it (`resume-unsupported`).
+    #[error("This provider cannot resume without a new message. Send a message to continue.")]
+    ResumeUnsupported,
     /// An interrupt cancelled the start before it reached the running transition.
     #[error("The run was interrupted before its provider start.")]
     StartCancelled,
@@ -787,6 +792,8 @@ pub(crate) struct RunStartContext {
     pub will_retry: bool,
     /// The run a provider asked for to ingest work its agent started on its own.
     pub provider_continuation: bool,
+    /// Continue the turn that was stopped (`manualResume`), whose message the provider has.
+    pub resume: bool,
     /// The app started the run for a delegated task that ended (`acpIsAppOwnedWakeTurn`).
     pub app_wake: bool,
     /// The native session was lost: this start opens a fresh one and carries the history.
@@ -907,8 +914,28 @@ fn load_run_start(
         .optional()?
         .and_then(|payload| parse_payload(&payload).ok())
         .unwrap_or(Value::Null);
-    let raw_text = str_field(&message, "text").unwrap_or_default().to_owned();
-    let mut attachments = attachments::of_message(&message);
+    // A resume of a run whose message never reached the provider sends that message.
+    let mut resume = manual_resume::is_resume(&run, &attempt);
+    let mut unsent = None;
+    if resume {
+        let records = crate::orchestration::handoff_turn::Records::load(connection, &thread_id)?;
+        if let Some(source) = manual_resume::unsent_source(&records, &run) {
+            unsent = read_payload(
+                connection,
+                "orchestration_v2_projection_messages",
+                "message_id",
+                str_field(source, "userMessageId").unwrap_or_default(),
+            )?;
+            resume = unsent.is_none();
+        }
+    }
+    let content = unsent.as_ref().unwrap_or(&message);
+    let raw_text = str_field(content, "text").unwrap_or_default().to_owned();
+    let mut attachments = if resume {
+        Vec::new()
+    } else {
+        attachments::of_message(content)
+    };
     let own_attachments = attachments.len();
     // A missed run's images ride ahead of this prompt's (`prepareRetryHandoff`).
     if !crate::orchestration::handoff::is_slash_command("user", &raw_text) {
@@ -925,12 +952,12 @@ fn load_run_start(
         missed.append(&mut attachments);
         attachments = missed;
     }
-    let context_records = message["context"]["records"]
+    let context_records = content["context"]["records"]
         .as_array()
         .cloned()
         .unwrap_or_default();
     let text = crate::orchestration::handoff::with_sender_note(
-        &message,
+        content,
         &crate::orchestration::composer_context::project_for_provider(&raw_text, &context_records),
     );
     // A turn asked for a result is told its shape and how to hand it back.
@@ -987,6 +1014,7 @@ fn load_run_start(
         app_wake: message["createdBy"] == "agent" && message["creationSource"] == "server",
         provider_continuation: message["createdBy"] == "agent"
             && message["creationSource"] == "provider",
+        resume,
         recover: false,
     };
     Ok((start, worktree))

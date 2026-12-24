@@ -889,6 +889,7 @@ pub(super) async fn apply(
     if start.native_fork.is_some()
         || run["freshContext"] == true
         || !run["restartContinuationOfRunId"].is_null()
+        || manual_resume::is_resume(run, &start.attempt)
         || start.attempt["reason"] == "steering_restart"
         || start.provider_thread["status"] == "error"
     {

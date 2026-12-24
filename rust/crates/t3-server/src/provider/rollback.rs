@@ -65,6 +65,7 @@ impl RollbackTarget<'_> {
             native_fork: None,
             will_retry: false,
             provider_continuation: false,
+            resume: false,
             app_wake: false,
             recover: false,
         }

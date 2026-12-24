@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 
 use super::claude_adapter::{self, ClaudeContext, ClaudeTurn, Pending};
 use super::claude_catalog::Scope;
+use super::claude_history;
 use super::claude_launch::{self, LaunchArgs};
 use super::claude_tasks;
 use super::claude_tools;
@@ -465,6 +466,7 @@ fn session_args(
     attachments: &str,
     native_id: &str,
     resume: bool,
+    head: Option<&str>,
     t3_mcp: bool,
     tools: Option<&crate::mcp::sessions::McpTools>,
 ) -> Vec<String> {
@@ -509,7 +511,7 @@ fn session_args(
     for directory in launch.plugin_directories() {
         args.push(format!("--plugin-dir={directory}"));
     }
-    if let Some(head) = conversation_head(start) {
+    if let Some(head) = head {
         args.push(format!("--resume-session-at={head}"));
     }
     if !resume {
@@ -910,6 +912,8 @@ struct ActiveTurn {
     instance_id: String,
     /// The prompt's uuid; a continuation sends none.
     prompt_uuid: Option<String>,
+    /// Claude's own continuation of a stopped turn: whatever it does first belongs to this turn.
+    continues: bool,
     /// Steers Claude has not started yet (`pendingSteers`).
     steers: Mutex<Vec<Steer>>,
     /// Every steer sent this turn, read or not (`steerUuids`).
@@ -1474,6 +1478,7 @@ async fn open_session(
     reported: Option<&'static str>,
     applied_title: Option<String>,
     scope: &Arc<Scope>,
+    continues: bool,
 ) -> Result<Arc<ClaudeSession>, ProviderError> {
     let base = launch_base(&instance_entry(
         &providers.engine().config,
@@ -1501,16 +1506,31 @@ async fn open_session(
         .map(|(credential, _)| providers.mcp.hold(credential));
     let mcp_servers = t3_mcp_servers(prepared.as_ref().map(|(credential, _)| credential));
     let attachments = providers.engine().config.state_dir.join("attachments");
+    let head = conversation_head(start);
+    let point = if continues && resume {
+        claude_history::resume_point(
+            super::claude_fork::config_dir(&base.env).as_deref(),
+            &native_id,
+            head,
+        )
+    } else {
+        claude_history::ResumePoint::default()
+    };
     let args = session_args(
         start,
         &plan,
         &attachments.display().to_string(),
         &native_id,
         resume,
+        point.at.as_deref().or(head),
         mcp_servers.is_some(),
         prepared.as_ref().map(|(credential, _)| &credential.tools),
     );
     let mut env = base.env.clone();
+    if continues && !point.ends_on_failed_request {
+        env.push(("CLAUDE_CODE_RESUME_INTERRUPTED_TURN".into(), "1".into()));
+        env.push(("CLAUDE_CODE_RESUME_REASON".into(), "user_resume".into()));
+    }
     env.push(("T3CODE_THREAD_ID".into(), start.thread_id.clone()));
     env.push((
         "CLAUDE_CODE_TASK_LIST_ID".into(),
@@ -1939,8 +1959,7 @@ pub(crate) async fn start_turn(
             .map(|session| session.native_id())
             .or_else(|| thread_native.map(str::to_owned))
     };
-    let resume = live.is_none()
-        && recorded.is_some()
+    let resumable = recorded.is_some()
         && (!reset || head.is_some() || start.provider_turn_ordinal > 1 || forked.is_some());
     let native_id = recorded.unwrap_or_else(ids::uuid);
     let unopened = lock(&providers.claude.unopened).remove(&provider_session_id);
@@ -1969,6 +1988,16 @@ pub(crate) async fn start_turn(
     let handoffs = providers
         .prepare_handoffs(&start, &native_id, true, false)
         .await?;
+    // Claude continues a stopped turn only as it loads the session, so a live process makes way.
+    let continues = handoffs.resumes_natively(&start, true);
+    if continues && let Some(session) = live.take() {
+        blocked = session.runs_background_work();
+        if !blocked {
+            session.process_gone.store(true, Ordering::Relaxed);
+            session.close().await;
+        }
+    }
+    let resume = live.is_none() && resumable;
     let prompt = scope.prompt_text(&start.run["modelSelection"], &handoffs.prompt(&start.text));
     // The prompt's encoded size (and any images or PDFs) counts against Claude's attachment budget.
     let used = &start.provider_thread["nativeMetadata"]["claudeAttachmentBudget"];
@@ -1976,17 +2005,21 @@ pub(crate) async fn start_turn(
         used["bytesUsed"].as_i64().unwrap_or(0),
         used["pagesUsed"].as_i64().unwrap_or(0),
     );
-    let mut user_content = super::claude_attachments::user_content(
-        &providers.engine().config.attachments_dir(),
-        &prompt,
-        &start.attachments,
-        used_bytes,
-        used_pages,
-    )
-    .map_err(failed)?;
+    let mut user_content = if continues {
+        super::claude_attachments::UserContent::text(claude_history::RESUME_PROMPT)
+    } else {
+        super::claude_attachments::user_content(
+            &providers.engine().config.attachments_dir(),
+            &prompt,
+            &start.attachments,
+            used_bytes,
+            used_pages,
+        )
+        .map_err(failed)?
+    };
     let delivered = start.provider_thread["nativeMetadata"][DELIVERED_NOTES].clone();
     let mut app_notes = None;
-    if !start.provider_continuation {
+    if !start.provider_continuation && !continues {
         let notes = super::app_context::of_thread(providers, &start.thread_id).await;
         if let Some(bytes) = super::app_context::add(&mut user_content.content, &notes, &delivered)
         {
@@ -2070,6 +2103,7 @@ pub(crate) async fn start_turn(
                     reported,
                     applied_title,
                     &scope,
+                    continues,
                 )
                 .await
             };
@@ -2297,6 +2331,7 @@ pub(crate) async fn start_turn(
         root_node_id: turn.ctx.root_node_id.clone(),
         provider_thread: Mutex::new(thread.clone()),
         app_notes: Mutex::new(app_notes),
+        continues,
     });
     *lock(&session.active) = Some(active.clone());
     // Frames answering this prompt are the turn's, not the idle reader's.
@@ -2911,7 +2946,9 @@ async fn run_turn(
     } else {
         super::claude_echo::WakeReplay::default()
     };
-    let mut gate = super::claude_echo::PromptGate::new(active.prompt_uuid.clone());
+    let mut gate = super::claude_echo::PromptGate::new(
+        active.prompt_uuid.clone().filter(|_| !active.continues),
+    );
     let mut released: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
     let mut wake_shown = !turn.continuation;
     let mut wake_started = !turn.continuation;

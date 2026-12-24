@@ -584,6 +584,9 @@ async fn start_run(
                 crate::provider::ProviderError::SessionOpen(_) => StartFailure::SessionOpen,
                 crate::provider::ProviderError::ThreadLoad(_) => StartFailure::ThreadLoad,
                 crate::provider::ProviderError::TurnRecovery(_) => StartFailure::TurnRecovery,
+                crate::provider::ProviderError::ResumeUnsupported => {
+                    StartFailure::ResumeUnsupported
+                }
                 _ => StartFailure::Other,
             },
         ),
@@ -594,7 +597,7 @@ async fn start_run(
         .read(move |connection| start_untouched(connection, &owned_run))
         .await
         .unwrap_or(false);
-    if will_retry && untouched {
+    if will_retry && untouched && failure != StartFailure::ResumeUnsupported {
         return Err(message);
     }
     eprintln!("provider turn start failed for run {run_id}: {message}");
@@ -1534,6 +1537,8 @@ enum StartFailure {
     ThreadLoad,
     /// `provider-turn-recovery-failure`: "Provider turn recovery failed".
     TurnRecovery,
+    /// `resume-unsupported`: "Native resume is unavailable".
+    ResumeUnsupported,
     /// `SessionOpen`, for a session whose folder is gone.
     SessionWorkspaceMissing,
     /// "Couldn't recreate thread workspace".
@@ -1621,6 +1626,9 @@ async fn fail_run(
                 "Couldn't set up restored workspace",
             ),
             StartFailure::GaveUp => ("provider-turn-start-failure", "Turn failed to start"),
+            StartFailure::ResumeUnsupported => {
+                ("resume-unsupported", "Native resume is unavailable")
+            }
             StartFailure::TurnRecovery => (
                 "provider-turn-recovery-failure",
                 "Provider turn recovery failed",

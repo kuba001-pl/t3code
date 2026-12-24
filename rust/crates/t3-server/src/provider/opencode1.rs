@@ -1931,9 +1931,22 @@ pub(super) async fn start_turn(
 
     // The adapter's own record carries no context usage; only the run start's write does.
     started.provider_thread["contextUsage"] = Value::Null;
-    let text = handoffs.prompt(&start.text);
+    // OpenCode goes on with the conversation it has when a prompt brings nothing.
+    let resumes = handoffs.resumes_natively(&start, true);
+    let text = if resumes {
+        String::new()
+    } else {
+        handoffs.prompt(&start.text)
+    };
     let begun = session
-        .begin_turn(&start, started.clone(), &session_id, own_thread_id, text)
+        .begin_turn(
+            &start,
+            started.clone(),
+            &session_id,
+            own_thread_id,
+            text,
+            resumes,
+        )
         .await;
     let (turn, prompt) = match begun {
         Ok(begun) => begun,
@@ -2013,6 +2026,7 @@ impl Session {
         session_id: &str,
         own_thread_id: Option<String>,
         text: String,
+        resumes: bool,
     ) -> Result<(u64, Option<Prompt>), String> {
         let providers = self.providers.upgrade().ok_or(STREAM_GONE)?;
         let ready = || {
@@ -2041,7 +2055,7 @@ impl Session {
         self.note_compaction_model(session_id, start.model()).await;
         let continuation = start.provider_continuation;
         let compaction = !continuation && text.trim() == "/compact" && start.attachments.is_empty();
-        let parts = if continuation || compaction {
+        let parts = if continuation || compaction || resumes {
             Vec::new()
         } else {
             let parts = prompt_parts(&providers, &text, &start.attachments);

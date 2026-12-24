@@ -108,6 +108,8 @@ struct Starting {
     inline: bool,
     /// The prompt with its history and notes.
     prompt: String,
+    /// Codex continues the stopped turn by itself, without a prompt.
+    resumes: bool,
 }
 
 impl Starting {
@@ -294,8 +296,8 @@ impl Starting {
     async fn first_turn(&mut self) -> Result<Opening, Refused> {
         let raw = self.start.raw_text.clone();
         // A note about lost work makes a continuation an ordinary prompt.
-        let continuation =
-            self.start.run["restartContinuationOfRunId"].is_string() && raw == CONTINUE_PROMPT;
+        let continuation = self.resumes
+            || self.start.run["restartContinuationOfRunId"].is_string() && raw == CONTINUE_PROMPT;
         let attachments = self.start.attachments.len();
         if attachments == 0 && raw.trim().eq_ignore_ascii_case("/compact") {
             return self.compact().await;
@@ -1055,6 +1057,7 @@ pub(crate) async fn start_turn(
         }
     }
 
+    let resumes = handoffs.resumes_natively(&start, inline);
     // A fork reaches its first turn without being started or resumed.
     if forked.is_some() {
         lock(&session.phase)
@@ -1081,6 +1084,7 @@ pub(crate) async fn start_turn(
         handoffs,
         inline,
         prompt,
+        resumes,
     }
     .open()
     .await;
