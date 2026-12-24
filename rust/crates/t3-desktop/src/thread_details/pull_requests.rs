@@ -552,6 +552,7 @@ impl ThreadDetails {
                         .flex_1()
                         .min_w_0()
                         .line_clamp(2)
+                        .text_ellipsis()
                         .child(text(detail, "title").to_owned()),
                 )
                 .tooltip(pr_tip(detail.clone(), theme.clone()))
@@ -1080,6 +1081,7 @@ impl ThreadDetails {
                             .flex_1()
                             .min_w_0()
                             .line_clamp(2)
+                            .text_ellipsis()
                             .child(title.to_owned()),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {

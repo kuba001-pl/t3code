@@ -1359,6 +1359,7 @@ impl Composer {
                                     div()
                                         .text_color(muted)
                                         .line_clamp(3)
+                                        .text_ellipsis()
                                         .child(status_message(provider)),
                                 )
                                 .child(
@@ -1592,6 +1593,7 @@ impl Composer {
                         .children(choice.description.clone().map(|text| {
                             div()
                                 .line_clamp(2)
+                                .text_ellipsis()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .child(text)

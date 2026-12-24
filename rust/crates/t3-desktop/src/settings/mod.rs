@@ -462,7 +462,8 @@ pub fn available(item: &SearchItem, settings: &Value) -> bool {
     let flag = |name: &str| item.flags.get(name).and_then(Value::as_bool) == Some(true);
     let secret_providers = secret_providers_enabled(settings);
     let mcp_gateway = settings["mcpGatewayEnabled"].as_bool() == Some(true);
-    !(flag("desktopOnly")
+    let ported = item.id == "quit-confirmation";
+    !((flag("desktopOnly") && !ported)
         || flag("releaseChannelOnly")
         || flag("macOnly")
         || flag("windowsOnly")

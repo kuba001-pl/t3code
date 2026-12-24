@@ -216,6 +216,7 @@ impl Minimap {
                     div()
                         .mt_1()
                         .line_clamp(3)
+                        .text_ellipsis()
                         .text_color(theme.muted_foreground)
                         .child(reply)
                 }))

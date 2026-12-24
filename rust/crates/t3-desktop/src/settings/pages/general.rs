@@ -153,6 +153,19 @@ pub fn render(
             theme,
             cx,
         ),
+        view.select_row(
+            "quit-confirmation",
+            t("Hold mode also quits on two quick presses."),
+            "confirmQuit",
+            choices(&[
+                ("direct", "Direct"),
+                ("hold", "Hold"),
+                ("double-click", "Double press"),
+            ]),
+            160.,
+            theme,
+            cx,
+        ),
     ];
 
     let display = vec![

@@ -67,6 +67,52 @@ fn skipped_runs(
         .render(theme)
 }
 
+/// `AgentFeedbackRow`: only where every machine in scope honors it.
+fn agent_feedback(
+    view: &SettingsView,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> Option<AnyElement> {
+    const ID: &str = "agent-feedback";
+    const KEY: &str = "agentFeedback";
+    if view.targets(cx).is_empty()
+        || !view.project_scope(cx).is_empty()
+        || !super::storage::supported(view, KEY, cx)
+    {
+        return None;
+    }
+    let mixed = view.mixed(KEY, cx);
+    let mode = view.value(KEY, cx)["mode"].clone();
+    let about = if mixed {
+        t("The selected machines use different agent feedback modes.")
+    } else {
+        match mode.as_str() {
+            Some("on-request") => t(
+                "When you ask, agents show you a short report about T3 Code and send it to the T3 team if you approve.",
+            ),
+            Some("auto") => t(
+                "Agents also report T3 Code problems they hit on their own, such as a T3 tool that failed.",
+            ),
+            _ => t("Agents send no feedback to the T3 team."),
+        }
+    };
+    let current = if mixed { t("Mixed").into() } else { mode };
+    let modes = super::choices(&[
+        ("off", "Off"),
+        ("on-request", "When I ask"),
+        ("auto", "Automatic"),
+    ]);
+    let select = view.select(ID, &current, modes, 160., theme, cx, |this, mode, cx| {
+        this.update(vec![(KEY, serde_json::json!({ "mode": mode }))], cx);
+    });
+    let row = Row::new(title(ID))
+        .description(about)
+        .reset(view.reset_for(ID, KEY, theme, cx))
+        .control(select)
+        .render(theme);
+    Some(row)
+}
+
 pub fn labs(
     view: &mut SettingsView,
     theme: &Theme,
@@ -81,21 +127,22 @@ pub fn labs(
     let guest = widgets::with_link(&guest_before, access, &guest_after);
     let devices = link("labs-devices-link", t("Devices"), theme)
         .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Devices, cx)));
-    let simlock_words = tr_pieces!(
+    let pool = link("labs-simlock-link", "Simlock", theme)
+        .on_click(|_, _, cx| cx.open_url("https://incubator.callstack.com/simlock/"));
+    let (mut pool, mut devices) = (Some(pool), Some(devices));
+    let simlock = tr_pieces!(
         "Let the Device panel lease simulators and emulators from your own Simlock pool, added in Devices. An alpha that may change or break. T3 Code never installs Simlock."
     );
-    let devices_at = simlock_words
-        .iter()
-        .position(|piece| piece.mark == Some(2))
-        .unwrap_or(0);
-    let words = |pieces: &[crate::i18n::Piece]| -> String {
-        pieces.iter().map(|piece| piece.text.as_str()).collect()
-    };
-    let simlock = widgets::with_link(
-        &words(&simlock_words[..devices_at]),
-        devices,
-        &words(&simlock_words[devices_at + 1..]),
-    );
+    let simlock = widgets::with_links(simlock.into_iter().map(|piece| {
+        let link = match piece.mark {
+            Some(1) => pool.take(),
+            Some(2) => devices.take(),
+            _ => None,
+        };
+        link.map_or(widgets::Part::Words(piece.text), |link| {
+            widgets::Part::Link(link.into_any_element())
+        })
+    }));
     let skipped_runs = view
         .bool("workflowsEnabled", cx)
         .then(|| skipped_runs(view, theme, window, cx));
@@ -162,6 +209,7 @@ pub fn labs(
             cx,
         ),
     ]);
+    beta.extend(agent_feedback(view, theme, cx));
     vec![page_section("beta", t("Beta"), beta, theme)]
 }
 

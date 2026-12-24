@@ -37,6 +37,7 @@ use crate::{
 };
 
 pub mod navigation;
+mod quit;
 
 pub struct Workspace {
     pub session: Entity<Session>,
@@ -80,6 +81,7 @@ pub struct Workspace {
     pub announcer: Entity<crate::announce::Announcer>,
     window_title: String,
     pub toasts: Entity<crate::toast::Toasts>,
+    quit: quit::QuitShortcut,
     /// The settings modal (`/settings/...`), and the one playing its close transition.
     pub settings: Option<Entity<crate::settings::SettingsView>>,
     pub usage: Option<Entity<crate::usage::UsageView>>,
@@ -858,6 +860,7 @@ impl Workspace {
             announcer,
             window_title: String::new(),
             toasts,
+            quit: quit::QuitShortcut::default(),
             settings: None,
             usage: None,
             _usage_events: None,
@@ -2414,8 +2417,15 @@ impl Render for Workspace {
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
             .on_mouse_move(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
             .on_scroll(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
+            .capture_key_up(cx.listener(|this, event: &gpui_kit::KeyUpEvent, _, cx| {
+                this.quit_key_up(event, cx);
+            }))
             .capture_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
                 this.record_interaction(cx);
+                if this.quit_key_down(event, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 // A fresh undo notice owns mod+z even in a text field, until another key
                 // (`threadUndoClaimsShortcut`).
                 let keys = &event.keystroke;
@@ -2535,6 +2545,7 @@ impl Render for Workspace {
             )
             .on_modifiers_changed(cx.listener(
                 |this, event: &gpui_kit::ModifiersChangedEvent, window, cx| {
+                    this.quit_modifiers(event, cx);
                     let mut stack = window.context_stack().into_iter();
                     let taken = this.is_covered()
                         || stack.any(|within| {
@@ -2773,6 +2784,7 @@ impl Render for Workspace {
         .children(self.confirm_dialog(cx))
         .child(self.toasts.clone())
         .child(self.announcer.clone())
+        .children(self.quit_hint(&theme))
         // Painted last: closes the automation frame log's timing of this frame.
         .child(
             gpui_kit::canvas(

@@ -548,7 +548,7 @@ fn keep_when(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsView>)
 }
 
 /// Every machine a change goes to has it.
-fn supported(view: &SettingsView, capability: &str, cx: &Context<SettingsView>) -> bool {
+pub(super) fn supported(view: &SettingsView, capability: &str, cx: &Context<SettingsView>) -> bool {
     let host = view.host.read(cx);
     (view.targets(cx).iter()).all(|key| host.machine(*key).supports(capability))
 }

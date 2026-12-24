@@ -2186,7 +2186,7 @@ impl WorkflowsView {
                     choice
                         .description
                         .as_ref()
-                        .map(|text| xs(muted).line_clamp(2).child(text.clone())),
+                        .map(|text| xs(muted).line_clamp(2).text_ellipsis().child(text.clone())),
                 )
         });
         let reason = self.runs.reason.as_ref().map(|(_, input)| {

@@ -2846,6 +2846,7 @@ fn trace_sections(
                         div()
                             .min_w_0()
                             .line_clamp(2)
+                            .text_ellipsis()
                             .text_color(theme.muted_foreground)
                             .child(event["message"].as_str().unwrap_or_default().to_owned())
                             .into_any_element(),

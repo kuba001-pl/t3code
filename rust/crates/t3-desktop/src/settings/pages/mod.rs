@@ -369,6 +369,7 @@ const RESTORABLE: &[(&str, &str)] = &[
     ("confirmThreadUnpin", "Unpin confirmation"),
     ("confirmThreadArchive", "Archive confirmation"),
     ("confirmTerminalClose", "Terminal close confirmation"),
+    ("confirmQuit", "Quit shortcut"),
     ("confirmThreadDelete", "Delete confirmation"),
 ];
 

@@ -342,7 +342,7 @@ pub fn card(
                 .text_color(theme.foreground.opacity(0.8))
                 .child(titles)
         }))
-        .child(div().line_clamp(2).child(text))
+        .child(div().line_clamp(2).text_ellipsis().child(text))
         .on_click(move |_, _, cx| show(&target, &session, cx))
         .into_any_element()
 }

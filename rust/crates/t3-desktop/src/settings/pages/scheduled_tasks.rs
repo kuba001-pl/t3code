@@ -776,6 +776,7 @@ fn task_row(
         .description_element(
             div()
                 .line_clamp(2)
+                .text_ellipsis()
                 .child(task["prompt"].as_str().unwrap_or_default().to_owned()),
         )
         .status(status)

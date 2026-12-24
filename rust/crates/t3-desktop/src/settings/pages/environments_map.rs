@@ -2023,7 +2023,8 @@ fn card(
                 .child(
                     name(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .line_clamp(2),
+                        .line_clamp(2)
+                        .text_ellipsis(),
                 )
                 .child(note(status_text(machine, outgoing), color));
             let border = match (over, quiet) {

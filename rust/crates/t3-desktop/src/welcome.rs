@@ -322,6 +322,7 @@ impl WelcomeView {
                             .line_height(dp(19.5))
                             .text_color(theme.muted_foreground)
                             .line_clamp(2)
+                            .text_ellipsis()
                             .child(detail)
                     })),
             )

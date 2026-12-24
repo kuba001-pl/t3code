@@ -512,7 +512,7 @@ impl Items {
                     .text_color(title.color)
                     .map(|line| {
                         if wrap {
-                            line.line_clamp(2)
+                            line.line_clamp(2).text_ellipsis()
                         } else {
                             line.truncate()
                         }

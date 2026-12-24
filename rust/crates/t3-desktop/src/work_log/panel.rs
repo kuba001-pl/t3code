@@ -839,6 +839,7 @@ fn matches(
                                 .flex_1()
                                 .min_w_0()
                                 .line_clamp(3)
+                                .text_ellipsis()
                                 .text_color(theme.muted_foreground)
                                 .child(StyledText::new(hit.text.clone()).with_highlights(styles)),
                         )

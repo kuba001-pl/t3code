@@ -203,7 +203,11 @@ impl AudioView {
                     .h(px(4.))
                     .w_full()
                     .rounded(px(2.))
-                    .bg(inks.ink.opacity(0.2))
+                    // The buffered part lies over the track, and a sound here is read whole.
+                    .bg(inks.ink.opacity(match slider {
+                        Slider::Time => 0.632,
+                        Slider::Volume => 0.2,
+                    }))
                     .child(
                         canvas(move |bounds, _, _| place.set(bounds), |_, (), _, _| {})
                             .absolute()
@@ -450,7 +454,8 @@ impl Render for AudioView {
             .whitespace_nowrap()
             .text_color(inks.ink.opacity(0.87))
             .child(div().ml(px(5.)).child(clock(at, whole)))
-            .child(div().ml(px(4.)).child(format!("/ {}", clock(whole, whole))));
+            .child(div().ml(px(3.)).child("/"))
+            .child(div().ml(px(3.)).child(clock(whole, whole)));
         let timeline = self.slider(Slider::Time, share as f32, &inks, cx);
         let holds = self.held.is_some();
         div()

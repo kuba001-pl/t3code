@@ -920,6 +920,7 @@ fn live(
             label: div()
                 .min_w_0()
                 .line_clamp(4)
+                .text_ellipsis()
                 .text_color(theme.secondary_label)
                 .child(thought)
                 .into_any_element(),

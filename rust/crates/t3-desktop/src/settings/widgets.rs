@@ -462,19 +462,34 @@ impl Row {
     }
 }
 
-/// A sentence with a link in it. Words are laid out one by one, so the link wraps with them.
+/// A stretch of a sentence with links in it.
+pub enum Part {
+    Words(String),
+    Link(AnyElement),
+}
+
+/// A sentence with links in it. Words are laid out one by one, so a link wraps with them.
+pub fn with_links(parts: impl IntoIterator<Item = Part>) -> Div {
+    let mut sentence = div().flex().flex_wrap();
+    for part in parts {
+        sentence = match part {
+            Part::Words(text) => sentence.children(
+                text.split_inclusive(' ')
+                    .map(|word| SharedString::from(word.replace(' ', "\u{a0}")))
+                    .collect::<Vec<_>>(),
+            ),
+            Part::Link(link) => sentence.child(link),
+        };
+    }
+    sentence
+}
+
 pub fn with_link(before: &str, link: impl IntoElement, after: &str) -> Div {
-    let words = |text: &str| -> Vec<_> {
-        text.split_inclusive(' ')
-            .map(|word| SharedString::from(word.replace(' ', "\u{a0}")))
-            .collect()
-    };
-    div()
-        .flex()
-        .flex_wrap()
-        .children(words(before))
-        .child(link)
-        .children(words(after))
+    with_links([
+        Part::Words(before.to_owned()),
+        Part::Link(link.into_any_element()),
+        Part::Words(after.to_owned()),
+    ])
 }
 
 /// `Switch`: a 30x18 pill, 2px inset, 14px thumb; `bg-input` off, `bg-primary` on.
