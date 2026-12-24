@@ -2530,6 +2530,11 @@ fn notice_row_of(
     action: impl IntoElement,
     theme: &Theme,
 ) -> gpui_kit::Div {
+    let tone = if glyph == "circle-alert" {
+        theme.destructive
+    } else {
+        theme.muted_foreground
+    };
     div()
         .flex()
         .items_center()
@@ -2542,7 +2547,7 @@ fn notice_row_of(
                 .items_center()
                 .justify_center()
                 .w(dp(24.))
-                .child(icon(glyph, dp(12.), theme.muted_foreground)),
+                .child(icon(glyph, dp(12.), tone)),
         )
         .child(
             div()

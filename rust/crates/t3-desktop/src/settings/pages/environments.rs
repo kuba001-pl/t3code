@@ -599,7 +599,7 @@ fn update_server(
     cx: &mut Context<SettingsView>,
 ) {
     let run = move |this: &mut SettingsView, cx: &mut Context<SettingsView>| {
-        this.host.update(cx, |host, cx| host.update_server(key, cx));
+        this.host.update(cx, |host, cx| host.update_server(key, true, cx));
     };
     if !relaunches {
         return run(view, cx);

@@ -23,6 +23,7 @@ use crate::ui::Tipped as _;
 pub struct ConfirmServerUpdate {
     pub question: String,
     pub keys: Vec<ServerKey>,
+    pub single: bool,
 }
 
 impl gpui_kit::EventEmitter<ConfirmServerUpdate> for Session {}
@@ -65,7 +66,7 @@ fn update(session: &mut Session, keys: Vec<ServerKey>, single: bool, cx: &mut Co
         .collect();
     if closing.is_empty() {
         for key in keys {
-            session.update_server(key, cx);
+            session.update_server(key, single, cx);
         }
         return;
     }
@@ -80,7 +81,11 @@ fn update(session: &mut Session, keys: Vec<ServerKey>, single: bool, cx: &mut Co
             servers = closing.join(", ")
         )
     };
-    cx.emit(ConfirmServerUpdate { question, keys });
+    cx.emit(ConfirmServerUpdate {
+        question,
+        keys,
+        single,
+    });
 }
 
 struct Listed<'a> {

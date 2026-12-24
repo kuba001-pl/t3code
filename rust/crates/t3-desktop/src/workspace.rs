@@ -751,6 +751,7 @@ impl Workspace {
             window,
             |this, session, event: &ConfirmServerUpdate, window, cx| {
                 let (session, keys) = (session.clone(), event.keys.clone());
+                let single = event.single;
                 let (title, text) = crate::i18n::question(&event.question);
                 this.ask(
                     PendingConfirmArgs {
@@ -762,7 +763,7 @@ impl Workspace {
                         on_confirm: Box::new(move |_, _, cx| {
                             session.update(cx, |session, cx| {
                                 for key in keys.iter().copied() {
-                                    session.update_server(key, cx);
+                                    session.update_server(key, single, cx);
                                 }
                             });
                         }),

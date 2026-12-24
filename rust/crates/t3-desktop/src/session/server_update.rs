@@ -395,13 +395,18 @@ impl Session {
         }
     }
 
-    pub fn update_server(&mut self, key: ServerKey, cx: &mut Context<Self>) {
+    /// `single`: the toasts say "Laptop server", not "Laptop" as among several machines.
+    pub fn update_server(&mut self, key: ServerKey, single: bool, cx: &mut Context<Self>) {
         let machine = self.machine(key);
         let running = matches!(self.server_updates.get(&key), Some(Update::Running(_)));
         let Some(client) = machine.client().cloned().filter(|_| !running) else {
             return;
         };
-        let label = server_label(machine);
+        let label = if single {
+            server_label(machine)
+        } else {
+            machine.saved.label.clone()
+        };
         let from = machine.server_version().map(str::to_owned);
         let capabilities = &machine.server_config["environment"]["capabilities"];
         let method = capabilities["serverSelfUpdate"].as_str();
