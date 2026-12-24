@@ -132,6 +132,11 @@ impl Fences {
     }
 }
 
+/// Whether an insight starts or ends with this line.
+pub fn bounds(line: &str) -> bool {
+    ruled(line, OPENING).is_some() || ruled(line, "").is_some()
+}
+
 /// The indent of a line that is only `body` and a rule of at least three `─`, maybe in backticks.
 fn ruled<'l>(line: &'l str, body: &str) -> Option<&'l str> {
     let line = line.trim_end();

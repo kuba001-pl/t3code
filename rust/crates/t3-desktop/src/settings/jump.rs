@@ -1,7 +1,7 @@
 //! Where a search result leads (`scrollAndFocusSettingsTarget`): the row or section with its
 //! title comes to the middle of the page, and a ring round it swells twice.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
@@ -26,9 +26,37 @@ struct Target {
 
 thread_local! {
     static TARGET: RefCell<Option<Target>> = const { RefCell::new(None) };
+    static FOLD: Cell<Option<&'static str>> = const { Cell::new(None) };
 }
 
-pub fn aim(title: SharedString) {
+/// The "Advanced" fold a setting is in (`targetIds` of `AdvancedSettings`).
+fn fold_of(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "panel-animations" | "environment-identification" | "composer-context" => {
+            "appearance-interface"
+        }
+        "separate-fonts" | "font-smoothing" => "typography",
+        "skills-in-slash-menu" => "chat-composer",
+        "browser-default-viewport" | "browser-default-zoom" | "browser-default-appearance" => {
+            "browser"
+        }
+        "follow-change-request-templates" | "source-control-writer-model" => {
+            "source-control-writing"
+        }
+        "thread-title-instructions" | "response-streaming" => "text-generation",
+        "storage-worktrees" | "storage-worktree-keep-when" => "storage-worktrees",
+        "worktree-submodules" => "worktree-creation",
+        _ => return None,
+    })
+}
+
+/// The fold to open before the page is drawn.
+pub fn take_fold() -> Option<&'static str> {
+    FOLD.take()
+}
+
+pub fn aim(id: &str, title: SharedString) {
+    FOLD.set(fold_of(id));
     TARGET.set(Some(Target {
         title,
         page: None,

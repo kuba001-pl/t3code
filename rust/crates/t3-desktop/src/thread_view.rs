@@ -2320,9 +2320,12 @@ fn assistant_message(
     theme: &Theme,
     cx: &App,
 ) -> AnyElement {
-    // A table keeps its margin at either end of a message, where other blocks drop theirs.
-    let margin = |line: Option<&str>| match line {
-        Some(line) if line.trim_start().starts_with('|') => PARAGRAPH_GAP,
+    // A table keeps its margin at either end of a message, where other blocks drop theirs. So do
+    // the paragraphs of a quote and of a callout, whose margins go through it.
+    let margin = |line: Option<&str>| match line.map(str::trim_start) {
+        Some(line) if line.starts_with(['|', '>']) || crate::callouts::bounds(line) => {
+            PARAGRAPH_GAP
+        }
         _ => 0.,
     };
     let (above, below) = match &item.body {

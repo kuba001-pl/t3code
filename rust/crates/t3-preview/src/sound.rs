@@ -35,7 +35,7 @@ impl Decoder {
             let channels = params
                 .channels
                 .as_ref()
-                .map_or(2, |channels| channels.count());
+                .map_or(2, symphonia::core::audio::Channels::count);
             let decoder = OpusDecoder::new(OPUS_RATE, channels).ok()?;
             let room = decoder.max_frame_size_per_channel() * channels;
             return Some(Self::Opus(Box::new(decoder), vec![0; room]));

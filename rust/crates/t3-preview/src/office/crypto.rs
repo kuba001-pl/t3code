@@ -297,7 +297,7 @@ fn decipher(key: &[u8], vector: Option<&[u8]>, content: &[u8]) -> Result<Vec<u8>
         let cipher = C::new_from_slice(key).map_err(|_| INVALID)?;
         let mut out = content.to_vec();
         let mut before = vector;
-        for (at, block) in out.chunks_exact_mut(16).enumerate() {
+        for (at, block) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
             cipher.decrypt_block(GenericArray::from_mut_slice(block));
             if let Some(mixed) = before {
                 for (byte, mixed) in block.iter_mut().zip(mixed) {

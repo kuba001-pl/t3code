@@ -92,12 +92,17 @@ pub struct Editor {
     places: Rc<RefCell<Places>>,
     chips: HashMap<Key, FocusHandle>,
     tick: Option<Task<()>>,
+    scroll: gpui_kit::ScrollHandle,
 }
 
 impl Editor {
     /// Ends a drag without its drop; whether there was one.
-    pub fn cancel(&mut self) -> bool {
-        self.drag.take().is_some_and(|drag| drag.places.is_some())
+    pub fn cancel(&mut self, cx: &mut gpui_kit::App) -> bool {
+        let lifted = self.drag.take().filter(|drag| drag.places.is_some());
+        if let Some(drag) = &lifted {
+            say(tr!("Put {item} back.", item = drag.token.item.label()), cx);
+        }
+        lifted.is_some()
     }
 
     fn dragged(&self) -> Option<&Drag> {
@@ -243,7 +248,7 @@ pub fn dialog(
                 None,
                 theme,
             ),
-            wizard::panel("row-layout", content, theme),
+            wizard::scroll_panel("row-layout", &view.rows.scroll, content, theme),
             wizard::footer(vec![reset, done.into_any_element()]),
         ],
         theme,
@@ -410,7 +415,7 @@ fn preview(
         .w(width)
         .max_w_full()
         .rounded(dp(6.))
-        .bg(theme.sidebar)
+        .bg(theme.settings_nav)
         .text_color(theme.sidebar_foreground)
         .child(div().flex().flex_col().p_1().children(rows))
         .child(width_handle(f32::from(width), theme, cx));
@@ -968,6 +973,10 @@ fn lifted(editor: &Editor, theme: &Theme) -> Option<AnyElement> {
     )
 }
 
+fn say(what: String, cx: &mut gpui_kit::App) {
+    crate::announce::announce(what, Some("row-layout"), cx);
+}
+
 /// Follows a press over the whole window until its release.
 fn follow(view: &SettingsView, cx: &mut Context<SettingsView>) -> impl IntoElement + use<> {
     let entity = cx.entity().downgrade();
@@ -989,7 +998,15 @@ fn follow(view: &SettingsView, cx: &mut Context<SettingsView>) -> impl IntoEleme
                         this.rows.drag = None;
                         this.rows.resize = None;
                         cx.notify();
-                    } else if this.rows.pointer_moved(event.position) {
+                    } else {
+                        let before = this.rows.dragged().is_some();
+                        if !this.rows.pointer_moved(event.position) {
+                            return;
+                        }
+                        if let Some(drag) = this.rows.dragged().filter(|_| !before) {
+                            let item = drag.token.item.label();
+                            say(tr!("Picked up {item}.", item), cx);
+                        }
                         cx.notify();
                     }
                 });
@@ -999,8 +1016,12 @@ fn follow(view: &SettingsView, cx: &mut Context<SettingsView>) -> impl IntoEleme
                     return;
                 }
                 let _ = entity.update(cx, |this, cx| {
+                    let lifted = this.rows.dragged().map(|drag| drag.token.item.label());
                     if let Some((token, (line, at))) = this.rows.released(event.position) {
                         Layout::of(cx).moved(token, line, at).save(cx);
+                        say(tr!("Dropped {item}.", item = token.item.label()), cx);
+                    } else if let Some(item) = lifted {
+                        say(tr!("Put {item} back.", item), cx);
                     }
                     cx.notify();
                 });
@@ -1038,6 +1059,20 @@ fn move_with_key(
     let next = layout.moved(token, to, index.min(layout.lines[to].len()));
     let place = next.find(token);
     next.save(cx);
+    let item = token.item.label();
+    say(
+        match place {
+            Some((line, at)) => tr!(
+                "{item} moved to {line}, position {position} of {count}.",
+                item,
+                line = line_name(line),
+                position = at + 1,
+                count = next.lines[line].len()
+            ),
+            None => tr!("Removed {item}.", item),
+        },
+        cx,
+    );
     // Saving numbers the spacers by place, so the focus goes to what now stands there; a spacer
     // moved to Hidden is gone, and what took its place gets it.
     let saved = next.renumbered();

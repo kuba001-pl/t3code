@@ -11,6 +11,7 @@ use gpui_kit::{
 use crate::attachment_view::{
     self, AttachFile, Closed, FilePreview, Lightbox, OpenAttachments, Origin, PreviewEvent,
 };
+use crate::composer::server_notice::ConfirmServerUpdate;
 use crate::composer::{Composer, ConfirmRemoveImage};
 use crate::device_float::{DeviceFloat, InsetsChanged};
 use crate::i18n::t;
@@ -742,6 +743,33 @@ impl Workspace {
                 this.composer.update(cx, |composer, cx| {
                     composer.attach_bytes(file, window, cx);
                 });
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, session, event: &ConfirmServerUpdate, window, cx| {
+                let (session, keys) = (session.clone(), event.keys.clone());
+                let (title, text) = crate::i18n::question(&event.question);
+                this.ask(
+                    PendingConfirmArgs {
+                        dialog: crate::dialog::Confirm {
+                            title: title.into(),
+                            description: Some(text.into()),
+                            ..Default::default()
+                        },
+                        on_confirm: Box::new(move |_, _, cx| {
+                            session.update(cx, |session, cx| {
+                                for key in keys.iter().copied() {
+                                    session.update_server(key, cx);
+                                }
+                            });
+                        }),
+                    },
+                    window,
+                    cx,
+                );
             },
         )
         .detach();

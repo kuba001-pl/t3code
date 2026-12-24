@@ -831,7 +831,7 @@ impl Sidebar {
             });
         }
         self.row_shell(thread, cx)
-            .py(dp(2.))
+            .py(row_layout::pad())
             .mb(px(1.))
             .when(lifted.is_some_and(|row| row.in_group), |row| {
                 row.pl(dp(20.))
@@ -860,7 +860,11 @@ impl Sidebar {
             .relative()
             .when(
                 self.reveal.get() && self.shown.as_ref() == Some(&thread.id),
-                |row| row.child(crate::ui::reveal(&self.scroll, self.reveal.clone())),
+                |row| {
+                    let card = div().absolute().left_0().right_0();
+                    let card = card.top(row_layout::pad()).bottom(row_layout::pad());
+                    row.child(card.child(crate::ui::reveal(&self.scroll, self.reveal.clone())))
+                },
             )
             .children(self.row_card(thread, cx))
             .on_mouse_down(
@@ -2139,7 +2143,8 @@ impl Render for Sidebar {
         }
         self.schedule_tick(cx);
         let background = if crate::theme::is_mobile(window) {
-            crate::theme::sidebar_sheet_surface(&theme)
+            // The sheet is portaled out of the app shell, so it takes the root `--sidebar`.
+            theme.settings_nav
         } else {
             theme.sidebar
         };
@@ -2148,10 +2153,12 @@ impl Render for Sidebar {
             .flex_col()
             .w(crate::theme::sidebar_width(window))
             .h_full()
+            .relative()
             .bg(background)
             .text_color(theme.sidebar_foreground)
             .border_r_1()
             .border_color(theme.sidebar_border)
+            .child(crate::grain::grain())
             .child(header)
             .child(self.search_row(&theme, window, cx))
             .child(div().h(dp(8.)).flex_none())
@@ -2163,7 +2170,11 @@ impl Render for Sidebar {
                     .flex_1()
                     .min_h_0()
                     .child(list)
-                    .child(crate::ui::scroll_fades(&self.scroll, 12., background)),
+                    .child(crate::ui::scroll_fades(
+                        &self.scroll,
+                        12.,
+                        crate::grain::over(background),
+                    )),
             )
             .children(pressure)
             .child(self.footer(issues, &theme, cx))

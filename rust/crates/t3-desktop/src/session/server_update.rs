@@ -45,6 +45,8 @@ pub enum Update {
         message: SharedString,
         /// The version that stayed; another one ends the failure.
         from: Option<String>,
+        /// Its notice on the composer was closed.
+        dismissed: bool,
     },
 }
 
@@ -112,6 +114,15 @@ fn command(version: &str, installation: &Value) -> (String, bool) {
 }
 
 impl Machine {
+    /// Whether its server can be updated from another machine.
+    pub fn updates_itself(&self) -> bool {
+        let capabilities = &self.server_config["environment"]["capabilities"];
+        match capabilities["serverSelfUpdate"].as_str() {
+            Some("desktop-managed") => capabilities["desktopAppUpdate"] == true,
+            method => method.is_some(),
+        }
+    }
+
     /// How its outdated server can be updated, or `None` when it is not older than this app.
     pub fn update_offer(&self) -> Option<Offer> {
         let version = self.outdated_version()?;
@@ -377,6 +388,13 @@ impl Session {
         }
     }
 
+    pub fn dismiss_update_failure(&mut self, key: ServerKey, cx: &mut Context<Self>) {
+        if let Some(Update::Failed { dismissed, .. }) = self.server_updates.get_mut(&key) {
+            *dismissed = true;
+            cx.notify();
+        }
+    }
+
     pub fn update_server(&mut self, key: ServerKey, cx: &mut Context<Self>) {
         let machine = self.machine(key);
         let running = matches!(self.server_updates.get(&key), Some(Update::Running(_)));
@@ -428,6 +446,7 @@ impl Session {
                         let failed = Update::Failed {
                             message: shown,
                             from,
+                            dismissed: false,
                         };
                         this.server_updates.insert(key, failed);
                         let title = tr!("{serverLabel} update failed", serverLabel = label);

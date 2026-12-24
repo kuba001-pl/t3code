@@ -439,8 +439,8 @@ impl Turn<'_> {
         if self.live {
             self.push_live(&work, start, out);
         } else if let Some(terminal) = terminal {
-            push_meta(out, start, self.kinds[terminal].0, self.detail);
             self.push_created(terminal, &folds, start, out);
+            push_meta(out, start, self.kinds[terminal].0, self.detail);
         }
     }
 
@@ -480,10 +480,21 @@ impl Turn<'_> {
         }
     }
 
+    /// `failedTimelineRunIds`: the run failed, or met an error it does not say it got over.
+    fn failed(&self) -> bool {
+        self.run.is_some_and(|run| run.status == RunStatus::Failed)
+            || self.kinds.iter().any(|&(at, _)| {
+                let item = self.item(at);
+                work_log::kind(item) == "error"
+                    && work_log::phase(item) == Phase::Failed
+                    && item.base.parent_item_id.is_none()
+            })
+    }
+
     /// `deriveSupersededAttemptFolds`: what the attempts did that a steer cut off. One that got
     /// as far as an answer stays, and so does everything of a run that failed.
     fn attempts(&self) -> Vec<Attempt> {
-        let Some(run) = self.run.filter(|run| run.status != RunStatus::Failed) else {
+        let Some(run) = self.run.filter(|_| !self.failed()) else {
             return Vec::new();
         };
         let superseded = self.detail.attempts.iter().filter(|attempt| {
@@ -663,7 +674,7 @@ impl Turn<'_> {
     fn flush(&self, group: &mut Vec<usize>, out: &mut Vec<Row>) {
         let all = std::mem::take(group);
         let Some(&first) = all.first() else { return };
-        let failed_run = self.run.is_some_and(|run| run.status == RunStatus::Failed);
+        let failed_run = self.failed();
         let entries: Vec<usize> = all
             .into_iter()
             .filter(|&at| work_log::visible(self.item(at), self.live || failed_run))
@@ -1016,7 +1027,7 @@ fn push_meta(out: &mut Vec<Row>, start: usize, reply: usize, detail: &ThreadDeta
     };
     let after = start + at + 1;
     let trails = |row: &Row| match row {
-        Row::Group { .. } | Row::Interrupted(_) => true,
+        Row::Group { .. } | Row::Interrupted(_) | Row::Created(_) => true,
         Row::Images(_) | Row::App(_) => false,
         Row::Entry { item, .. } => {
             let item = &detail.rows[*item].item;

@@ -506,7 +506,7 @@ impl Sheets {
             let cell = Cells::parse(cell.split(':').next()?)?;
             Some((sheet, cell.top, cell.left))
         });
-        (url.is_some() || place.is_some()).then(|| CellLink {
+        (url.is_some() || place.is_some()).then_some(CellLink {
             cells: Cells {
                 top: link.top,
                 left: link.left,

@@ -9,9 +9,11 @@ mod draft_store;
 mod handoff;
 pub mod keys;
 mod lists;
+mod marks;
 pub mod model_picker;
 mod queued;
 mod rich;
+pub mod server_notice;
 mod stash;
 mod suggestion;
 mod traits;
@@ -52,6 +54,7 @@ use crate::prefs::chat_width;
 use crate::prefs::{dp, prompt_size};
 use crate::session::balance::BeforeSend;
 use crate::session::queue::{Delivery, Queue};
+use crate::session::server_update::Update;
 use crate::session::{DraftRestored, Outgoing, Selection, SelectionChanged, Session};
 use crate::settings::widgets::ghost_button;
 use crate::subagents::bar::{BarStatus, bar, is_provider_subagent};
@@ -155,6 +158,8 @@ pub struct Composer {
     fresh: HashSet<ThreadId>,
     /// Failed moves hidden here until the machine clears them, and an answer to one on its way.
     dismissed_handoffs: HashSet<String>,
+    /// The list of machines whose servers are out of date is open.
+    update_details: bool,
     handoff_busy: bool,
     banners: banners::Banners,
     child_approvals: Entity<crate::approval::ChildApprovals>,
@@ -339,6 +344,7 @@ impl Composer {
             reply: None,
             fresh: HashSet::new(),
             dismissed_handoffs: HashSet::new(),
+            update_details: false,
             handoff_busy: false,
             banners: banners::Banners::default(),
             attachments: attachments::Attachments::default(),
@@ -793,6 +799,28 @@ impl Composer {
         true
     }
 
+    /// Puts bold, italic or code around the selection, or takes it off.
+    fn toggle_mark(&mut self, mark: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.is_rich(cx) || self.active_question(cx).is_some() {
+            return false;
+        }
+        let input = self.input.read(cx);
+        if input.is_composing() {
+            return false;
+        }
+        let marked = marks::toggle(&input.value(), input.selected_range(), mark);
+        self.input.update(cx, |input, cx| {
+            input.set_selected_range(marked.range, cx);
+            input.replace(marked.text, window, cx);
+            input.set_selected_range(marked.selection, cx);
+        });
+        self.typed_answer(cx);
+        self.sync_chips(cx);
+        self.follow_mentions(cx);
+        cx.notify();
+        true
+    }
+
     /// Re-derives the prompt's chips from its text (`collectComposerInlineTokens`), so the
     /// editor shows each reference as one atomic chip while the text keeps its source.
     fn sync_chips(&mut self, cx: &mut Context<Self>) {
@@ -1054,7 +1082,10 @@ impl Composer {
             return;
         }
         let plain = !modifiers.control && !modifiers.alt && !modifiers.platform;
+        let mark = marks::of(&keystroke.key)
+            .filter(|_| modifiers.secondary(cx) && !modifiers.alt && !modifiers.shift);
         let taken = self.menu_key(&keystroke.key, plain, modifiers.shift, window, cx)
+            || mark.is_some_and(|mark| self.toggle_mark(mark, window, cx))
             || plain
                 && match (keystroke.key.as_str(), modifiers.shift) {
                     ("enter", true) => self.edit_list(lists::enter, window, cx),
@@ -2057,7 +2088,8 @@ impl Composer {
         let mut tint = Tint::of(theme.warning, 0.28, theme);
         let (title, action) = match &session.status {
             ConnectionStatus::Connecting | ConnectionStatus::Reconnecting { .. }
-                if session.reconnect_warning =>
+                if session.reconnect_warning
+                    && !matches!(session.server_update(session.key), Some(Update::Running(_))) =>
             {
                 (
                     tr!("{environment} is reconnecting", environment = label),
@@ -2207,6 +2239,9 @@ impl Composer {
             attach(row, tint);
         }
         if let Some((row, tint)) = self.connection_banner(theme, cx) {
+            attach(row, tint);
+        }
+        if let Some((row, tint)) = self.server_notice(theme, cx) {
             attach(row, tint);
         }
         let plain = Tint::none(theme);
@@ -2491,6 +2526,16 @@ fn notice_row(
     action: impl IntoElement,
     theme: &Theme,
 ) -> gpui_kit::Div {
+    notice_row_of(glyph, title.into(), description, action, theme)
+}
+
+fn notice_row_of(
+    glyph: &'static str,
+    title: impl IntoElement,
+    description: impl IntoElement,
+    action: impl IntoElement,
+    theme: &Theme,
+) -> gpui_kit::Div {
     div()
         .flex()
         .items_center()
@@ -2518,7 +2563,7 @@ fn notice_row(
                         .flex_none()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child(title.into()),
+                        .child(title),
                 )
                 .child(
                     div()

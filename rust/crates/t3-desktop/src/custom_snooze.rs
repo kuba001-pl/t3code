@@ -247,7 +247,7 @@ impl CustomSnooze {
                 .items_center()
                 .justify_center()
                 .h(dp(24.))
-                .px(dp(10.))
+                .px(dp(11.))
                 .rounded(dp(6.))
                 .text_sm()
                 .line_height(dp(20.))

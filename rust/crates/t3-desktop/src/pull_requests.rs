@@ -1367,7 +1367,7 @@ pub fn row_lines(lines: RowLines, theme: &Theme) -> Div {
                 .children(lines.meta)
                 .when(!lines.updated.is_empty(), |line| {
                     line.child(
-                        div()
+                        crate::prefs::tabular(div())
                             .ml_auto()
                             .flex_none()
                             .whitespace_nowrap()
@@ -1658,7 +1658,7 @@ impl Render for PullRequestsView {
                                         )
                                     }),
                             )
-                            .child(div().w(dp(12.)))
+                            .child(div().w(dp(11.)))
                     })
                     .when(panel.is_none(), |header| {
                         let available = self.detail.is_some();

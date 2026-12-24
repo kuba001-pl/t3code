@@ -1445,7 +1445,7 @@ impl ThemeEditor {
                 .flex()
                 .items_center()
                 .h(dp(24.))
-                .px(dp(10.))
+                .px(dp(11.))
                 .rounded(dp(6.))
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)

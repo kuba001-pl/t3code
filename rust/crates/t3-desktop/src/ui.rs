@@ -310,7 +310,7 @@ pub fn provider_icon(
 /// `ProviderInstanceIcon` by driver: the bundled marks, then the provider packages' own icons
 /// (`ProviderPackageIcon`, drawn in their colours per theme), else a bot.
 pub fn driver_icon(driver: &str, size: Pixels, theme: &Theme) -> gpui_kit::AnyElement {
-    driver_icon_with(driver, size, theme, theme.foreground, false)
+    driver_icon_with(driver, size, theme, None, false)
 }
 
 /// `driver_icon` with the logos that are drawn in the text colour in `ink`.
@@ -320,12 +320,12 @@ pub fn driver_icon_in(
     theme: &Theme,
     ink: Hsla,
 ) -> gpui_kit::AnyElement {
-    driver_icon_with(driver, size, theme, ink, false)
+    driver_icon_with(driver, size, theme, Some(ink), false)
 }
 
 /// `driver_icon` under CSS `grayscale` (the Welcome page's agent strip).
 pub fn driver_icon_gray(driver: &str, size: Pixels, theme: &Theme) -> gpui_kit::AnyElement {
-    driver_icon_with(driver, size, theme, theme.foreground, true)
+    driver_icon_with(driver, size, theme, None, true)
 }
 
 /// `providerTextColor`: a provider's name in its own colour. The package icons' colours are in
@@ -359,14 +359,28 @@ fn driver_icon_with(
     driver: &str,
     size: Pixels,
     theme: &Theme,
-    ink: Hsla,
+    ink: Option<Hsla>,
     gray: bool,
 ) -> gpui_kit::AnyElement {
     use gpui_kit::IntoElement as _;
     use gpui_kit::StyledImage as _;
     let tone = |color: Hsla| if gray { grayscale(color) } else { color };
     match driver {
-        "codex" | "openai" => icon("provider-openai", size, tone(ink)).into_any_element(),
+        // `fill-current`: without its own `ink` it takes the colour of the text it stands in.
+        "codex" | "openai" => gpui_kit::canvas(
+            |_, _, _| (),
+            move |bounds, (), window, cx| {
+                let ink = ink.unwrap_or_else(|| window.text_style().color);
+                let ink = if gray { grayscale(ink) } else { ink };
+                let path = "icons/provider-openai.svg".into();
+                let still = gpui_kit::TransformationMatrix::unit();
+                // An icon that cannot be painted leaves its room empty.
+                let _ = window.paint_svg(bounds, path, None, still, ink, cx);
+            },
+        )
+        .size(size)
+        .flex_none()
+        .into_any_element(),
         "claudeAgent" => icon(
             "provider-claude",
             size,
@@ -400,7 +414,7 @@ fn driver_icon_with(
                     .path("icons/provider-replay.svg")
                     .w(size)
                     .h(size * (220. / 576.))
-                    .text_color(tone(ink)),
+                    .text_color(tone(ink.unwrap_or(theme.foreground))),
             )
             .into_any_element(),
         _ => icon("bot", size, tone(theme.muted_foreground)).into_any_element(),
@@ -676,6 +690,8 @@ pub fn popup(theme: &Theme) -> Div {
         .border_1()
         .border_color(border)
         .bg(theme.glass)
+        // The web's popups are portaled: the trigger's weight does not reach them.
+        .font_weight(FontWeight::NORMAL)
         .shadow(vec![shadow])
         .overflow_hidden()
         .occlude()
@@ -763,7 +779,12 @@ pub fn edge_fades(
 /// for a `relative` parent of the scrolled element. The thumb is painted from the scroll handle at
 /// paint time, so scrolling moves it without a re-render, and nothing animates or keeps a timer
 /// (gpui-base's scrollbar kept the window repainting after each scroll).
-pub fn scrollbar(handle: &gpui_kit::ScrollHandle, group: &'static str, theme: &Theme) -> Div {
+pub fn scrollbar(
+    handle: &gpui_kit::ScrollHandle,
+    group: impl Into<SharedString>,
+    theme: &Theme,
+) -> Div {
+    let group = group.into();
     let thumb: Hsla = if theme.is_dark() {
         gpui_kit::white().opacity(0.36)
     } else {

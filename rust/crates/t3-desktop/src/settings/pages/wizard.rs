@@ -78,7 +78,7 @@ pub fn overlay(
                         return;
                     }
                     cx.stop_propagation();
-                    if this.rows.cancel() || this.open_menu.take().is_some() {
+                    if this.rows.cancel(cx) || this.open_menu.take().is_some() {
                         cx.notify();
                     } else {
                         close(this, cx);
@@ -331,6 +331,35 @@ pub fn panel(id: &str, content: impl IntoElement, theme: &Theme) -> AnyElement {
             widgets::fade(theme.background, 0.8)
         })
         .child(div().px_6().py_5().child(content))
+        .into_any_element()
+}
+
+/// `DialogPanel` between a header and a bare footer: it scrolls on the card itself, and its rows
+/// fade at the edges.
+pub fn scroll_panel(
+    id: &str,
+    scroll: &gpui_kit::ScrollHandle,
+    content: impl IntoElement,
+    theme: &Theme,
+) -> AnyElement {
+    let group = SharedString::from(format!("{id}-panel"));
+    div()
+        .group(group.clone())
+        .relative()
+        .flex()
+        .flex_col()
+        .min_h_0()
+        .flex_shrink(1.)
+        .child(
+            div()
+                .id(group.clone())
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                .child(div().px_6().py_1().child(content)),
+        )
+        .child(crate::ui::scroll_fades(scroll, 24., theme.background))
+        .child(crate::ui::scrollbar(scroll, group, theme))
         .into_any_element()
 }
 

@@ -41,6 +41,7 @@ mod files;
 mod find;
 mod force_stop;
 mod frames;
+mod grain;
 mod guest_share;
 mod highlight;
 mod issues;

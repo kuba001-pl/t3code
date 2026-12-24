@@ -3,8 +3,8 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Styled,
-    div,
+    AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
+    Styled, div, px,
 };
 use serde_json::{Map, Value, json};
 
@@ -614,6 +614,17 @@ pub fn slot(layout: &Layout) -> Slot {
     }
 }
 
+/// The space over and under a card in the list.
+pub fn pad() -> Pixels {
+    dp(2.).round()
+}
+
+/// A card's height in whole pixels, such that its row (with [`pad`] and the pixel under it) is as
+/// high as the web's: rounded one by one, the parts would shorten every row of a long list.
+pub fn card_height(height: f32) -> Pixels {
+    (dp(height) + dp(4.) + px(1.)).round() - px(1.) - pad() * 2.
+}
+
 /// The lines of a card on its surface (`variant="card"`).
 pub fn card(surface: Div, mut items: Items, marks: Marks, layout: &Layout, theme: &Theme) -> Div {
     let title = layout.title_line();
@@ -684,7 +695,7 @@ pub fn card(surface: Div, mut items: Items, marks: Marks, layout: &Layout, theme
             if grows {
                 card.min_h(dp(height))
             } else {
-                card.h(dp(height))
+                card.h(card_height(height))
             }
         })
         .px(dp(10.))

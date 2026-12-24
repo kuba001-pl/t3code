@@ -15,7 +15,7 @@ use serde_json::Value;
 use t3_client::t3_protocol::shell::ProjectShell;
 
 use crate::i18n::t;
-use crate::prefs::{dp, mono_font};
+use crate::prefs::{dp, font_features, letter_spacing, mono_font};
 use crate::theme::Theme;
 
 thread_local! {
@@ -240,6 +240,9 @@ pub fn tile(text: String, color: Hsla, size: Pixels, dimmed: bool) -> AnyElement
     } else {
         (color.opacity(0.14), color)
     };
+    // The web stretches two letters over 12 of the tile's 16 units (`textLength`); here the rest
+    // of that width goes between them, and before the first what the last one has behind it.
+    let two = text.chars().nth(1).is_some();
     div()
         .flex()
         .flex_none()
@@ -253,6 +256,10 @@ pub fn tile(text: String, color: Hsla, size: Pixels, dimmed: bool) -> AnyElement
         .font_weight(FontWeight::BOLD)
         .text_size(size * (8.25 / 16.))
         .line_height(size)
+        .when(two, |tile| {
+            tile.pl(size * (1.05 / 16.))
+                .font_features(font_features(&[letter_spacing(1.05 / 8.25)]))
+        })
         .child(text)
         .into_any_element()
 }

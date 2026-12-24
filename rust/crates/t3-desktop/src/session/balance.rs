@@ -128,6 +128,15 @@ impl Session {
         })
     }
 
+    /// The machines the app chooses from for the open draft, when it does.
+    pub fn balanced_machines(&self, cx: &App) -> Vec<ServerKey> {
+        if self.balances(cx).is_none() {
+            return Vec::new();
+        }
+        let machines = self.draft_machines(cx).into_iter();
+        machines.map(|(server, _)| server).collect()
+    }
+
     /// Whether the machine menu offers "Auto balance".
     pub fn offers_balance(&self, cx: &App) -> bool {
         let Selection::Draft { project, .. } = &self.selection else {

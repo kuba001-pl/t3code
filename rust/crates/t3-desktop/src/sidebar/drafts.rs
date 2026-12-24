@@ -94,7 +94,7 @@ impl Sidebar {
             .surface(active, true, false, None, theme)
             .flex()
             .flex_col()
-            .h(dp(78.))
+            .h(super::row_layout::card_height(78.))
             .px(dp(10.))
             .py(dp(8.))
             .child(
@@ -133,7 +133,7 @@ impl Sidebar {
                 .id(group.clone())
                 .group(group)
                 .flex_none()
-                .py(dp(2.))
+                .py(super::row_layout::pad())
                 .mb(px(1.))
                 .child(surface)
                 .on_mouse_down(

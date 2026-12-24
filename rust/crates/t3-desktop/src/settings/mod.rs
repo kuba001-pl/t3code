@@ -377,7 +377,8 @@ impl SearchItem {
     /// Scrolls the page to it once that is drawn.
     pub fn aim(&self) {
         let section = self.target_id.as_deref().and_then(find);
-        jump::aim(section.unwrap_or(self).title());
+        let target = section.unwrap_or(self);
+        jump::aim(&target.id, target.title());
     }
 }
 
@@ -2334,6 +2335,9 @@ impl Render for SettingsView {
                 .inset_0()
                 .children(dialog)
                 .into_any_element();
+        }
+        if let Some(fold) = jump::take_fold() {
+            self.unfolded.insert(fold.to_owned());
         }
         jump::follow(&self.scroll);
         let backdrop = crate::ui::backdrop(&theme);

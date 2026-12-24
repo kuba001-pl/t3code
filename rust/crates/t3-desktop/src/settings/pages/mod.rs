@@ -635,12 +635,19 @@ impl SettingsView {
         let foreground = theme.foreground;
         let fold_id = id.to_owned();
         let divider = widgets::fade(theme.border, 0.5);
+        let ring = gpui_kit::BoxShadow {
+            inset: true,
+            ..crate::ui::outline(theme)
+        };
         div()
             .flex()
             .flex_col()
             .child(
                 div()
                     .id(SharedString::from(format!("{id}-advanced")))
+                    .tab_index(0)
+                    .when(!open, |row| row.rounded_b(dp(12.)))
+                    .focus_visible(move |style| style.shadow(vec![ring]))
                     .flex()
                     .items_center()
                     .gap(dp(6.))

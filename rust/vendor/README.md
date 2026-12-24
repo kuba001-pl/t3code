@@ -10,6 +10,7 @@ Patched third-party crates, wired in through `[patch.crates-io]` in `rust/Cargo.
   system keep their own advance, as in Chromium. The made-up feature `trak` is CSS's
   `letter-spacing`, which GPUI lacks (`prefs::letter_spacing`), and an italic text in a family
   without an italic face, such as the web's Inter, is drawn with the upright one leaning.
+  Dashed borders have Chromium's dashes, which are longer than GPUI's.
 - `gpui-base` 0.13.0 (the markdown text view), without its tests and benches: a `RangeHighlight`
   can set the colour of the text it covers (`ink`), and `RenderedText::runs` gives the stretches a
   phrase can be read across. Both are for find in a thread, whose matches have their own text

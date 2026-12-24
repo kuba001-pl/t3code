@@ -24,7 +24,7 @@ pub(super) struct Marker<'a> {
     kind: Kind<'a>,
     pub task: bool,
     /// Something separates it from the item's text.
-    spaced: bool,
+    pub spaced: bool,
     /// Where the item's text starts in the line.
     pub end: usize,
     /// The column a nested item starts at.
