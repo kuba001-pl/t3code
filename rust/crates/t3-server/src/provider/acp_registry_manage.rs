@@ -141,6 +141,8 @@ where
         cwd: std::path::Path::new(cwd),
         env: flavor.env.clone(),
         env_remove: Vec::new(),
+        clean_env: false,
+        watch: None,
         jsonrpc_member: true,
         log_label: "acp session manager",
     })

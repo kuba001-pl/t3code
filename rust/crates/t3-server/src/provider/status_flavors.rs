@@ -312,6 +312,8 @@ async fn probe_kiro_agents(
         cwd,
         env: env.to_vec(),
         env_remove: Vec::new(),
+        clean_env: false,
+        watch: None,
         jsonrpc_member: true,
         log_label: "kiro probe",
     })

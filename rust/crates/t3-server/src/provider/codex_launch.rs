@@ -113,6 +113,8 @@ impl Launch {
             cwd,
             env: self.env.clone(),
             env_remove: self.env_remove.clone(),
+            clean_env: false,
+            watch: None,
             jsonrpc_member: false,
             log_label,
         })

@@ -69,6 +69,19 @@ enum Waiter {
 
 type Pending = Arc<std::sync::Mutex<HashMap<i64, Waiter>>>;
 
+/// What [`Watch`] makes of a line the agent printed.
+pub enum Seen {
+    Pass,
+    /// It was for the watcher, not for the protocol or the log.
+    Taken,
+    /// The agent wants a sign-in nobody is there to give: it is stopped, and every request fails
+    /// with [`AcpError::SignInRequired`].
+    SignIn,
+}
+
+/// Sees every line before anything else does; the flag tells stderr from stdout.
+pub type Watch = Arc<dyn Fn(&str, bool) -> Seen + Send + Sync>;
+
 /// How to start an agent process.
 pub struct Spawn<'a> {
     pub command: &'a str,
@@ -78,6 +91,9 @@ pub struct Spawn<'a> {
     pub env: Vec<(String, String)>,
     /// Variables removed from the inherited environment.
     pub env_remove: Vec<&'static str>,
+    /// `extendEnv: false`: the agent has `env` alone.
+    pub clean_env: bool,
+    pub watch: Option<Watch>,
     /// Codex's app-server speaks JSON-RPC without the `"jsonrpc"` member.
     pub jsonrpc_member: bool,
     /// Prefix for the agent's stderr lines in the server log.
@@ -101,6 +117,7 @@ pub struct AcpClient {
     exit: Arc<std::sync::Mutex<Option<String>>>,
     /// The agent printed that the system refused it a file or folder.
     refused_access: Arc<AtomicBool>,
+    wants_sign_in: Arc<AtomicBool>,
     inbound: mpsc::WeakUnboundedSender<Inbound>,
 }
 
@@ -117,6 +134,8 @@ impl AcpClient {
             cwd,
             env: Vec::new(),
             env_remove: Vec::new(),
+            clean_env: false,
+            watch: None,
             jsonrpc_member: true,
             log_label: "acp agent",
         })
@@ -127,6 +146,9 @@ impl AcpClient {
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<Inbound>), AcpError> {
         let mut command = Command::new(spec.command);
         command.args(spec.args).current_dir(spec.cwd);
+        if spec.clean_env {
+            command.env_clear();
+        }
         for name in &spec.env_remove {
             command.env_remove(name);
         }
@@ -140,12 +162,34 @@ impl AcpClient {
         let stdin = child.inner().stdin.take().ok_or(AcpError::Closed)?;
         let stdout = child.inner().stdout.take().ok_or(AcpError::Closed)?;
         let refused_access = Arc::new(AtomicBool::new(false));
-        if let Some(stderr) = child.inner().stderr.take() {
+        let wants_sign_in = Arc::new(AtomicBool::new(false));
+        let stderr = child.inner().stderr.take();
+        let child = Arc::new(Mutex::new(child));
+        let pending: Pending = Arc::default();
+        let refuse_sign_in = {
+            let (child, pending) = (child.clone(), pending.clone());
+            let wants_sign_in = wants_sign_in.clone();
+            async move || {
+                wants_sign_in.store(true, Ordering::Relaxed);
+                super::lock(&pending).clear();
+                child.lock().await.kill().await;
+            }
+        };
+        if let Some(stderr) = stderr {
             let refused_access = refused_access.clone();
+            let (watch, refuse_sign_in) = (spec.watch.clone(), refuse_sign_in.clone());
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr);
                 let mut buffer = Vec::new();
                 while let Some(line) = next_line(&mut reader, &mut buffer).await {
+                    match watch.as_ref().map_or(Seen::Pass, |watch| watch(&line, true)) {
+                        Seen::Pass => {}
+                        Seen::Taken => continue,
+                        Seen::SignIn => {
+                            refuse_sign_in().await;
+                            break;
+                        }
+                    }
                     if super::failure::permission_denied(&line) {
                         refused_access.store(true, Ordering::Relaxed);
                     }
@@ -153,11 +197,10 @@ impl AcpClient {
                 }
             });
         }
-        let pending: Pending = Arc::default();
         let (tx, rx) = mpsc::unbounded_channel();
         let inbound = tx.downgrade();
         let reader_pending = pending.clone();
-        let child = Arc::new(Mutex::new(child));
+        let watch = spec.watch.clone();
         let exit: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
         let (reader_child, reader_exit) = (child.clone(), exit.clone());
         let config: Arc<std::sync::Mutex<ConfigState>> = Arc::default();
@@ -186,6 +229,14 @@ impl AcpClient {
                 }
             };
             while let Some(line) = next_line(&mut reader, &mut buffer).await {
+                match watch.as_ref().map_or(Seen::Pass, |watch| watch(&line, false)) {
+                    Seen::Pass => {}
+                    Seen::Taken => continue,
+                    Seen::SignIn => {
+                        refuse_sign_in().await;
+                        break;
+                    }
+                }
                 let Ok(mut message) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
@@ -260,6 +311,7 @@ impl AcpClient {
                 config,
                 exit,
                 refused_access,
+                wants_sign_in,
                 inbound,
             }),
             rx,
@@ -319,8 +371,8 @@ impl AcpClient {
         stdin
             .write_all(line.as_bytes())
             .await
-            .map_err(|_| AcpError::Closed)?;
-        stdin.flush().await.map_err(|_| AcpError::Closed)
+            .map_err(|_| self.closed())?;
+        stdin.flush().await.map_err(|_| self.closed())
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, AcpError> {
@@ -348,7 +400,15 @@ impl AcpClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id, Waiter::Reply { reply: tx, opens });
         self.write(self.request_frame(id, &method, params)).await?;
-        rx.await.map_err(|_| AcpError::Closed)?
+        rx.await.map_err(|_| self.closed())?
+    }
+
+    fn closed(&self) -> AcpError {
+        if self.wants_sign_in.load(Ordering::Relaxed) {
+            AcpError::SignInRequired
+        } else {
+            AcpError::Closed
+        }
     }
 
     /// Returns once every message read so far went through the inbound channel's consumer.

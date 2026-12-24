@@ -721,7 +721,7 @@ impl ConfigState {
     }
 
     /// `parseSessionModeState`: the current mode and the modes offered.
-    fn mode_state(&self) -> Option<(String, Vec<String>)> {
+    pub(super) fn mode_state(&self) -> Option<(String, Vec<String>)> {
         if let Some(modes) = &self.modes {
             let current = modes["currentModeId"].as_str()?.trim().to_owned();
             let available = modes["availableModes"]

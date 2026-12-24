@@ -112,7 +112,7 @@ fn select_descriptor(
 }
 
 /// `acpProviderOptionDescriptors`: a session's options and modes as T3's model options.
-fn option_descriptors(options: &[Value], modes: Option<&Value>) -> Vec<Value> {
+pub(super) fn option_descriptors(options: &[Value], modes: Option<&Value>) -> Vec<Value> {
     const MAX_DESCRIPTORS: usize = 16;
     let mut descriptors: Vec<Value> = Vec::new();
     let mut thought_choices: Vec<Vec<Value>> = Vec::new();
@@ -925,6 +925,8 @@ async fn test_session(
         cwd: &server.cwd,
         env,
         env_remove: Vec::new(),
+        clean_env: false,
+        watch: None,
         jsonrpc_member: true,
         log_label: "acp agent",
     })

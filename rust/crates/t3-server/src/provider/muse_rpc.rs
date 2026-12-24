@@ -95,6 +95,8 @@ impl MuseHost {
             cwd,
             env: env.to_vec(),
             env_remove: vec!["META_API_KEY"],
+            clean_env: false,
+            watch: None,
             jsonrpc_member: true,
             log_label: "muse",
         })

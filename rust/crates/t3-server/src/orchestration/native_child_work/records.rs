@@ -186,7 +186,7 @@ fn fields(bytes: &[u8]) -> Option<Vec<(u64, &[u8])>> {
     (offset == bytes.len()).then_some(found)
 }
 
-fn all(bytes: &[u8], field: u64) -> Option<Vec<&[u8]>> {
+pub(crate) fn all(bytes: &[u8], field: u64) -> Option<Vec<&[u8]>> {
     Some(
         fields(bytes)?
             .into_iter()
