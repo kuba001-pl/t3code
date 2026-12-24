@@ -226,82 +226,108 @@ pub(crate) async fn handle(
         }
     };
     let now = now_iso();
-    let thread_id = start.thread_id.as_str();
-    let root_id = str_field(&start.root, "id").unwrap_or_default();
     let item_provider_thread = projection
         .native_thread
         .as_ref()
         .unwrap_or(&start.provider_thread);
-    let mut turn_item = json!({
-        "id": ids::run_signal_item(run_id, signal),
-        "threadId": thread_id,
-        "runId": run_id,
-        "nodeId": root_id,
-        "providerThreadId": item_provider_thread["id"],
-        "providerTurnId": null,
-        "nativeItemRef": null,
-        "parentItemId": null,
-        "ordinal": projection.max_ordinal.max(0) + 1,
-        "status": status,
-        "startedAt": now,
-        "completedAt": now,
-        "updatedAt": now,
-    });
-    if let (Value::Object(target), Value::Object(fields)) = (&mut turn_item, item) {
-        target.extend(fields);
-    }
-    let settle = |mut value: Value| {
-        value["status"] = json!(status);
-        value["startedAt"] = json!(now);
-        value["completedAt"] = json!(now);
-        value
-    };
-    let mut provider_thread = start.provider_thread.clone();
-    provider_thread["status"] = json!(if provider_thread["status"] == "error" {
-        "error"
-    } else if provider_thread["nativeThreadRef"].is_null() {
-        "not_loaded"
-    } else {
-        "idle"
-    });
-    provider_thread["updatedAt"] = json!(now);
-    let tag = |event: Event| {
-        event
-            .run(Some(run_id))
-            .node(Some(root_id))
-            .instance(Some(&auth_instance))
-    };
-    let events = vec![
-        tag(Event::new(thread_id, "turn-item.updated", &now, turn_item)),
-        tag(Event::new(
-            thread_id,
-            "run.updated",
-            &now,
-            settle(start.run.clone()),
-        )),
-        tag(Event::new(
-            thread_id,
-            "run-attempt.updated",
-            &now,
-            settle(start.attempt.clone()),
-        )),
-        tag(Event::new(
-            thread_id,
-            "node.updated",
-            &now,
-            settle(start.root.clone()),
-        )),
-        tag(Event::new(
-            thread_id,
-            "provider-thread.updated",
-            &now,
-            provider_thread,
-        )),
-    ];
+    let events = before_start_events(
+        start,
+        run_id,
+        BeforeStart {
+            signal,
+            status,
+            item,
+            item_provider_thread_id: item_provider_thread["id"].clone(),
+            instance_id: &auth_instance,
+            provider_thread: at_rest(start, &now),
+            max_ordinal: projection.max_ordinal,
+            now: &now,
+        },
+    );
     providers
         .engine
         .write(events, Vec::new())
         .await
         .map_err(|error| super::ProviderError::Failed(error.to_string()))?;
     Ok(true)
+}
+
+/// The provider thread as a run that needed no provider turn leaves it.
+pub(super) fn at_rest(start: &RunStartContext, now: &str) -> Value {
+    let mut thread = start.provider_thread.clone();
+    thread["status"] = json!(if thread["status"] == "error" {
+        "error"
+    } else if thread["nativeThreadRef"].is_null() {
+        "not_loaded"
+    } else {
+        "idle"
+    });
+    thread["updatedAt"] = json!(now);
+    thread
+}
+
+pub(super) struct BeforeStart<'a> {
+    pub signal: &'static str,
+    /// The run's own status, or `starting` when it goes on to a provider turn.
+    pub status: &'static str,
+    pub item: Value,
+    pub item_provider_thread_id: Value,
+    pub instance_id: &'a str,
+    pub provider_thread: Value,
+    pub max_ordinal: i64,
+    pub now: &'a str,
+}
+
+/// `writeBeforeStart`: the item a starting run shows, and the run's end when it needs no turn.
+pub(super) fn before_start_events(
+    start: &RunStartContext,
+    run_id: &str,
+    written: BeforeStart,
+) -> Vec<Event> {
+    let BeforeStart { status, now, .. } = written;
+    let ends = status != "starting";
+    let thread_id = start.thread_id.as_str();
+    let root_id = str_field(&start.root, "id").unwrap_or_default();
+    let mut turn_item = json!({
+        "id": ids::run_signal_item(run_id, written.signal),
+        "threadId": thread_id,
+        "runId": run_id,
+        "nodeId": root_id,
+        "providerThreadId": written.item_provider_thread_id,
+        "providerTurnId": null,
+        "nativeItemRef": null,
+        "parentItemId": null,
+        "ordinal": written.max_ordinal.max(0) + 1,
+        "status": if ends { status } else { "completed" },
+        "startedAt": now,
+        "completedAt": now,
+        "updatedAt": now,
+    });
+    if let (Value::Object(target), Value::Object(fields)) = (&mut turn_item, written.item) {
+        target.extend(fields);
+    }
+    let mut payloads = vec![("turn-item.updated", turn_item)];
+    if ends {
+        for (kind, record) in [
+            ("run.updated", &start.run),
+            ("run-attempt.updated", &start.attempt),
+            ("node.updated", &start.root),
+        ] {
+            let mut record = record.clone();
+            record["status"] = json!(status);
+            record["startedAt"] = json!(now);
+            record["completedAt"] = json!(now);
+            payloads.push((kind, record));
+        }
+    }
+    payloads.push(("provider-thread.updated", written.provider_thread));
+    payloads
+        .into_iter()
+        .map(|(kind, payload)| {
+            Event::new(thread_id, kind, now, payload)
+                .run(Some(run_id))
+                .node(Some(root_id))
+                .instance(Some(written.instance_id))
+        })
+        .collect()
 }

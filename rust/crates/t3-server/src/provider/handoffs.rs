@@ -152,6 +152,26 @@ impl Handoffs {
 }
 
 impl Providers {
+    pub(super) fn model_context(&self, start: &RunStartContext) -> turn::ModelContext {
+        match str_field(&start.provider_thread, "driver") {
+            Some("claudeAgent") => turn::ModelContext {
+                window: self.claude.model_window(
+                    &super::claude_catalog::Scope::of(
+                        &self.status.instance_entry(start.instance_id())["config"],
+                    ),
+                    start.instance_id(),
+                    &start.run["modelSelection"],
+                ),
+                ..Default::default()
+            },
+            Some("codex") => turn::ModelContext {
+                effort_keeps_usage: true,
+                ..Default::default()
+            },
+            _ => turn::ModelContext::default(),
+        }
+    }
+
     /// Plans this turn's handoffs to the native thread `native`, writing the recovery records
     /// first when the rollback left a fresh session holding none of the kept turns.
     /// `truncates`: the provider rolls conversations back natively (Codex, Claude).
@@ -175,6 +195,8 @@ impl Providers {
         let provider_thread = start.provider_thread.clone();
         let text = start.text.clone();
         let recover = start.recover;
+        let attachments = start.attachments.clone();
+        let model = self.model_context(start);
         let native = native.to_owned();
         let native_thread_id = native.clone();
         let (events, recovery_item, planned, context_usage, side_chat, note) = self
@@ -225,9 +247,8 @@ impl Providers {
                     handoffs.push(retry);
                 }
                 let provider_thread_id = str_field(&provider_thread, "id").unwrap_or_default();
-                let usage = turn::handoff_usage(&records, &run, &provider_thread, Some(&native))
-                    .0
-                    .unwrap_or(Value::Null);
+                let usage =
+                    turn::handoff_usage(&records, &run, &provider_thread, Some(&native), model);
                 let note = start_note::start_note(connection, &records, &run)?;
                 let budget_text = if note.is_empty() {
                     text.clone()
@@ -240,8 +261,9 @@ impl Providers {
                     &run,
                     &provider_thread,
                     Some(&native),
+                    &usage,
                     &budget_text,
-                    &[],
+                    &attachments,
                 )?;
                 let delivered =
                     turn::delivered_item_ids(&records, provider_thread_id, Some(&native));
@@ -254,7 +276,8 @@ impl Providers {
                     can_inject,
                     &delivered,
                 );
-                Ok(((events, item, planned, usage, side_chat, note), None))
+                let carried = usage.carried.unwrap_or(Value::Null);
+                Ok(((events, item, planned, carried, side_chat, note), None))
             })
             .await?;
         self.engine
@@ -276,7 +299,68 @@ impl Providers {
     }
 }
 
-fn handoff_events(
+/// Whether this turn's handoffs no longer fit beside what the native session holds while the whole
+/// conversation fits a fresh one (`handoff_budget_exhausted`).
+pub(super) fn outgrows_native_session(
+    connection: &rusqlite::Connection,
+    records: &Records,
+    start: &RunStartContext,
+    model: turn::ModelContext,
+) -> rusqlite::Result<bool> {
+    let (run, provider_thread) = (&start.run, &start.provider_thread);
+    let Some(native) = provider_thread["nativeThreadRef"]["nativeId"].as_str() else {
+        return Ok(false);
+    };
+    let run_id = str_field(run, "id").unwrap_or_default();
+    let provider_thread_id = str_field(provider_thread, "id").unwrap_or_default();
+    let mut handoffs = turn::pending_for_run(records, run, &records.provider_thread_ids);
+    handoffs.retain(|handoff| !handoff::is_side_chat_context(handoff));
+    let retry = turn::retry_handoff(connection, records, run, Some(native), &now_iso())?;
+    if handoffs.is_empty() && retry.is_none() {
+        return Ok(false);
+    }
+    let note = start_note::start_note(connection, records, run)?;
+    let text = if note.is_empty() {
+        start.text.clone()
+    } else {
+        format!("{note}\n\n{}", start.text)
+    };
+    let fits = |handoffs: &[Value], native: Option<&str>, model, defers: bool| {
+        let usage = turn::handoff_usage(records, run, provider_thread, native, model);
+        let budget = turn::delivery_budget(
+            connection,
+            records,
+            run,
+            provider_thread,
+            native,
+            &usage,
+            &text,
+            &start.attachments,
+        )?;
+        let delivered = turn::delivered_item_ids(records, provider_thread_id, native);
+        let planned = handoff::plan_delivery(
+            handoffs,
+            native,
+            &start.thread_id,
+            budget,
+            defers,
+            false,
+            &delivered,
+        );
+        Ok::<_, rusqlite::Error>(planned.is_ok())
+    };
+    let resumed: Vec<Value> = handoffs.iter().cloned().chain(retry).collect();
+    let is_command = handoff::is_slash_command("user", &start.text);
+    if fits(&resumed, Some(native), model, is_command)? {
+        return Ok(false);
+    }
+    let (recovery, _) =
+        turn::recovery_handoff(connection, records, run, provider_thread, &now_iso())?;
+    let fresh = turn::with_recovery(handoffs, recovery, run_id);
+    fits(&fresh, None, model, false)
+}
+
+pub(super) fn handoff_events(
     start: &RunStartContext,
     run_id: &str,
     now: &str,

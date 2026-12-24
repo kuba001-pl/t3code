@@ -14,6 +14,7 @@ use reqwest::Method;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
+use super::continuations::{Offer, Waiting};
 use super::cursor_adapter::failure;
 use super::opencode::{
     agent_feedback, command_of, host_cwd, instance, load_key, trim_message_text,
@@ -28,6 +29,7 @@ use super::{
     instructions, lock, record_failed_start, run_settled, session_events,
 };
 use crate::host::local_servers::has_agent_server_for_threads;
+use crate::orchestration::engine::CommitError;
 use crate::orchestration::ids;
 use crate::orchestration::sink::{Event, read_payload};
 use crate::time::{now_iso, now_ms};
@@ -44,7 +46,8 @@ const STREAM_GONE: &str =
 /// What a turn needs of a model's catalog entry.
 #[derive(Clone, Default)]
 pub(super) struct CatalogModel {
-    window: Option<i64>,
+    pub(super) window: Option<i64>,
+    pub(super) limit: Option<super::opencode1_compaction::Limit>,
     pub(super) variants: HashSet<String>,
 }
 
@@ -70,6 +73,7 @@ pub(super) async fn read_catalog_model(
             window: entry["limit"]["input"]
                 .as_i64()
                 .or_else(|| entry["limit"]["context"].as_i64()),
+            limit: super::opencode1_compaction::Limit::of(entry),
             variants: entry["variants"]
                 .as_object()
                 .map(|variants| variants.keys().cloned().collect())
@@ -80,22 +84,25 @@ pub(super) async fn read_catalog_model(
 
 pub struct Session {
     me: Weak<Self>,
-    providers: Weak<Providers>,
+    pub(super) providers: Weak<Providers>,
     instance_id: String,
     id: String,
     thread_id: String,
     cwd: String,
     connection: Connection,
-    client: Client,
+    pub(super) client: Client,
     /// T3's own instructions, fixed when its MCP server was added.
     system_prompt: Option<String>,
-    state: Mutex<State>,
+    pub(super) state: Mutex<State>,
     /// Orders events with turn installation, so a held wake replays before later events.
     events: tokio::sync::Mutex<()>,
     /// A turn's installation and Stop take turns.
     lifecycle: tokio::sync::Mutex<()>,
     /// Models read from the catalog; `None` for one it does not list.
-    models: Mutex<HashMap<String, Option<CatalogModel>>>,
+    pub(super) models: Mutex<HashMap<String, Option<CatalogModel>>>,
+    /// OpenCode's `compaction` config once read, and the output cap its server runs with.
+    pub(super) compaction_config: Mutex<Option<Value>>,
+    pub(super) output_token_max: i64,
     /// The last message id's millisecond and its place in it.
     clock: Mutex<(i64, i64)>,
     /// `/command` requests still open, which answer only when their generation ends.
@@ -103,6 +110,8 @@ pub struct Session {
     /// Message ids whose arrival admits a `/command`.
     receipts: Mutex<HashMap<String, Signal>>,
     loaded_key: Mutex<Option<String>>,
+    /// The folder list and grants of the turn the session last ran (`runtimePolicy.workspace`).
+    workspace: Mutex<(String, Vec<String>)>,
     own_thread_id: Mutex<Option<String>>,
     lease: Mutex<Option<super::mcp::McpLease>>,
     turns: AtomicU64,
@@ -116,7 +125,7 @@ pub struct Sessions {
     opening: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
-fn session_path(session_id: &str, rest: &str) -> String {
+pub(super) fn session_path(session_id: &str, rest: &str) -> String {
     format!("/session/{session_id}{rest}")
 }
 
@@ -155,7 +164,7 @@ async fn abortable<T>(abort: &Signal, request: impl Future<Output = T>) -> Optio
 }
 
 impl Sessions {
-    async fn get(&self, provider_session_id: &str) -> Option<Arc<Session>> {
+    pub(super) async fn get(&self, provider_session_id: &str) -> Option<Arc<Session>> {
         self.by_id.lock().await.get(provider_session_id).cloned()
     }
 
@@ -337,6 +346,8 @@ impl Session {
             return Err(ProviderError::Known(broken));
         }
         let client = connection.client.clone();
+        let output_token_max =
+            super::opencode1_compaction::output_token_max(launch, connection.external);
         let instance_id = opening.instance_id().to_owned();
         let mcp = providers.mcp.read(&opening.thread_id);
         let has_mcp = mcp.is_some() && !connection.external;
@@ -399,10 +410,13 @@ impl Session {
             events: tokio::sync::Mutex::default(),
             lifecycle: tokio::sync::Mutex::default(),
             models: Mutex::default(),
+            compaction_config: Mutex::default(),
+            output_token_max,
             clock: Mutex::new((-1, 0)),
             commands: Mutex::default(),
             receipts: Mutex::default(),
             loaded_key: Mutex::default(),
+            workspace: Mutex::default(),
             own_thread_id: Mutex::default(),
             lease: Mutex::default(),
             turns: AtomicU64::new(0),
@@ -481,17 +495,17 @@ impl Session {
         }
     }
 
-    async fn handle(&self, event: &Value) -> Result<(), CallError> {
+    async fn handle(self: &Arc<Self>, event: &Value) -> Result<(), CallError> {
         let _permit = self.events.lock().await;
         let done = self.accept(event).await;
         self.publish().await;
         done
     }
 
-    async fn accept(&self, event: &Value) -> Result<(), CallError> {
+    async fn accept(self: &Arc<Self>, event: &Value) -> Result<(), CallError> {
         let next = lock(&self.state).accept(event);
-        if let Some(thread) = next.offer {
-            self.offer(&thread).await;
+        if let Some((thread, session_id, wake)) = next.offer {
+            self.offer(&thread, session_id, wake).await;
         }
         if next.route {
             self.route(event, false).await?;
@@ -500,7 +514,7 @@ impl Session {
     }
 
     /// `offerWake`: asks for a run that takes the work OpenCode started.
-    async fn offer(&self, thread_id: &str) {
+    async fn offer(self: &Arc<Self>, thread_id: &str, session_id: String, wake: u64) {
         self.publish().await;
         let Some(providers) = self.providers.upgrade() else {
             return;
@@ -510,7 +524,7 @@ impl Session {
             ids::enc(thread_id),
             ids::uuid()
         );
-        providers.continuations.offer(json!({
+        let command = json!({
             "type": "message.dispatch",
             "commandId": format!("provider-continuation:{message_id}"),
             "threadId": thread_id,
@@ -522,7 +536,15 @@ impl Session {
             "dispatchMode": {"type": "queue_after_active"},
             "createdBy": "agent",
             "creationSource": "provider",
-        }));
+        });
+        providers.continuations.offer(Offer {
+            command,
+            work: Some(Arc::new(OfferedWake {
+                session: Arc::downgrade(self),
+                session_id,
+                wake,
+            })),
+        });
     }
 
     /// `routeEvent`. `inherited` marks a held event a foreground turn replays: its session's
@@ -539,6 +561,10 @@ impl Session {
             "message.updated" => {
                 let message = &properties["info"];
                 if message["role"] == "assistant" {
+                    let counted = lock(&self.state).count_assistant_message(session_id, message);
+                    if let Some(turn) = counted {
+                        self.report_running_usage(turn);
+                    }
                     lock(&self.state).on_assistant_message(session_id, message, !inherited);
                 } else {
                     self.on_user_message(session_id, message).await?;
@@ -548,8 +574,10 @@ impl Session {
             "message.part.updated" => {
                 let part = &properties["part"];
                 let turn = lock(&self.state).on_part(part);
-                if let Some(turn) = turn {
-                    self.on_tool(turn, part).await?;
+                match turn {
+                    Some(turn) if part["type"] == "step-finish" => self.report_running_usage(turn),
+                    Some(turn) => self.on_tool(turn, part).await?,
+                    None => {}
                 }
             }
             "message.part.delta" => lock(&self.state).on_delta(properties),
@@ -656,7 +684,7 @@ impl Session {
             self.publish().await;
             let path = session_path(&attach.session_id, "");
             let native = self.client.get(&path).await?;
-            let parent = permission_rules(&attach.runtime_mode, &self.disabled_skills());
+            let parent = self.permission_rules(&attach.runtime_mode);
             let rules = lock(&self.state).child_permission(&attach, part, &native, &parent);
             self.write_rules(&attach.session_id, &rules).await?;
             lock(&self.state).attach_child(attach, part, rules, parent);
@@ -673,6 +701,11 @@ impl Session {
             .unwrap_or_default()
     }
 
+    fn permission_rules(&self, runtime_mode: &str) -> Vec<Value> {
+        let extra_roots = lock(&self.workspace).1.clone();
+        permission_rules(runtime_mode, &extra_roots, &self.disabled_skills())
+    }
+
     async fn write_rules(&self, session_id: &str, rules: &[Value]) -> Result<(), CallError> {
         let path = session_path(session_id, "");
         let body = json!({"permission": rules});
@@ -684,7 +717,7 @@ impl Session {
 
     /// `applyPermissionRules`.
     async fn apply_rules(&self, session_id: &str, runtime_mode: &str) -> Result<(), CallError> {
-        let rules = permission_rules(runtime_mode, &self.disabled_skills());
+        let rules = self.permission_rules(runtime_mode);
         let changes = lock(&self.state).rule_changes(session_id, &rules);
         for (target, wanted) in changes {
             let same = lock(&self.state)
@@ -799,7 +832,7 @@ impl Session {
         }
     }
 
-    async fn read_model(&self, model: &str) -> Option<Option<CatalogModel>> {
+    pub(super) async fn read_model(&self, model: &str) -> Option<Option<CatalogModel>> {
         let (provider, id) = server::parse_model(model)?;
         let key = format!("{provider}/{id}");
         if let Some(known) = lock(&self.models).get(&key) {
@@ -933,7 +966,7 @@ impl Session {
     }
 
     /// `makeOpenCodeMessageId`: OpenCode orders messages by id, so it sorts by time.
-    fn message_id(&self) -> String {
+    pub(super) fn message_id(&self) -> String {
         const ALPHABET: &[u8; 62] =
             b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
         let now = now_ms();
@@ -952,7 +985,7 @@ impl Session {
         format!("msg_{time:012x}{random}")
     }
 
-    async fn messages(&self, session_id: &str) -> Result<Vec<Value>, CallError> {
+    pub(super) async fn messages(&self, session_id: &str) -> Result<Vec<Value>, CallError> {
         let messages = self
             .client
             .get(&session_path(session_id, "/message"))
@@ -1160,6 +1193,7 @@ impl Session {
             agent_feedback: &feedback,
             model: Some(slug),
             pull_request_linking: true,
+            workspace: &lock(&self.workspace).0.clone(),
             ..Default::default()
         });
         let system = match &self.system_prompt {
@@ -1548,9 +1582,13 @@ impl Session {
     /// `ensureThread` / `resumeThread`: the thread's OpenCode session, created or reloaded.
     async fn load_thread(&self, start: &RunStartContext) -> Result<String, String> {
         let describe = |error: CallError| error.to_string();
+        *lock(&self.workspace) = (
+            start.workspace_instructions(),
+            start.workspace.extra_roots.clone(),
+        );
         let native_id = start.provider_thread["nativeThreadRef"]["nativeId"].as_str();
         let Some(session_id) = native_id else {
-            let rules = permission_rules(&start.runtime_mode, &self.disabled_skills());
+            let rules = self.permission_rules(&start.runtime_mode);
             let mut native = self
                 .client
                 .post("/session", &json!({"permission": rules}))
@@ -1808,6 +1846,10 @@ pub(super) async fn start_turn(
             .await
             .map_err(|error| failed(error.to_string()))?;
     }
+    if super::background_compaction::nothing_to_compact(providers, &start, run_id, None).await? {
+        schedule_idle_stop(&session);
+        return Ok(());
+    }
     let mut forked = None;
     let fresh = start.provider_thread["nativeThreadRef"]["nativeId"].is_null();
     if fresh && let Some(fork) = start.native_fork.clone() {
@@ -1913,6 +1955,37 @@ pub(super) async fn start_turn(
     Ok(())
 }
 
+/// A wake a run was asked for (`offerWake`).
+struct OfferedWake {
+    session: Weak<Session>,
+    session_id: String,
+    wake: u64,
+}
+
+#[async_trait::async_trait]
+impl Waiting for OfferedWake {
+    async fn dispatch(
+        &self,
+        dispatch: BoxFuture<'_, Result<i64, CommitError>>,
+    ) -> Option<Result<i64, CommitError>> {
+        let session = self.session.upgrade()?;
+        let _permit = session.events.lock().await;
+        let current = lock(&session.state).wake_waits(&self.session_id, self.wake);
+        if current { Some(dispatch.await) } else { None }
+    }
+
+    async fn clear(&self) {
+        if let Some(session) = self.session.upgrade() {
+            let _gate = session.lifecycle.lock().await;
+            session.stop_wake(&self.session_id, self.wake).await;
+        }
+    }
+
+    fn clears_unstarted(&self) -> bool {
+        true
+    }
+}
+
 impl Session {
     /// A continuation that could not start leaves its work to nobody, so it stops.
     async fn drop_offered_wake(&self, session_id: &str) {
@@ -1920,16 +1993,21 @@ impl Session {
         let wake = lock(&self.state)
             .thread(session_id)
             .and_then(|thread| thread.wake.as_ref().map(|wake| wake.id));
-        if let Some(wake) = wake
-            && let Err(error) = self.cancel_wake(session_id, wake).await
-        {
+        if let Some(wake) = wake {
+            self.stop_wake(session_id, wake).await;
+        }
+    }
+
+    /// `stopWake`, for a caller that holds the lifecycle gate.
+    async fn stop_wake(&self, session_id: &str, wake: u64) {
+        if let Err(error) = self.cancel_wake(session_id, wake).await {
             eprintln!("opencode: could not stop unclaimed background work: {error}");
         }
     }
 
     /// `startTurn` up to its prompt, which a continuation does not send.
     async fn begin_turn(
-        &self,
+        self: &Arc<Self>,
         start: &RunStartContext,
         started: super::Started,
         session_id: &str,
@@ -1960,6 +2038,7 @@ impl Session {
         self.apply_rules(session_id, &start.runtime_mode)
             .await
             .map_err(|error| error.to_string())?;
+        self.note_compaction_model(session_id, start.model()).await;
         let continuation = start.provider_continuation;
         let compaction = !continuation && text.trim() == "/compact" && start.attachments.is_empty();
         let parts = if continuation || compaction {
@@ -2076,7 +2155,7 @@ impl Session {
 
     /// The held events of a wake, for the turn that takes it. Work held after the turn settles is
     /// a later result and starts its own wake.
-    async fn replay(&self, turn: u64, session_id: &str, wake: Wake, continuation: bool) {
+    async fn replay(self: &Arc<Self>, turn: u64, session_id: &str, wake: Wake, continuation: bool) {
         for event in &wake.events {
             let running = lock(&self.state).active(session_id) == Some(turn);
             let step = async {
@@ -2203,7 +2282,7 @@ impl Session {
                 .await?;
             kept = fork["id"].as_str().unwrap_or_default().to_owned();
             // The fork replaces the session, so it needs the policy's rules too.
-            let rules = permission_rules(target.runtime_mode, &self.disabled_skills());
+            let rules = self.permission_rules(target.runtime_mode);
             self.write_rules(&kept, &rules).await.map_err(describe)?;
             snapshot["nativeThreadRef"] = native_ref(&kept, "strong");
             lock(&self.state).register(&fork, snapshot.clone());

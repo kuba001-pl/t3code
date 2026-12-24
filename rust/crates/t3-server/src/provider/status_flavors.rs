@@ -837,7 +837,7 @@ pub(super) fn resolve_command(binary: &str) -> Option<std::path::PathBuf> {
 
 /// `fetchLatestFxVersion`: the stable release `fx upgrade` installs.
 async fn latest_fx_version() -> Option<String> {
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .timeout(Duration::from_secs(4))
         .build()
         .ok()?;

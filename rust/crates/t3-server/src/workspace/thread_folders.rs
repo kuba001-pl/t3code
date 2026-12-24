@@ -1,5 +1,5 @@
-//! `WorkspaceFolders.forThread` and `.submodules`: the Git folders a thread reaches besides its own,
-//! each of which gets checkpoints of its own.
+//! `WorkspaceFolders.forThread` and `.submodules`: the folders a thread reaches besides its own.
+//! Its agent is told about and granted them, and each Git one gets checkpoints of its own.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -16,18 +16,71 @@ const SUBMODULES_MAX: usize = 32;
 pub struct ThreadFolder {
     pub name: String,
     pub path: String,
-    /// The folder `path` is a checkout of: it names the same repository in every worktree.
-    pub repository: String,
+    pub is_git_repository: bool,
+    /// The folder `path` is a checkout of, when it is one.
+    pub repository_path: Option<String>,
 }
 
-/// The thread's repositories, submodules last; an error when they cannot be read. A thread in a
-/// task folder reaches that folder's worktrees, one in a single worktree only its submodules, since
-/// the project's checkouts are shared.
+impl ThreadFolder {
+    /// Names the same repository in every worktree.
+    pub fn repository(&self) -> &str {
+        self.repository_path.as_deref().unwrap_or(&self.path)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThreadWorkspace {
+    pub folders: Vec<ThreadFolder>,
+    /// Those outside the thread's own folder, which an agent needs granted to reach. Both
+    /// spellings: agents are told the stored path, sandboxes check the real one.
+    pub extra_roots: Vec<String>,
+}
+
+/// The folders a turn's agent works in. What cannot be read leaves the turn its own folder, as a
+/// single-folder thread has.
+pub(crate) async fn for_thread(
+    engine: &Engine,
+    project_id: &str,
+    worktree_path: Option<&str>,
+) -> ThreadWorkspace {
+    let resolved = resolve(engine, project_id, worktree_path, |workspace, _| workspace);
+    resolved.await.unwrap_or_else(|error| {
+        eprintln!("provider: could not resolve the thread's tracked folders: {error}");
+        ThreadWorkspace::default()
+    })
+}
+
+/// The thread's repositories, submodules last; an error when they cannot be read.
 pub async fn repositories(
     engine: &Engine,
     project_id: &str,
     worktree_path: Option<&str>,
 ) -> Result<Vec<ThreadFolder>, String> {
+    let worktree = worktree_path.map(str::to_owned);
+    resolve(
+        engine,
+        project_id,
+        worktree_path,
+        move |workspace, project| {
+            let mut folders = workspace.folders;
+            folders.retain(|folder| folder.is_git_repository);
+            let submodules = submodules(worktree.as_deref(), project, &folders);
+            folders.extend(submodules);
+            folders
+        },
+    )
+    .await
+}
+
+/// A thread in a task folder reaches that folder's worktrees, one in a single worktree none, since
+/// the project's checkouts are shared. `then` gets the result, and the thread's project, on the
+/// blocking pool.
+async fn resolve<T: Send + 'static>(
+    engine: &Engine,
+    project_id: &str,
+    worktree_path: Option<&str>,
+    then: impl FnOnce(ThreadWorkspace, Option<&Value>) -> T + Send + 'static,
+) -> Result<T, String> {
     let task_folder = match worktree_path {
         Some(path) => task_folders::find(engine, path)
             .await
@@ -47,16 +100,16 @@ pub async fn repositories(
     }
     let worktree = worktree_path.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
-        let mut folders = match (&worktree, &task_folder) {
+        let workspace = match (&worktree, &task_folder) {
             (Some(worktree), Some(folder)) => {
-                in_task_folder(worktree, folder, laid_out_for.as_ref())
+                let cwd = task_folders::real(worktree);
+                let folders = in_task_folder(&cwd, folder, laid_out_for.as_ref());
+                granting(folders, &cwd)
             }
-            (Some(_), None) => Vec::new(),
-            (None, _) => project.as_ref().map(tracked).unwrap_or_default(),
+            (Some(_), None) => ThreadWorkspace::default(),
+            (None, _) => project.as_ref().map(of_project).unwrap_or_default(),
         };
-        let submodules = submodules(worktree.as_deref(), project.as_ref(), &folders);
-        folders.extend(submodules);
-        folders
+        then(workspace, project.as_ref())
     })
     .await
     .map_err(|error| error.to_string())
@@ -66,16 +119,42 @@ fn text(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_owned()
 }
 
-fn tracked(project: &Value) -> Vec<ThreadFolder> {
-    projects::project_folders(project)
+fn granting(folders: Vec<ThreadFolder>, cwd: &str) -> ThreadWorkspace {
+    let mut extra_roots: Vec<String> = Vec::new();
+    for folder in &folders {
+        let real = task_folders::real(&folder.path);
+        if !paths::is_within_root(&real, cwd) {
+            for root in [folder.path.clone(), real] {
+                if !extra_roots.contains(&root) {
+                    extra_roots.push(root);
+                }
+            }
+        }
+    }
+    ThreadWorkspace {
+        folders,
+        extra_roots,
+    }
+}
+
+fn of_project(project: &Value) -> ThreadWorkspace {
+    let folders = projects::project_folders(project)
         .iter()
-        .filter(|folder| projects::classify(&text(folder, "path")) == "git")
-        .map(|folder| ThreadFolder {
-            name: text(folder, "name"),
-            path: text(folder, "path"),
-            repository: text(folder, "path"),
+        .filter_map(|folder| {
+            let path = text(folder, "path");
+            let state = projects::classify(&path);
+            (state != "missing").then(|| ThreadFolder {
+                name: text(folder, "name"),
+                path,
+                is_git_repository: state == "git",
+                repository_path: None,
+            })
         })
-        .collect()
+        .collect();
+    granting(
+        folders,
+        &task_folders::real(&text(project, "workspaceRoot")),
+    )
 }
 
 fn has_checkout(folder: &str) -> bool {
@@ -85,23 +164,23 @@ fn has_checkout(folder: &str) -> bool {
 /// The recorded worktrees, then the tracked repositories an agent checked out later where the
 /// folder would have put them, inside the thread's own folder.
 fn in_task_folder(
-    worktree: &str,
+    cwd: &str,
     folder: &task_folders::TaskFolder,
     project: Option<&Value>,
 ) -> Vec<ThreadFolder> {
-    let cwd = task_folders::real(worktree);
     let mut folders: Vec<ThreadFolder> = folder
         .repositories
         .iter()
         .map(|repository| ThreadFolder {
             name: text(repository, "name"),
             path: text(repository, "worktreePath"),
-            repository: text(repository, "repositoryPath"),
+            is_git_repository: true,
+            repository_path: Some(text(repository, "repositoryPath")),
         })
         .collect();
     let recorded: HashSet<String> = folders
         .iter()
-        .flat_map(|folder| [folder.path.clone(), folder.repository.clone()])
+        .flat_map(|folder| [folder.path.clone(), folder.repository().to_owned()])
         .collect();
     for tracked in project.map(projects::project_folders).unwrap_or_default() {
         let repository = text(&tracked, "path");
@@ -113,11 +192,12 @@ fn in_task_folder(
             continue;
         }
         let real = task_folders::real(&checkout);
-        if real != cwd && paths::is_within_root(&real, &cwd) {
+        if real != cwd && paths::is_within_root(&real, cwd) {
             folders.push(ThreadFolder {
                 name: text(&tracked, "name"),
                 path: checkout,
-                repository,
+                is_git_repository: true,
+                repository_path: Some(repository),
             });
         }
     }
@@ -141,7 +221,8 @@ fn submodules(
         .chain(
             folders
                 .iter()
-                .map(|folder| (folder.path.clone(), folder.repository.clone())),
+                .filter(|folder| folder.is_git_repository)
+                .map(|folder| (folder.path.clone(), folder.repository().to_owned())),
         )
         .collect();
     let mut walk = Walk {
@@ -197,7 +278,8 @@ impl Walk {
             self.found.push(ThreadFolder {
                 name: paths::basename(&folder),
                 path: folder.clone(),
-                repository: repository.clone(),
+                is_git_repository: true,
+                repository_path: Some(repository.clone()),
             });
             self.below(&folder, &repository);
         }

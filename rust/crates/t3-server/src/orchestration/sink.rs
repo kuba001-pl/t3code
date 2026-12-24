@@ -13,6 +13,29 @@ use serde_json::{Map, Value, json};
 
 use super::{parse_payload, str_field};
 
+/// `writeIfRunCurrent` for a start: the run these events set running though Stop settled it.
+pub fn restarted_run(
+    connection: &Connection,
+    events: &[Event],
+) -> rusqlite::Result<Option<String>> {
+    for event in events {
+        if event.kind != "run.updated" || event.payload["status"] != "running" {
+            continue;
+        }
+        let run_id = str_field(&event.payload, "id").unwrap_or_default();
+        let ended = connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs
+               WHERE run_id = ?1 AND status IN ('interrupted', 'cancelled', 'failed'))",
+            [run_id],
+            |row| row.get(0),
+        )?;
+        if ended {
+            return Ok(Some(run_id.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
 /// A domain event (`OrchestrationV2DomainEvent`) before it has a sequence.
 #[derive(Debug, Clone)]
 pub struct Event {
@@ -1093,7 +1116,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
         "provider-thread.updated" => {
             let row =
                 attribute_pending_background_tasks(connection, provider_thread_row(p), event)?;
-            apply_provider_thread(connection, p, &row.to_string())?;
+            apply_provider_thread(connection, event, &row.to_string())?;
         }
         "provider-turn.updated" => {
             // A terminal update without usage keeps usage an earlier report stored.
@@ -1320,7 +1343,12 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn apply_provider_thread(connection: &Connection, p: &Value, json: &str) -> rusqlite::Result<()> {
+fn apply_provider_thread(
+    connection: &Connection,
+    event: &Event,
+    json: &str,
+) -> rusqlite::Result<()> {
+    let p = &event.payload;
     connection.execute(
         "INSERT INTO orchestration_v2_projection_provider_threads (provider_thread_id, thread_id,
            owner_node_id, provider, driver, provider_instance_id, provider_session_id, status,
@@ -1364,7 +1392,11 @@ fn apply_provider_thread(connection: &Connection, p: &Value, json: &str) -> rusq
         "thread_id",
         thread_id,
     )? {
-        let updated_at = or_null(p, "updatedAt");
+        let updated_at = if event.cleanup {
+            or_null(&thread, "updatedAt")
+        } else {
+            or_null(p, "updatedAt")
+        };
         thread["activeProviderThreadId"] = or_null(p, "id");
         thread["updatedAt"] = updated_at.clone();
         connection.execute(

@@ -151,6 +151,10 @@ impl McpSessions {
         let _ = self.host.set(host);
     }
 
+    pub fn endpoint(&self) -> Option<&str> {
+        self.host.get().map(|host| host.endpoint.as_str())
+    }
+
     pub fn read(&self, thread_id: &str) -> Option<McpProviderSessionConfig> {
         lock(&self.threads).get(thread_id).cloned()
     }

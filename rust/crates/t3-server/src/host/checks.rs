@@ -4,7 +4,6 @@
 //! `server.listTextGeneratorModels` (`TextGenerators.ts`, `textGeneratorDrivers.ts`) and
 //! `server.getProviderRuntimeModeLimits` (the Claude driver's `resolveClaudeModeAvailability`).
 
-use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -681,64 +680,6 @@ pub async fn list_text_generator_models(
     cache.retain(|(key, _, _)| key != id);
     cache.push((id.to_owned(), config, models.clone()));
     Ok(json!({"models": models}))
-}
-
-// ---- runtime mode limits ----
-
-fn claude_auto_disabled(path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(settings) = serde_json::from_str::<Value>(&text) else {
-        return false;
-    };
-    settings.get("disableAutoMode") == Some(&json!("disable"))
-        || settings.pointer("/permissions/disableAutoMode") == Some(&json!("disable"))
-}
-
-fn claude_managed_settings_path() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        PathBuf::from("/Library/Application Support/ClaudeCode/managed-settings.json")
-    } else {
-        PathBuf::from("/etc/claude-code/managed-settings.json")
-    }
-}
-
-/// `ProviderRegistry.runtimeModeLimits`: only Claude reports limits, read from its settings files
-/// (managed, then user, then the project's) without starting Claude.
-pub fn runtime_mode_limits(settings: &Map<String, Value>, instance_id: &str, cwd: &Path) -> Value {
-    let driver = settings
-        .get("providerInstances")
-        .and_then(|p| p.get(instance_id))
-        .and_then(|i| i.get("driver"))
-        .and_then(Value::as_str)
-        .unwrap_or(instance_id);
-    if driver != "claudeAgent" {
-        return json!([]);
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".claude"));
-    let reason = if claude_auto_disabled(&claude_managed_settings_path())
-        || claude_auto_disabled(&config_dir.join("remote-settings.json"))
-    {
-        Some("managed-settings")
-    } else if claude_auto_disabled(&config_dir.join("settings.json")) {
-        Some("user-settings")
-    } else if claude_auto_disabled(&cwd.join(".claude/settings.json"))
-        || claude_auto_disabled(&cwd.join(".claude/settings.local.json"))
-    {
-        Some("project-settings")
-    } else {
-        None
-    };
-    match reason {
-        Some(reason) => json!([{"mode": "auto", "reason": reason}]),
-        None => json!([]),
-    }
 }
 
 #[cfg(test)]

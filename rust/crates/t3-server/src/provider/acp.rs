@@ -371,9 +371,10 @@ impl AcpClient {
         Ok(id)
     }
 
-    /// Codex's client sends a request without params as one with no `params` member.
+    /// Codex's client sends a request without params as one with no `params` member; the usage
+    /// read alone has them, as `null`.
     fn request_frame(&self, id: i64, method: &str, params: Value) -> Value {
-        if params.is_null() && !self.jsonrpc_member {
+        if params.is_null() && !self.jsonrpc_member && method != "account/rateLimits/read" {
             json!({"id": id, "method": method})
         } else {
             json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})

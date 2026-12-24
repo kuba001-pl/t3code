@@ -135,6 +135,10 @@ pub fn project_instance_enabled(
     overridden.unwrap_or_else(|| instance_enabled(instance_id, instance))
 }
 
+pub fn is_default_instance(instance_id: &str) -> bool {
+    DEFAULT_INSTANCE_DRIVERS.contains(&instance_id)
+}
+
 /// The provider list as stored: each instance's cached status, else its pre-check placeholder.
 pub fn read_providers(caches_dir: &Path, settings: &Map<String, Value>) -> Vec<Value> {
     let configured = settings

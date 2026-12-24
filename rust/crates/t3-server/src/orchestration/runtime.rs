@@ -1,8 +1,9 @@
 //! The orchestration service the RPC layer calls: launch a thread, dispatch a command, mutate
 //! projects. Commands on one thread are serialized; their effects run on the worker.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
@@ -14,10 +15,12 @@ use super::queue_hold::Trigger;
 use super::queued_start::QueueStep;
 use super::sink::Effect;
 use super::thread::read_thread_snapshot;
-use super::{ids, mutations, parse_payload, str_field, worker};
+use super::{ids, mutations, parse_payload, recovery, str_field, worker};
 use crate::config::ServerConfig;
 use crate::persistence::Db;
+use crate::provider::LiveSessions;
 use crate::provider::Providers;
+use crate::provider::continuations::{Announced, Offer};
 use crate::schema::under;
 use crate::server_config::read_settings;
 use crate::time::now_iso;
@@ -27,6 +30,21 @@ pub struct Orchestrator {
     pub providers: Arc<Providers>,
     /// The server around it, once started.
     host: tokio::sync::SetOnce<std::sync::Weak<crate::AppState>>,
+}
+
+/// The run a message started.
+fn run_of_message(connection: &Connection, message_id: &str) -> rusqlite::Result<Option<Value>> {
+    let run = connection
+        .query_row(
+            "SELECT run.payload_json FROM orchestration_v2_projection_messages AS message
+             JOIN orchestration_v2_projection_runs AS run ON run.thread_id = message.thread_id
+             WHERE message.message_id = ?1
+               AND json_extract(run.payload_json, '$.userMessageId') = ?1",
+            [message_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    run.as_deref().map(parse_payload).transpose()
 }
 
 pub struct Launched {
@@ -60,38 +78,88 @@ impl Orchestrator {
     /// Retires work the previous process left mid-flight, then starts the effect worker.
     pub async fn start(self: &Arc<Self>) -> rusqlite::Result<()> {
         self.providers.start_checks();
-        self.engine
-            .write_raw(|connection| Ok((worker::recover(connection)?, None)))
-            .await?;
-        self.reconcile(worker::Trigger::Startup).await;
+        self.reconcile(recovery::Trigger::Startup).await?;
         self.recover_delegated_tasks().await;
         self.recover_unread_steers().await;
+        // Subscribed before the worker commits anything a reaction must see.
+        let updates = self.engine.subscribe();
         tokio::spawn(worker::run(self.clone()));
-        tokio::spawn(self.clone().react_to_delegation());
+        tokio::spawn(self.clone().react_to_delegation(updates));
+        tokio::spawn(self.clone().recover_limited_threads());
         if let Some(mut requests) = self.providers.continuations.take_receiver() {
             let orchestrator = self.clone();
             tokio::spawn(async move {
-                while let Some(command) = requests.recv().await {
-                    let thread = str_field(&command, "threadId").map(str::to_owned);
-                    if let Err(error) = Box::pin(orchestrator.dispatch_server_json(command)).await {
-                        eprintln!("provider continuation dispatch failed: {error}");
-                        if let Some(thread) = thread {
-                            orchestrator.providers.pi.refuse_wake(&thread).await;
+                // One can wait on its parent's lock, so only its own thread's later ones follow it.
+                let mut threads: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+                while let Some((offer, announced)) = requests.recv().await {
+                    threads.retain(|_, last| !last.is_finished());
+                    let thread = str_field(&offer.command, "threadId").unwrap_or_default();
+                    let thread = thread.to_owned();
+                    let before = threads.remove(&thread);
+                    let orchestrator = orchestrator.clone();
+                    let handled = tokio::spawn(async move {
+                        if let Some(before) = before {
+                            let _ = before.await;
                         }
-                    }
+                        orchestrator.continue_thread(offer, announced).await;
+                    });
+                    threads.insert(thread, handled);
                 }
             });
         }
         Ok(())
     }
 
+    /// `ProviderContinuationService.dispatchContinuation`.
+    async fn continue_thread(self: Arc<Self>, offer: Offer, announced: Announced) {
+        let Offer { command, work } = offer;
+        let message_id = command["messageId"].as_str().unwrap_or_default().to_owned();
+        let dispatch = Box::pin(self.dispatch_server_json(command));
+        let dispatched = match &work {
+            Some(work) => match work.dispatch(dispatch).await {
+                Some(dispatched) => dispatched,
+                None => return,
+            },
+            None => dispatch.await,
+        };
+        drop(announced);
+        if let Err(error) = &dispatched {
+            eprintln!("provider continuation dispatch failed: {error}");
+        }
+        let Some(work) = work else {
+            return;
+        };
+        if dispatched.is_err() {
+            return work.clear().await;
+        }
+        if !work.clears_unstarted() {
+            return;
+        }
+        // A queued continuation that is cancelled ends without a start, and only this request can
+        // let go of the work then.
+        let engine = self.engine.clone();
+        tokio::spawn(async move {
+            let run = |engine: Arc<Engine>, message_id: String| async move {
+                let read = engine.read(move |connection| run_of_message(connection, &message_id));
+                read.await.ok().flatten()
+            };
+            let Some(created) = run(engine.clone(), message_id.clone()).await else {
+                return;
+            };
+            let run_id = str_field(&created, "id").unwrap_or_default();
+            crate::provider::settled_by_command(&engine, run_id).await;
+            let ended = run(engine, message_id).await;
+            if ended.is_some_and(|run| run["startedAt"].is_null()) {
+                work.clear().await;
+            }
+        });
+    }
+
     /// `ProviderSessionManager`'s finalizer, then `ProviderRuntimeRecoveryService.reconcile`
     /// with the `shutdown` trigger: processes end, their sessions and approvals are released,
     /// and the runs they left are cancelled.
     pub async fn shutdown(&self) {
-        self.engine
-            .stopping
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.engine.stopping.store(true, Ordering::SeqCst);
         let settings = self.effective_settings();
         match self
             .engine
@@ -122,40 +190,71 @@ impl Orchestrator {
             Ok(_) => {}
             Err(error) => eprintln!("shutdown: failed to read provider sessions: {error}"),
         }
-        self.reconcile(worker::Trigger::Shutdown).await;
+        if let Err(error) = self.reconcile(recovery::Trigger::Shutdown).await {
+            eprintln!("shutdown: failed to settle open effects: {error}");
+        }
     }
 
-    async fn reconcile(&self, trigger: worker::Trigger) {
-        let settings = self.effective_settings();
-        let pending = match self
-            .engine
-            .read(move |connection| worker::reconcile(connection, trigger, &settings))
-            .await
-        {
-            Ok(pending) => pending,
-            Err(error) => {
-                eprintln!("runtime reconcile ({trigger:?}) failed to read: {error}");
-                return;
-            }
-        };
-        for thread in pending {
-            let command = OwnedCommand {
-                command_id: thread.command_id,
-                command_type: "provider-runtime.reconcile".into(),
-                thread_id: thread.thread_id.clone(),
-            };
-            let (events, effects) = (thread.events, thread.effects);
-            if let Err(error) = self
+    /// `ProviderRuntimeRecoveryService.reconcile`: one thread after another, each decided after
+    /// the one before is stored, then the effects of the ended process.
+    async fn reconcile(&self, trigger: recovery::Trigger) -> rusqlite::Result<()> {
+        let settings = Arc::new(self.effective_settings());
+        let mut stopped = HashMap::new();
+        let mut resends = Vec::new();
+        for thread_id in self.engine.read(recovery::threads).await? {
+            let (id, thread_settings, sessions) =
+                (thread_id.clone(), settings.clone(), stopped.clone());
+            let decided = self
                 .engine
-                .command(command, move |_| Ok(Plan { events, effects }))
-                .await
-            {
-                eprintln!(
-                    "runtime reconcile ({trigger:?}) of thread {} failed: {error}",
-                    thread.thread_id
-                );
+                .read(move |connection| {
+                    recovery::reconcile(connection, &id, trigger, &thread_settings, &sessions)
+                })
+                .await;
+            let decided = match decided {
+                Ok(decided) => decided,
+                Err(error) => {
+                    eprintln!(
+                        "runtime reconcile ({trigger:?}) of thread {thread_id} failed to read: {error}"
+                    );
+                    continue;
+                }
+            };
+            if !decided.events.is_empty() {
+                let command = OwnedCommand {
+                    command_id: decided.command_id,
+                    command_type: "provider-runtime.reconcile".into(),
+                    thread_id: thread_id.clone(),
+                };
+                let (events, effects) = (decided.events, decided.effects);
+                if let Err(error) = self
+                    .engine
+                    .command(command, move |_| Ok(Plan { events, effects }))
+                    .await
+                {
+                    eprintln!(
+                        "runtime reconcile ({trigger:?}) of thread {thread_id} failed: {error}"
+                    );
+                    continue;
+                }
+            }
+            resends.extend(decided.resends);
+            for session in decided.live_sessions {
+                if let Some(id) = str_field(&session, "id").map(str::to_owned) {
+                    stopped.entry(id).or_insert(session);
+                }
             }
         }
+        self.engine
+            .write_raw(|connection| Ok((worker::recover(connection)?, None)))
+            .await?;
+        // After the starts of the old process are retired. A crash before this write leaves the
+        // run unstarted, so the next recovery sends it again.
+        if !resends.is_empty()
+            && let Err(error) = self.engine.write(Vec::new(), resends).await
+        {
+            eprintln!("runtime reconcile ({trigger:?}) failed to send prompts again: {error}");
+        }
+        Ok(())
     }
 
     /// The decoded settings, defaults included, as `ServerSettingsService.getSettings` serves them.
@@ -417,9 +516,7 @@ impl Orchestrator {
                 return Ok(sequence);
             }
             // The run-end start can lag behind a new send; start the queue first.
-            if !self.providers.starts.is_starting(&thread_id) {
-                self.start_next_queued_run(&thread_id).await;
-            }
+            self.start_next_queued_run(&thread_id).await;
             return self.dispatch(command).await;
         }
         if !(server && SERVER_COMMANDS.contains(&kind.as_str())) {
@@ -472,12 +569,12 @@ impl Orchestrator {
         ) || continuation.is_some()
             || wakes
         {
-            self.providers.live_session_ids().await
+            self.providers.live_sessions(&thread_id).await
         } else {
-            Vec::new()
+            LiveSessions::default()
         };
         let busy = if MUTATIONS.contains(&kind.as_str()) {
-            self.providers.busy_session_ids().await
+            self.providers.busy_session_ids(&thread_id).await
         } else {
             Vec::new()
         };
@@ -530,7 +627,7 @@ impl Orchestrator {
                         cmd.thread_id,
                         cmd.str("reason"),
                         cmd.bool("stopDelegatedTasks"),
-                        &live.iter().cloned().collect(),
+                        &live.ids.iter().cloned().collect(),
                     ),
                     "queued-message.promote-to-steer" => super::steer::decide_promote(
                         connection,
@@ -570,6 +667,12 @@ impl Orchestrator {
                     "delegated_task.remote.stop" => {
                         super::remote_task::decide_stop(connection, cmd.value)
                     }
+                    "notification.delivery.accept" => super::delivery::decide_accept(
+                        connection,
+                        cmd.thread_id,
+                        cmd.str("messageId").unwrap_or_default(),
+                        &now,
+                    ),
                     "delegated_task.wake-policy" => {
                         super::delivery::decide_wake_policy(connection, cmd.value, &now)
                     }
@@ -674,7 +777,10 @@ impl Orchestrator {
                 .await;
         } else if matches!(
             kind.as_str(),
-            "delegated_task.wake-policy" | "delegated_task.remote.complete"
+            "delegated_task.wake-policy"
+                | "delegated_task.remote.complete"
+                | "notification.delivery.accept"
+                | "queued-message.promote-to-steer"
         ) || offers_after_acknowledgement
         {
             drop(_guard);
@@ -755,8 +861,12 @@ impl Orchestrator {
 
     /// `handleRunUpdate`'s delegation reactions: a child's ended run settles its parent's task
     /// (`updateDelegatedParentTask`), and an ended wake settles its delivery.
-    pub async fn react_to_delegation(self: Arc<Self>) {
-        let mut updates = self.engine.subscribe();
+    async fn react_to_delegation(
+        self: Arc<Self>,
+        mut updates: tokio::sync::broadcast::Receiver<Arc<Published>>,
+    ) {
+        // Provider thread to the background tasks its last roster had holding a result.
+        let mut holding: HashMap<String, HashSet<String>> = HashMap::new();
         loop {
             let published = match updates.recv().await {
                 Ok(published) => published,
@@ -768,21 +878,49 @@ impl Orchestrator {
             };
             for stored in events {
                 let event = &stored.event;
-                if event.kind != "run.updated"
-                    || super::delivery::task_terminal_status(
-                        str_field(&event.payload, "status").unwrap_or_default(),
-                    )
-                    .is_none()
-                {
-                    continue;
+                let status = str_field(&event.payload, "status").unwrap_or_default();
+                let id = str_field(&event.payload, "id").unwrap_or_default();
+                match event.kind {
+                    "run.updated" if super::delivery::task_terminal_status(status).is_some() => {
+                        self.settle_run_wakes(thread_id, id).await;
+                        self.finalize_child(thread_id, None, Some(id)).await;
+                    }
+                    "run.updated"
+                        if matches!(status, "queued" | "starting" | "waiting")
+                            && event.payload.get("delegatedTaskId").is_some() =>
+                    {
+                        self.finalize_child(thread_id, None, Some(id)).await;
+                    }
+                    // A child whose run ended while its own work went on has no result yet, and
+                    // no run update follows when that work settles.
+                    "subagent.updated" if !super::delivery::work_active(status) => {
+                        self.finalize_after_wake(thread_id);
+                    }
+                    "provider-thread.updated" => {
+                        let now = super::delivery::holding_task_ids(&event.payload);
+                        let previous = if now.is_empty() {
+                            holding.remove(id)
+                        } else {
+                            holding.insert(id.to_owned(), now.clone())
+                        };
+                        if previous.is_some_and(|previous| !previous.is_subset(&now)) {
+                            self.finalize_after_wake(thread_id);
+                        }
+                    }
+                    _ => {}
                 }
-                let run_id = str_field(&event.payload, "id")
-                    .unwrap_or_default()
-                    .to_owned();
-                self.settle_wake(thread_id, &run_id).await;
-                self.finalize_child(thread_id, None).await;
             }
         }
+    }
+
+    /// The wake that work's end brings continues the child's task, so it is dispatched first.
+    fn finalize_after_wake(self: &Arc<Self>, child_id: &str) {
+        let (orchestrator, child_id) = (self.clone(), child_id.to_owned());
+        tokio::spawn(async move {
+            let continuations = &orchestrator.providers.continuations;
+            continuations.dispatched(&child_id).await;
+            orchestrator.finalize_child(&child_id, None, None).await;
+        });
     }
 
     /// `recoverDelegatedTasks`: results and completion wakes the last process ended before
@@ -797,7 +935,7 @@ impl Orchestrator {
                 Vec::new()
             });
         for child in children {
-            self.finalize_child(&child, None).await;
+            self.finalize_child(&child, None, None).await;
         }
         let threads = self
             .engine
@@ -841,12 +979,70 @@ impl Orchestrator {
         }
     }
 
+    /// The wakes an ended run carried, once its checkpoint capture settled.
+    pub(super) async fn settle_run_wakes(&self, thread_id: &str, run_id: &str) {
+        let run = run_id.to_owned();
+        let settled = self
+            .engine
+            .read(move |connection| {
+                Ok(match super::delivery::run_by_id(connection, &run) {
+                    Ok(Some(run)) => {
+                        super::delivery::task_terminal_status(
+                            str_field(&run, "status").unwrap_or_default(),
+                        )
+                        .is_some()
+                            && !commands::awaits_capture(connection, &run).unwrap_or(false)
+                    }
+                    _ => false,
+                })
+            })
+            .await;
+        if matches!(settled, Ok(true)) {
+            self.settle_wake(thread_id, run_id).await;
+            self.reopen_unread_wakes(thread_id, run_id).await;
+        }
+    }
+
+    /// `reopenUnreadDelegatedSteers`: wakes the ended run took but its provider never read go out
+    /// again.
+    async fn reopen_unread_wakes(&self, thread_id: &str, run_id: &str) {
+        let lock = self.engine.thread_lock(thread_id);
+        let guard = lock.lock().await;
+        let (id, run) = (thread_id.to_owned(), run_id.to_owned());
+        let reopened = self
+            .engine
+            .read(move |connection| Ok(super::delivery::reopen_unread(connection, &id, &run)))
+            .await;
+        let reopened = match reopened {
+            Ok(Ok(reopened)) => reopened,
+            Ok(Err(refusal)) => {
+                eprintln!("unread delegated wakes of {run_id} not reopened: {refusal}");
+                return;
+            }
+            Err(error) => {
+                eprintln!("unread delegated wakes of {run_id} not read: {error}");
+                return;
+            }
+        };
+        if !reopened.events.is_empty()
+            && let Err(error) = self.engine.write(reopened.events, Vec::new()).await
+        {
+            eprintln!("reopening the delegated wakes of {run_id} failed: {error}");
+            return;
+        }
+        drop(guard);
+        for parent_run in &reopened.offers {
+            self.offer_wake(thread_id, parent_run).await;
+        }
+    }
+
     /// `syncDelegatedParentTask`: under the parent's lock, then the finished delegate's session
     /// is released and the parent's wake offered.
     pub(super) async fn finalize_child(
         &self,
         child_id: &str,
         settled_continuation_of: Option<&str>,
+        sync_run_id: Option<&str>,
     ) {
         let id = child_id.to_owned();
         let parent = self
@@ -870,11 +1066,13 @@ impl Orchestrator {
             .engine
             .read({
                 let settled = settled_continuation_of.map(str::to_owned);
+                let sync_run = sync_run_id.map(str::to_owned);
                 move |connection| {
                     Ok(super::delivery::finalize(
                         connection,
                         &id,
                         settled.as_deref(),
+                        sync_run.as_deref(),
                     ))
                 }
             })
@@ -904,6 +1102,16 @@ impl Orchestrator {
             for (command_id, events, effects) in
                 releases.ok().and_then(Result::ok).unwrap_or_default()
             {
+                // A native subagent that Claude resumed for its own finished background task is in
+                // no roster; closing now would kill it mid-turn. The idle wait releases it later.
+                let session = effects
+                    .iter()
+                    .find_map(|effect| str_field(&effect.request, "providerSessionId"));
+                if let Some(session) = session
+                    && self.providers.runs_background_work(session).await
+                {
+                    continue;
+                }
                 let owned = OwnedCommand {
                     command_id,
                     command_type: "provider-session.detach".into(),
@@ -919,6 +1127,18 @@ impl Orchestrator {
         for parent_run in &finalized.offers {
             self.offer_wake(&finalized.parent_thread_id, parent_run)
                 .await;
+        }
+        for request in &finalized.dismissed_questions {
+            let dismissed = Box::pin(self.dispatch_server_json(json!({
+                "type": "thread.user-input.dismiss",
+                "commandId": format!("command:system:delegated-task-question:{request}"),
+                "threadId": child_id,
+                "requestId": request,
+            })))
+            .await;
+            if let Err(error) = dismissed {
+                eprintln!("dismissing the question {request} of {child_id} failed: {error}");
+            }
         }
     }
 
@@ -1147,6 +1367,7 @@ impl Orchestrator {
                 return false;
             }
         }
+        let live = self.providers.live_sessions(thread_id).await;
         let decided = self
             .engine
             .read(move |connection| {
@@ -1156,6 +1377,7 @@ impl Orchestrator {
                     selected.as_deref(),
                     trigger,
                     &settings,
+                    &live,
                 ))
             })
             .await;
@@ -1240,19 +1462,8 @@ impl Orchestrator {
         {
             self.ensure_launch_worktree(&thread_id).await?;
         }
-        // A start still opening its session gives up the thread lock rather than finishing first.
-        if let Command::RunInterrupt { run_id, .. } = &command {
-            self.providers.starts.cancel(run_id);
-        }
-        // A message is decided on the stored run alone, so it does not wait for a slow start.
-        let passes_start = matches!(command, Command::MessageDispatch(_))
-            && self.providers.starts.is_starting(&thread_id);
         let lock = self.engine.thread_lock(&thread_id);
-        let _guard = if passes_start {
-            None
-        } else {
-            Some(lock.lock().await)
-        };
+        let _guard = lock.lock().await;
         let owned = OwnedCommand {
             command_id: command.command_id().to_owned(),
             command_type: command_type.to_owned(),
@@ -1260,9 +1471,12 @@ impl Orchestrator {
         };
         match command {
             Command::MessageDispatch(c) => {
-                let live = self.providers.live_session_ids().await;
+                let live = self.providers.live_sessions(&owned.thread_id).await;
                 let settings = self.settings();
-                self.engine
+                let reserved = Arc::new(AtomicBool::new(false));
+                let (reserves, parent) = (reserved.clone(), owned.thread_id.clone());
+                let sequence = self
+                    .engine
                     .command(owned, move |connection| {
                         let mut c = c;
                         // A guest send: the share marks it sent in the same commit, and the agent
@@ -1309,9 +1523,18 @@ impl Orchestrator {
                             &settings,
                             &mut plan.events,
                         )?;
+                        reserves.store(
+                            super::delivery::reserves_wake(&plan.events),
+                            Ordering::SeqCst,
+                        );
                         Ok(plan)
                     })
-                    .await
+                    .await?;
+                if reserved.load(Ordering::SeqCst) {
+                    drop(_guard);
+                    self.offer_wakes(&parent).await;
+                }
+                Ok(sequence)
             }
             Command::RuntimeRequestRespond(c) => {
                 self.engine
@@ -1625,6 +1848,7 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
         "thread.runtime-mode.set" => &["commandId", "threadId", "runtimeMode"],
         "thread.interaction-mode.set" => &["commandId", "threadId", "interactionMode"],
         "thread.user-input.dismiss" => &["commandId", "threadId", "requestId"],
+        "notification.delivery.accept" => &["commandId", "threadId", "messageId"],
         "checkpoint.rollback" => &["commandId", "threadId", "scopeId", "checkpointId"],
         "queued-message.promote-to-steer" => {
             &["commandId", "threadId", "queuedRunId", "targetRunId"]
@@ -1667,6 +1891,23 @@ fn validate(payload: &Value) -> Result<(), CommitError> {
         if payload.get(*key).is_none() {
             let step = format!("[\"{key}\"]");
             return Err(CommitError::Invalid(under(&step, "Missing key".into())));
+        }
+    }
+    if let Some(update) = payload.get("limitRecovery").filter(|u| !u.is_null()) {
+        let at = |step: &str, issue: &str| Err(CommitError::Invalid(under(step, issue.into())));
+        for key in ["runId", "resetAt"] {
+            let issue = match update.get(key) {
+                Some(Value::String(_)) => continue,
+                Some(_) => "Expected string",
+                None => "Missing key",
+            };
+            return at(&format!("[\"limitRecovery\"][\"{key}\"]"), issue);
+        }
+        if update.get("autoResume").is_none() && update.get("snooze").is_none() {
+            return at(
+                "[\"limitRecovery\"]",
+                "A recovery update must include autoResume or snooze.",
+            );
         }
     }
     if kind == "thread.visit"

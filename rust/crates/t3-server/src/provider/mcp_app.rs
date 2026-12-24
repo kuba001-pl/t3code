@@ -241,14 +241,23 @@ pub(crate) fn claude_tool<'a>(servers: &'a [Value], name: &str) -> Option<(&'a s
                 .map(move |tool| (of(server), tool))
         });
     let found = matches.next()?;
-    let prefix = claude_prefix(found.0);
-    // Claude routes `mcp__a__b__tool` to server `a` even when `a__b` is connected.
-    let ambiguous = matches.next().is_some()
-        || servers.iter().any(|server| {
-            let other = claude_prefix(of(server));
-            of(server) != found.0 && (other.starts_with(&prefix) || prefix.starts_with(&other))
-        });
-    (!ambiguous).then_some(found)
+    (matches.next().is_none() && !claude_overlaps(servers, found.0)).then_some(found)
+}
+
+/// `claudeMcpServerPrefixOverlaps`: Claude routes `mcp__a__b__tool` to server `a` even when `a__b`
+/// is connected.
+pub(crate) fn claude_overlaps(servers: &[Value], server: &str) -> bool {
+    let prefix = claude_prefix(server);
+    servers.iter().any(|one| {
+        let name = one["name"].as_str().unwrap_or_default();
+        let other = claude_prefix(name);
+        name != server && (other.starts_with(&prefix) || prefix.starts_with(&other))
+    })
+}
+
+/// `claudeMcpToolName`: Claude Code's name for a server's tool.
+pub(crate) fn claude_tool_name(server: &str, tool: &str) -> String {
+    format!("{}{}", claude_prefix(server), name_part(tool))
 }
 
 /// `claudeMcpCallToolResult`: MCP's own result shape; Claude flattens text `content` to a string.

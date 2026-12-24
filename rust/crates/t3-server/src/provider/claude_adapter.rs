@@ -33,7 +33,9 @@ pub struct ClaudeContext {
     pub attempt_id: String,
     pub provider_turn_ordinal: i64,
     pub model: String,
+    pub(super) scope: std::sync::Arc<super::claude_catalog::Scope>,
     /// The catalog window for the selected model and options, ahead of what Claude reports.
+    pub selection: Value,
     pub context_window: Option<i64>,
     /// The latest plan of each kind per thread (`latestPlanByKind`), kept across turns.
     pub latest_plans: LatestPlans,
@@ -229,12 +231,12 @@ pub struct ClaudeTurn {
     native_ref_strong: bool,
     model: Option<String>,
     token_usage: Option<Value>,
+    /// The usage was reported since [`ClaudeTurn::take_usage`] last returned it.
+    usage_reported: bool,
     /// The root message's streamed usage (`streamUsage`): its id, usage, and request start.
     stream_usage: Option<StreamUsage>,
     /// Models on the turn's root assistant messages, in order (`rootModels`).
     root_models: Vec<String>,
-    /// The window Claude Code reported for this model, when the catalog has none.
-    pub reported_window: Option<i64>,
     pub interrupted: bool,
     /// The last root assistant message's uuid (`nativeMessageCursor`): where a rewind or fork
     /// resumes the session.
@@ -711,9 +713,9 @@ impl ClaudeTurn {
             native_ref_strong: false,
             model: None,
             token_usage: None,
+            usage_reported: false,
             stream_usage: None,
             root_models: Vec::new(),
-            reported_window: None,
             interrupted: false,
             native_message_cursor: None,
             subagents: super::claude_subagents::Registry::default(),
@@ -1098,7 +1100,7 @@ impl ClaudeTurn {
             .unwrap_or(usage);
         let input = message_input_tokens(sample);
         let output = token_count(&sample["output_tokens"]).unwrap_or(0);
-        let max_tokens = self.ctx.context_window.or(self.reported_window);
+        let max_tokens = self.ctx.context_window;
         let mut snapshot = json!({
             "usedTokens": input + output,
             "maxTokens": max_tokens,
@@ -1156,19 +1158,28 @@ impl ClaudeTurn {
         self.outcome.compaction_tokens = None;
         self.native_ref_strong = true;
         self.token_usage = Some(snapshot);
+        self.usage_reported = true;
         vec![self.turn_event(self.provider_turn())]
+    }
+
+    /// The context usage, once each time it is reported.
+    pub(crate) fn take_usage(&mut self) -> Option<&Value> {
+        std::mem::take(&mut self.usage_reported)
+            .then_some(self.token_usage.as_ref())
+            .flatten()
     }
 
     /// The context size a compaction left (`emitContextUsage` with a count).
     pub(crate) fn compacted_usage(&mut self, tokens: i64) -> Vec<Event> {
         self.native_ref_strong = true;
-        let max_tokens = self.ctx.context_window.or(self.reported_window);
+        let max_tokens = self.ctx.context_window;
         let mut usage = json!({"usedTokens": tokens, "maxTokens": max_tokens});
         if let Some(threshold) = auto_compact_threshold(self.ctx.auto_compact_window, max_tokens) {
             usage["autoCompactThreshold"] = json!(threshold);
         }
         usage["updatedAt"] = json!(now_iso());
         self.token_usage = Some(usage);
+        self.usage_reported = true;
         vec![self.turn_event(self.provider_turn())]
     }
 
@@ -1189,7 +1200,7 @@ impl ClaudeTurn {
         let mut events = Vec::new();
         // Token usage and model ride on every assistant message, reported before its content.
         if let Some(model) = message["model"].as_str().filter(|m| *m != "<synthetic>") {
-            let slug = super::claude_catalog::reported_slug(model);
+            let slug = self.ctx.scope.reported_slug(model);
             if !self.root_models.contains(&slug) {
                 self.root_models.push(slug.clone());
             }
@@ -2622,10 +2633,10 @@ mod tests {
             attempt_id: "run-attempt:run:x:attempt:1".into(),
             provider_turn_ordinal: 1,
             model: "claude-haiku-5-5".into(),
-            context_window: super::super::claude_catalog::context_window(
-                "claude-haiku-5-5",
-                &Value::Null,
-            ),
+            scope: Default::default(),
+            selection: Value::Null,
+            context_window: super::super::claude_catalog::Scope::default()
+                .context_window("claude-haiku-5-5", &Value::Null),
             latest_plans: LatestPlans::default(),
             tasks: super::super::claude_tasks::Tasks::default(),
             auto_compact_window: None,

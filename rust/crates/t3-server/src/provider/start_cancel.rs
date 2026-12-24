@@ -1,17 +1,14 @@
-//! Interrupting a run while its provider start is still opening a session or loading a thread
-//! (Node interrupts the start fiber). A start is cancellable until it commits, which it does
-//! right before the running transition; after that the interrupt reaches the provider turn.
+//! A run whose provider start is still opening a session or loading a thread can be abandoned
+//! (Node interrupts the start's effect) until it commits, right before the running transition;
+//! after that Stop reaches the provider turn.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
-use tokio::sync::Notify;
-
+#[derive(Default)]
 struct Start {
-    thread_id: String,
     committed: bool,
     cancelled: bool,
-    notify: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -24,33 +21,15 @@ impl Starts {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Registers a start; the returned notify fires when an interrupt cancels it.
-    pub fn begin(&self, run_id: &str, thread_id: &str) -> Arc<Notify> {
-        let notify = Arc::new(Notify::new());
-        self.lock().insert(
-            run_id.to_owned(),
-            Start {
-                thread_id: thread_id.to_owned(),
-                committed: false,
-                cancelled: false,
-                notify: notify.clone(),
-            },
-        );
-        notify
-    }
-
-    /// A run of the thread is being started: its provider has not taken the prompt yet.
-    pub fn is_starting(&self, thread_id: &str) -> bool {
-        self.lock()
-            .values()
-            .any(|start| start.thread_id == thread_id)
+    pub fn begin(&self, run_id: &str) {
+        self.lock().insert(run_id.to_owned(), Start::default());
     }
 
     pub fn end(&self, run_id: &str) {
         self.lock().remove(run_id);
     }
 
-    /// The start passes the point an interrupt can still undo; false once one did.
+    /// The start passes the point it can still be undone at; false once it was abandoned.
     pub fn commit(&self, run_id: &str) -> bool {
         match self.lock().get_mut(run_id) {
             Some(start) if start.cancelled => false,
@@ -62,12 +41,11 @@ impl Starts {
         }
     }
 
-    /// Cancels the run's start if it has not committed yet.
+    /// Abandons the run's start if it has not committed yet.
     pub fn cancel(&self, run_id: &str) -> bool {
         match self.lock().get_mut(run_id) {
             Some(start) if !start.committed => {
                 start.cancelled = true;
-                start.notify.notify_one();
                 true
             }
             _ => false,
@@ -80,12 +58,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_interrupt_only_undoes_an_uncommitted_start() {
+    fn only_an_uncommitted_start_is_abandoned() {
         let starts = Starts::default();
-        starts.begin("r1", "t");
+        starts.begin("r1");
         assert!(starts.cancel("r1"));
         assert!(!starts.commit("r1"));
-        starts.begin("r2", "t");
+        starts.begin("r2");
         assert!(starts.commit("r2"));
         assert!(!starts.cancel("r2"));
         assert!(!starts.cancel("unknown"));

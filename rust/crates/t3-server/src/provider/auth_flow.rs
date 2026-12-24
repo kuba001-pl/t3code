@@ -101,6 +101,8 @@ pub(crate) struct FlowCtx {
     flow: Arc<AuthFlow>,
     pub flow_id: String,
     pub callback_mode: Option<String>,
+    /// The page the browser goes back to.
+    pub return_url: Option<String>,
     finalizers: Arc<Mutex<Vec<Finalizer>>>,
 }
 
@@ -259,6 +261,69 @@ impl AuthFlow {
         }
     }
 
+    fn enter(&self, inner: &mut Inner, operation: Operation) {
+        inner.operation = operation;
+        if let Some(shared) = self.backend.shared() {
+            shared.set_changing(operation != Operation::Idle);
+        }
+    }
+
+    /// `stopOwnedSessions`.
+    fn stop_users(&self) {
+        if let Some(shared) = self.backend.shared() {
+            shared.stop_users();
+        }
+    }
+
+    pub fn backend(&self) -> &Backend {
+        &self.backend
+    }
+
+    /// Every change of the state, for something that acts on them.
+    pub fn changes(&self) -> broadcast::Receiver<(Option<String>, Value)> {
+        self.changes.subscribe()
+    }
+
+    /// `adoptCredentials`: `update` brings a sign-in made elsewhere, once nothing uses the old
+    /// one any longer.
+    pub async fn adopt(
+        &self,
+        update: impl Future<Output = Result<(), SetupError>>,
+        stop_sessions: StopSessions,
+    ) -> Result<Value, SetupError> {
+        {
+            let mut inner = lock(&self.inner);
+            if inner.operation != Operation::Idle {
+                return Err(SetupError::new(
+                    "import",
+                    "Finish or cancel the existing sign-in first.",
+                ));
+            }
+            self.enter(&mut inner, Operation::Stopping);
+        }
+        let result = async {
+            self.stop_users();
+            stop_sessions.await?;
+            update.await?;
+            self.refresh_methods().await;
+            Ok::<_, SetupError>(())
+        }
+        .await;
+        let mut inner = lock(&self.inner);
+        let mut state = self.empty();
+        state["methods"] = methods_or_empty(&inner.state);
+        match &result {
+            Ok(()) => state["phase"] = json!("succeeded"),
+            Err(error) => {
+                state["phase"] = json!("failed");
+                state["message"] = json!(self.backend.describe_failure(error));
+            }
+        }
+        self.set_locked(&mut inner, None, state.clone());
+        self.enter(&mut inner, Operation::Idle);
+        result.map(|()| state)
+    }
+
     pub fn is_changing(&self) -> bool {
         lock(&self.inner).operation != Operation::Idle
     }
@@ -269,6 +334,7 @@ impl AuthFlow {
         if inner.operation != Operation::Idle {
             return;
         }
+        self.stop_users();
         let mut state = self.empty();
         state["methods"] = methods_or_empty(&inner.state);
         state["message"] = json!("This provider's shared sign-in changed.");
@@ -285,6 +351,7 @@ impl AuthFlow {
         stop_sessions: StopSessions,
         method_id: Option<String>,
         callback_mode: Option<String>,
+        return_url: Option<String>,
     ) -> Result<Value, SetupError> {
         let mut inner = lock(&self.inner);
         if inner.operation == Operation::Auth
@@ -310,7 +377,7 @@ impl AuthFlow {
             task: None,
             finalizers: finalizers.clone(),
         });
-        inner.operation = Operation::Auth;
+        self.enter(&mut inner, Operation::Auth);
         let mut state = self.empty();
         state["methods"] = methods_or_empty(&inner.state);
         state["phase"] = json!("starting");
@@ -322,6 +389,7 @@ impl AuthFlow {
             flow: self.clone(),
             flow_id: id.clone(),
             callback_mode,
+            return_url,
             finalizers,
         };
         let flow = self.clone();
@@ -356,6 +424,7 @@ impl AuthFlow {
                 ));
             };
             stop.await?;
+            self.stop_users();
             self.backend.authenticate(&method, ctx).await
         };
         let result = match tokio::time::timeout(TIMEOUT, attempt).await {
@@ -368,7 +437,7 @@ impl AuthFlow {
             if inner.active.as_ref().is_none_or(|a| a.id != flow_id) {
                 return;
             }
-            inner.operation = Operation::Stopping;
+            self.enter(&mut inner, Operation::Stopping);
         }
         if self.backend.refresh_methods_after_auth() {
             self.refresh_methods().await;
@@ -400,7 +469,7 @@ impl AuthFlow {
             ],
         );
         inner.active = None;
-        inner.operation = Operation::Idle;
+        self.enter(&mut inner, Operation::Idle);
     }
 
     /// `requireFlow`.
@@ -512,14 +581,14 @@ impl AuthFlow {
                     ("message", json!("Sign-in cancelled.")),
                 ],
             );
-            inner.operation = Operation::Stopping;
+            self.enter(&mut inner, Operation::Stopping);
             inner.active.take()
         };
         if let Some(active) = active {
             Self::stop_flow(active).await;
         }
         let mut inner = lock(&self.inner);
-        inner.operation = Operation::Idle;
+        self.enter(&mut inner, Operation::Idle);
         Ok(inner.state.clone())
     }
 
@@ -532,7 +601,7 @@ impl AuthFlow {
                     "Provider setup is already stopping.",
                 ));
             }
-            inner.operation = Operation::Stopping;
+            self.enter(&mut inner, Operation::Stopping);
             inner.active.take()
         };
         let result = async {
@@ -540,6 +609,7 @@ impl AuthFlow {
                 Self::stop_flow(active).await;
             }
             stop_sessions.await?;
+            self.stop_users();
             let message = self.backend.logout().await?;
             if self.backend.refresh_methods_after_auth() {
                 self.refresh_methods().await;
@@ -560,7 +630,7 @@ impl AuthFlow {
             }
         }
         self.set_locked(&mut inner, None, state.clone());
-        inner.operation = Operation::Idle;
+        self.enter(&mut inner, Operation::Idle);
         result.map(|_| state)
     }
 
@@ -573,7 +643,7 @@ impl AuthFlow {
                     "Finish or cancel the existing sign-in first.",
                 ));
             }
-            inner.operation = Operation::Stopping;
+            self.enter(&mut inner, Operation::Stopping);
         }
         let result = async {
             self.backend.remove_method(method_id).await?;
@@ -581,7 +651,7 @@ impl AuthFlow {
         }
         .await;
         let mut inner = lock(&self.inner);
-        inner.operation = Operation::Idle;
+        self.enter(&mut inner, Operation::Idle);
         let methods = result?;
         let mut state = self.empty();
         state["methods"] = json!(methods);

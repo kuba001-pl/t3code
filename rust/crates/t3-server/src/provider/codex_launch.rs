@@ -10,10 +10,18 @@ use super::acp::{AcpClient, AcpError, Inbound, Spawn};
 use super::acp_flavor::instance_env;
 use super::codex::CLIENT_NAME;
 use super::codex_home::Layout;
+use super::codex_managed::is_managed;
 use super::pi_launch::tokenize_cli_args;
 use crate::orchestration::str_field;
 
 const ARGS_VARIABLE: &str = "T3CODE_CODEX_LAUNCH_ARGS";
+/// What could send a token of T3 to another provider (`makeCodexManagedRuntime`).
+const NOT_MANAGED: [&str; 4] = [
+    "ACCESS_TOKEN",
+    ARGS_VARIABLE,
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+];
 const UNLOAD_DELAY: [&str; 2] = ["-c", "thread_unload_delay_secs=0"];
 const STRICT: &str = "--strict-config";
 
@@ -23,6 +31,16 @@ pub struct Launch {
     pub binary: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub env_remove: Vec<&'static str>,
+}
+
+/// The server's own variables an instance's Codex does not get.
+pub(super) fn env_remove(instance: &Value) -> Vec<&'static str> {
+    if is_managed(instance) {
+        NOT_MANAGED.to_vec()
+    } else {
+        Vec::new()
+    }
 }
 
 /// `resolveCodexLaunchArgs`: the variable wins over the instance's own arguments.
@@ -33,7 +51,7 @@ pub(super) fn configured_args(instance: &Value) -> Vec<String> {
         .find(|(name, _)| name == ARGS_VARIABLE)
         .map(|(_, args)| args)
         .or_else(|| std::env::var(ARGS_VARIABLE).ok())
-        .filter(|args| !args.trim().is_empty());
+        .filter(|args| !args.trim().is_empty() && !is_managed(instance));
     if let Some(variable) = variable {
         return tokenize_cli_args(&variable);
     }
@@ -62,7 +80,17 @@ pub fn launch(instance: &Value) -> Launch {
     if let Some(home) = Layout::of(instance).effective {
         env.push(("CODEX_HOME".to_owned(), home.display().to_string()));
     }
-    Launch { binary, args, env }
+    if !is_managed(instance) {
+        super::vendor_path::append(&mut env);
+    }
+    let env_remove = env_remove(instance);
+    env.retain(|(name, _)| !env_remove.contains(&name.as_str()));
+    Launch {
+        binary,
+        args,
+        env,
+        env_remove,
+    }
 }
 
 impl Launch {
@@ -84,7 +112,7 @@ impl Launch {
             args: &args,
             cwd,
             env: self.env.clone(),
-            env_remove: Vec::new(),
+            env_remove: self.env_remove.clone(),
             jsonrpc_member: false,
             log_label,
         })

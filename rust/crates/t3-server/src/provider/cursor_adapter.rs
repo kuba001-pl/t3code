@@ -260,7 +260,7 @@ fn join_path(base: &str, name: &str) -> String {
 }
 
 /// Node's `path.join` normalization for POSIX paths.
-fn normalize_path(path: &str) -> String {
+pub(super) fn normalize_path(path: &str) -> String {
     let absolute = path.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {

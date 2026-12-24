@@ -38,6 +38,9 @@ pub fn start(state: &SharedState) {
     let providers = state.orchestrator.providers.clone();
     let mut changes = state.host.settings.subscribe();
     let mut previous = runtime_entries(&providers);
+    for instance_id in previous.keys() {
+        super::codex_watch::follow(&providers, instance_id);
+    }
     tokio::spawn(async move {
         loop {
             if let Err(RecvError::Closed) = changes.recv().await {
@@ -65,6 +68,10 @@ async fn reconcile(providers: &Arc<Providers>, retired: Vec<String>, built: Vec<
         super::auth::rebuild(providers, instance_id);
         providers.status.workspaces.forget(instance_id);
         providers.status.codex_helpers.forget(instance_id);
+        super::opencode_catalog::forget(instance_id);
+        super::claude_routes::forget(instance_id);
+        super::claude_probe::forget_answer(instance_id);
+        super::codex_watch::follow(providers, instance_id);
     }
     for instance_id in &retired {
         providers.close_instance_sessions(instance_id).await;

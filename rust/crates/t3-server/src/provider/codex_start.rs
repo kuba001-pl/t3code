@@ -263,17 +263,21 @@ impl Starting {
     }
 
     /// The run ended without a native turn.
-    async fn settle(mut self, events: Vec<Event>) {
+    async fn settle(mut self, mut events: Vec<Event>) {
+        if super::run_settled(self.providers.engine(), &self.started.run_id).await {
+            events.clear();
+        }
         if let Some(thread) = events.last() {
             self.session
                 .goals
                 .remember(&self.native, &self.started.thread_id, &thread.payload);
         }
-        let written = self
-            .providers
-            .engine()
-            .write(events, checkpoint_effects(&self.started))
-            .await;
+        let effects = if events.is_empty() {
+            Vec::new()
+        } else {
+            checkpoint_effects(&self.started)
+        };
+        let written = self.providers.engine().write(events, effects).await;
         if let Err(error) = written {
             eprintln!("codex: failed to record a run that did not start: {error}");
         }
@@ -526,6 +530,39 @@ impl Starting {
         }
     }
 
+    /// `turn/start`, given up when Stop ends the run before Codex answers. The turn Codex may
+    /// still start for it is interrupted as soon as it is known.
+    async fn start_unless_stopped(&self, request: Value) -> Result<Value, Refused> {
+        let client = self.client();
+        let mut answer = tokio::spawn(async move {
+            tokio::time::timeout(DEADLINE, client.request("turn/start", request)).await
+        });
+        let stopped = super::settled_by_command(self.providers.engine(), &self.started.run_id);
+        let answered = tokio::select! {
+            answered = &mut answer => answered,
+            () = stopped => {
+                let (client, native) = (self.client(), self.native.clone());
+                tokio::spawn(async move {
+                    if let Ok(Ok(Ok(late))) = answer.await
+                        && let Some(turn) = native_turn_id(&late)
+                    {
+                        let turn = json!({"threadId": native, "turnId": turn});
+                        if let Err(error) = client.request("turn/interrupt", turn).await {
+                            eprintln!("codex: a turn that started after Stop was not interrupted: {error}");
+                        }
+                    }
+                });
+                return Err(Refused::Other("Stop arrived before Codex started the turn.".to_owned()));
+            }
+        };
+        match answered {
+            Ok(Ok(answer)) => answer.map_err(|error| Refused::Request("turn/start", error)),
+            _ => Err(Refused::Known(
+                "Codex app-server did not answer turn/start within 2 minutes.".to_owned(),
+            )),
+        }
+    }
+
     /// `startNativeTurn`. `continues` keeps an active goal going for a run a restart cut off.
     async fn native_turn(&mut self, input: Value, continues: bool) -> Result<Opening, Refused> {
         let mut request = self.turn_request().await?;
@@ -541,7 +578,7 @@ impl Starting {
             ))?,
             None => input,
         };
-        let answer = self.request("turn/start", request.clone()).await?;
+        let answer = self.start_unless_stopped(request.clone()).await?;
         let Some(id) = native_turn_id(&answer) else {
             return Err(Refused::Other(
                 "Codex turn/start returned no turn id.".to_owned(),
@@ -573,7 +610,10 @@ impl Starting {
         self.reload_when_stale(&codex_config).await?;
         let start = &self.start;
         let model = start.model();
-        let (approval, reviewer, sandbox) = turn_permissions(&start.runtime_mode);
+        let (approval, reviewer, mut sandbox) = turn_permissions(&start.runtime_mode);
+        if sandbox["type"] == "workspaceWrite" && !start.workspace.extra_roots.is_empty() {
+            sandbox["writableRoots"] = json!(start.workspace.extra_roots);
+        }
         let mut settings = json!({"model": model});
         let mut params = json!({
             "approvalPolicy": approval,
@@ -592,8 +632,17 @@ impl Starting {
             self.mcp.as_ref(),
             model,
             self.effort.as_deref(),
+            !session.managed,
         )
         .unwrap_or_default();
+        // Its own entry, so the folder list reaches the model without T3 Code's MCP tools too.
+        let folders = start.workspace_instructions();
+        if !folders.is_empty() {
+            context.insert(
+                "t3_code_workspace".into(),
+                json!({"kind": "application", "value": folders}),
+            );
+        }
         let notes = super::app_context::of_thread(&self.providers, &start.thread_id).await;
         context.extend(super::app_context::untrusted(&notes, &Value::Null));
         if context.is_empty() {
@@ -606,7 +655,9 @@ impl Starting {
         params["summary"] = codex_config["model_reasoning_summary"]
             .as_str()
             .map_or_else(|| json!("auto"), |summary| json!(summary));
-        if let Some(tier) = service_tier(Some(&start.run["modelSelection"])) {
+        // ChatGPT's connections refuse service tiers.
+        let tier = service_tier(Some(&start.run["modelSelection"]));
+        if let Some(tier) = tier.filter(|_| !session.managed) {
             params["serviceTier"] = json!(tier);
         }
         if let Some(program) = cyber_access(start, &self.models) {
@@ -1102,7 +1153,9 @@ fn load_key(start: &RunStartContext) -> String {
         selection,
         start.runtime_mode,
         start.interaction_mode,
-        start.cwd
+        start.cwd,
+        start.workspace_instructions(),
+        start.workspace.extra_roots
     ])
     .to_string()
 }
@@ -1190,6 +1243,7 @@ fn additional_context(
     mcp: Option<&McpProviderSessionConfig>,
     model: &str,
     effort: Option<&str>,
+    native_subagents: bool,
 ) -> Option<Map<String, Value>> {
     use super::instructions;
     let mcp = mcp?;
@@ -1201,7 +1255,7 @@ fn additional_context(
         .and_then(Value::as_str)
         .unwrap_or("off");
     let mut context = Map::new();
-    for (index, section) in instructions::orchestration_sections(true, true)
+    for (index, section) in instructions::orchestration_sections(native_subagents, true)
         .into_iter()
         .enumerate()
     {
@@ -1220,6 +1274,7 @@ fn additional_context(
             model_name: None,
             reasoning_effort: effort,
             pull_request_linking: true,
+            workspace: "",
         })}),
     );
     let tools: Vec<String> = [

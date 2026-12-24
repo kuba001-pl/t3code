@@ -181,6 +181,26 @@ pub fn global_idle_compaction(settings: &Map<String, Value>) -> Value {
     }
 }
 
+/// `resolveIdleCompaction`: the instance's own mode, else the environment's.
+pub fn resolve_idle_compaction(settings: &Map<String, Value>, instance_id: &str) -> Value {
+    settings
+        .get("providerInstances")
+        .and_then(|instances| {
+            instances
+                .get(instance_id)?
+                .get("config")?
+                .get("idleCompaction")
+        })
+        .filter(|mode| {
+            matches!(
+                mode.as_str(),
+                Some("off" | "onReturn" | "beforeCacheExpires")
+            )
+        })
+        .cloned()
+        .unwrap_or_else(|| global_idle_compaction(settings))
+}
+
 /// The mode a file from before `idleCompaction` holds in the key it replaced moves to it.
 pub fn normalize_idle_compaction(settings: &mut Map<String, Value>) {
     let mode = global_idle_compaction(settings);

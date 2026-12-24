@@ -358,11 +358,12 @@ pub struct Forked {
     pub head_message_id: Option<String>,
 }
 
-/// `forkSession(sessionId, {upToMessageId})`.
+/// `forkSession(sessionId, {upToMessageId, title})`.
 pub fn fork_session(
     config_dir: &Path,
     session_id: &str,
     up_to: Option<&str>,
+    title: Option<&str>,
 ) -> Result<Forked, String> {
     if uuid::Uuid::parse_str(session_id).is_err() {
         return Err(format!("Invalid sessionId: {session_id}"));
@@ -571,9 +572,12 @@ pub fn fork_session(
     if let Some(cwd) = relocated {
         out.push(json!({"type": "relocated", "sessionId": forked_id, "relocatedCwd": cwd}));
     }
-    let title = format!(
-        "{} (fork)",
-        source_title(&text).unwrap_or_else(|| "Forked session".to_owned())
+    let title = title.map_or_else(
+        || {
+            let source = source_title(&text).unwrap_or_else(|| "Forked session".to_owned());
+            format!("{source} (fork)")
+        },
+        str::to_owned,
     );
     out.push(
         json!({"type": "custom-title", "sessionId": forked_id, "customTitle": title,
@@ -637,7 +641,7 @@ mod tests {
         let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
         std::fs::write(project.join(format!("{SOURCE}.jsonl")), text).unwrap();
 
-        let forked = fork_session(dir.path(), SOURCE, Some("a1")).unwrap();
+        let forked = fork_session(dir.path(), SOURCE, Some("a1"), None).unwrap();
         let path = project.join(format!("{}.jsonl", forked.session_id));
         #[cfg(unix)]
         {
@@ -671,6 +675,6 @@ mod tests {
         let copy_of_a1 =
             resolve_copied_cursor(dir.path(), &forked.session_id, "a1", &HashSet::new());
         assert_eq!(copy_of_a1.as_deref(), assistant["uuid"].as_str());
-        assert!(fork_session(dir.path(), SOURCE, Some("missing")).is_err());
+        assert!(fork_session(dir.path(), SOURCE, Some("missing"), None).is_err());
     }
 }
