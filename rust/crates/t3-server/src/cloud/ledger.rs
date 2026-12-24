@@ -136,7 +136,16 @@ fn directory(state_dir: &Path) -> PathBuf {
 /// Records a started relay client; the returned file is to be removed once it has stopped.
 pub fn track(state_dir: &Path, pid: u32) -> Option<PathBuf> {
     let owner = std::process::id();
-    let recorded = observe(pid)
+    // A program that has only just been started has no arguments for a moment.
+    let started = (0..100).find_map(|_| {
+        let client = observe(pid)?;
+        if client.command.is_empty() && !client.zombie {
+            std::thread::sleep(Duration::from_millis(1));
+            return None;
+        }
+        Some(client)
+    });
+    let recorded = started
         .filter(|client| !client.zombie)
         .zip(observe(owner))
         .and_then(|(client, server)| {

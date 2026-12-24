@@ -155,7 +155,7 @@ pub fn run_worker(args: &[String]) -> Option<i32> {
         }),
         crate::cloud::ledger::GUARD => super::wait(async {
             if let [state_dir] = args {
-                crate::cloud::ledger::guard(Path::new(state_dir)).await;
+                crate::cloud::ledger::guard(std::path::Path::new(state_dir)).await;
             }
             Ok(())
         }),

@@ -56,32 +56,36 @@ impl SelectionLock {
         );
         let mut candidate = directory.as_os_str().to_owned();
         candidate.push(format!(".{owner}"));
-        let candidate = PathBuf::from(candidate);
-        create_private_dir(&candidate, false)?;
-        let acquired = async {
-            create_private_file(&candidate.join(&owner))?;
-            let deadline = Instant::now() + TIMEOUT;
-            loop {
-                // A rename cannot replace a directory with something in it.
-                match std::fs::rename(&candidate, &directory) {
-                    Ok(()) => return Ok(()),
-                    Err(error) if is_taken(&error) => {}
-                    Err(error) => return Err(error),
-                }
-                remove_dead_owner(&directory)?;
-                remove_empty(&directory)?;
-                if Instant::now() >= deadline {
-                    return Err(io::Error::other(format!(
-                        "Service selection is locked at {}. Retry when the other operation finishes.",
-                        directory.display()
-                    )));
-                }
-                tokio::time::sleep(RETRY_INTERVAL).await;
+        create_private_dir(Path::new(&candidate), false)?;
+        let candidate = Candidate(PathBuf::from(candidate));
+        create_private_file(&candidate.0.join(&owner))?;
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            // A rename cannot replace a directory with something in it.
+            match std::fs::rename(&candidate.0, &directory) {
+                Ok(()) => return Ok(Self { directory, owner }),
+                Err(error) if is_taken(&error) => {}
+                Err(error) => return Err(error),
             }
+            remove_dead_owner(&directory)?;
+            remove_empty(&directory)?;
+            if Instant::now() >= deadline {
+                return Err(io::Error::other(format!(
+                    "Service selection is locked at {}. Retry when the other operation finishes.",
+                    directory.display()
+                )));
+            }
+            tokio::time::sleep(RETRY_INTERVAL).await;
         }
-        .await;
-        let _ = std::fs::remove_dir_all(&candidate);
-        acquired.map(|()| Self { directory, owner })
+    }
+}
+
+/// The lock before it is published; gone however the attempt ends, a cancelled one included.
+struct Candidate(PathBuf);
+
+impl Drop for Candidate {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
