@@ -24,6 +24,8 @@ fn flags(args: &Args, startup: StartupPresentation) -> ServeFlags {
         tailscale_serve: args.given_flag("tailscale-serve"),
         tailscale_serve_port: args.port("tailscale-serve-port"),
         lan: args.given_flag("lan"),
+        bootstrap_fd: args.int("bootstrap-fd"),
+        log_requests: args.given_flag("log-websocket-events"),
         startup,
     }
 }
@@ -92,7 +94,7 @@ fn run(config: ServerConfig) -> Outcome {
     let result = runtime.block_on(crate::server::run(config));
     // Open WebSocket subscriptions may still hold runtime tasks; do not wait for them.
     runtime.shutdown_background();
-    result.map_err(|error| {
+    let stopped = result.map_err(|error| {
         let tag = match &error {
             ServeError::Ownership(OwnershipError::AlreadyRunning(_)) => "ServerAlreadyRunningError",
             ServeError::Ownership(OwnershipError::Failed { .. }) => "ServerOwnershipError",
@@ -102,7 +104,9 @@ fn run(config: ServerConfig) -> Outcome {
             ServeError::Io { .. } => "ServeError",
         };
         Failure::error(tag, error)
-    })
+    });
+    // A server ends when it is told to, which Node reports as an interrupted process.
+    stopped.and(Err(Failure::Exit(130)))
 }
 
 /// `--flag value` pairs of the commands this build adds to Node's.
@@ -147,6 +151,12 @@ pub fn run_worker(args: &[String]) -> Option<i32> {
                 .await
                 .map_err(bridge)?;
             println!("{result}");
+            Ok(())
+        }),
+        crate::cloud::ledger::GUARD => super::wait(async {
+            if let [state_dir] = args {
+                crate::cloud::ledger::guard(std::path::Path::new(state_dir)).await;
+            }
             Ok(())
         }),
         "__managed-chatgpt-token" => managed_chatgpt_token(args),

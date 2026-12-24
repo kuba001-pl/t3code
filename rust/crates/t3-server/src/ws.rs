@@ -55,6 +55,7 @@ pub async fn upgrade(
     State(state): State<SharedState>,
     Query(query): Query<HashMap<String, String>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    log: Option<axum::Extension<Arc<crate::request_log::Entry>>>,
     headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
@@ -107,7 +108,10 @@ pub async fn upgrade(
             )
         })
         .await;
-    upgrade.on_upgrade(move |socket| connection(socket, state, Arc::new(session), ack_window))
+    upgrade.on_upgrade(move |socket| async move {
+        connection(socket, state, Arc::new(session), ack_window).await;
+        drop(log);
+    })
 }
 
 /// `parseSocketAckWindow`.

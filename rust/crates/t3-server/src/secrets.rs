@@ -13,6 +13,10 @@ impl SecretStore {
         Self { dir }
     }
 
+    pub fn directory(&self) -> &Path {
+        &self.dir
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         assert!(
             !name.contains(['/', '\\', '\0']),

@@ -196,6 +196,11 @@ pub async fn check_otlp_endpoint(settings: &Map<String, Value>, payload: &Value)
         Some(saved) if redact_url(saved) == url => saved.to_owned(),
         _ => url.to_owned(),
     };
+    // `fetch` takes no address with credentials.
+    let has_credentials = |url: url::Url| !url.username().is_empty() || url.password().is_some();
+    if url::Url::parse(&target).is_ok_and(has_credentials) {
+        return json!({"_tag": "Unreachable", "timedOut": false});
+    }
     let started = Instant::now();
     let response = no_redirect_client(Duration::from_secs(5))
         .post(&target)

@@ -25,7 +25,8 @@ use crate::{SharedState, time};
 pub fn router(state: SharedState) -> Router {
     // Node's router knows a path only under its own methods, and names none of them. Axum adds
     // `allow` outside every layer of the inner router.
-    Router::new()
+    let log_requests = state.config.log_requests;
+    let router = Router::new()
         .fallback_service(api(state))
         .layer(middleware::map_response(|mut response: Response| async {
             if response.status() != StatusCode::METHOD_NOT_ALLOWED {
@@ -33,11 +34,44 @@ pub fn router(state: SharedState) -> Router {
             }
             response
         }))
+        .layer(middleware::from_fn(loose_path))
+        .layer(middleware::from_fn(crate::dpop::stamp_target));
+    if log_requests {
+        router.layer(middleware::from_fn(crate::request_log::log))
+    } else {
+        router
+    }
+}
+
+/// Effect's router reads `/api/projects/` and `//api/projects` as `/api/projects`. What the app's
+/// own files answer keeps the path it was asked for.
+async fn loose_path(mut request: Request, next: Next) -> Response {
+    const ROUTES: [&str; 5] = ["/api/", "/oauth/", "/.well-known/", "/mcp", "/ws"];
+    let path = request.uri().path();
+    if path.contains("//") || path.ends_with('/') {
+        let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+        let plain = format!("/{}", segments.join("/"));
+        if ROUTES.iter().any(|prefix| plain.starts_with(prefix)) {
+            let target = match request.uri().query() {
+                Some(query) => format!("{plain}?{query}"),
+                None => plain,
+            };
+            let mut parts = request.uri().clone().into_parts();
+            if let Ok(target) = target.parse() {
+                parts.path_and_query = Some(target);
+                if let Ok(uri) = axum::http::Uri::from_parts(parts) {
+                    *request.uri_mut() = uri;
+                }
+            }
+        }
+    }
+    next.run(request).await
 }
 
 fn api(state: SharedState) -> Router {
     Router::new()
         .route("/.well-known/t3/environment", get(environment))
+        .route("/.well-known/t3/desktop-readiness", get(desktop_readiness))
         .route("/api/auth/session", get(auth_session))
         .route("/api/auth/browser-session", post(browser_session))
         .route("/oauth/token", post(oauth_token))
@@ -73,6 +107,7 @@ fn api(state: SharedState) -> Router {
         .merge(crate::mcp::routes())
         .merge(crate::host::mcp_relay::routes())
         .merge(crate::mcp_oauth::routes())
+        .merge(crate::cloud::http::routes())
         .merge(crate::peer::pairing::routes())
         .merge(crate::peer::serve::routes())
         .merge(crate::host::assets::routes())
@@ -85,7 +120,6 @@ fn api(state: SharedState) -> Router {
         .method_not_allowed_fallback(crate::static_app::handle)
         .layer(middleware::from_fn_with_state(state.clone(), cors))
         .layer(middleware::from_fn(crate::http_compression::compress))
-        .layer(middleware::from_fn(crate::dpop::stamp_target))
         .with_state(state)
 }
 
@@ -93,7 +127,7 @@ pub(crate) fn json_response(status: StatusCode, body: Value) -> Response {
     (status, axum::Json(body)).into_response()
 }
 
-fn no_store(mut response: Response) -> Response {
+pub(crate) fn no_store(mut response: Response) -> Response {
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
@@ -532,8 +566,27 @@ async fn browser_session(
             no_store(response)
         }
         Ok(Err(ConsumeFailure::ScopeNotGranted)) => request_invalid("scope_not_granted"),
-        Ok(Err(ConsumeFailure::Invalid)) => auth_failure(CredentialFailure::Invalid),
+        // Only a client that proves its key can wait for an approval, and this one has none.
+        Ok(Err(ConsumeFailure::Invalid | ConsumeFailure::ApprovalPending { .. })) => {
+            auth_failure(CredentialFailure::Invalid)
+        }
         Err(error) => internal_error("browser_session_issuance_failed", error),
+    }
+}
+
+/// Answers only the desktop app that started this server, so that it can tell this one from
+/// another listener at the same address.
+async fn desktop_readiness(
+    State(state): State<SharedState>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+) -> Response {
+    let query = query.unwrap_or_default();
+    let mut pairs = url::form_urlencoded::parse(query.as_bytes());
+    let challenge = pairs.find(|(name, _)| name == "challenge");
+    let proof = state.config.desktop.as_ref().zip(challenge);
+    match proof.and_then(|(desktop, (_, challenge))| desktop.readiness_proof(&challenge)) {
+        Some(proof) => ([(header::CONTENT_TYPE, "text/plain")], proof).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -637,7 +690,22 @@ async fn oauth_token(
                 Err(ConsumeFailure::Invalid) => {
                     return Ok(Err(auth_failure(CredentialFailure::Invalid)));
                 }
+                Err(ConsumeFailure::ApprovalPending { pairing_link_id }) => {
+                    let auth = &inner.auth;
+                    auth.record_connect_request(connection, &pairing_link_id, &client)?;
+                    return Ok(Err(json_response(
+                        StatusCode::FORBIDDEN,
+                        json!({
+                            "_tag": "EnvironmentConnectApprovalPendingError",
+                            "code": "connect_approval_pending",
+                            "traceId": trace_id(),
+                        }),
+                    )));
+                }
             };
+            if let Some(key) = key.filter(|_| grant.subject == auth::CLOUD_CONNECT_SUBJECT) {
+                inner.auth.trust_connect_device(connection, key, &client)?;
+            }
             if let Some(proof) = &proof
                 && let Err(failure) = inner.auth.spend_binding_proof(&grant.subject, proof)
             {
@@ -647,15 +715,23 @@ async fn oauth_token(
                 label: grant.label.clone().or(client.label),
                 ..client
             };
+            let method = match key {
+                Some(_) => SessionMethod::Dpop,
+                None => SessionMethod::Bearer,
+            };
+            if grant.desktop {
+                connection.execute(
+                    "UPDATE auth_sessions SET revoked_at = ?1
+                     WHERE subject = ?2 AND method = ?3 AND revoked_at IS NULL AND expires_at > ?1",
+                    rusqlite::params![time::now_iso(), grant.subject, method.as_str()],
+                )?;
+            }
             let issued = inner.auth.issue(
                 connection,
                 &auth::NewSession {
                     subject: &grant.subject,
                     scopes: &grant.scopes,
-                    method: match key {
-                        Some(_) => SessionMethod::Dpop,
-                        None => SessionMethod::Bearer,
-                    },
+                    method,
                     client: &client,
                     runtime_mode_ceiling: None,
                     peer_link: false,

@@ -113,6 +113,7 @@ async fn run(args: &[&str], timeout: Duration) -> Result<String, TailscaleError>
 pub struct Status {
     pub running: Option<bool>,
     pub magic_dns_name: Option<String>,
+    pub tailnet_ipv4_addresses: Vec<String>,
     pub https_serve_enabled: Option<bool>,
 }
 
@@ -133,6 +134,18 @@ fn parse_status(text: &str) -> Option<Status> {
                 name.strip_suffix('.').unwrap_or(name).to_owned()
             })
             .filter(|name| !name.is_empty()),
+        tailnet_ipv4_addresses: own("TailscaleIPs")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|address| {
+                address
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(crate::host_address::is_shared_address_space)
+            })
+            .map(str::to_owned)
+            .collect(),
         https_serve_enabled: own("CapMap")
             .and_then(Value::as_object)
             .map(|capabilities| capabilities.contains_key("https")),
@@ -142,6 +155,54 @@ fn parse_status(text: &str) -> Option<Status> {
 pub async fn status() -> Result<Status, TailscaleError> {
     parse_status(&run(&["status", "--json"], STATUS_TIMEOUT).await?)
         .ok_or(TailscaleError::Unreadable)
+}
+
+/// `readTailscaleSshEnabled`: the status does not say it for this machine itself. `tailscale down`
+/// keeps `RunSSH` and clears `WantRunning`.
+pub async fn ssh_enabled() -> bool {
+    let Ok(preferences) = run(&["debug", "prefs"], STATUS_TIMEOUT).await else {
+        return false;
+    };
+    serde_json::from_str::<Value>(&preferences).is_ok_and(|preferences| {
+        preferences["RunSSH"] == true && preferences["WantRunning"] != false
+    })
+}
+
+/// The exit node this machine's traffic goes through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitNode {
+    pub name: Option<String>,
+}
+
+fn parse_exit_node(text: &str) -> Option<ExitNode> {
+    let status: Value = serde_json::from_str(text).ok()?;
+    status.get("ExitNodeStatus")?.as_object()?;
+    // The status names no node; the peer that is it does. Its DNS label follows a rename, which
+    // the host name does not.
+    let mut peers = status["Peer"]
+        .as_object()
+        .into_iter()
+        .flat_map(|all| all.values());
+    let peer = peers.find(|peer| peer["ExitNode"] == true);
+    let field = |name: &str| {
+        peer.and_then(|peer| peer[name].as_str())
+            .unwrap_or_default()
+    };
+    let label = field("DNSName").split('.').next().unwrap_or_default();
+    let name = if label.is_empty() {
+        field("HostName").trim()
+    } else {
+        label
+    };
+    Some(ExitNode {
+        name: (!name.is_empty()).then(|| name.to_owned()),
+    })
+}
+
+/// `readTailscaleExitNode`; `None` without one, or without Tailscale.
+pub async fn exit_node() -> Option<ExitNode> {
+    crate::workspace::editor::which("tailscale")?;
+    parse_exit_node(&run(&["status", "--json"], STATUS_TIMEOUT).await.ok()?)
 }
 
 pub fn https_base_url(magic_dns_name: &str, serve_port: u16) -> String {
