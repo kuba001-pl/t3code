@@ -208,6 +208,9 @@ fn has_option(options: &[Value], kind: &str) -> bool {
 
 /// `kiroApprovalOptions`.
 pub fn approval_options(flavor: FlavorKind, options: &[Value]) -> Option<Value> {
+    if flavor == FlavorKind::Antigravity {
+        return Some(super::antigravity::approval_options(options));
+    }
     if flavor != FlavorKind::Kiro {
         return None;
     }

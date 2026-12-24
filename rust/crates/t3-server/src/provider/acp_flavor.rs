@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 use super::acp::{AcpClient, AcpError};
 use super::instructions::{self, AcpInstructionState};
 use crate::mcp::sessions::McpProviderSessionConfig;
+use crate::mcp::tools::access::runtime_mode_above;
 use crate::orchestration::str_field;
 
 /// `MCP_TOOL_EXPOSURE_HEADER`.
@@ -52,6 +53,7 @@ pub enum FlavorKind {
     Kiro,
     Devin,
     Copilot,
+    Antigravity,
 }
 
 impl FlavorKind {
@@ -190,6 +192,12 @@ impl Flavor {
                         .to_vec(),
                 )
             }),
+            // Its own module launches the agent.
+            "antigravity" => Ok(Flavor {
+                mcp_over_http: true,
+                kind: FlavorKind::Antigravity,
+                ..base("Antigravity", String::new(), Vec::new())
+            }),
             _ => {
                 let command = str_field(config, "commandPath").ok_or_else(|| {
                     format!(
@@ -244,7 +252,7 @@ impl Flavor {
             elicitation["url"] = json!({});
         }
         let mut capabilities = json!({
-            "fs": {"readTextFile": false, "writeTextFile": false},
+            "fs": {"readTextFile": self.kind == FlavorKind::Antigravity, "writeTextFile": false},
             "terminal": self.kind == FlavorKind::Devin,
             "session": {"notices": {}, "compaction": {}},
             "elicitation": elicitation,
@@ -258,10 +266,12 @@ impl Flavor {
     /// `initialize` as effect-acp's negotiating client sends it: the ACP v2 fields, with the v1
     /// `clientCapabilities` and `clientInfo` beside them (`toNegotiatingInitializeRequest`).
     pub fn initialize_params(&self) -> Value {
-        initialize_params(
-            self.client_capabilities(),
-            json!({"name": "t3-code", "version": "0.0.0"}),
-        )
+        let client = if self.kind == FlavorKind::Antigravity {
+            super::antigravity::client_info()
+        } else {
+            json!({"name": "t3-code", "version": "0.0.0"})
+        };
+        initialize_params(self.client_capabilities(), client)
     }
 
     /// `negotiatedCapabilities` over the flavor's declared capabilities.
@@ -269,6 +279,10 @@ impl Flavor {
         let mut capabilities = declared(&self.driver);
         if self.kind == FlavorKind::Fx {
             capabilities["turns"]["supportsActiveSteering"] = json!(fx_steers(initialize));
+        }
+        if self.kind == FlavorKind::Antigravity {
+            capabilities["turns"]["supportsActiveSteering"] =
+                json!(super::antigravity::steers(initialize));
         }
         if self.agent == COPILOT {
             // Cancelling a Copilot prompt also kills the background agents it started.
@@ -311,6 +325,14 @@ impl Flavor {
 /// The capabilities a driver declares before a session negotiates its own.
 pub fn declared(driver: &str) -> Value {
     let mut capabilities = super::acp_capabilities();
+    if driver == "antigravity" {
+        capabilities["sessions"]["supportsModelSwitchInSession"] = json!(true);
+        capabilities["sessions"]["supportsRuntimeModeSwitchInSession"] = json!(true);
+        capabilities["tools"]["supportsMcpTools"] = json!(true);
+        capabilities["tools"]["supportsBackgroundWait"] = json!(true);
+        capabilities["subagents"]["supportsSubagents"] = json!(true);
+        return capabilities;
+    }
     if !matches!(driver, "fx" | "kiro") {
         return capabilities;
     }
@@ -782,6 +804,8 @@ pub struct Selection<'a> {
     pub may_pick_mode: bool,
     /// The model "Kiro default" stands for (`kiroDefaultModelId`).
     pub kiro_default: &'a str,
+    /// The model Antigravity's default stands for.
+    pub antigravity_default: Option<&'a str>,
 }
 
 /// The option T3 offers an agent's session modes under (`ACP_SESSION_MODE_OPTION_ID`).
@@ -960,6 +984,11 @@ impl Configurer<'_> {
         let applied = match flavor.kind {
             FlavorKind::Fx => self.apply_fx_model(flavor, model).await.map(|()| true),
             FlavorKind::Kiro => self.apply_kiro(selection).await.map(|()| true),
+            FlavorKind::Antigravity => {
+                super::antigravity::apply_model(self, model, selection.antigravity_default)
+                    .await
+                    .map(|()| true)
+            }
             FlavorKind::Generic | FlavorKind::Devin | FlavorKind::Copilot if model.is_empty() => {
                 Ok(true)
             }
@@ -1002,16 +1031,30 @@ impl Configurer<'_> {
                 &["mode"]
             }
             FlavorKind::Kiro => &["reasoningEffort", "mode"],
-            FlavorKind::Generic | FlavorKind::Devin | FlavorKind::Copilot => &[],
+            FlavorKind::Generic
+            | FlavorKind::Devin
+            | FlavorKind::Copilot
+            | FlavorKind::Antigravity => &[],
         };
-        // The thread's other options the session offers (`configSelections`). No ported flavor
-        // maps its native modes to runtime modes, so under an administrator's ceiling below
-        // full access every native mode choice is dropped (`withinCeiling`).
+        // The thread's other options the session offers (`configSelections`). Only Antigravity
+        // maps its native modes to runtime modes, so the others' mode choices are dropped under
+        // an administrator's ceiling below full access (`withinCeiling`).
         let state = self.snapshot();
         let native_mode_option = state.option(SESSION_MODE_OPTION).is_some();
         let mut picked_mode = None;
-        let bounded = crate::host::managed_policy::runtime_mode_ceiling()
-            .is_some_and(|(_, ceiling)| ceiling != "full-access");
+        let limit = crate::host::managed_policy::runtime_mode_ceiling().map(|(_, limit)| limit);
+        let may_pick = |mode: &Value| {
+            if flavor.kind == FlavorKind::Antigravity {
+                let own = selection.runtime_mode;
+                let limit = limit.filter(|limit| runtime_mode_above(own, limit)).unwrap_or(own);
+                return limit == "full-access"
+                    || mode
+                        .as_str()
+                        .and_then(super::antigravity::granted_mode)
+                        .is_some_and(|granted| !runtime_mode_above(granted, limit));
+            }
+            selection.may_pick_mode && limit.is_none_or(|limit| limit == "full-access")
+        };
         for option in selection.options {
             let Some(id) = option["id"].as_str().filter(|id| !owned.contains(id)) else {
                 continue;
@@ -1024,7 +1067,7 @@ impl Configurer<'_> {
                         Some("mode" | "collaboration_mode")
                     )
                 });
-            if picks_mode && (bounded || !selection.may_pick_mode) {
+            if picks_mode && !may_pick(&option["value"]) {
                 continue;
             }
             if id == SESSION_MODE_OPTION && !native_mode_option {
@@ -1084,17 +1127,27 @@ impl Configurer<'_> {
                 _ => "ask",
             };
             self.set_fx_mode(mode).await?;
-        } else if let Some(mode) = picked_mode
+        }
+        let own_mode = flavor.kind == FlavorKind::Antigravity;
+        if own_mode {
+            self.set_antigravity_mode(selection.runtime_mode).await?;
+        }
+        if !locked
+            && let Some(mode) = picked_mode
             && let Some((current, available)) = self.snapshot().mode_state()
             && current != mode
             && available.iter().any(|id| id == mode)
         {
-            self.set_mode(mode).await?;
+            if own_mode {
+                self.set_antigravity_mode(mode).await?;
+            } else {
+                self.set_mode(mode).await?;
+            }
         }
         if selection.plan_mode {
             self.enter_plan_mode().await?;
         } else {
-            self.leave_plan_mode(locked).await?;
+            self.leave_plan_mode(locked || own_mode).await?;
         }
         let mut state = super::lock(self.state);
         state.configured_modes = state.live_modes();
@@ -1130,6 +1183,22 @@ impl Configurer<'_> {
             }
         }
         Ok(())
+    }
+
+    /// `antigravitySessionMode`: agy knows no "yolo" or "auto_edit", and its auto review only on
+    /// some accounts. T3 answers from the thread's own mode instead.
+    async fn set_antigravity_mode(&self, mode: &str) -> Result<(), AcpError> {
+        let offers_auto = || {
+            let state = self.snapshot().mode_state();
+            state.is_some_and(|(_, available)| available.iter().any(|id| id == "auto"))
+        };
+        let mode = match mode {
+            "auto" if offers_auto() => "auto",
+            "auto" | "yolo" | "auto_edit" | "full-access" | "auto-accept-edits"
+            | "approval-required" => "default",
+            mode => mode,
+        };
+        self.set_mode(mode).await
     }
 
     async fn leave_plan_mode(&self, locked: bool) -> Result<(), AcpError> {
@@ -1433,7 +1502,9 @@ pub fn runtime_notes(
         model: Some(model),
         model_name: None,
         reasoning_effort: None,
-        pull_request_linking: true,
+        // The system prompt carries it where the agent takes one.
+        pull_request_linking: flavor.kind != FlavorKind::Antigravity
+            || flavor.session_meta.is_none(),
         workspace,
     })
 }
@@ -1481,8 +1552,10 @@ async fn fx_default_choice(flavor: &Flavor, cwd: &str) -> Option<(String, String
 /// (flavors that apply models themselves, and `default`/`auto`, always pass).
 pub(crate) fn model_not_offered(flavor: &Flavor, state: &ConfigState, model: &str) -> bool {
     let model = model.trim();
-    if matches!(flavor.kind, FlavorKind::Fx | FlavorKind::Kiro)
-        || model.is_empty()
+    if matches!(
+        flavor.kind,
+        FlavorKind::Fx | FlavorKind::Kiro | FlavorKind::Antigravity
+    ) || model.is_empty()
         || model == "default"
         || model == "auto"
         || flavor.custom_models.iter().any(|custom| custom == model)

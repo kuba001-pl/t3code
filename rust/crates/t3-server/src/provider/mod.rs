@@ -2215,6 +2215,12 @@ impl Providers {
                 default["aliases"][0].as_str().map(str::to_owned)
             })
             .unwrap_or_else(|| "auto".into());
+        let antigravity_default = match self.status.antigravity(instance_id) {
+            Some(instance) if flavor.kind == acp_flavor::FlavorKind::Antigravity => {
+                instance.default_model().await
+            }
+            _ => None,
+        };
         let options = start.run["modelSelection"]["options"]
             .as_array()
             .cloned()
@@ -2230,6 +2236,7 @@ impl Providers {
                     plan_mode: start.interaction_mode == "plan",
                     may_pick_mode: start.runtime_mode == "full-access" || !start.delegated,
                     kiro_default: &kiro_default,
+                    antigravity_default: antigravity_default.as_deref(),
                 },
             )
             .await?;

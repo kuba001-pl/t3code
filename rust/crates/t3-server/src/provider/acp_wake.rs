@@ -26,11 +26,15 @@ pub enum EndOfWork {
     Foreground,
     /// Nothing says so; the agent is quiet for a while (Hermes).
     Quiet,
+    /// Antigravity's turn decides itself when it is over.
+    Settled,
 }
 
 impl EndOfWork {
     pub fn of(flavor: &Flavor, initialize: &Value) -> Option<Self> {
-        if !flavor.kind.is_registry() {
+        if flavor.kind == super::acp_flavor::FlavorKind::Antigravity {
+            Some(Self::Settled)
+        } else if !flavor.kind.is_registry() {
             None
         } else if initialize["protocolVersion"] == 2 {
             Some(Self::State)
@@ -122,7 +126,7 @@ impl Wake {
 
     /// Whether a question asked while no run is open gets a run of its own.
     pub fn takes_requests(&self) -> bool {
-        self.ends == Some(EndOfWork::State) && !self.stopped
+        matches!(self.ends, Some(EndOfWork::State | EndOfWork::Settled)) && !self.stopped
     }
 
     /// Whether the agent has work that its process must stay up for.
