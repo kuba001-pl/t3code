@@ -158,7 +158,7 @@ impl HostRequestError {
 /// `RelayHostRequestHostView`.
 pub struct HostView {
     request_id: String,
-    status: String,
+    pub status: String,
     expires_at: String,
     /// What to link with, while the request is approved.
     challenge: Option<String>,
@@ -284,7 +284,7 @@ impl Host<'_> {
             "iss": format!("t3-env:{}", self.environment_id),
             "aud": normalize_issuer(relay_url),
             "sub": self.environment_id,
-            "jti": Uuid::new_v4(),
+            "jti": Uuid::new_v4().to_string(),
             "iat": now,
             "exp": now + 5 * 60,
             "environmentId": self.environment_id,

@@ -410,10 +410,10 @@ impl Reachability {
 
 /// `existsInPublicDns`: status 0 means the name exists, 3 that it does not.
 async fn exists_in_public_dns(connect: &Connect, hostname: &str) -> Option<bool> {
+    let url = url::Url::parse_with_params(PUBLIC_DNS, [("name", hostname), ("type", "A")]).ok()?;
     let response = connect
         .http
-        .get(PUBLIC_DNS)
-        .query(&[("name", hostname), ("type", "A")])
+        .get(url)
         .header("accept", "application/dns-json")
         .timeout(PUBLIC_DNS_TIMEOUT)
         .send();

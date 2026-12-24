@@ -39,7 +39,7 @@ pub fn router(state: SharedState) -> Router {
 
 /// Effect's router reads `/api/projects/` and `//api/projects` as `/api/projects`. What the app's
 /// own files answer keeps the path it was asked for.
-async fn loose_path(mut request: Request, next: middleware::Next) -> Response {
+async fn loose_path(mut request: Request, next: Next) -> Response {
     const ROUTES: [&str; 5] = ["/api/", "/oauth/", "/.well-known/", "/mcp", "/ws"];
     let path = request.uri().path();
     if path.contains("//") || path.ends_with('/') {
@@ -692,7 +692,7 @@ async fn oauth_token(
                         json!({
                             "_tag": "EnvironmentConnectApprovalPendingError",
                             "code": "connect_approval_pending",
-                            "traceId": auth::trace_id(),
+                            "traceId": trace_id(),
                         }),
                     )));
                 }

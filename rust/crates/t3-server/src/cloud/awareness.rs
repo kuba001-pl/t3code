@@ -1020,7 +1020,7 @@ async fn send(
         "iss": format!("t3-env:{environment}"),
         "aud": normalize_issuer(&connection.issuer),
         "sub": environment,
-        "jti": Uuid::new_v4(),
+        "jti": Uuid::new_v4().to_string(),
         "iat": now,
         "exp": now + 5 * 60,
         "environmentId": environment,

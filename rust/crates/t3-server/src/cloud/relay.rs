@@ -62,7 +62,7 @@ pub fn client(follow_redirects: bool) -> reqwest::Client {
     let policy = if follow_redirects {
         reqwest::redirect::Policy::limited(20)
     } else {
-        reqwest::redirect::Policy::error()
+        reqwest::redirect::Policy::custom(|attempt| attempt.error("The relay redirected the request."))
     };
     crate::http_client::builder()
         .redirect(policy)

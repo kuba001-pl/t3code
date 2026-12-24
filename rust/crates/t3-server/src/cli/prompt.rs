@@ -130,10 +130,9 @@ enum Key {
 
 impl Keys {
     fn open() -> Self {
-        Self {
-            cursor_hidden: true,
-            ..Self::raw()
-        }
+        let mut keys = Self::raw();
+        keys.cursor_hidden = true;
+        keys
     }
 
     fn raw() -> Self {

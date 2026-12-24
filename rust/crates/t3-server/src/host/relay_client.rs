@@ -10,6 +10,9 @@ use std::time::Duration;
 use regex::Regex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use t3_protocol::rpc::{CauseReason, Exit};
+
+use crate::rpc::Reply;
 
 pub const CLOUDFLARED_VERSION: &str = "2026.10.4";
 const CLOUDFLARED_MIN_VERSION: &str = "2026.10.3";
