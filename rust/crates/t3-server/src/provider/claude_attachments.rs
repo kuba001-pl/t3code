@@ -27,6 +27,41 @@ fn byte_len(value: &Value) -> i64 {
     serde_json::to_string(value).map_or(0, |text| text.len() as i64)
 }
 
+/// `claudeRetainedBudget`: what the entries a compaction kept still count.
+pub(super) fn retained_budget(entries: &[&Value]) -> Value {
+    let (mut bytes, mut pages) = (0, 0);
+    for entry in entries {
+        let content = if entry["attachment"]["type"] == "queued_command" {
+            &entry["attachment"]["prompt"]
+        } else if entry["type"] == "user" {
+            &entry["message"]["content"]
+        } else {
+            continue;
+        };
+        if content.is_string() {
+            bytes += byte_len(content);
+        }
+        let blocks: Vec<&Value> = content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] != "tool_result")
+            .collect();
+        if blocks.is_empty() {
+            continue;
+        }
+        bytes += byte_len(&json!(blocks));
+        for document in blocks.iter().filter(|block| block["type"] == "document") {
+            pages += document["source"]["data"]
+                .as_str()
+                .and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok())
+                .and_then(|data| estimate_pdf_pages(&data))
+                .unwrap_or(MAX_PAGES);
+        }
+    }
+    json!({"bytesUsed": bytes, "pagesUsed": pages})
+}
+
 /// `makeClaudeUserMessage(WithAttachments)` content, given the budget already used.
 pub fn user_content(
     dir: &Path,

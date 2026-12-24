@@ -145,7 +145,7 @@ pub async fn server_version(launch: &Launch) -> Result<String, String> {
 }
 
 fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    crate::http_client::builder()
         .build()
         .map_err(|error| error.to_string())
 }

@@ -117,6 +117,17 @@ pub fn background_holds(tasks: &Value) -> bool {
     })
 }
 
+/// The background tasks of a provider thread that hold its result back.
+pub fn holding_task_ids(provider_thread: &Value) -> std::collections::HashSet<String> {
+    provider_thread["pendingBackgroundTasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|task| background_holds(&json!([task])))
+        .filter_map(|task| str_field(task, "taskId").map(str::to_owned))
+        .collect()
+}
+
 /// `wakeWorkStartedAt`: a run a wake (a notice, a delegated result, a continuation, or a child's
 /// message) starts continues the thread's work, so it keeps when that work started.
 /// `delivery` is `immediate`, `automatic-queue` or `explicit-queue`.
@@ -869,6 +880,141 @@ pub struct Finalized {
     pub released_runs: Vec<String>,
     /// Parent runs whose wake should be offered.
     pub offers: Vec<String>,
+    /// Questions of a cancelled child nobody will answer.
+    pub dismissed_questions: Vec<String>,
+}
+
+/// `cancelCoversRun`: `run` is a task's latest work run. A cancel also covers it when the run the
+/// cancel stopped can never be a result: it ended before starting, or it completed as a monitor
+/// acknowledgement.
+fn cancel_covers_run(controls: &ChildControls, task: &Value, run: &Value) -> bool {
+    let Some(cancelled_id) = str_field(task, "cancelledRunId") else {
+        return false;
+    };
+    if run["id"] == cancelled_id {
+        return true;
+    }
+    let Some(cancelled) = controls
+        .runs
+        .iter()
+        .find(|candidate| candidate["id"] == cancelled_id && !candidate["completedAt"].is_null())
+    else {
+        return false;
+    };
+    let never_result = cancelled["startedAt"].is_null()
+        || (status(cancelled) == "completed"
+            && !monitor_update_run_ids(&controls.messages, &[cancelled]).is_empty());
+    never_result && ran_after(cancelled, run)
+}
+
+/// Where a follow-up's run stands, for the task its parent shows.
+fn open_task_status(run: &Value) -> &'static str {
+    match status(run) {
+        "queued" if run["queueHeld"] == true => "idle",
+        "queued" => "pending",
+        "waiting" => "waiting",
+        _ => "running",
+    }
+}
+
+/// A follow-up's run moved without ending: the parent's task, node and item follow it.
+fn sync_open_task(
+    connection: &Connection,
+    parent_id: &str,
+    task: &Value,
+    run: &Value,
+) -> Result<Vec<Event>, Refusal> {
+    let next = open_task_status(run);
+    if !task["result"].is_null() || status(task) == next {
+        return Ok(Vec::new());
+    }
+    let task_id = str_field(task, "id").unwrap_or_default();
+    let now = crate::time::now_iso();
+    let event = |kind: &'static str, mut payload: Value, touched: bool| {
+        payload["status"] = json!(next);
+        payload["completedAt"] = Value::Null;
+        if touched {
+            payload["updatedAt"] = json!(now);
+        }
+        Event::new(parent_id, kind, &now, payload)
+            .run(str_field(task, "runId"))
+            .node(Some(task_id))
+            .instance(str_field(task, "providerInstanceId"))
+    };
+    let node = read_payload(
+        connection,
+        "orchestration_v2_projection_nodes",
+        "node_id",
+        task_id,
+    )
+    .map_err(sql)?;
+    let item = one_json(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items
+         WHERE thread_id = ?1 AND node_id = ?2 AND type = 'subagent'",
+        parent_id,
+        task_id,
+    );
+    Ok([
+        Some(event("subagent.updated", task.clone(), true)),
+        node.map(|node| event("node.updated", node, false)),
+        item.map(|item| event("turn-item.updated", item, true)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect())
+}
+
+/// Pending message-mode questions of the cancelled run `result_run`, or of a run it continued.
+fn unanswerable_questions(
+    connection: &Connection,
+    child_id: &str,
+    controls: &ChildControls,
+    result_run: &Value,
+) -> Result<Vec<String>, Refusal> {
+    let pending: Vec<Value> = payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ?1",
+        child_id,
+    )?
+    .into_iter()
+    .filter(|request| {
+        status(request) == "pending"
+            && request["kind"] == "user_input"
+            && request["responseCapability"]["type"] == "message"
+    })
+    .collect();
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut run_ids: Vec<&str> = Vec::new();
+    let mut next = str_field(result_run, "id");
+    while let Some(id) = next.filter(|id| !run_ids.contains(id)) {
+        run_ids.push(id);
+        next = controls
+            .runs
+            .iter()
+            .find(|run| run["id"] == id)
+            .and_then(|run| str_field(run, "restartContinuationOfRunId"));
+    }
+    let mut out = Vec::new();
+    for request in &pending {
+        let node = read_payload(
+            connection,
+            "orchestration_v2_projection_nodes",
+            "node_id",
+            str_field(request, "nodeId").unwrap_or_default(),
+        )
+        .map_err(sql)?;
+        if node
+            .as_ref()
+            .and_then(|node| str_field(node, "runId"))
+            .is_some_and(|run| run_ids.contains(&run))
+        {
+            out.extend(str_field(request, "id").map(str::to_owned));
+        }
+    }
+    Ok(out)
 }
 
 fn one_json(connection: &Connection, query: &str, a: &str, b: &str) -> Option<Value> {
@@ -912,10 +1058,12 @@ fn child_awaits_restart_continuation(
     Ok(false)
 }
 
+/// `finalizeAppOwnedSubagent`. `sync_run_id` is the run whose update asks for this.
 pub fn finalize(
     connection: &Connection,
     child_id: &str,
     settled_continuation_of: Option<&str>,
+    sync_run_id: Option<&str>,
 ) -> Result<Option<Finalized>, Refusal> {
     let Ok(child) = load_thread(connection, child_id) else {
         return Ok(None);
@@ -961,7 +1109,36 @@ pub fn finalize(
         events: Vec::new(),
         released_runs: Vec::new(),
         offers: Vec::new(),
+        dismissed_questions: Vec::new(),
     };
+    if let Some(result_run) = &progress.result_run {
+        let result_task_id = str_field(result_run, "delegatedTaskId").unwrap_or(&forked_node);
+        let cancelled = parent_tasks
+            .iter()
+            .find(|task| task["id"] == result_task_id)
+            .is_some_and(|task| cancel_covers_run(&controls, task, result_run));
+        let settled = if cancelled {
+            !cancel_awaits_work
+        } else {
+            progress.state == "result_available"
+        };
+        let ended = matches!(
+            task_terminal_status(&run_outcome(result_run)),
+            Some("interrupted" | "cancelled")
+        );
+        if settled
+            && (cancelled || ended)
+            && !child_awaits_restart_continuation(
+                connection,
+                &controls.runs,
+                result_run,
+                settled_continuation_of,
+            )?
+        {
+            out.dismissed_questions =
+                unanswerable_questions(connection, child_id, &controls, result_run)?;
+        }
+    }
     for task in open_tasks {
         let cancelled = task.get("cancelledRunId").is_some();
         let waits = if cancelled {
@@ -988,6 +1165,12 @@ pub fn finalize(
         };
         let mut outcome = run_outcome(&child_run);
         let Some(mut terminal) = task_terminal_status(&outcome) else {
+            if child_run.get("delegatedTaskId").is_some()
+                && str_field(&child_run, "id") == sync_run_id
+            {
+                out.events
+                    .extend(sync_open_task(connection, &parent_id, task, &child_run)?);
+            }
             continue;
         };
         let threads: &[Value] = if cancelled {
@@ -1014,8 +1197,7 @@ pub fn finalize(
         report_from["status"] = json!(outcome);
         let reports = report_runs(&controls, &report_from);
         let child_run_id = str_field(&child_run, "id").unwrap_or_default().to_owned();
-        let cancelled_run =
-            task.get("cancelledRunId").and_then(Value::as_str) == Some(child_run_id.as_str());
+        let cancelled_run = cancel_covers_run(&controls, task, &child_run);
         let (_, items) = run_records(connection, child_id, &child_run_id)?;
         let stopped = delivery_state(task) == Some("disposed")
             && items.iter().any(|item| {
@@ -1154,6 +1336,49 @@ pub fn finalize(
     Ok(Some(out))
 }
 
+/// Whether a delegated child's native thread can be archived.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ChildArchive {
+    /// Its result has not reached the parent yet.
+    AwaitingDelivery,
+    Ready,
+}
+
+/// `delegatedChildArchive`: provider clients list a delegated child as an ordinary conversation, so
+/// a finished one is archived once its parent has the result. `None` for any other thread.
+pub fn child_archive(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<Option<ChildArchive>, Refusal> {
+    let thread = load_thread(connection, thread_id)?;
+    let Some(parent) = str_field(&thread["lineage"], "parentThreadId") else {
+        return Ok(None);
+    };
+    // Follow-up tasks name their run; the initial task is the node the child forked from.
+    let runs = runs(connection, thread_id)?;
+    let latest = runs.iter().max_by_key(|run| run["ordinal"].as_i64());
+    let origin = &thread["forkedFrom"];
+    let Some(task_id) = latest
+        .and_then(|run| str_field(run, "delegatedTaskId"))
+        .or_else(|| str_field(origin, "nodeId").filter(|_| origin["type"] == "node"))
+    else {
+        return Ok(None);
+    };
+    let task = subagents(connection, parent)?
+        .into_iter()
+        .find(|task| task["id"] == task_id)
+        .filter(|task| {
+            task["origin"] == "app_owned"
+                && task["childThreadId"] == thread_id
+                && status(task) == "completed"
+        });
+    Ok(match task.as_ref().and_then(delivery_state) {
+        Some("pending" | "claimed") => Some(ChildArchive::AwaitingDelivery),
+        Some("delivered" | "acknowledged") => Some(ChildArchive::Ready),
+        _ => None,
+    })
+}
+
 /// A system write with its own receipt: command id, events, effects.
 pub type Receipted = (String, Vec<Event>, Vec<Effect>);
 
@@ -1240,7 +1465,9 @@ pub fn wake_dispatch(
         return Ok(None);
     }
     let message_id = str_field(delivery, "messageId").unwrap_or_default();
-    if message_by_id(connection, message_id)?.is_some() {
+    if message_by_id(connection, message_id)?.is_some()
+        && !undelivered_steer(connection, thread_id, message_id)?
+    {
         return Ok(None);
     }
     let has_provider_thread = match str_field(&run, "providerThreadId") {
@@ -1527,10 +1754,288 @@ pub fn runs_with_delivery(
 /// A settled wake's events, and the parent run whose next wake to offer.
 pub type SettledWake = (Vec<Event>, Option<String>);
 
+/// Whether a command reserved a wake, which is offered once the command commits.
+pub fn reserves_wake(events: &[Event]) -> bool {
+    events.iter().any(|event| {
+        event.kind == "subagent.updated" && delivery_state(&event.payload) == Some("claimed")
+    })
+}
+
+/// The same for every parent run whose wakes one ended run held.
+#[derive(Default)]
+pub struct SettledWakes {
+    pub events: Vec<Event>,
+    pub offers: Vec<String>,
+}
+
+/// `isUndeliveredMailboxSteer`: a wake steered into a run whose turn ended before the provider
+/// accepted it.
+pub fn undelivered_steer(
+    connection: &Connection,
+    thread_id: &str,
+    message_id: &str,
+) -> Result<bool, Refusal> {
+    let Some(message) =
+        message_by_id(connection, message_id)?.filter(|m| m["delegatedCompletion"].is_object())
+    else {
+        return Ok(false);
+    };
+    let Some(run) = run_by_id(connection, str_field(&message, "runId").unwrap_or_default())?
+        .filter(|run| run["userMessageId"] != message["id"])
+    else {
+        return Ok(false);
+    };
+    Ok(TERMINAL_RUN.contains(&status(&run))
+        || super::steer::latest_turn(connection, thread_id, &run)?
+            .is_some_and(|turn| status(&turn) == "completed"))
+}
+
+/// `dispatchMessage`'s check of a completion wake: the parent run still owes exactly this
+/// delivery. Returns the completion with the tasks it covers now.
+pub fn dispatchable(
+    connection: &Connection,
+    command: &t3_protocol::commands::MessageDispatch,
+    requested: &Value,
+) -> Result<Value, Refusal> {
+    let thread_id = command.thread_id.as_str();
+    let message_id = command.message_id.as_str();
+    let origin = |value: Option<String>, expected: &str| value.as_deref() == Some(expected);
+    if !origin(super::commands::enum_text(&command.created_by), "agent")
+        || !origin(
+            super::commands::enum_text(&command.creation_source),
+            "server",
+        )
+        || !matches!(
+            command.dispatch_mode,
+            t3_protocol::commands::DispatchMode::QueueAfterActive
+        )
+    {
+        return Err(Refusal(
+            "Delegated completion delivery must be a server-created queued message.".into(),
+        ));
+    }
+    let parent_run = str_field(requested, "parentRunId").unwrap_or_default();
+    let cohort = run_by_id(connection, parent_run)?
+        .map(|run| run["delegatedCompletion"].clone())
+        .unwrap_or_default();
+    let delivery = &cohort["delivery"];
+    if cohort["disposition"] != "open"
+        || !delivery.is_object()
+        || delivery["generation"] != requested["generation"]
+        || delivery["messageId"] != message_id
+        || (message_by_id(connection, message_id)?.is_some()
+            && !command.extra.contains_key("steerFollowUpOfRunId")
+            && !undelivered_steer(connection, thread_id, message_id)?)
+    {
+        return Err(Refusal(
+            "Delegated completion delivery is no longer dispatchable.".into(),
+        ));
+    }
+    Ok(json!({
+        "parentRunId": parent_run,
+        "generation": delivery["generation"],
+        "taskIds": delivery["taskIds"],
+    }))
+}
+
+/// `acceptDelegatedCompletionDelivery`: marks a wake the provider received delivered and reserves
+/// the next one for pending siblings. Empty when the message is not the delivery still owed.
+pub fn accept_events(
+    connection: &Connection,
+    thread_id: &str,
+    message_id: &str,
+    now: &str,
+) -> Result<Vec<Event>, Refusal> {
+    let ownership = message_by_id(connection, message_id)?
+        .map(|message| message["delegatedCompletion"].clone())
+        .unwrap_or_default();
+    let Some(parent_run) = (match str_field(&ownership, "parentRunId") {
+        Some(id) => run_by_id(connection, id)?,
+        None => None,
+    }) else {
+        return Ok(Vec::new());
+    };
+    let parent_run_id = str_field(&parent_run, "id").unwrap_or_default();
+    let cohort = &parent_run["delegatedCompletion"];
+    let delivery = &cohort["delivery"];
+    if cohort["disposition"] != "open"
+        || !delivery.is_object()
+        || delivery["messageId"] != message_id
+        || delivery["generation"] != ownership["generation"]
+    {
+        return Ok(Vec::new());
+    }
+    let thread = load_thread(connection, thread_id)?;
+    let reachable = thread["archivedAt"].is_null() && thread["deletedAt"].is_null();
+    let live = is_live_run(&parent_run);
+    let accepted = task_ids_of(delivery);
+    let mut pending = Vec::new();
+    let mut events = Vec::new();
+    for task in subagents(connection, thread_id)? {
+        if task["runId"] != parent_run_id {
+            continue;
+        }
+        let id = str_field(&task, "id").unwrap_or_default().to_owned();
+        let state = if reachable
+            && task["origin"] == "app_owned"
+            && delivery_state(&task) == Some("pending")
+            && terminal_task_status(status(&task))
+            && (!live || task["completionWake"] == "always")
+        {
+            pending.push(id);
+            "claimed"
+        } else if accepted.contains(&id) && delivery_state(&task) == Some("claimed") {
+            "delivered"
+        } else {
+            continue;
+        };
+        let mut updated = with_delivery(&task, state);
+        updated["updatedAt"] = json!(now);
+        events.push(task_event(thread_id, &updated, now));
+    }
+    let generation = cohort["nextGeneration"].as_i64().unwrap_or(1);
+    let mut updated_run = parent_run.clone();
+    let next = &mut updated_run["delegatedCompletion"];
+    if pending.is_empty() {
+        next["delivery"] = Value::Null;
+    } else {
+        next["nextGeneration"] = json!(generation + 1);
+        next["delivery"] = json!({
+            "generation": generation,
+            "messageId": new_message_id(connection, thread_id)?,
+            "taskIds": pending,
+        });
+    }
+    events.push(
+        Event::new(thread_id, "run.updated", now, updated_run)
+            .run(Some(parent_run_id))
+            .instance(str_field(&parent_run, "providerInstanceId")),
+    );
+    Ok(events)
+}
+
+/// The timeline item of a steered wake the provider never read.
+fn unread_item(connection: &Connection, message_id: &str) -> Result<Option<Value>, Refusal> {
+    Ok(read_payload(
+        connection,
+        "orchestration_v2_projection_turn_items",
+        "turn_item_id",
+        &ids::user_turn_item(message_id),
+    )
+    .map_err(sql)?
+    .filter(|item| {
+        item["type"] == "notification" && matches!(status(item), "pending" | "cancelled")
+    }))
+}
+
+/// `notification.delivery.accept` (`dispatchNotificationAccepted`): the provider took a steered
+/// wake. One whose run ended first, still unread, stays undelivered so it is offered again.
+pub fn decide_accept(
+    connection: &Connection,
+    thread_id: &str,
+    message_id: &str,
+    now: &str,
+) -> Result<Plan, Refusal> {
+    let host_ended = match message_by_id(connection, message_id)?
+        .as_ref()
+        .and_then(|message| str_field(message, "runId"))
+    {
+        Some(run_id) => run_by_id(connection, run_id)?
+            .is_some_and(|run| task_terminal_status(status(&run)).is_some()),
+        None => false,
+    };
+    let mut events = if host_ended && unread_item(connection, message_id)?.is_some() {
+        Vec::new()
+    } else {
+        accept_events(connection, thread_id, message_id, now)?
+    };
+    if events.is_empty() {
+        let thread = super::mutations::canonical_thread(load_thread(connection, thread_id)?);
+        events.push(Event::new(
+            thread_id,
+            "thread.metadata-updated",
+            now,
+            thread,
+        ));
+    }
+    Ok(Plan {
+        events,
+        effects: Vec::new(),
+    })
+}
+
+/// `settleDelegatedCompletionTasks`: writes settled task states and, when no wake is outstanding,
+/// reserves one for tasks still pending.
+fn settle_tasks(
+    connection: &Connection,
+    thread_id: &str,
+    parent_run: &Value,
+    mut next: Vec<(String, &'static str)>,
+    now: &str,
+) -> Result<SettledWake, Refusal> {
+    let parent_run_id = str_field(parent_run, "id").unwrap_or_default();
+    let cohort = &parent_run["delegatedCompletion"];
+    let thread = load_thread(connection, thread_id)?;
+    let tasks: Vec<Value> = subagents(connection, thread_id)?
+        .into_iter()
+        .filter(|task| task["runId"] == parent_run_id)
+        .collect();
+    let pending: Vec<String> = tasks
+        .iter()
+        .filter(|task| {
+            task["origin"] == "app_owned"
+                && terminal_task_status(status(task))
+                && (delivery_state(task) == Some("pending")
+                    || next
+                        .iter()
+                        .any(|(id, s)| task["id"] == id.as_str() && *s == "pending"))
+        })
+        .filter_map(|task| str_field(task, "id").map(str::to_owned))
+        .collect();
+    let reserve = cohort["delivery"].is_null()
+        && cohort["disposition"] == "open"
+        && thread["archivedAt"].is_null()
+        && thread["deletedAt"].is_null()
+        && !pending.is_empty();
+    let generation = cohort["nextGeneration"].as_i64().unwrap_or(1);
+    let next_delivery = if reserve {
+        for id in &pending {
+            next.retain(|(task, _)| task != id);
+            next.push((id.clone(), "claimed"));
+        }
+        json!({
+            "generation": generation,
+            "messageId": new_message_id(connection, thread_id)?,
+            "taskIds": pending,
+        })
+    } else {
+        cohort["delivery"].clone()
+    };
+    let mut events = Vec::new();
+    for task in &tasks {
+        if let Some((_, state)) = next.iter().find(|(id, _)| task["id"] == id.as_str()) {
+            let mut updated = task.clone();
+            updated["completionDelivery"] = json!({"state": state, "observedByRunId": null});
+            updated["updatedAt"] = json!(now);
+            events.push(task_event(thread_id, &canonical_subagent(updated), now));
+        }
+    }
+    let mut updated_run = parent_run.clone();
+    updated_run["delegatedCompletion"]["nextGeneration"] =
+        json!(if reserve { generation + 1 } else { generation });
+    updated_run["delegatedCompletion"]["delivery"] = next_delivery;
+    events.push(
+        Event::new(thread_id, "run.updated", now, updated_run)
+            .run(Some(parent_run_id))
+            .node(str_field(parent_run, "rootNodeId"))
+            .instance(str_field(parent_run, "providerInstanceId")),
+    );
+    Ok((events, reserve.then(|| parent_run_id.to_owned())))
+}
+
 /// `finalizeDelegatedCompletionDelivery` once a wake run ends: its tasks were delivered (or go
 /// back to pending when it never ran), and a sibling still pending gets the next wake. Returns
 /// the events and the parent run whose next wake to offer, if one was reserved.
-#[allow(clippy::too_many_lines)]
 pub fn settle_wake(
     connection: &Connection,
     thread_id: &str,
@@ -1562,13 +2067,12 @@ pub fn settle_wake(
         return Ok(None);
     }
     let now = crate::time::now_iso();
-    let thread = load_thread(connection, thread_id)?;
     let delivered = task_ids_of(delivery);
     let tasks: Vec<Value> = subagents(connection, thread_id)?
         .into_iter()
         .filter(|task| task["runId"] == parent_run_id)
         .collect();
-    let mut next: Vec<(String, &'static str)> = tasks
+    let next: Vec<(String, &'static str)> = tasks
         .iter()
         .filter(|task| {
             task["origin"] == "app_owned"
@@ -1584,54 +2088,100 @@ pub fn settle_wake(
             (str_field(task, "id").unwrap_or_default().to_owned(), state)
         })
         .collect();
-    let pending: Vec<String> = tasks
-        .iter()
-        .filter(|task| {
-            task["origin"] == "app_owned"
-                && terminal_task_status(status(task))
-                && (delivery_state(task) == Some("pending")
-                    || next
-                        .iter()
-                        .any(|(id, s)| task["id"] == id.as_str() && *s == "pending"))
-        })
-        .filter_map(|task| str_field(task, "id").map(str::to_owned))
-        .collect();
-    let reserve = cohort["disposition"] == "open"
-        && thread["archivedAt"].is_null()
-        && thread["deletedAt"].is_null()
-        && !pending.is_empty();
-    let generation = cohort["nextGeneration"].as_i64().unwrap_or(1);
-    let next_delivery = if reserve {
-        for id in &pending {
-            next.retain(|(task, _)| task != id);
-            next.push((id.clone(), "claimed"));
-        }
-        json!({
-            "generation": generation,
-            "messageId": new_message_id(connection, thread_id)?,
-            "taskIds": pending,
-        })
-    } else {
-        Value::Null
-    };
-    let mut events = Vec::new();
-    for task in &tasks {
-        if let Some((_, state)) = next.iter().find(|(id, _)| task["id"] == id.as_str()) {
-            let mut updated = task.clone();
-            updated["completionDelivery"] = json!({"state": state, "observedByRunId": null});
-            updated["updatedAt"] = json!(now);
-            events.push(task_event(thread_id, &canonical_subagent(updated), &now));
+    let mut parent_run = parent_run.clone();
+    parent_run["delegatedCompletion"]["delivery"] = Value::Null;
+    settle_tasks(connection, thread_id, &parent_run, next, &now).map(Some)
+}
+
+/// `reopenUnreadDelegatedSteers`: a provider can queue a steered wake and drop it unread after its
+/// tasks were accepted (Claude when its process exits). Those tasks go back to pending so another
+/// wake delivers them. Stop drops queued wakes on purpose, so nothing new starts for it. Returns
+/// what to write per parent run, and the parent runs whose wake to offer.
+pub fn reopen_unread(
+    connection: &Connection,
+    thread_id: &str,
+    run_id: &str,
+) -> Result<SettledWakes, Refusal> {
+    let steered = json_rows(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_messages
+         WHERE thread_id = ?1 AND run_id = ?2 AND role = 'user'
+           AND json_type(payload_json, '$.delegatedCompletion') = 'object'
+         ORDER BY created_at, message_id",
+        thread_id,
+        run_id,
+    )?;
+    let mut unread = Vec::new();
+    for message in steered {
+        let id = str_field(&message, "id").unwrap_or_default();
+        if let Some(item) = unread_item(connection, id)?.filter(|item| item["runId"] == run_id) {
+            unread.push((message, item));
         }
     }
-    let mut updated_run = parent_run.clone();
-    updated_run["delegatedCompletion"]["nextGeneration"] =
-        json!(if reserve { generation + 1 } else { generation });
-    updated_run["delegatedCompletion"]["delivery"] = next_delivery;
-    events.push(
-        Event::new(thread_id, "run.updated", &now, updated_run)
-            .run(Some(parent_run_id))
-            .node(str_field(&parent_run, "rootNodeId"))
-            .instance(str_field(&parent_run, "providerInstanceId")),
-    );
-    Ok(Some((events, reserve.then(|| parent_run_id.to_owned()))))
+    let mut settled = SettledWakes::default();
+    if unread.is_empty() || super::steer::stop_reached(connection, thread_id, run_id)? {
+        return Ok(settled);
+    }
+    let mut parents: Vec<String> = Vec::new();
+    for (message, _) in &unread {
+        let parent = str_field(&message["delegatedCompletion"], "parentRunId").unwrap_or_default();
+        if !parents.iter().any(|known| known == parent) {
+            parents.push(parent.to_owned());
+        }
+    }
+    let now = crate::time::now_iso();
+    for parent_run_id in parents {
+        let Some(parent_run) = run_by_id(connection, &parent_run_id)?
+            .filter(|run| run["delegatedCompletion"]["disposition"] == "open")
+        else {
+            continue;
+        };
+        let owed = &parent_run["delegatedCompletion"]["delivery"]["messageId"];
+        // An unaccepted wake is still the cohort's delivery and is offered again as it is.
+        let (unaccepted, accepted): (Vec<_>, Vec<_>) = unread
+            .iter()
+            .filter(|(message, _)| {
+                message["delegatedCompletion"]["parentRunId"] == parent_run_id.as_str()
+            })
+            .partition(|(message, _)| *owed == message["id"]);
+        if !unaccepted.is_empty() {
+            settled.offers.push(parent_run_id.clone());
+        }
+        if accepted.is_empty() {
+            continue;
+        }
+        // Interrupted marks a dropped wake as handed to a new one, so it is reopened only once.
+        settled.events.extend(accepted.iter().map(|(_, item)| {
+            let mut marker = item.clone();
+            marker["status"] = json!("interrupted");
+            marker["completedAt"] = json!(now);
+            marker["updatedAt"] = json!(now);
+            Event::new(thread_id, "turn-item.updated", &now, marker)
+                .run(Some(run_id))
+                .node(str_field(item, "nodeId"))
+                .instance(str_field(&parent_run, "providerInstanceId"))
+        }));
+        let covered: Vec<String> = accepted
+            .iter()
+            .flat_map(|(message, _)| task_ids_of(&message["delegatedCompletion"]))
+            .collect();
+        let next: Vec<(String, &'static str)> = subagents(connection, thread_id)?
+            .iter()
+            .filter(|task| {
+                task["origin"] == "app_owned"
+                    && task["runId"] == parent_run_id.as_str()
+                    && delivery_state(task) == Some("delivered")
+            })
+            .filter_map(|task| str_field(task, "id"))
+            .filter(|id| covered.iter().any(|task| task == id))
+            .map(|id| (id.to_owned(), "pending"))
+            .collect();
+        if next.is_empty() {
+            continue;
+        }
+        let (events, offer) = settle_tasks(connection, thread_id, &parent_run, next, &now)?;
+        settled.events.extend(events);
+        settled.offers.extend(offer);
+    }
+    Ok(settled)
 }

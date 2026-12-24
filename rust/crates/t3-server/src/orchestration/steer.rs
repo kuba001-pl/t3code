@@ -8,8 +8,10 @@ use serde_json::{Map, Value, json};
 use t3_protocol::commands::{DeliveryIntent, DispatchMode, MessageDispatch};
 
 use super::engine::Refusal;
+use super::handoff_turn::{self, Records};
 use super::sink::{Effect, Event, read_payload};
-use super::{commands, goal_command, ids, mutations, str_field};
+use super::{commands, goal_command, handoff, ids, mutations, str_field};
+use crate::provider::LiveSessions;
 
 /// `PROVIDER_SEND_TURN_MAX_INPUT_CHARS`.
 const MAX_INPUT_CHARS: usize = 120_000;
@@ -46,6 +48,7 @@ enum Mode {
 
 /// What a steer carries into the run.
 pub struct SteerInput<'a> {
+    pub settings: &'a Map<String, Value>,
     pub command_id: &'a str,
     pub promoted: bool,
     pub thread_id: &'a str,
@@ -58,8 +61,9 @@ pub struct SteerInput<'a> {
     pub model_selection: Value,
     /// `scheduledTaskId`, `senderThreadId`, `linkedSender` and `idleCompaction` when set.
     pub sender: Map<String, Value>,
-    /// Neither a delegated completion nor a notification: the person's own steer.
-    pub carries_selection: bool,
+    /// `delegatedCompletion` or `notification` when this is a background result, not a person's
+    /// own steer: only the latter carries the picker's selection.
+    pub notice: Option<(&'static str, Value)>,
 }
 
 /// The sender fields a steered message keeps from its command or queued message.
@@ -208,7 +212,7 @@ fn running_turn(
 }
 
 /// `latestProviderTurnForAttempt` over the turns of the run's root node.
-fn latest_turn(
+pub(super) fn latest_turn(
     connection: &Connection,
     thread_id: &str,
     run: &Value,
@@ -354,6 +358,71 @@ fn goal_stop(
         reason: "Stopped to apply /goal",
         skips_held: false,
     }))
+}
+
+/// The running turn a delegated task's result or question, or a background notice for a running
+/// goal, joins instead of waiting for the next one. Such a wake never interrupts a turn.
+pub fn wake_target(
+    connection: &Connection,
+    command: &MessageDispatch,
+    live_sessions: &LiveSessions,
+) -> Result<Option<String>, Refusal> {
+    let thread_id = command.thread_id.as_str();
+    let extra = |key: &str| command.extra.get(key).filter(|value| !value.is_null());
+    // A declined steer would be lost when steered again; a notice that reads like a command
+    // cannot steer.
+    if extra("freshContext") == Some(&json!(true))
+        || extra("steerFollowUpOfRunId").is_some()
+        || is_slash_command(&command.text, command.attachments.len())
+    {
+        return Ok(None);
+    }
+    let source = extra("notification").map_or(&Value::Null, |notice| &notice["source"]);
+    let kind = str_field(source, "kind");
+    let goal_notice = commands::enum_text(&command.creation_source).as_deref() == Some("server")
+        && (kind == Some("command")
+            || (kind == Some("monitor") && source.get("pullRequest").is_some()));
+    let wakes = match extra("delegatedCompletion") {
+        Some(completion) => {
+            let tasks = super::delegation::subagents(connection, thread_id)?;
+            super::delivery::task_ids_of(completion).iter().all(|id| {
+                tasks
+                    .iter()
+                    .any(|task| task["id"] == id.as_str() && task["completionWake"] == "always")
+            })
+        }
+        None => kind == Some("delegated_task") || goal_notice,
+    };
+    if !wakes {
+        return Ok(None);
+    }
+    let Some(active) = mutations::runs(connection, thread_id)?
+        .into_iter()
+        .find(|run| is_status(run, &["running"]))
+    else {
+        return Ok(None);
+    };
+    let turn_runs = match str_field(&active, "activeAttemptId") {
+        Some(attempt) => running_turn(connection, thread_id, attempt)?.is_some(),
+        None => false,
+    };
+    let Some(provider_thread) = provider_thread(connection, &active)?.filter(|_| turn_runs) else {
+        return Ok(None);
+    };
+    let session_live = str_field(&provider_thread, "providerSessionId")
+        .is_some_and(|id| live_sessions.ids.iter().any(|live| live == id));
+    if !session_live
+        || (goal_notice && provider_thread["goal"]["status"] != "active")
+        || runs_maintenance(connection, &active)?
+        || !turn_capabilities(connection, &active)?.is_some_and(|turns| {
+            capable(&turns, "supportsActiveSteering")
+                && !capable(&turns, "activeSteeringInterruptsTools")
+        })
+    {
+        return Ok(None);
+    }
+    let run_id = str_field(&active, "id").unwrap_or_default().to_owned();
+    Ok((!stop_reached(connection, thread_id, &run_id)?).then_some(run_id))
 }
 
 /// `resolveMessageDispatch` and the dispatch-mode adjustments before `dispatchSteerIntoRun`, for a
@@ -563,7 +632,7 @@ pub fn steer_into_run(
     input: &SteerInput<'_>,
     target_id: &str,
     force_restart: bool,
-    live_sessions: &[String],
+    live_sessions: &LiveSessions,
 ) -> Result<(Vec<Event>, Vec<Effect>), Refusal> {
     let thread_id = input.thread_id;
     let attachments = input.attachments.as_array().map_or(0, Vec::len);
@@ -638,7 +707,7 @@ pub fn steer_into_run(
             "No running provider turn found for active run {target_id}."
         ))
     })?;
-    if !live_sessions.contains(&provider_session_id) {
+    if !live_sessions.ids.contains(&provider_session_id) {
         return Err(Refusal(format!(
             "Provider session {provider_session_id} is not active."
         )));
@@ -671,17 +740,13 @@ pub fn steer_into_run(
     // A provider that cannot take attachments mid-turn restarts the turn for them.
     let attachments_need_restart =
         attachments > 0 && turns["activeSteeringAcceptsAttachments"] == json!(false);
-    let refuse_switch = || {
-        Refusal(
-            "Changing the model while steering a turn is not supported by this server yet.".into(),
-        )
-    };
-    if selection_changed && instance_changed {
-        return Err(refuse_switch());
-    }
     // Same-provider selections apply on the next turn (`apply_on_next_turn`): one that steers
-    // in place carries it, one that restarts its turn starts the new attempt with it.
-    let restarts = steering_restarts(turns, force_restart || attachments_need_restart)?;
+    // in place carries it, one that restarts its turn starts the new attempt with it. Another
+    // provider always restarts the turn.
+    let restarts = steering_restarts(
+        turns,
+        force_restart || attachments_need_restart || instance_changed,
+    )?;
     if !restarts {
         return steer_in_place(
             connection,
@@ -722,6 +787,28 @@ pub fn steer_into_run(
     let next_attempt_id = ids::attempt(target_id, attempt_ordinal);
     let next_root_id = ids::root_node_attempt(target_id, attempt_ordinal);
     let thread = mutations::load_thread(connection, thread_id)?;
+    let rebound = if instance_changed {
+        Some(rebind(
+            connection,
+            input,
+            &thread,
+            &target,
+            &provider_thread,
+            attempt_ordinal,
+            &now,
+        )?)
+    } else {
+        None
+    };
+    let handoff = rebound
+        .as_ref()
+        .and_then(|rebound| rebound.handoff.as_ref());
+    let old_thread_id = provider_thread_id;
+    let provider_thread_id = rebound
+        .as_ref()
+        .and_then(|rebound| str_field(&rebound.provider_thread, "id"))
+        .unwrap_or(&old_thread_id)
+        .to_owned();
     let cwd = match str_field(&thread, "worktreePath") {
         Some(worktree) => worktree.to_owned(),
         None => commands::project_root(
@@ -759,11 +846,36 @@ pub fn steer_into_run(
         events.push(old(Event::new(thread_id, "node.updated", &now, root)));
     }
     if selection_changed {
-        events.extend(super::switch::selection_event(
+        events.push(super::switch::selected(
             &thread,
             &input.model_selection,
+            instance_changed,
             &now,
         ));
+    }
+    if let Some(rebound) = &rebound {
+        events.push(
+            Event::new(
+                thread_id,
+                "provider-thread.updated",
+                &now,
+                commands::canonical_provider_thread(rebound.provider_thread.clone()),
+            )
+            .driver(str_field(&rebound.provider_thread, "driver"))
+            .instance(Some(&instance_id)),
+        );
+    }
+    if let Some(handoff) = handoff {
+        for (kind, payload) in [
+            ("context-handoff.updated", &handoff.prepared),
+            ("context-transfer.created", &handoff.transfer),
+        ] {
+            events.push(
+                Event::new(thread_id, kind, &now, payload.clone())
+                    .run(Some(target_id))
+                    .instance(Some(&instance_id)),
+            );
+        }
     }
     let mut run = target.clone();
     run["providerInstanceId"] = json!(instance_id);
@@ -773,7 +885,10 @@ pub fn steer_into_run(
     run["activeAttemptId"] = json!(next_attempt_id);
     run["userMessageId"] = json!(input.message_id);
     run["status"] = json!("starting");
-    run["contextHandoffId"] = super::or_null(&target, "contextHandoffId");
+    run["contextHandoffId"] = handoff.map_or_else(
+        || super::or_null(&target, "contextHandoffId"),
+        |handoff| handoff.prepared["id"].clone(),
+    );
     events.push(new(Event::new(thread_id, "run.updated", &now, run)));
     events.push(new(Event::new(
         thread_id,
@@ -833,12 +948,39 @@ pub fn steer_into_run(
             "createdAt": now,
         }),
     )));
+    let mut ordinal = commands::next_turn_item_ordinal(connection, thread_id)?;
+    // The restart replaces the run's input, so the wake it was running can no longer be settled
+    // when it ends. Its provider turn was running, so the wake already landed.
+    if let Some(wake) = str_field(&target, "userMessageId") {
+        events.extend(super::delivery::accept_events(
+            connection, thread_id, wake, &now,
+        )?);
+    }
+    if let Some(handoff) = handoff {
+        events.push(
+            super::fork_dispatch::HandoffItem {
+                thread_id,
+                run: target_id,
+                node: &next_root_id,
+                provider_thread_id: &provider_thread_id,
+                ordinal,
+                title: "Provider handoff",
+                handoff: &handoff.prepared,
+                source_runs: &handoff.covered.iter().collect::<Vec<_>>(),
+                instance: &instance_id,
+                model: &input.model_selection["model"],
+                now: &now,
+            }
+            .event(),
+        );
+        ordinal += 1;
+    }
     events.extend(super::secret_request::dismiss_pending(
         connection, thread_id, &target, &now,
     )?);
-    let ordinal = commands::next_turn_item_ordinal(connection, thread_id)?;
     let mut steering = steering_message(
         input,
+        &super::delegation::subagents(connection, thread_id)?,
         target_id,
         &next_root_id,
         None,
@@ -847,11 +989,29 @@ pub fn steer_into_run(
         ordinal,
     );
     // `modelSwitchSince`: the restarted run is the latest the timeline shows.
-    if selection_changed {
+    if selection_changed && handoff.is_none() {
         steering[1].payload["modelSwitch"] =
             json!({"from": target["modelSelection"], "to": input.model_selection});
     }
     events.extend(steering.into_iter().map(new));
+    let mut request = json!({
+        "type": "provider-turn.restart",
+        "providerSessionId": provider_session_id,
+        "providerThreadId": old_thread_id,
+        "providerTurnId": provider_turn["id"],
+        "interruptedAttemptId": attempt_id,
+        "runId": target_id,
+    });
+    if let Some(rebound) = &rebound {
+        request["sessionTransition"] = if handoff.is_some() {
+            json!({"type": "detach"})
+        } else {
+            json!({
+                "type": "replace",
+                "replacementProviderSessionId": rebound.provider_thread["providerSessionId"],
+            })
+        };
+    }
     let effects = vec![Effect {
         id: format!(
             "effect:{}:provider-turn.restart:{}",
@@ -860,16 +1020,179 @@ pub fn steer_into_run(
         ),
         command_id: input.command_id.to_owned(),
         thread_id: thread_id.to_owned(),
-        request: json!({
-            "type": "provider-turn.restart",
-            "providerSessionId": provider_session_id,
-            "providerThreadId": provider_thread_id,
-            "providerTurnId": provider_turn["id"],
-            "interruptedAttemptId": attempt_id,
-            "runId": target_id,
-        }),
+        request,
     }];
     Ok((events, effects))
+}
+
+/// Where a run continues once a steer moves it to another provider.
+struct Rebound {
+    provider_thread: Value,
+    handoff: Option<SteerHandoff>,
+}
+
+struct SteerHandoff {
+    prepared: Value,
+    transfer: Value,
+    covered: Vec<Value>,
+}
+
+/// The provider thread a steer to another instance restarts the run on: the same native thread
+/// when both share its history (two accounts on one home), else the target's own with a summary
+/// of everything up to and including the run it interrupts.
+fn rebind(
+    connection: &Connection,
+    input: &SteerInput<'_>,
+    thread: &Value,
+    target: &Value,
+    provider_thread: &Value,
+    attempt_ordinal: i64,
+    now: &str,
+) -> Result<Rebound, Refusal> {
+    use super::queued_start::{Transition, plan_switch, thread_sessions};
+    let thread_id = input.thread_id;
+    let instance = str_field(&input.model_selection, "instanceId").unwrap_or_default();
+    if super::provider_gate::adapter(input.settings, instance)?["enabled"] != json!(true) {
+        return Err(Refusal(
+            "The target provider instance is unavailable.".into(),
+        ));
+    }
+    let candidates = super::switch::provider_threads(connection, thread_id)?;
+    let plan = plan_switch(
+        input.settings,
+        thread,
+        &target["modelSelection"],
+        &input.model_selection,
+        &thread_sessions(connection, thread_id)?,
+        &candidates,
+    )?;
+    let driver = commands::instance_driver(input.settings, instance);
+    let new_session = || crate::provider::session_id_for(&driver, instance, thread_id);
+    if plan.transition == Transition::RestartAndResume
+        && !provider_thread["nativeThreadRef"].is_null()
+    {
+        let mut resumed = provider_thread.clone();
+        resumed["providerInstanceId"] = json!(instance);
+        resumed["providerSessionId"] = json!(new_session());
+        resumed["status"] = json!("not_loaded");
+        resumed["updatedAt"] = json!(now);
+        return Ok(Rebound {
+            provider_thread: resumed,
+            handoff: None,
+        });
+    }
+    let records = Records::load(connection, thread_id).map_err(sql)?;
+    let boundary = records.context_boundary();
+    let run_id = str_field(target, "id").unwrap_or_default();
+    let run_ordinal = target["ordinal"].as_i64().unwrap_or(0);
+    let mut next = match super::switch::target_provider_thread(
+        &candidates,
+        thread_id,
+        instance,
+        boundary,
+    ) {
+        Some(mut existing) => {
+            if existing["providerSessionId"].is_null() {
+                existing["providerSessionId"] = json!(new_session());
+            }
+            existing["lastRunOrdinal"] = json!(run_ordinal);
+            existing["updatedAt"] = json!(now);
+            existing
+        }
+        None => json!({
+            "id": ids::provider_thread(&driver, &format!("pending:{run_id}:attempt:{attempt_ordinal}")),
+            "driver": driver,
+            "providerInstanceId": instance,
+            "providerSessionId": new_session(),
+            "appThreadId": thread_id,
+            "ownerNodeId": null,
+            "nativeThreadRef": null,
+            "nativeConversationHeadRef": null,
+            "status": "not_loaded",
+            "firstRunOrdinal": run_ordinal,
+            "lastRunOrdinal": run_ordinal,
+            "handoffIds": [],
+            "forkedFrom": null,
+            "createdAt": now,
+            "updatedAt": now,
+        }),
+    };
+    let runs_since: Vec<String> = records
+        .runs
+        .iter()
+        .filter(|run| run["ordinal"].as_i64().unwrap_or(0) >= boundary)
+        .filter_map(|run| str_field(run, "id").map(str::to_owned))
+        .collect();
+    let items = handoff_turn::switch_history(
+        connection,
+        thread_id,
+        (boundary > 0).then_some(runs_since.as_slice()),
+    )
+    .map_err(sql)?;
+    let from = str_field(target, "providerInstanceId").unwrap_or_default();
+    let transfer_id = handoff_turn::transfer_id("provider_handoff", thread_id, thread_id);
+    let covered = (boundary.max(1), run_ordinal);
+    let prepared = handoff::prepare_provider_handoff(
+        &handoff::ProviderHandoff {
+            id: handoff_turn::handoff_id(thread_id, from, instance),
+            thread_id,
+            source_thread_id: None,
+            target_run_id: run_id,
+            transfer_id: json!(transfer_id),
+            from_provider_thread_ids: vec![
+                str_field(provider_thread, "id")
+                    .unwrap_or_default()
+                    .to_owned(),
+            ],
+            to_provider_thread_id: str_field(&next, "id").unwrap_or_default(),
+            covered,
+            strategy: "full_thread_summary",
+            created_at: now,
+        },
+        &items,
+        &records.runs,
+    );
+    let mut handoff_ids = next["handoffIds"].as_array().cloned().unwrap_or_default();
+    handoff_ids.push(prepared["id"].clone());
+    next["handoffIds"] = json!(handoff_ids);
+    let transfer = json!({
+        "id": transfer_id,
+        "type": "provider_handoff",
+        "sourceThreadId": thread_id,
+        "targetThreadId": thread_id,
+        "sourcePoint": super::switch::handoff_source_point(&records, &candidates, thread_id, target),
+        "basePoint": null,
+        "sourceProviderInstanceId": from,
+        "targetProviderInstanceId": instance,
+        "targetRunId": run_id,
+        "status": "consumed",
+        "resolution": {
+            "strategy": "portable_context",
+            "contextHandoffId": prepared["id"],
+        },
+        "createdBy": input.created_by,
+        "error": null,
+        "createdAt": now,
+        "updatedAt": now,
+        "consumedAt": now,
+    });
+    let covered = records
+        .runs
+        .iter()
+        .filter(|run| {
+            let ordinal = run["ordinal"].as_i64().unwrap_or(0);
+            ordinal >= covered.0 && ordinal <= covered.1
+        })
+        .cloned()
+        .collect();
+    Ok(Rebound {
+        provider_thread: next,
+        handoff: Some(SteerHandoff {
+            prepared,
+            transfer,
+            covered,
+        }),
+    })
 }
 
 /// `dispatchSteerIntoRun`'s active-steering branch: the message joins the running turn and the
@@ -892,13 +1215,16 @@ fn steer_in_place(
     let ordinal = commands::next_turn_item_ordinal(connection, thread_id)?;
     // The picker's selection reaches the thread now; the provider applies it on its next turn.
     let thread = mutations::load_thread(connection, thread_id)?;
-    let mut events: Vec<Event> =
-        super::switch::selection_event(&thread, &input.model_selection, &now)
-            .into_iter()
-            .collect();
+    let mut events: Vec<Event> = input
+        .notice
+        .is_none()
+        .then(|| super::switch::selection_event(&thread, &input.model_selection, &now))
+        .flatten()
+        .into_iter()
+        .collect();
     // User steers unblock a waiting `request_secret` call; background wakes and scheduled runs
     // leave the card open.
-    if input.carries_selection
+    if input.notice.is_none()
         && input.created_by == json!("user")
         && !input.sender.contains_key("scheduledTaskId")
     {
@@ -906,9 +1232,11 @@ fn steer_in_place(
             connection, thread_id, target, &now,
         )?);
     }
+    let tasks = super::delegation::subagents(connection, thread_id)?;
     events.extend(
         steering_message(
             input,
+            &tasks,
             target_id,
             root_node_id,
             Some(provider_turn_id),
@@ -932,6 +1260,17 @@ fn steer_in_place(
             |row| row.get(0),
         )
         .map_err(sql)?;
+    let mut request = json!({
+        "type": "provider-turn.steer",
+        "providerSessionId": provider_session_id,
+        "providerThreadId": provider_thread_id,
+        "providerTurnId": provider_turn_id,
+        "messageId": input.message_id,
+    });
+    if input.notice.is_none() {
+        request["modelSelection"] = input.model_selection.clone();
+    }
+    request["steerFollowUpAfterRunOrdinal"] = json!(latest_run_ordinal);
     let effects = vec![Effect {
         id: format!(
             "effect:{}:provider-turn.steer:{provider_turn_id}",
@@ -939,22 +1278,16 @@ fn steer_in_place(
         ),
         command_id: input.command_id.to_owned(),
         thread_id: thread_id.to_owned(),
-        request: json!({
-            "type": "provider-turn.steer",
-            "providerSessionId": provider_session_id,
-            "providerThreadId": provider_thread_id,
-            "providerTurnId": provider_turn_id,
-            "messageId": input.message_id,
-            "modelSelection": input.model_selection,
-            "steerFollowUpAfterRunOrdinal": latest_run_ordinal,
-        }),
+        request,
     }];
     Ok((events, effects))
 }
 
 /// `appendSteeringMessage`: the steer's message and its timeline item.
+#[allow(clippy::too_many_arguments)]
 fn steering_message(
     input: &SteerInput<'_>,
+    tasks: &[Value],
     run_id: &str,
     node_id: &str,
     provider_turn_id: Option<&str>,
@@ -1023,14 +1356,15 @@ fn steering_message(
     for (key, value) in &input.sender {
         item[key] = value.clone();
     }
+    let mut item = commands::canonical_user_item(item);
+    if let Some((key, notice)) = &input.notice {
+        message[*key] = notice.clone();
+        message = super::delegation::canonical_message(message);
+        item = super::notification::turn_item(item, &message, tasks);
+    }
     [
         Event::new(input.thread_id, "message.updated", now, message),
-        Event::new(
-            input.thread_id,
-            "turn-item.updated",
-            now,
-            commands::canonical_user_item(item),
-        ),
+        Event::new(input.thread_id, "turn-item.updated", now, item),
     ]
 }
 
@@ -1046,7 +1380,7 @@ pub fn decide_promote(
     thread_id: &str,
     queued_run_id: &str,
     target_run_id: &str,
-    live_sessions: &[String],
+    live_sessions: &LiveSessions,
     settings: &Map<String, Value>,
 ) -> Result<(Vec<Event>, Vec<Effect>), Refusal> {
     let thread = mutations::load_thread(connection, thread_id)?;
@@ -1244,6 +1578,7 @@ pub fn decide_promote(
         tag(Event::new(thread_id, "node.updated", &now, cancel(root))),
     ];
     let input = SteerInput {
+        settings,
         command_id,
         promoted: true,
         thread_id,
@@ -1255,7 +1590,7 @@ pub fn decide_promote(
         creation_source: queued_message["creationSource"].clone(),
         model_selection,
         sender: sender_fields(&queued_message),
-        carries_selection: true,
+        notice: None,
     };
     let (steer_events, effects) =
         steer_into_run(connection, &input, target_run_id, false, live_sessions)?;
@@ -1312,4 +1647,54 @@ pub(super) fn stop_for_queued_command(
         effects.extend(plan.effects);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A finished delegated task joins the turn its parent is on, except where steering would
+    /// interrupt the turn's tools or the parent only wants the result once it settles.
+    #[test]
+    fn a_finished_task_joins_the_running_turn() {
+        let joins = |wake: &str, interrupts_tools: bool| {
+            let connection = Connection::open_in_memory().unwrap();
+            let run = json!({"id": "run", "threadId": "thread", "status": "running",
+                "activeAttemptId": "attempt", "providerThreadId": "pt", "userMessageId": "m"});
+            let turn = json!({"id": "turn", "status": "running"});
+            let task = json!({"id": "task", "completionWake": wake});
+            let thread = json!({"id": "pt", "providerSessionId": "session"});
+            let session = json!({"id": "session", "capabilities": {"turns": {
+                "supportsActiveSteering": true, "activeSteeringInterruptsTools": interrupts_tools}}});
+            connection
+                .execute_batch(&format!(
+                    "CREATE TABLE orchestration_v2_projection_runs (thread_id, ordinal, payload_json);
+                     CREATE TABLE orchestration_v2_projection_provider_turns (thread_id, run_attempt_id, status, ordinal, payload_json);
+                     CREATE TABLE orchestration_v2_projection_subagents (thread_id, subagent_id, started_at, payload_json);
+                     CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id, payload_json);
+                     CREATE TABLE orchestration_v2_projection_provider_sessions (provider_session_id, payload_json);
+                     CREATE TABLE orchestration_v2_projection_messages (message_id, payload_json);
+                     CREATE TABLE orchestration_v2_projection_turn_items (thread_id, run_id, type, status);
+                     INSERT INTO orchestration_v2_projection_runs VALUES ('thread', 1, '{run}');
+                     INSERT INTO orchestration_v2_projection_provider_turns VALUES ('thread', 'attempt', 'running', 1, '{turn}');
+                     INSERT INTO orchestration_v2_projection_subagents VALUES ('thread', 'task', NULL, '{task}');
+                     INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt', '{thread}');
+                     INSERT INTO orchestration_v2_projection_provider_sessions VALUES ('session', '{session}');"
+                ))
+                .unwrap();
+            let mut command = MessageDispatch::new("thread", "Delegated task finished");
+            let completion = json!({"parentRunId": "run", "generation": 1, "taskIds": ["task"]});
+            command
+                .extra
+                .insert("delegatedCompletion".into(), completion);
+            let live = LiveSessions {
+                ids: vec!["session".into()],
+                ..LiveSessions::default()
+            };
+            wake_target(&connection, &command, &live).ok().unwrap()
+        };
+        assert_eq!(joins("always", false).as_deref(), Some("run"));
+        assert_eq!(joins("always", true), None);
+        assert_eq!(joins("settled_only", false), None);
+    }
 }

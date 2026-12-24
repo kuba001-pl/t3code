@@ -443,7 +443,7 @@ async fn install_binary(
                 format!("Could not download ACP Registry agent {id} {version}."),
             )
         };
-        let client = reqwest::Client::builder()
+        let client = crate::http_client::builder()
             .build()
             .map_err(|_| download_failed())?;
         let download = async {

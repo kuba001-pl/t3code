@@ -28,6 +28,8 @@ use super::{
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::mcp::client_input::ApprovalRequests;
 use crate::mcp::sessions::McpProviderSessionConfig;
+use crate::orchestration::delivery::ChildArchive;
+use crate::orchestration::engine::Engine;
 use crate::orchestration::str_field;
 use crate::time::now_iso;
 
@@ -122,6 +124,8 @@ pub fn turn_permissions(runtime_mode: &str) -> (Value, &'static str, Value) {
     }
 }
 
+/// How long Codex may take to archive a thread before it is unloaded instead.
+const UNLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// `request_secret` can wait an hour; Codex's MCP timeout stays above that.
 const T3_MCP_TOOL_TIMEOUT_SEC: u64 = 65 * 60;
 const T3_MCP_SERVER: &str = "t3-code";
@@ -195,6 +199,10 @@ fn t3_mcp_config(session: Option<&McpProviderSessionConfig>) -> Map<String, Valu
 
 pub struct CodexSession {
     pub(super) client: Arc<AcpClient>,
+    /// It is T3's own Codex on a ChatGPT connection.
+    pub(super) managed: bool,
+    /// Keeps that Codex in place while this runs.
+    pub(super) lease: Mutex<Option<super::codex_installation::Lease>>,
     pub(super) provider_session_id: String,
     pub(super) payload: Mutex<Value>,
     /// Inbound traffic routed by native thread id.
@@ -241,6 +249,8 @@ pub struct CodexSession {
     /// MCP servers that failed to start and no turn has shown yet, by native thread
     /// (`mcpStartupFailures`).
     pub(super) mcp_failures: Mutex<HashMap<String, Vec<McpStartupFailure>>>,
+    /// MCP sign-ins this app-server waits for, by server.
+    pub(super) sign_ins: Mutex<HashMap<String, Arc<super::mcp_live::CodexSignIn>>>,
     /// Completed root turns whose commands or persistent tools still run, by native turn
     /// (`settledTurns`).
     pub(super) settled_turns: Mutex<HashMap<String, SettledTurn>>,
@@ -524,6 +534,7 @@ impl Sessions {
         session: &CodexSession,
         native_thread_id: &str,
         settings: &Map<String, Value>,
+        gateway_sign_in: impl Fn(&str) -> bool,
         turn: &mut CodexTurn,
     ) -> Vec<Event> {
         let Some(failures) = lock(&session.mcp_failures).remove(native_thread_id) else {
@@ -540,15 +551,19 @@ impl Sessions {
         failures
             .into_iter()
             .filter_map(|failure| {
-                if shown.get(&failure.server) == Some(&failure.message)
-                    || (failure.sign_in
-                        && (listed("dismissedMcpSignIns", &failure.server)
-                            || listed("disabledAgentMcpServers", &failure.server)))
+                if shown.get(&failure.server) == Some(&failure.message) {
+                    return None;
+                }
+                // A server T3 relays fails its handshake when T3 must sign it in again.
+                let sign_in = failure.sign_in || gateway_sign_in(&failure.server);
+                if sign_in
+                    && (listed("dismissedMcpSignIns", &failure.server)
+                        || listed("disabledAgentMcpServers", &failure.server))
                 {
                     return None;
                 }
                 shown.insert(failure.server.clone(), failure.message.clone());
-                Some(turn.mcp_startup_notice(&failure.server, &failure.message, failure.sign_in))
+                Some(turn.mcp_startup_notice(&failure.server, &failure.message, sign_in))
             })
             .collect()
     }
@@ -655,6 +670,12 @@ impl CodexSession {
         }
     }
 
+    /// What the process held, once it is gone.
+    fn let_go(&self) {
+        lock(&self.mcp).clear();
+        lock(&self.lease).take();
+    }
+
     /// The app thread a live or settled native turn projects into.
     pub(super) fn turn_thread(&self, native_turn_id: &str) -> Option<String> {
         if let Some(child) = lock(&self.subagents).turns.get(native_turn_id) {
@@ -699,6 +720,29 @@ impl CodexSession {
         }
     }
 
+    /// `applyServiceTier`: `turn/steer` carries no settings, and the turns Codex starts on its own
+    /// reuse the thread's. A tier Codex refuses leaves the turn on its current one.
+    async fn set_service_tier(&self, active: &ActiveTurn, selection: &Value) {
+        let tier = service_tier(Some(selection)).filter(|_| !self.managed);
+        let Some(tier) = tier else {
+            return;
+        };
+        let settings = json!({"threadId": active.native_thread_id, "serviceTier": tier});
+        let applied = self.client.request("thread/settings/update", settings);
+        if applied.await.is_ok() {
+            *lock(&active.tier) = Some(tier);
+        }
+    }
+
+    /// A tier chosen while a turn of `thread_id` runs.
+    pub(super) async fn apply_service_tier(&self, thread_id: &str, selection: &Value) {
+        let turns: Vec<_> = lock(&self.turns).values().cloned().collect();
+        let mut turns = turns.into_iter();
+        if let Some(active) = turns.find(|turn| turn.thread_id == thread_id) {
+            self.set_service_tier(&active, selection).await;
+        }
+    }
+
     /// The resume a rewind does when the thread is not loaded (`resumeNativeThread` with
     /// `excludeTurns`): no cwd or model, so Codex keeps the thread's saved ones; the user's MCP
     /// servers come from the saved cwd. It does not count as a load for the next turn, which
@@ -734,13 +778,46 @@ impl CodexSession {
 }
 
 impl Sessions {
-    async fn find(&self, provider_session_id: &str) -> Option<Arc<CodexSession>> {
+    pub(super) async fn find(&self, provider_session_id: &str) -> Option<Arc<CodexSession>> {
         self.by_instance
             .lock()
             .await
             .values()
             .find(|session| session.provider_session_id == provider_session_id)
             .cloned()
+    }
+
+    /// The shared sessions that still run background work of this thread
+    /// (`hasPendingBackgroundWorkForThread`).
+    pub(super) async fn busy_ids(&self, engine: &Engine, thread_id: &str) -> Vec<String> {
+        let sessions: Vec<Arc<CodexSession>> = self
+            .by_instance
+            .lock()
+            .await
+            .values()
+            .filter(|session| session.has_pending_work(None))
+            .cloned()
+            .collect();
+        if sessions.is_empty() {
+            return Vec::new();
+        }
+        let id = thread_id.to_owned();
+        let threads = engine
+            .read(move |connection| crate::orchestration::thread::provider_threads(connection, &id))
+            .await
+            .unwrap_or_default();
+        sessions
+            .iter()
+            .filter(|session| {
+                threads.iter().any(|thread| {
+                    thread["providerSessionId"] == session.provider_session_id.as_str()
+                        && thread["nativeThreadRef"]["nativeId"]
+                            .as_str()
+                            .is_some_and(|native| session.has_pending_work(Some(native)))
+                })
+            })
+            .map(|session| session.provider_session_id.clone())
+            .collect()
     }
 
     pub async fn is_live(&self, provider_session_id: &str) -> bool {
@@ -778,18 +855,8 @@ impl Sessions {
         let Some(native_turn) = active.current_turn().await else {
             return Some(Err(failure()));
         };
-        if let Some(tier) = service_tier(message.model_selection.as_ref()) {
-            // A tier Codex refuses leaves the turn on its current one.
-            let applied = session
-                .client
-                .request(
-                    "thread/settings/update",
-                    json!({"threadId": active.native_thread_id, "serviceTier": tier}),
-                )
-                .await;
-            if applied.is_ok() {
-                *lock(&active.tier) = Some(tier);
-            }
+        if let Some(selection) = &message.model_selection {
+            session.set_service_tier(&active, selection).await;
         }
         let model = lock(&session.reported)
             .rerouted_turns
@@ -908,7 +975,7 @@ impl Sessions {
     /// `interruptTurn`. A Stop after the turn ended reaches the commands it left running.
     pub async fn interrupt(
         &self,
-        engine: &crate::orchestration::engine::Engine,
+        engine: &Engine,
         provider_session_id: &str,
         provider_thread_id: &str,
         provider_turn_id: &str,
@@ -989,7 +1056,7 @@ impl Sessions {
             .collect();
         for session in sessions {
             session.client.shutdown(Duration::from_secs(2)).await;
-            lock(&session.mcp).clear();
+            session.let_go();
         }
     }
 
@@ -999,13 +1066,19 @@ impl Sessions {
             return Vec::new();
         };
         session.client.shutdown(Duration::from_secs(2)).await;
-        lock(&session.mcp).clear();
+        session.let_go();
         vec![session.provider_session_id.clone()]
     }
 
     /// `provider-session.detach` for one thread of the shared app-server: the thread is unloaded
     /// (`unloadThread`); its MCP credential stays with the live app-server unless revoked.
-    pub async fn detach(&self, provider_session_id: &str, thread_id: &str, revoke: bool) -> bool {
+    pub async fn detach(
+        &self,
+        engine: &Engine,
+        provider_session_id: &str,
+        thread_id: &str,
+        revoke: bool,
+    ) -> bool {
         let Some(session) = self.find(provider_session_id).await else {
             return false;
         };
@@ -1017,10 +1090,45 @@ impl Sessions {
             .iter()
             .find(|(_, app)| *app == thread_id)
             .map(|(native, _)| native.clone());
-        if let Some(native) = native {
-            session.unload(&native, thread_id).await;
+        let Some(native) = native else {
+            return true;
+        };
+        lock(&session.bound).retain(|bound| bound != thread_id);
+        session
+            .unload_unattached(engine, thread_id, false, None)
+            .await;
+        if lock(&session.phase).app_by_native.contains_key(&native) {
+            session.unload(&native, thread_id, false).await;
         }
         true
+    }
+
+    /// `unloadThread` with `awaitClosed`: another account resumes this thread from the same home,
+    /// which Codex refuses until this app-server has closed it.
+    pub async fn release_for_handoff(
+        &self,
+        engine: &Engine,
+        provider_session_id: &str,
+        provider_thread: &Value,
+        thread_id: &str,
+    ) -> Result<(), String> {
+        let (Some(session), Some(native)) = (
+            self.find(provider_session_id).await,
+            provider_thread["nativeThreadRef"]["nativeId"].as_str(),
+        ) else {
+            return Ok(());
+        };
+        lock(&session.approvals).remove(native);
+        session.goals.drop_load(native);
+        tokio::time::timeout(UNLOAD_TIMEOUT, session.unsubscribe_and_await_closed(native))
+            .await
+            .map_err(|_| "Codex did not close the thread in time.".to_owned())?
+            .map_err(|error| error.to_string())?;
+        session.forget(native, thread_id);
+        session
+            .unload_unattached(engine, thread_id, false, Some(native))
+            .await;
+        Ok(())
     }
 }
 
@@ -1035,8 +1143,15 @@ pub(crate) async fn open_session(
         *lock(&session.last_activity) = tokio::time::Instant::now();
         return Ok(session.clone());
     }
-    let launch =
-        super::codex_launch::launch(&instance_entry(&providers.engine().config, instance_id));
+    let mut entry = instance_entry(&providers.engine().config, instance_id);
+    let mut lease = None;
+    if super::codex_managed::is_managed(&entry) {
+        let runtime = providers.status.managed.resolve(instance_id, &entry).await;
+        let runtime = runtime.map_err(|refused| ProviderError::Known(refused.detail()))?;
+        entry = runtime.entry;
+        lease = Some(runtime.lease);
+    }
+    let launch = super::codex_launch::launch(&entry);
     let zone = super::codex_failure::time_zone(&launch.env);
     let server_cwd = providers.engine().config.cwd.clone();
     let (client, mut inbound) = launch.spawn(&server_cwd, "codex app-server").await?;
@@ -1069,6 +1184,8 @@ pub(crate) async fn open_session(
     let (injected, mut injections) = mpsc::unbounded_channel();
     let session = Arc::new(CodexSession {
         client,
+        managed: lease.is_some(),
+        lease: Mutex::new(lease),
         provider_session_id: provider_session_id.clone(),
         payload: Mutex::new(json!({
             "id": provider_session_id,
@@ -1105,6 +1222,7 @@ pub(crate) async fn open_session(
         child_roots: Mutex::new(HashMap::new()),
         last_roots: Mutex::new(HashMap::new()),
         mcp_failures: Mutex::default(),
+        sign_ins: Mutex::default(),
         settled_turns: Mutex::new(HashMap::new()),
         contexts: Mutex::default(),
         compacted: Mutex::default(),
@@ -1210,12 +1328,15 @@ pub(crate) async fn open_session(
                     let _ = route.send(Inbound::Exited);
                 }
                 // Credentials end with the process that held them.
-                lock(&session.mcp).clear();
+                session.let_go();
                 lock(&session.settled_turns).clear();
                 break;
             }
             if let Inbound::Notification { method, params } = &message {
                 session.restore_context(method, params);
+                if method == "mcpServer/oauthLogin/completed" {
+                    session.sign_in_ended(params);
+                }
                 if let Some(providers) = weak_providers.upgrade() {
                     match method.as_str() {
                         "account/rateLimits/updated" => {
@@ -1443,11 +1564,21 @@ async fn settled_item(
         }
         (events, wake)
     };
+    let _announced = announce(providers, wake.as_ref());
     let _ = write_by_thread(providers.engine(), events).await;
     if let Some(wake) = wake {
         providers.continuations.offer(wake);
     }
     true
+}
+
+/// Holds back whoever reads the end of the work this wake is about.
+fn announce(
+    providers: &Providers,
+    wake: Option<&Value>,
+) -> Option<super::continuations::Announced> {
+    let thread = wake?["threadId"].as_str()?;
+    Some(providers.continuations.announce(thread))
 }
 
 fn command_wake(thread_id: &str, item: &Value) -> Option<Value> {
@@ -1519,7 +1650,7 @@ fn background_command_detail(
 /// `settleExitedCommandItems`: Codex can end a turn without `item/completed` for a command whose
 /// shell already exited. Only a live terminal keeps a command running past its turn.
 pub(super) async fn settle_exited_commands(
-    engine: Arc<super::Engine>,
+    engine: Arc<Engine>,
     session: Arc<CodexSession>,
     native_thread_id: String,
     native_turn_id: String,
@@ -1767,6 +1898,10 @@ pub(super) async fn late_notification(
             events.extend(lock(&session.subagents).flush_text());
         }
         let engine = providers.engine().clone();
+        let wake = (child_turn_ended && ended == Some("completed"))
+            .then(|| lock(&session.subagents).completion_wake(thread))
+            .flatten();
+        let _announced = announce(providers, wake.as_ref());
         let _ = write_by_thread(&engine, events).await;
         for native in unknown {
             spawn_model_lookup(&engine, session, native, tag.clone());
@@ -1774,10 +1909,7 @@ pub(super) async fn late_notification(
         if child_turn_ended && let Some(turn) = params["turn"]["id"].as_str() {
             lock(&session.late_pending).retain(|_, (_, asked_by)| asked_by != turn);
         }
-        if child_turn_ended
-            && ended == Some("completed")
-            && let Some(wake) = lock(&session.subagents).completion_wake(thread)
-        {
+        if let Some(wake) = wake {
             providers.continuations.offer(wake);
         }
     }
@@ -1873,7 +2005,7 @@ async fn end_terminals(session: &CodexSession, thread: &str, processes: Vec<Stri
 /// A native subagent's model, when no report named it yet (`registerSubagentThread`'s
 /// `thread/read`, then `thread/resume`).
 pub(super) fn spawn_model_lookup(
-    engine: &Arc<crate::orchestration::engine::Engine>,
+    engine: &Arc<Engine>,
     session: &Arc<CodexSession>,
     native: String,
     tag: Tag,
@@ -1943,11 +2075,7 @@ pub(super) fn spawn_model_lookup(
 
 /// A child a fresh app-server resumes continues after the turns stored before this session;
 /// ordinals are unique per provider thread (`readLatestProviderTurnOrdinal`).
-pub(super) async fn seed_resumed_child(
-    engine: &super::Engine,
-    session: &CodexSession,
-    item: &Value,
-) {
+pub(super) async fn seed_resumed_child(engine: &Engine, session: &CodexSession, item: &Value) {
     if item["type"] != "subAgentActivity" || item["kind"] != "interacted" {
         return;
     }
@@ -2053,7 +2181,7 @@ impl CodexSession {
     /// live turns stop before the thread reverts. Ones that register meanwhile stop too.
     pub(crate) async fn stop_subagents(
         &self,
-        engine: &super::Engine,
+        engine: &Engine,
         native_thread_id: &str,
     ) -> Result<(), ProviderError> {
         let mut stopped: HashSet<String> = HashSet::new();
@@ -2258,7 +2386,7 @@ pub(super) async fn sample_prompt_suggestion(
 /// Commits events one thread at a time: a commit is published to one thread's subscribers, so
 /// the shared session's update for every attached thread must not go out as one batch.
 pub(super) async fn write_by_thread(
-    engine: &super::Engine,
+    engine: &Engine,
     events: Vec<Event>,
 ) -> Result<(), crate::orchestration::engine::CommitError> {
     let mut batch: Vec<Event> = Vec::new();
@@ -2341,7 +2469,14 @@ async fn release_when_idle(
                 tokio::time::sleep(super::IDLE_TIMEOUT).await;
                 continue;
             }
-            detach_idle(providers, session, started, native_thread_id).await;
+            let archive = child_archive(providers.engine(), thread_id).await;
+            // Unloading now would miss the archive once the parent takes the result.
+            if archive == Some(ChildArchive::AwaitingDelivery) {
+                tokio::time::sleep(super::IDLE_TIMEOUT).await;
+                continue;
+            }
+            let archive = archive == Some(ChildArchive::Ready);
+            detach_idle(providers, session, started, native_thread_id, archive).await;
             unloaded = true;
         }
         // The busy thread's own turn end starts the next wait.
@@ -2354,7 +2489,12 @@ async fn release_when_idle(
             continue;
         }
         let bound = lock(&session.bound).clone();
-        if session.has_pending_work(None) || has_agent_server_for_threads(bound).await {
+        let mut awaited = false;
+        for thread in &bound {
+            awaited |= child_archive(providers.engine(), thread).await
+                == Some(ChildArchive::AwaitingDelivery);
+        }
+        if awaited || session.has_pending_work(None) || has_agent_server_for_threads(bound).await {
             tokio::time::sleep(super::IDLE_TIMEOUT).await;
             continue;
         }
@@ -2387,7 +2527,7 @@ async fn release_idle_session(
         sessions.remove(instance_id);
     }
     session.client.shutdown(Duration::from_secs(2)).await;
-    lock(&session.mcp).clear();
+    session.let_go();
     let mut payload = lock(&session.payload).clone();
     payload["status"] = json!("stopped");
     payload["updatedAt"] = json!(now_iso());
@@ -2402,16 +2542,27 @@ async fn release_idle_session(
     true
 }
 
-/// Unloads an idle thread from the shared app-server (`thread/unsubscribe`) and records
+async fn child_archive(engine: &Engine, thread_id: &str) -> Option<ChildArchive> {
+    let id = thread_id.to_owned();
+    engine
+        .read(move |connection| {
+            Ok(crate::orchestration::delivery::child_archive(connection, &id).unwrap_or_default())
+        })
+        .await
+        .unwrap_or_default()
+}
+
+/// Unloads an idle thread from the shared app-server and records
 /// `provider-session.detached`; its next turn resumes it.
 async fn detach_idle(
     providers: &Providers,
     session: &CodexSession,
     started: &super::Started,
     native_thread_id: &str,
+    archive: bool,
 ) {
     let thread_id = &started.thread_id;
-    if !session.unload(native_thread_id, thread_id).await {
+    if !session.unload(native_thread_id, thread_id, archive).await {
         return;
     }
     let now = now_iso();
@@ -2430,27 +2581,89 @@ async fn detach_idle(
     if let Err(error) = providers.engine().write(vec![event], Vec::new()).await {
         eprintln!("codex: failed to record the idle detach: {error}");
     }
+    session
+        .unload_unattached(providers.engine(), thread_id, true, None)
+        .await;
 }
 
 impl CodexSession {
     /// `hasPendingBackgroundWork`, for one native thread's turns and subagents or for all.
-    fn has_pending_work(&self, native_thread_id: Option<&str>) -> bool {
+    pub(super) fn has_pending_work(&self, native_thread_id: Option<&str>) -> bool {
         lock(&self.settled_turns).values().any(|settled| {
             settled.turn.has_background_work()
                 && native_thread_id.is_none_or(|native| native == settled.native_thread_id)
         }) || lock(&self.subagents).has_running(native_thread_id)
     }
 
-    /// Unloads a thread from the app-server (`thread/unsubscribe`) and forgets it; its next turn
-    /// attaches and resumes it. False when Codex refused, which keeps the thread attached.
-    async fn unload(&self, native_thread_id: &str, thread_id: &str) -> bool {
+    /// `unloadUnattachedProviderThreads`: a thread that is let go takes the native subagents it
+    /// started with it, which hold their own MCP servers until unloaded. A child someone opened
+    /// is attached and stays loaded, and `keep_busy` keeps one that still works.
+    /// `closed` already left the app-server.
+    async fn unload_unattached(
+        &self,
+        engine: &Engine,
+        thread_id: &str,
+        keep_busy: bool,
+        closed: Option<&str>,
+    ) {
+        let id = thread_id.to_owned();
+        let threads = engine
+            .read(move |connection| crate::orchestration::thread::provider_threads(connection, &id))
+            .await
+            .unwrap_or_default();
+        for thread in threads {
+            let Some(native) = thread["nativeThreadRef"]["nativeId"].as_str() else {
+                continue;
+            };
+            let owner = thread["appThreadId"].as_str().unwrap_or(thread_id);
+            if thread["providerSessionId"] != self.provider_session_id.as_str()
+                || closed == Some(native)
+                || lock(&self.bound).iter().any(|bound| bound == owner)
+                || (keep_busy && (owner == thread_id || self.has_pending_work(Some(native))))
+            {
+                continue;
+            }
+            let archive = child_archive(engine, owner).await == Some(ChildArchive::Ready);
+            self.unload(native, owner, archive).await;
+        }
+    }
+
+    /// Unloads a thread from the app-server (`thread/unsubscribe`, or `thread/archive`, which
+    /// closes it at once) and forgets it; its next turn attaches and resumes it. False when Codex
+    /// refused, which keeps the thread attached.
+    async fn unload(&self, native_thread_id: &str, thread_id: &str, archive: bool) -> bool {
         lock(&self.approvals).remove(native_thread_id);
         // Another writer can take an unloaded thread, so its goal is no longer T3's to pause.
         self.goals.drop_load(native_thread_id);
-        if let Err(error) = self.unsubscribe(native_thread_id).await {
+        let archived = archive
+            && match tokio::time::timeout(
+                UNLOAD_TIMEOUT,
+                self.client
+                    .request("thread/archive", json!({"threadId": native_thread_id})),
+            )
+            .await
+            {
+                Ok(Ok(_)) => true,
+                Ok(Err(error)) => {
+                    eprintln!("codex: failed to archive a finished delegated thread: {error}");
+                    false
+                }
+                Err(_) => {
+                    eprintln!("codex: archiving a finished delegated thread timed out");
+                    false
+                }
+            };
+        // A failed archive may have left the thread loaded.
+        if !archived && let Err(error) = self.unsubscribe(native_thread_id).await {
             eprintln!("codex: failed to unload an idle thread: {error}");
             return false;
         }
+        self.forget(native_thread_id, thread_id);
+        true
+    }
+
+    /// Codex no longer has the thread loaded.
+    fn forget(&self, native_thread_id: &str, thread_id: &str) {
         self.goals.end_orphan(native_thread_id, None);
         lock(&self.loaded).remove(native_thread_id);
         lock(&self.routes).remove(native_thread_id);
@@ -2461,7 +2674,6 @@ impl CodexSession {
             phase.forget_starting(native_thread_id);
         }
         lock(&self.thread_turns).remove(thread_id);
-        true
     }
 
     /// Republishes the session to every attached thread when its startup phase changed

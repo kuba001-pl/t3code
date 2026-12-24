@@ -13,6 +13,7 @@ use super::commands::{
 use super::engine::{Plan, Refusal};
 use super::handoff::{self, ProviderHandoff};
 use super::handoff_turn::{self, Records};
+use super::queued_start::{Transition, model_switch_since, plan_switch, thread_sessions};
 use super::sink::{Effect, Event};
 use super::{ids, str_field};
 
@@ -48,24 +49,27 @@ pub fn selection_event(thread: &Value, selection: &Value, now: &str) -> Option<E
     if same_selection(&thread["modelSelection"], selection) && same_instance {
         return None;
     }
+    Some(selected(thread, selection, !same_instance, now))
+}
+
+/// The thread now runs on `selection`.
+pub(super) fn selected(thread: &Value, selection: &Value, switched: bool, now: &str) -> Event {
+    let instance = str_field(selection, "instanceId");
     let mut payload = thread.clone();
     payload["providerInstanceId"] = json!(instance);
     payload["modelSelection"] = selection.clone();
     payload["updatedAt"] = json!(now);
-    let kind = if same_instance {
-        "thread.model-selection-updated"
-    } else {
-        "thread.provider-switched"
-    };
-    Some(
-        Event::new(
-            str_field(thread, "id").unwrap_or_default(),
-            kind,
-            now,
-            super::mutations::canonical_thread(payload),
-        )
-        .instance(instance),
+    Event::new(
+        str_field(thread, "id").unwrap_or_default(),
+        if switched {
+            "thread.provider-switched"
+        } else {
+            "thread.model-selection-updated"
+        },
+        now,
+        super::mutations::canonical_thread(payload),
     )
+    .instance(instance)
 }
 
 /// `isHandoffSourceRun`: a run that reached a provider and settled.
@@ -133,7 +137,7 @@ pub(super) fn latest_root_provider_thread(
 }
 
 /// `rootProviderThreadsForProvider(...)[0]`: the instance's latest root provider thread.
-fn target_provider_thread(
+pub(super) fn target_provider_thread(
     candidates: &[Value],
     thread_id: &str,
     instance: &str,
@@ -166,7 +170,8 @@ fn target_provider_thread(
 }
 
 /// `dispatchMessage` for an idle thread whose message runs on another instance than the active
-/// provider thread.
+/// provider thread. An instance that shares the native history (two accounts on one home) resumes
+/// that provider thread; any other takes a handoff.
 #[allow(clippy::too_many_lines)]
 pub fn decide_switch_dispatch(
     connection: &Connection,
@@ -175,6 +180,7 @@ pub fn decide_switch_dispatch(
     selection: &Value,
     settings: &serde_json::Map<String, Value>,
     merge_backs: Vec<Value>,
+    busy_sessions: &[String],
 ) -> Result<Plan, Refusal> {
     let thread_id = command.thread_id.as_str();
     let instance = str_field(selection, "instanceId").unwrap_or_default();
@@ -185,9 +191,47 @@ pub fn decide_switch_dispatch(
     let run_id = ids::run(thread_id, ordinal);
     let boundary = records.context_boundary();
     let candidates = provider_threads(connection, thread_id)?;
-    let target = target_provider_thread(&candidates, thread_id, instance, boundary);
+    let active = candidates
+        .iter()
+        .find(|candidate| candidate["id"] == thread["activeProviderThreadId"]);
+    // The picker may have moved the thread already, so its native thread's owner is the source.
+    let mut current = thread["modelSelection"].clone();
+    if let Some(active) = active {
+        current["instanceId"] = active["providerInstanceId"].clone();
+    }
+    let sessions = thread_sessions(connection, thread_id)?;
+    let plan = plan_switch(
+        settings,
+        thread,
+        &current,
+        selection,
+        &sessions,
+        &candidates,
+    )?;
+    let restarts = plan.transition == Transition::RestartAndResume;
+    let resumed = active.filter(|active| restarts && !active["nativeThreadRef"].is_null());
+    let mut detached: Vec<&Value> = Vec::new();
+    for session in sessions.iter().filter(|session| {
+        str_field(session, "id").is_some_and(|id| plan.release.iter().any(|known| known == id))
+    }) {
+        if !session["id"]
+            .as_str()
+            .is_some_and(|id| busy_sessions.iter().any(|busy| busy == id))
+        {
+            detached.push(session);
+        } else if restarts {
+            return Err(Refusal(
+                "The previous provider is still running background agents or commands, and switching would end them. Wait for them to finish, or press Stop, then send the message again.".into(),
+            ));
+        }
+        // A handoff starts its own session, so the busy one stays up.
+    }
+    let target = resumed
+        .cloned()
+        .or_else(|| target_provider_thread(&candidates, thread_id, instance, boundary));
     let session_id = target
         .as_ref()
+        .filter(|_| resumed.is_none())
         .and_then(|target| str_field(target, "providerSessionId"))
         .map_or_else(
             || crate::provider::session_id_for(&driver, instance, thread_id),
@@ -231,6 +275,7 @@ pub fn decide_switch_dispatch(
         .and_then(|run| run["ordinal"].as_i64())
         .unwrap_or(0);
     let covered: Vec<&Value> = match latest_source {
+        _ if resumed.is_some() => Vec::new(),
         None => Vec::new(),
         Some(latest) => {
             let latest_ordinal = latest["ordinal"].as_i64().unwrap_or(0);
@@ -259,8 +304,14 @@ pub fn decide_switch_dispatch(
                 .iter()
                 .filter_map(|run| str_field(run, "id").map(str::to_owned))
                 .collect();
-            let items =
-                handoff_turn::switch_history(connection, thread_id, &run_ids).map_err(sql)?;
+            let mut items = if needs_full && boundary == 0 {
+                super::fork_dispatch::inherited_history_items(connection, thread)?
+            } else {
+                Vec::new()
+            };
+            items.extend(
+                handoff_turn::switch_history(connection, thread_id, Some(&run_ids)).map_err(sql)?,
+            );
             let mut from_threads: Vec<String> = Vec::new();
             for run in &covered {
                 if let Some(id) = str_field(run, "providerThreadId")
@@ -403,7 +454,15 @@ pub fn decide_switch_dispatch(
     let mut run_events = start.events(None);
     if let Some((prepared, _, _)) = &handoff {
         run_events[0].payload["contextHandoffId"] = prepared["id"].clone();
+    } else if let Some(merge) = &merge {
+        run_events[0].payload["contextHandoffId"] = merge.handoff["id"].clone();
     }
+    super::commands::stamp_run(
+        connection,
+        command,
+        &creation_source,
+        &mut run_events[0].payload,
+    )?;
     events.extend(run_events);
     events.push(
         Event::new(
@@ -428,77 +487,54 @@ pub fn decide_switch_dispatch(
         .node(Some(&node))
         .instance(Some(instance)),
     );
-    if let Some((prepared, _, _)) = &handoff {
-        let mut from_instances: Vec<Value> = Vec::new();
-        let mut from_selections: Vec<(String, Value)> = Vec::new();
-        for source in &covered {
-            let source_instance = source["providerInstanceId"].clone();
-            if !from_instances.contains(&source_instance) {
-                from_instances.push(source_instance);
-            }
-            let selection = &source["modelSelection"];
-            let key = format!(
-                "{}\0{}",
-                str_field(selection, "instanceId").unwrap_or_default(),
-                str_field(selection, "model").unwrap_or_default()
-            );
-            match from_selections.iter_mut().find(|(known, _)| *known == key) {
-                Some(entry) => entry.1 = selection.clone(),
-                None => from_selections.push((key, selection.clone())),
-            }
-        }
-        let signal = ids::enc(&format!(
-            "context-handoff:{}",
-            str_field(prepared, "id").unwrap_or_default()
-        ));
+    let shown = match (&handoff, &merge) {
+        (Some((prepared, _, _)), _) => Some(("Provider handoff", prepared, covered.clone())),
+        (None, Some(merge)) => Some((
+            "Merge-back context",
+            &merge.handoff,
+            vec![&merge.source_run],
+        )),
+        (None, None) => None,
+    };
+    if let Some((title, handoff, source_runs)) = &shown {
         events.push(
-            Event::new(
+            super::fork_dispatch::HandoffItem {
                 thread_id,
-                "turn-item.updated",
-                &now,
-                json!({
-                    "id": ids::run_signal_item(&run, &signal),
-                    "threadId": thread_id,
-                    "runId": run,
-                    "nodeId": node,
-                    "providerThreadId": provider_thread_id,
-                    "providerTurnId": null,
-                    "nativeItemRef": null,
-                    "parentItemId": null,
-                    "ordinal": ordinal * 100 - 1,
-                    "status": "completed",
-                    "title": "Provider handoff",
-                    "startedAt": now,
-                    "completedAt": now,
-                    "updatedAt": now,
-                    "type": "handoff",
-                    "contextHandoffId": prepared["id"],
-                    "fromProviderThreadIds": prepared["fromProviderThreadIds"],
-                    "toProviderThreadId": prepared["toProviderThreadId"],
-                    "fromProviderInstanceIds": from_instances,
-                    "toProviderInstanceId": instance,
-                    "fromModelSelections": from_selections.into_iter().map(|(_, s)| s).collect::<Vec<_>>(),
-                    "toModel": selection["model"],
-                    "strategy": prepared["strategy"],
-                    "summary": prepared["summaryText"],
-                }),
-            )
-            .run(Some(&run))
-            .node(Some(&node))
-            .instance(Some(instance)),
+                run: &run,
+                node: &node,
+                provider_thread_id: &provider_thread_id,
+                ordinal: ordinal * 100 - 1,
+                title,
+                handoff,
+                source_runs,
+                instance,
+                model: &selection["model"],
+                now: &now,
+            }
+            .event(),
         );
     }
     let mut message_events = start.message_events();
     super::commands::stamp_user_message(&mut message_events, &command.extra, false);
+    // A handoff's own row already shows the change of model.
+    if shown.is_none()
+        && let Some(switch) = model_switch_since(connection, thread_id, &records.runs, selection)?
+        && let Some(item) = message_events
+            .iter_mut()
+            .find(|event| event.kind == "turn-item.updated")
+    {
+        item.payload["modelSwitch"] = switch;
+        item.payload = super::commands::canonical_user_item(item.payload.take());
+    }
+    super::commands::stamp_notice(connection, command, &mut message_events)?;
     events.extend(message_events);
-    // The active provider's sessions still bound here were released by the switch command; a
-    // message that switches by itself releases them now.
-    let detail = "Provider or model selection changed.";
-    for session in live_other_sessions(connection, thread_id, instance)? {
-        let id = str_field(&session, "id").unwrap_or_default().to_owned();
-        if id == session_id {
-            continue;
-        }
+    let detail = if resumed.is_some() {
+        "Provider account changed; continuing the native thread."
+    } else {
+        "Provider or model selection changed."
+    };
+    for session in detached {
+        let id = str_field(session, "id").unwrap_or_default();
         events.push(
             Event::new(
                 thread_id,
@@ -506,14 +542,23 @@ pub fn decide_switch_dispatch(
                 &now,
                 json!({"providerSessionId": id, "detachedAt": now, "reason": detail}),
             )
-            .driver(str_field(&session, "driver"))
-            .instance(str_field(&session, "providerInstanceId")),
+            .driver(str_field(session, "driver"))
+            .instance(str_field(session, "providerInstanceId")),
         );
+        let mut request =
+            json!({"type": "provider-session.detach", "providerSessionId": id, "detail": detail});
+        // The new account resumes the native thread, so this one must have closed it by then.
+        if let Some(active) =
+            resumed.filter(|active| str_field(active, "providerSessionId") == Some(id))
+        {
+            request["handoffProviderThread"] = canonical_provider_thread(active.clone());
+            request["handoffRunId"] = json!(run);
+        }
         effects.push(Effect {
             id: format!("effect:{}:provider-session.detach:{id}", command.command_id),
             command_id: command.command_id.clone(),
             thread_id: thread_id.to_owned(),
-            request: json!({"type": "provider-session.detach", "providerSessionId": id, "detail": detail}),
+            request,
         });
     }
     effects.push(Effect {
@@ -558,29 +603,4 @@ pub(super) fn handoff_source_point(
         point["providerTurnRef"] = reference.clone();
     }
     point
-}
-
-fn live_other_sessions(
-    connection: &Connection,
-    thread_id: &str,
-    instance: &str,
-) -> Result<Vec<Value>, Refusal> {
-    let mut statement = connection
-        .prepare(
-            "SELECT s.payload_json FROM orchestration_v2_projection_provider_sessions s
-             JOIN orchestration_v2_projection_provider_session_bindings b
-               ON b.provider_session_id = s.provider_session_id
-             WHERE b.thread_id = ?1 ORDER BY s.provider_session_id",
-        )
-        .map_err(sql)?;
-    let rows = statement
-        .query_map([thread_id], |row| row.get::<_, String>(0))
-        .map_err(sql)?;
-    Ok(rows
-        .filter_map(|row| row.ok().and_then(|text| super::parse_payload(&text).ok()))
-        .filter(|session| {
-            !matches!(str_field(session, "status"), Some("stopped" | "error"))
-                && str_field(session, "providerInstanceId") != Some(instance)
-        })
-        .collect())
 }

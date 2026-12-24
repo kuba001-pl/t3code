@@ -276,7 +276,7 @@ async fn fetch_index(cache_dir: &Path) -> Result<Value, Value> {
             &format!("Could not fetch ACP Registry index from {url}."),
         )
     };
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .timeout(REQUEST_TIMEOUT)
         .build()
         .map_err(|_| unavailable())?;

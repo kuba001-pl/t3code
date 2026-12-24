@@ -245,7 +245,7 @@ fn scopes(tag: &str, payload: &Value) -> Option<Vec<&'static str>> {
         | "provider.mcpSignIn.start"
         | "provider.consumeResetCredit"
         | "provider.mcpSignIn.complete" => vec![PROVIDERS_MANAGE],
-        "server.prepareTriage" => vec![OPERATE],
+        "server.prepareTriage" | "provider.uploadFeedback" => vec![OPERATE],
         "cloud.getRelayClientStatus" => vec!["relay:read"],
         "cloud.installRelayClient" => vec!["relay:write"],
         "server.updateSettings" => settings_update_scopes(payload),
@@ -397,11 +397,10 @@ async fn handle(
                 .get("instanceId")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            success(json!({"limits": checks::runtime_mode_limits(
-                &host.settings.get(),
-                instance_id,
-                std::path::Path::new(cwd),
-            )}))
+            let engine = &state.orchestrator.engine;
+            let cwd = crate::workspace::worktree_restore::scan_directory(engine, cwd).await;
+            let limits = crate::provider::mode_limits(&engine.config, instance_id, cwd.as_ref());
+            success(json!({"limits": limits}))
         }
         "tools.agentMcpServers" => success(agent_mcp::list()),
         "server.prepareTriage" => match triage::prepare(state, payload).await {
@@ -415,6 +414,7 @@ async fn handle(
         "provider.mcpSignIn.start" | "provider.mcpSignIn.complete" => {
             mcp_gateway::provider_sign_in(state, tag, payload).await
         }
+        "provider.uploadFeedback" => crate::provider::feedback_upload::upload(state, payload).await,
         "mcpGateway.signIn.start" | "mcpGateway.signIn.complete" | "mcpGateway.signOut" => {
             mcp_gateway::sign_in(state, tag, payload).await
         }

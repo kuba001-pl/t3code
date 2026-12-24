@@ -1351,6 +1351,12 @@ impl Graph {
 
     /// Hands what this step produced to the commit queue of each event's run.
     pub(super) async fn flush(&mut self, providers: &Arc<Providers>) {
+        let _announced: Vec<_> = self
+            .offers
+            .iter()
+            .filter_map(|(_, command)| command["threadId"].as_str())
+            .map(|thread| providers.continuations.announce(thread))
+            .collect();
         let mut events = std::mem::take(&mut self.first);
         events.append(&mut self.out);
         let mut batch: Vec<Event> = Vec::new();
@@ -2824,6 +2830,10 @@ impl Graph {
     async fn attach(&mut self, session: &OcSession, id: u64, child: &str) {
         if let Some(state) = self.attach_child(session, id, child) {
             let (runtime, interaction) = self.modes_above(child);
+            if let Some(top) = session.thread(&self.root_of(child)) {
+                let granted = lock(&top).extra_roots.clone();
+                lock(&state).extra_roots = granted;
+            }
             let written = tokio::time::timeout(
                 opencode::REQUEST_REPLY_TIMEOUT,
                 session.write_rules(&state, &runtime, &interaction),

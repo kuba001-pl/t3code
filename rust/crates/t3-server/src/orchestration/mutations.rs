@@ -134,6 +134,33 @@ impl<'a> Cmd<'a> {
     }
 }
 
+/// The provider thread and session of the running turn, when its agent takes a changed selection
+/// before the next turn (`applyModelSelection`).
+pub(crate) fn switchable_turn(
+    connection: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    connection
+        .query_row(
+            "SELECT thread.provider_thread_id,
+                    json_extract(thread.payload_json, '$.providerSessionId')
+             FROM (SELECT * FROM orchestration_v2_projection_runs
+                   WHERE thread_id = ?1 AND status = 'running' ORDER BY ordinal LIMIT 1) AS run
+             JOIN orchestration_v2_projection_provider_threads AS thread
+               ON thread.provider_thread_id = json_extract(run.payload_json, '$.providerThreadId')
+             JOIN orchestration_v2_projection_provider_turns AS turn
+               ON turn.provider_thread_id = thread.provider_thread_id
+              AND turn.run_attempt_id = json_extract(run.payload_json, '$.activeAttemptId')
+              AND turn.node_id = json_extract(run.payload_json, '$.rootNodeId')
+              AND turn.status = 'running'
+             WHERE json_extract(thread.payload_json, '$.driver') IN ('codex', 'claudeAgent')
+               AND json_extract(thread.payload_json, '$.providerSessionId') IS NOT NULL",
+            [thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+}
+
 /// The encoded thread: schema key order, unknown keys dropped.
 pub fn canonical_thread(value: Value) -> Value {
     let Value::Object(mut object) = value else {
@@ -1009,10 +1036,8 @@ pub fn decide_thread_mutation_with(
         }
     }
     if cmd.kind == "thread.metadata.update" {
-        if cmd.get("limitRecovery").is_some() {
-            return refuse(
-                "thread.metadata.update with limitRecovery is not supported by this server yet.",
-            );
+        if let Some(update) = cmd.get("limitRecovery") {
+            super::limit_recovery::check_update(connection, &thread, update, now_ms)?;
         }
         if let Some(expected) = cmd.get("expectedWorktreePath")
             && *expected != or_null(&thread, "worktreePath")
@@ -1159,16 +1184,24 @@ pub fn decide_thread_mutation_with(
         let current = str_field(&thread["modelSelection"], "instanceId").unwrap_or_default();
         let instance_changed = instance != current;
         selection_sessions = if instance_changed {
-            // `ProviderSwitchService.plan`: another instance never continues this one's native
-            // thread (its continuation key names the instance), so the next turn starts a session
-            // of its own with a handoff and every other instance's session is released.
             let target_meta = super::provider_gate::adapter(settings, instance)?;
             if target_meta["enabled"] != json!(true) {
                 return refuse("The target provider instance is unavailable.");
             }
-            live_sessions(connection, tid)?
+            let sessions = super::queued_start::thread_sessions(connection, tid)?;
+            let plan = super::queued_start::plan_switch(
+                settings,
+                &thread,
+                &thread["modelSelection"],
+                &target,
+                &sessions,
+                &super::switch::provider_threads(connection, tid)?,
+            )?;
+            sessions
                 .into_iter()
-                .filter(|session| str_field(session, "providerInstanceId") != Some(instance))
+                .filter(|session| {
+                    str_field(session, "id").is_some_and(|id| plan.release.iter().any(|r| r == id))
+                })
                 .collect()
         } else {
             super::provider_gate::adapter(settings, instance)?;
@@ -1501,6 +1534,7 @@ pub fn decide_thread_mutation_with(
                 t["title"] = title.clone();
                 t["titleRenamed"] = json!(true);
             }
+            super::limit_recovery::apply_update(t, cmd, now);
             if let Some(branch) = cmd.get("branch") {
                 t["branch"] = branch.clone();
             }
@@ -1630,6 +1664,18 @@ pub fn decide_thread_mutation_with(
             json!({"type": "provider-session.apply-thread-title", "title": updated["title"]}),
         ));
     }
+    if cmd.kind == "thread.model-selection.set"
+        && sessions.is_empty()
+        && thread["providerInstanceId"] == updated["providerInstanceId"]
+        && let Some((provider_thread, session)) = switchable_turn(connection, tid).map_err(sql)?
+    {
+        effects.push(cmd.effect(
+            "provider-session.apply-model-selection",
+            json!({"type": "provider-session.apply-model-selection",
+                "providerSessionId": session, "providerThreadId": provider_thread,
+                "modelSelection": updated["modelSelection"]}),
+        ));
+    }
     if cmd.kind == "thread.metadata.update" && cmd.bool("regenerateTitle") == Some(true) {
         effects.push(cmd.effect(
             "thread-title.generate",
@@ -1738,6 +1784,9 @@ pub fn decide_auto_settle(
     }
     if !pending_requests(connection, tid)?.is_empty() {
         return refuse("The thread is waiting for a runtime request.");
+    }
+    if super::limit_recovery::awaits_resume(connection, &thread, settings, now)? {
+        return refuse("The delegated thread is waiting for usage-limit recovery.");
     }
     let mut settle = json!({"type": "thread.settle", "commandId": cmd.id, "threadId": tid});
     if let Some(at) = cmd.get("settledAt") {
@@ -2847,14 +2896,17 @@ pub fn queued_in_delivery_order(
 
 /// `holdStoppedThread` for Stop: queued runs wait for the user, pull request watches end, and no
 /// delegated result wakes the thread.
-/// (Usage-limit recovery and buffered provider notifications have no source on this server.)
 pub fn hold_stopped_thread(
     connection: &Connection,
     thread_id: &str,
+    command_id: &str,
     completion_run_id: Option<&str>,
     now: &str,
     events: &mut Vec<Event>,
 ) -> Result<(), Refusal> {
+    let disarmed = super::limit_recovery::disarm(connection, thread_id, command_id, now)?;
+    let recovered = disarmed.as_ref().map(|event| event.payload.clone());
+    events.extend(disarmed);
     for run in runs(connection, thread_id)? {
         if run_status(&run) != "queued" || run.get("queueHeld") == Some(&json!(true)) {
             continue;
@@ -2867,7 +2919,10 @@ pub fn hold_stopped_thread(
                 .instance(str_field(&run, "providerInstanceId")),
         );
     }
-    let mut thread = load_thread(connection, thread_id)?;
+    let mut thread = match recovered {
+        Some(thread) => thread,
+        None => load_thread(connection, thread_id)?,
+    };
     let watched = thread
         .get("pullRequests")
         .and_then(Value::as_array)

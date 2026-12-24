@@ -298,6 +298,16 @@ impl LostWork {
         }
     }
 
+    /// Counts runs whose prompt no provider accepted as never started (`rewindUnacceptedRuns`).
+    pub fn rewind(&mut self, unaccepted: &HashSet<String>) {
+        for run in &mut self.runs {
+            if str_field(run, "id").is_some_and(|id| unaccepted.contains(id)) {
+                run["status"] = json!("starting");
+                run["startedAt"] = Value::Null;
+            }
+        }
+    }
+
     pub fn runs(&self) -> &[Value] {
         &self.runs
     }

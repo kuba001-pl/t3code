@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use super::mcp_client_oauth::{self as oauth, Server};
 use super::server_icons::Headers;
 use crate::SharedState;
+use crate::provider::mcp_live::{Failure, Live};
 use crate::rpc::Reply;
 use crate::workspace::wire::{die, fail, success};
 
@@ -558,7 +559,7 @@ async fn reconnect_offering(state: &SharedState, name: &str) {
                 server: name.to_owned(),
                 callback_url: None,
             };
-            connect_signed_in(state, &input).await;
+            let _ = connect_signed_in(state, &input).await;
         }
     }
 }
@@ -720,8 +721,8 @@ async fn route_current(state: &SharedState, input: &ProviderSignIn) -> bool {
 
 /// `connectSignedIn`: a server already routed takes the new grant on its next request; one the
 /// session doesn't route (or routes as configured before) needs the session reopened through the
-/// gateway. No adapter here reconnects a server in place.
-async fn connect_signed_in(state: &SharedState, input: &ProviderSignIn) {
+/// gateway. The agent failed a routed server at startup, so it connects it again in place.
+async fn connect_signed_in(state: &SharedState, input: &ProviderSignIn) -> Result<(), Failure> {
     let routed = state
         .orchestrator
         .providers
@@ -730,23 +731,42 @@ async fn connect_signed_in(state: &SharedState, input: &ProviderSignIn) {
         .routes(&input.thread_id, &input.server);
     if !routed || !route_current(state, input).await {
         reopen_through_gateway(state, input).await;
+        return Ok(());
+    }
+    match resolve_native(state, input).await {
+        Ok(live) => live.reconnect(&input.server).await,
+        Err(_) => Ok(()),
     }
 }
 
 const STOPPED: &str = "The agent session has ended. Send a message, then sign in again.";
 
-/// `resolve`'s refusal: no adapter here signs MCP servers in natively, so there is always one.
-async fn resolve_native(state: &SharedState, input: &ProviderSignIn) -> &'static str {
-    let Some(provider_thread) = provider_thread(state, input).await else {
-        return STOPPED;
-    };
-    let Some(session) = provider_thread["providerSessionId"].as_str() else {
-        return STOPPED;
-    };
-    if !state.orchestrator.providers.is_live(session).await {
-        return STOPPED;
-    }
-    "This agent can't sign MCP servers in from T3 Code."
+/// `resolve`: the live session whose agent signs MCP servers in itself.
+async fn resolve_native(state: &SharedState, input: &ProviderSignIn) -> Result<Live, Failure> {
+    let provider_thread = provider_thread(state, input)
+        .await
+        .ok_or(Failure::Stopped)?;
+    state
+        .orchestrator
+        .providers
+        .mcp_live(&provider_thread)
+        .await
+}
+
+/// `toSignInError`: an agent's own failure can echo addresses or tokens, so it is left out.
+fn native_error(server: &str, verb: &str, failure: Failure) -> Reply {
+    sign_in_error(
+        server,
+        match failure {
+            Failure::Stopped => STOPPED.to_owned(),
+            Failure::Unsupported => "This agent can't sign MCP servers in from T3 Code.".to_owned(),
+            Failure::SignIn(detail) => detail,
+            Failure::Failed(_) => {
+                eprintln!("mcp sign-in failed: server={server}");
+                format!("Couldn't {verb} the sign-in to {server}.")
+            }
+        },
+    )
 }
 
 /// `reopenThroughGateway`: an idle live session closes so the next message reopens it with the
@@ -821,12 +841,22 @@ pub async fn provider_sign_in(state: &SharedState, tag: &str, payload: &Value) -
                     lock_owners().insert(key, attempt);
                     return success(json!({"authorizationUrl": url, "signedInAt": null}));
                 }
-                // Where the agent's own sign-in could still take it, Node falls back to that; no
-                // adapter here has one, so T3's own failure stands.
-                Err(error) => return sign_in_error(&input.server, error.detail),
+                // T3 refused where the server sends its sign-in: nothing else may sign it in either.
+                Err(error) if error.untrusted => {
+                    return sign_in_error(&input.server, error.detail);
+                }
+                // T3 can't sign this one in; the agent's own sign-in still can.
+                Err(error) => {
+                    if resolve_native(state, &input).await.is_err() {
+                        return sign_in_error(&input.server, error.detail);
+                    }
+                }
             }
         }
-        return sign_in_error(&input.server, resolve_native(state, &input).await);
+        return match start_native(state, &input).await {
+            Ok(reply) => reply,
+            Err(failure) => native_error(&input.server, "start", failure),
+        };
     }
     let attempt = lock_owners().get(&key).copied();
     let forget = || {
@@ -836,7 +866,10 @@ pub async fn provider_sign_in(state: &SharedState, tag: &str, payload: &Value) -
         }
     };
     if attempt.is_none() {
-        return sign_in_error(&input.server, resolve_native(state, &input).await);
+        return match complete_native(state, &input).await {
+            Ok(reply) => reply,
+            Err(failure) => native_error(&input.server, "finish", failure),
+        };
     }
     let Some(server) = gateway_target(state, &input).await else {
         forget();
@@ -852,8 +885,32 @@ pub async fn provider_sign_in(state: &SharedState, tag: &str, payload: &Value) -
     }
     forget();
     restore_notice(state, &input.server).await;
-    connect_signed_in(state, &input).await;
+    if let Err(failure) = connect_signed_in(state, &input).await {
+        return native_error(&input.server, "finish", failure);
+    }
     success(json!({"signedInAt": crate::time::now_iso()}))
+}
+
+async fn start_native(state: &SharedState, input: &ProviderSignIn) -> Result<Reply, Failure> {
+    let live = resolve_native(state, input).await?;
+    let page = live
+        .start_sign_in(&state.orchestrator.providers, &input.server)
+        .await?;
+    if page.is_none() {
+        restore_notice(state, &input.server).await;
+    }
+    let signed_in_at = page.is_none().then(crate::time::now_iso);
+    Ok(success(
+        json!({"authorizationUrl": page, "signedInAt": signed_in_at}),
+    ))
+}
+
+async fn complete_native(state: &SharedState, input: &ProviderSignIn) -> Result<Reply, Failure> {
+    let live = resolve_native(state, input).await?;
+    let address = input.callback_url.as_deref().unwrap_or_default();
+    live.complete_sign_in(&input.server, address).await?;
+    restore_notice(state, &input.server).await;
+    Ok(success(json!({"signedInAt": crate::time::now_iso()})))
 }
 
 fn lock_owners() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, u64>> {

@@ -142,20 +142,23 @@ fn canonical(path: &str) -> Option<PathBuf> {
     }
 }
 
-fn stays_in(cwd: &str, paths: &ChangedPaths) -> bool {
+/// `acpMutationStaysInWorkspace`: every path is in the thread's folder or one of its others.
+fn stays_in(cwd: &str, extra_roots: &[String], paths: &ChangedPaths) -> bool {
     let Some(paths) = paths.as_ref().filter(|paths| !paths.is_empty()) else {
         return false;
     };
-    let Some(root) = canonical(cwd).filter(|_| Path::new(cwd).is_absolute()) else {
-        return false;
-    };
+    let roots: Vec<PathBuf> = std::iter::once(cwd)
+        .chain(extra_roots.iter().map(String::as_str))
+        .filter(|root| Path::new(root).is_absolute())
+        .filter_map(canonical)
+        .collect();
     paths.iter().all(|path| {
         let path = if path.starts_with('/') {
             path.clone()
         } else {
             format!("{}/{path}", cwd.trim_end_matches('/'))
         };
-        canonical(&path).is_some_and(|path| path.starts_with(&root))
+        canonical(&path).is_some_and(|path| roots.iter().any(|root| path.starts_with(root)))
     })
 }
 
@@ -164,7 +167,7 @@ fn stays_in(cwd: &str, paths: &ChangedPaths) -> bool {
 pub fn disposition(
     flavor: FlavorKind,
     runtime_mode: &str,
-    cwd: &str,
+    (cwd, extra_roots): (&str, &[String]),
     kind: Option<&str>,
     paths: &ChangedPaths,
     options: &[Value],
@@ -182,7 +185,7 @@ pub fn disposition(
         (Some("read" | "search" | "think"), _) => true,
         (_, "approval-required") => false,
         (kind, "auto-accept-edits") => {
-            matches!(kind, Some("edit" | "delete" | "move")) && stays_in(cwd, paths)
+            matches!(kind, Some("edit" | "delete" | "move")) && stays_in(cwd, extra_roots, paths)
         }
         _ => true,
     };
@@ -521,7 +524,7 @@ mod tests {
             disposition(
                 FlavorKind::Generic,
                 "auto-accept-edits",
-                cwd,
+                (cwd, &["/opt/other".to_owned()]),
                 Some(kind),
                 &paths,
                 &[],
@@ -529,6 +532,8 @@ mod tests {
         };
         assert!(!asked("edit", "src/new/a.txt"));
         assert!(!asked("edit", &format!("{cwd}/a.txt")));
+        assert!(!asked("edit", "/opt/other/a.txt"));
+        assert!(asked("edit", "/opt/another/a.txt"));
         assert!(asked("execute", "a.txt"));
         assert!(asked("edit", "../a.txt"));
         assert!(asked("edit", "missing/../../a.txt"));

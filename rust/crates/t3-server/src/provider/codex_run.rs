@@ -318,9 +318,16 @@ impl Run {
 
     fn mcp_notices(&mut self, state: &Loop) -> Vec<Event> {
         let settings = read_settings(&state.engine.config.settings_path());
-        self.providers
-            .codex
-            .mcp_notices(&self.session, &self.native, &settings, &mut self.turn)
+        let thread = self.turn.ctx.thread_id.clone();
+        let gateway = &self.providers.mcp.gateway;
+        let needs = |server: &str| gateway.sign_in_required(&thread, server);
+        self.providers.codex.mcp_notices(
+            &self.session,
+            &self.native,
+            &settings,
+            needs,
+            &mut self.turn,
+        )
     }
 
     async fn steer_status(&self, state: &Loop, message: &str, status: &str, at_start: bool) {

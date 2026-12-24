@@ -110,7 +110,7 @@ fn protocol_version_of(payload: &Value) -> Option<String> {
 impl McpHttp {
     pub fn new(endpoint: &str, authorization: &str, exposure: Option<&str>) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: crate::http_client::builder().build().unwrap_or_default(),
             endpoint: endpoint.to_owned(),
             authorization: authorization.to_owned(),
             exposure: exposure.map(str::to_owned),

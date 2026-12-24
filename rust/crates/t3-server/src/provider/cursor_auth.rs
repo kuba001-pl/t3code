@@ -316,7 +316,7 @@ impl CursorAuth {
                 );
             }
         }
-        let client = reqwest::Client::builder().build().map_err(|_| {
+        let client = crate::http_client::builder().build().map_err(|_| {
             setup(
                 "start",
                 "Could not load the Cursor SDK. Try signing in again.",

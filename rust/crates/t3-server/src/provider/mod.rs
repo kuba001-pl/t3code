@@ -14,6 +14,7 @@ mod acp_devin;
 mod acp_elicitation;
 pub mod acp_flavor;
 mod acp_forms;
+mod acp_kimi;
 mod acp_kiro;
 pub(crate) mod acp_permission;
 pub(crate) mod acp_registry;
@@ -29,6 +30,7 @@ mod acp_wake;
 pub mod attachments;
 pub(crate) mod auth;
 pub(crate) mod auth_flow;
+pub(crate) mod background_compaction;
 pub mod child;
 pub mod command_output;
 pub mod document_text;
@@ -38,20 +40,28 @@ pub(crate) use native_fork::is_compaction_run;
 pub use rollback::RollbackTarget;
 mod agent_text;
 pub mod app_context;
+mod chatgpt_auth;
+pub mod chatgpt_broker;
+mod chatgpt_lock;
+mod chatgpt_token;
 pub mod claude;
 pub mod claude_adapter;
 mod claude_attachments;
 mod claude_auth;
 mod claude_catalog;
+mod claude_compaction;
 mod claude_echo;
 mod claude_fork;
 mod claude_goals;
 mod claude_launch;
 mod claude_memory_undo;
 mod claude_modes;
+pub(crate) use claude_modes::mode_limits;
 mod claude_outcome;
 mod claude_output_tail;
+mod claude_probe;
 mod claude_roster;
+mod claude_routes;
 mod claude_skills;
 mod claude_subagents;
 mod claude_tasks;
@@ -66,14 +76,17 @@ mod codex_auth;
 mod codex_failure;
 mod codex_goals;
 pub(crate) mod codex_home;
+mod codex_installation;
 mod codex_items;
 mod codex_launch;
+pub(crate) mod codex_managed;
 mod codex_outcome;
 mod codex_rewind;
 mod codex_run;
 mod codex_session;
 mod codex_start;
 mod codex_subagents;
+mod codex_watch;
 pub(crate) mod continuations;
 pub mod cursor;
 pub mod cursor_adapter;
@@ -81,15 +94,17 @@ mod cursor_auth;
 mod cursor_skills;
 mod cursor_subagents;
 pub mod cursor_worker;
+pub(crate) mod feedback_upload;
 mod fx_skills;
 mod handoffs;
 pub mod instructions;
 pub(crate) mod maintenance;
 pub(crate) mod maintenance_runner;
 pub mod mcp;
-mod mcp_app;
+pub(crate) mod mcp_app;
 pub mod mcp_bridge;
 mod mcp_elicitation;
+pub(crate) mod mcp_live;
 mod model_manifest;
 mod muse;
 pub mod muse_adapter;
@@ -100,9 +115,11 @@ mod native_fork;
 pub(crate) mod notification;
 pub mod opencode;
 pub mod opencode1;
+mod opencode1_compaction;
 pub mod opencode1_server;
 mod opencode1_state;
 pub mod opencode_adapter;
+mod opencode_catalog;
 mod opencode_goals;
 pub mod opencode_graph;
 mod opencode_runs;
@@ -121,6 +138,7 @@ mod pi_subagents;
 mod prompt_commands;
 pub mod reconfigure;
 mod registry_auth;
+pub(crate) mod reset_credits;
 pub(crate) mod secret_references;
 pub(crate) mod setup;
 pub(crate) mod start_cancel;
@@ -138,6 +156,7 @@ pub mod stream_json;
 pub mod streaming;
 pub mod suggestions;
 pub mod text_generation;
+pub(crate) mod vendor_path;
 pub(crate) mod workspace_snapshots;
 
 use std::collections::{HashMap, HashSet};
@@ -155,7 +174,7 @@ use self::acp::{AcpClient, Inbound};
 use self::acp_adapter::{AcpTurn, PendingRequest, TurnContext};
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::commands::{self, canonical_provider_thread, checkpoint_capture_effect};
-use crate::orchestration::engine::{Engine, Published, Refusal};
+use crate::orchestration::engine::{CommitError, Engine, Published, Refusal};
 use crate::orchestration::lost_runtime::{self, Released};
 use crate::orchestration::mutations::canonical_thread;
 use crate::orchestration::sink::{Effect, Event, read_payload};
@@ -164,6 +183,7 @@ use crate::orchestration::worker::{Release, released_request_events};
 use crate::orchestration::{ids, or_null, parse_payload, str_field};
 use crate::server_config::read_settings;
 use crate::time::now_iso;
+use crate::workspace::thread_folders::{self, ThreadWorkspace};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
@@ -221,6 +241,15 @@ pub(crate) fn open_failure_text(driver: &str, provider_session_id: &str) -> Stri
 
 fn shared_session_id(instance_id: &str) -> String {
     format!("provider-session:provider-instance:{instance_id}:shared")
+}
+
+/// What the providers hold while a command is decided.
+#[derive(Default)]
+pub struct LiveSessions {
+    /// The sessions `providerSessions.get` finds.
+    pub ids: Vec<String>,
+    /// Those whose background work a release would end.
+    pub busy: Vec<String>,
 }
 
 /// The provider session id a thread binds to: one shared session per instance for providers that
@@ -316,6 +345,8 @@ struct Session {
     configured: tokio::sync::Mutex<Option<Configured>>,
     /// T3's and the user's MCP servers, for a session that replaces this one.
     mcp_servers: Value,
+    /// The thread's other folders the agent was given (`extraRoots`), when it takes any.
+    extra_directories: Vec<String>,
     active: Mutex<Option<Arc<ActiveTurn>>>,
     /// The thread's record while no turn runs, for updates the agent sends then. Held while a
     /// turn settles or opens, so those updates wait for its records.
@@ -387,10 +418,35 @@ impl Session {
             )
             .await;
         }
+        self.end().await;
+    }
+
+    async fn end(&self) {
         self.client.kill().await;
         if let Some(terminals) = &self.terminals {
             terminals.dispose_all().await;
         }
+    }
+
+    /// Stop on an ACP v2 agent: only a closed session confirms that its own subagents stopped too.
+    async fn confirm_close(&self) -> Result<(), ProviderError> {
+        let close = self
+            .client
+            .request("session/close", json!({"sessionId": self.native_id()}));
+        match tokio::time::timeout(STOP_CONFIRM_TIMEOUT, close).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) => Err(failed(
+                "The agent refused to close its session; background work may still run",
+            )),
+            Err(_) => Err(self.unresponsive()),
+        }
+    }
+
+    fn unresponsive(&self) -> ProviderError {
+        ProviderError::Unresponsive(format!(
+            "The agent did not stop within {} s.",
+            STOP_CONFIRM_TIMEOUT.as_secs()
+        ))
     }
 
     /// `compactViaAdvertisedCommand`: registry agents take `/compact` when they list it.
@@ -412,7 +468,7 @@ impl Session {
     }
 
     /// `offerContinuationRun`.
-    fn offer_run(&self, providers: &Providers) {
+    fn offer_run(self: &Arc<Self>, providers: &Providers) {
         let reports = {
             let mut wake = lock(&self.wake);
             if wake.offered || wake.stopped {
@@ -427,20 +483,21 @@ impl Session {
                 json!({"source": {"kind": "background_task"}, "outcome": "updated",
                 "summary": "Background activity updated"})
             });
-        providers
-            .continuations
-            .offer(continuations::dispatch_command(
+        providers.continuations.offer(continuations::Offer {
+            command: continuations::dispatch_command(
                 &self.thread_id,
                 "Background task completed.",
                 notification,
                 "provider",
-            ));
+            ),
+            work: Some(Arc::new(OfferedRun(Arc::downgrade(self)))),
+        });
     }
 
     /// A question asked while no run is open waits for the run offered for it, unless policy
     /// answers it (`awaitRequestTurn`).
     async fn ask_while_idle(
-        &self,
+        self: &Arc<Self>,
         providers: &Providers,
         last: Option<TurnContext>,
         request: Inbound,
@@ -504,7 +561,7 @@ impl Session {
 
     /// What the agent sent while no run was open, and the run it calls for.
     fn idle_message(
-        &self,
+        self: &Arc<Self>,
         providers: &Providers,
         idle: &mut IdleThread,
         message: Inbound,
@@ -587,6 +644,32 @@ pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const BUSY_PROMPT_RETRY: Duration = Duration::from_secs(1);
 /// How long `/compact` waits for a loaded session to list its commands.
 const LISTED_COMMANDS_WAIT: Duration = Duration::from_secs(2);
+/// What an agent does on its own, which a run was asked for.
+struct OfferedRun(Weak<Session>);
+
+#[async_trait::async_trait]
+impl continuations::Waiting for OfferedRun {
+    async fn dispatch(
+        &self,
+        dispatch: futures_util::future::BoxFuture<'_, Result<i64, CommitError>>,
+    ) -> Option<Result<i64, CommitError>> {
+        let session = self.0.upgrade()?;
+        let waits = {
+            let mut wake = lock(&session.wake);
+            // What the agent still says after a Stop is dropped.
+            wake.offered &= !wake.stopped;
+            wake.offered
+        };
+        if waits { Some(dispatch.await) } else { None }
+    }
+
+    async fn clear(&self) {
+        if let Some(session) = self.0.upgrade() {
+            lock(&session.wake).offered = false;
+        }
+    }
+}
+
 /// How long an agent has to stop before the user is offered Force stop.
 const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a restart waits for the interrupted turn to end.
@@ -595,7 +678,7 @@ const INTERRUPT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
 struct ActiveTurn {
     provider_turn_id: String,
     inbound: mpsc::UnboundedSender<Inbound>,
-    interrupt: mpsc::UnboundedSender<()>,
+    interrupt: mpsc::UnboundedSender<StopAnswer>,
     /// Prompts that join the running one (`steersWithPrompt`).
     steer: mpsc::UnboundedSender<PromptSteer>,
     progress: tokio::sync::watch::Sender<acp_kiro::Progress>,
@@ -607,6 +690,9 @@ struct ActiveTurn {
     /// The turn wrote what it reports before a force stop settles the run.
     exit_reported: tokio::sync::watch::Sender<bool>,
 }
+
+/// Hears whether an ACP v2 agent closed its session; dropped when the turn is only cancelled.
+type StopAnswer = tokio::sync::oneshot::Sender<Result<(), ProviderError>>;
 
 struct PromptSteer {
     blocks: Vec<Value>,
@@ -643,6 +729,7 @@ pub struct Providers {
     pub(crate) auth: auth::AuthControllers,
     /// Run starts an interrupt can still cancel.
     pub(crate) starts: start_cancel::Starts,
+    pub(crate) compactions: background_compaction::Compactions,
     /// Wake runs adapters ask for, dispatched by the orchestrator.
     pub(crate) continuations: continuations::Continuations,
     /// Live command output for expanded rows (`orchestration.subscribeCommandOutput`).
@@ -672,6 +759,8 @@ pub(crate) struct RunStartContext {
     pub provider_thread: Value,
     pub session_payload: Option<Value>,
     pub cwd: String,
+    /// The thread's tracked folders (`runtimePolicy.workspace`).
+    pub workspace: ThreadWorkspace,
     /// What the provider reads: the message with its context projected, its sender noted and
     /// any output instructions.
     pub text: String,
@@ -715,6 +804,11 @@ impl RunStartContext {
         }
     }
 
+    /// The folder list a multi-folder thread's agent is told.
+    pub fn workspace_instructions(&self) -> String {
+        instructions::workspace_instructions(&self.cwd, &self.workspace.folders)
+    }
+
     /// `prepareMcpSession` for this run's thread: its credential, reused or issued now (`true`).
     pub async fn prepare_mcp(
         &self,
@@ -756,7 +850,11 @@ impl RunStartContext {
     }
 }
 
-fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartContext, ProviderError> {
+/// The run's start, and the thread's worktree.
+fn load_run_start(
+    connection: &Connection,
+    run_id: &str,
+) -> Result<(RunStartContext, Option<String>), ProviderError> {
     let need = |table: &str, column: &str, id: &str| -> Result<Value, ProviderError> {
         read_payload(connection, table, column, id)?
             .ok_or_else(|| failed(format!("{table} {id} was not found")))
@@ -798,7 +896,8 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         str_field(&thread, "projectId").unwrap_or_default(),
     )
     .map_err(|refusal| failed(refusal.0))?;
-    let cwd = str_field(&thread, "worktreePath").map_or(root_dir, str::to_owned);
+    let worktree = str_field(&thread, "worktreePath").map(str::to_owned);
+    let cwd = worktree.clone().unwrap_or(root_dir);
     let message = connection
         .query_row(
             "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id = ?1",
@@ -850,7 +949,7 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
     let provider_turn_ordinal =
         next_provider_turn_ordinal(connection, &thread_id, provider_thread_id, attempt_id)?;
     let native_fork = native_fork::NativeFork::load(connection, &thread_id, &run)?;
-    Ok(RunStartContext {
+    let start = RunStartContext {
         thread_id,
         thread_title: str_field(&thread, "title").unwrap_or_default().to_owned(),
         title_pinned: thread["titleRenamed"] == true
@@ -870,6 +969,7 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         provider_thread,
         session_payload,
         cwd,
+        workspace: ThreadWorkspace::default(),
         text,
         raw_text,
         context_records,
@@ -888,7 +988,8 @@ fn load_run_start(connection: &Connection, run_id: &str) -> Result<RunStartConte
         provider_continuation: message["createdBy"] == "agent"
             && message["creationSource"] == "provider",
         recover: false,
-    })
+    };
+    Ok((start, worktree))
 }
 
 /// `nextProviderTurnOrdinal`: past the last stored turn, and past every attempt since that started
@@ -1174,6 +1275,12 @@ struct TurnStart {
     compact_command: Option<String>,
 }
 
+const HANDOFF_TOO_LARGE: &str = "handoff_budget_exhausted";
+const BACKGROUND_WORK: &str = "The target provider still has background work running. Wait for it to finish or stop it before retrying the handoff.";
+
+/// How long Codex may take to answer `turn/start` and still have its turn interrupted by a detach.
+const SHARED_START_TIMEOUT: Duration = Duration::from_secs(120);
+
 impl Providers {
     pub fn new(engine: Arc<Engine>) -> Self {
         let status = status::Status::new(engine.config.clone());
@@ -1198,6 +1305,7 @@ impl Providers {
             suggestions: Arc::default(),
             auth: auth::AuthControllers::default(),
             starts: start_cancel::Starts::default(),
+            compactions: background_compaction::Compactions::default(),
             continuations: continuations::Continuations::default(),
             command_output,
         }
@@ -1210,6 +1318,8 @@ impl Providers {
             return;
         };
         auth::warm(self);
+        let _guard = runtime.enter();
+        self.status.follow_reports();
         let providers = self.clone();
         runtime.spawn(async move {
             let status = providers.status.clone();
@@ -1247,10 +1357,12 @@ impl Providers {
         will_retry: bool,
     ) -> Result<(), ProviderError> {
         let run_id_owned = run_id.to_owned();
-        let mut start = self
+        let (mut start, worktree) = self
             .engine
             .read(move |connection| Ok(load_run_start(connection, &run_id_owned)))
             .await??;
+        start.workspace =
+            thread_folders::for_thread(&self.engine, &start.project_id, worktree.as_deref()).await;
         start.will_retry = will_retry;
         start.streaming = streaming::Mode::from_settings(
             &read_settings(&self.engine.config.settings_path()),
@@ -1275,7 +1387,15 @@ impl Providers {
         self.mcp.touch(&start.thread_id);
         // The baseline lands before the prompt, so the turn's own edits are what it diffs.
         crate::orchestration::checkpoints::capture_run_baseline(&self.engine, run_id).await;
-        let abandoned = self.end_abandoned_turns(&start).await?;
+        let (abandoned, ended_turns) = self.end_abandoned_turns(&start).await?;
+        if abandoned.is_none() && !ended_turns {
+            use background_compaction::Applied;
+            match background_compaction::apply(self, &start, run_id).await? {
+                Applied::Unused => {}
+                Applied::Switched => return Box::pin(self.start_turn(run_id, will_retry)).await,
+                Applied::Done => return Ok(()),
+            }
+        }
         let recovery = start.clone();
         let started = match abandoned {
             Some(reason) => Err(ProviderError::ResumeLost(reason.to_owned())),
@@ -1289,17 +1409,60 @@ impl Providers {
                 self.recover_turn(&driver, recovery, run_id).await
             }
             result => result,
+        }?;
+        self.stop_disowned_turn(run_id).await;
+        Ok(())
+    }
+
+    /// Stop either saw the provider turn or already settled the run: a turn stored after such a
+    /// Stop is interrupted here.
+    async fn stop_disowned_turn(&self, run_id: &str) {
+        if !run_settled(&self.engine, run_id).await {
+            return;
+        }
+        let id = run_id.to_owned();
+        let turn = self
+            .engine
+            .read(move |connection| {
+                connection
+                    .query_row(
+                        "SELECT turn.provider_turn_id, turn.provider_thread_id,
+                           json_extract(thread.payload_json, '$.providerSessionId')
+                         FROM orchestration_v2_projection_provider_turns turn
+                         JOIN orchestration_v2_projection_provider_threads thread
+                           ON thread.provider_thread_id = turn.provider_thread_id
+                         JOIN orchestration_v2_projection_runs run
+                           ON turn.run_attempt_id = json_extract(run.payload_json, '$.activeAttemptId')
+                         WHERE run.run_id = ?1 AND run.status = 'interrupted'
+                           AND turn.status = 'running'",
+                        [&id],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, Option<String>>(2)?,
+                            ))
+                        },
+                    )
+                    .optional()
+            })
+            .await;
+        if let Ok(Some((turn, thread, Some(session)))) = turn
+            && let Err(error) = self.interrupt(&session, &thread, &turn).await
+        {
+            eprintln!("provider: a turn that started after Stop was not interrupted: {error}");
         }
     }
 
     /// A failed start or an ignored Stop leaves its provider turn running: it is stopped before
     /// the thread's native conversation is used again. Returns why that conversation has to be
-    /// left for a fresh one, if it has to.
+    /// left for a fresh one, if it has to, and whether a turn was stopped.
     async fn end_abandoned_turns(
         &self,
         start: &RunStartContext,
-    ) -> Result<Option<&'static str>, ProviderError> {
+    ) -> Result<(Option<&'static str>, bool), ProviderError> {
         let source = start.clone();
+        let model = self.model_context(start);
         let (turns, abandoned) = self
             .engine
             .read(move |connection| {
@@ -1312,15 +1475,27 @@ impl Providers {
                     connection,
                     &source.thread_id,
                 )?;
-                Ok((
-                    start_note::abandoned_turns(&records, run),
-                    records.abandons_native_session(connection, run, provider_thread)?,
-                ))
+                let abandoned =
+                    match records.abandons_native_session(connection, run, provider_thread)? {
+                        None if handoffs::outgrows_native_session(
+                            connection, &records, &source, model,
+                        )? =>
+                        {
+                            Some(HANDOFF_TOO_LARGE)
+                        }
+                        abandoned => abandoned,
+                    };
+                Ok((start_note::abandoned_turns(&records, run), abandoned))
             })
             .await
             .map_err(|error| failed(error.to_string()))?;
+        if abandoned.is_some_and(|reason| reason != "uncertain_history_delivery")
+            && self.has_background_work(&start.provider_thread).await
+        {
+            return Err(ProviderError::Known(BACKGROUND_WORK.to_owned()));
+        }
         let Some((last, _)) = turns.last() else {
-            return Ok(abandoned);
+            return Ok((abandoned, false));
         };
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
         self.interrupt(
@@ -1347,7 +1522,17 @@ impl Providers {
             .write(events, Vec::new())
             .await
             .map_err(|error| failed(error.to_string()))?;
-        Ok(abandoned)
+        Ok((abandoned, true))
+    }
+
+    /// `hasPendingWork`: a fresh native session would lose what this one still runs.
+    async fn has_background_work(&self, provider_thread: &Value) -> bool {
+        let session = str_field(provider_thread, "providerSessionId").unwrap_or_default();
+        let native = provider_thread["nativeThreadRef"]["nativeId"].as_str();
+        if let Some(codex) = self.codex.find(session).await {
+            return codex.has_pending_work(native);
+        }
+        self.claude.has_background_work(session).await
     }
 
     /// `loadProviderThread` after a failed resume: a fresh native session takes over the thread.
@@ -1472,6 +1657,13 @@ impl Providers {
             }
         };
 
+        let attached = events
+            .iter()
+            .position(|event: &Event| event.kind == "provider-session.attached")
+            .map(|at| events[at].clone());
+        if background_compaction::nothing_to_compact(self, &start, run_id, attached).await? {
+            return Ok(());
+        }
         // A fork's first run forks the source's session (`loadProviderThread`).
         let mut forked = None;
         if start.provider_thread["nativeThreadRef"]["nativeId"].is_null()
@@ -1716,6 +1908,7 @@ impl Providers {
             model_selection: started.run["modelSelection"].clone(),
             runtime_mode: start.runtime_mode.clone(),
             cwd: start.cwd.clone(),
+            extra_roots: start.workspace.extra_roots.clone(),
             flavor: session.flavor.kind,
         };
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
@@ -1807,6 +2000,7 @@ impl Providers {
         let mut params = session.flavor.session_params(
             json!({"sessionId": source, "cwd": start.cwd}),
             session.mcp_servers.clone(),
+            &session.extra_directories,
         );
         if let Some(meta) = meta {
             params["_meta"] = meta;
@@ -2048,7 +2242,13 @@ impl Providers {
             .and_then(|feedback| feedback.get("mode"))
             .and_then(Value::as_str)
             .unwrap_or("off");
-        let notes = acp_flavor::runtime_notes(&session.flavor, model, mcp.is_some(), feedback);
+        let notes = acp_flavor::runtime_notes(
+            &session.flavor,
+            model,
+            mcp.is_some(),
+            feedback,
+            &start.workspace_instructions(),
+        );
         let compactions = session.compactions.load(Ordering::SeqCst);
         let (previous_state, previous_notes) = lock(&session.delivered).clone();
         let slash = user_text.trim_start().starts_with('/');
@@ -2129,6 +2329,15 @@ impl Providers {
         let resume = start.provider_thread["nativeThreadRef"]["nativeId"]
             .as_str()
             .map(str::to_owned);
+        let extra_directories = |initialize: &Value| {
+            if initialize["agentCapabilities"]["sessionCapabilities"]["additionalDirectories"]
+                .is_null()
+            {
+                Vec::new()
+            } else {
+                start.workspace.extra_roots.clone()
+            }
+        };
         let reopen_method = |initialize: &Value| {
             let can_load = initialize["agentCapabilities"]["loadSession"] == true;
             if !can_load
@@ -2145,6 +2354,7 @@ impl Providers {
                 let params = flavor.session_params(
                     json!({"sessionId": native_id, "cwd": start.cwd}),
                     servers.clone(),
+                    &extra_directories(&initialize),
                 );
                 Some(
                     signed_in_request(&client, &flavor, &initialize, method, params)
@@ -2175,7 +2385,11 @@ impl Providers {
                     }
                     _ => None,
                 };
-                let params = flavor.session_params(json!({"cwd": start.cwd}), servers.clone());
+                let params = flavor.session_params(
+                    json!({"cwd": start.cwd}),
+                    servers.clone(),
+                    &extra_directories(&initialize),
+                );
                 let answer =
                     signed_in_request(&client, &flavor, &initialize, "session/new", params).await;
                 let result = opened(&client, answer).await?;
@@ -2197,6 +2411,7 @@ impl Providers {
                                 flavor.session_params(
                                     json!({"sessionId": old, "cwd": start.cwd}),
                                     servers.clone(),
+                                    &extra_directories(&initialize),
                                 ),
                             )
                             .await?;
@@ -2314,6 +2529,7 @@ impl Providers {
             thread_id: start.thread_id.clone(),
             configured: tokio::sync::Mutex::new(Some(Configured::of(start))),
             mcp_servers: servers,
+            extra_directories: extra_directories(&initialize),
             active: Mutex::new(None),
             idle_thread: tokio::sync::Mutex::new(None),
             payload: Mutex::new(payload.clone()),
@@ -2635,16 +2851,31 @@ impl Providers {
         let Some(session) = self.sessions.lock().await.get(provider_session_id).cloned() else {
             return Ok(());
         };
-        if let Some(active) = lock(&session.active).clone() {
-            if active.provider_turn_id == provider_turn_id {
-                let _ = active.interrupt.send(());
+        let active = lock(&session.active).clone();
+        if let Some(active) = active {
+            if active.provider_turn_id != provider_turn_id {
+                return Ok(());
             }
-            return Ok(());
+            let (answer, answered) = tokio::sync::oneshot::channel();
+            let _ = active.interrupt.send(answer);
+            return match tokio::time::timeout(STOP_CONFIRM_TIMEOUT, answered).await {
+                Ok(Ok(stopped)) => stopped,
+                Ok(Err(_)) => Ok(()),
+                Err(_) => Err(session.unresponsive()),
+            };
+        }
+        let follows_state = lock(&session.wake).ends == Some(acp_wake::EndOfWork::State);
+        if follows_state {
+            session.confirm_close().await?;
         }
         // Work that outlived its turn runs in the agent, so Stop retires it; the next turn
         // launches a new one.
         self.retire(provider_session_id, &session).await;
-        session.close().await;
+        if follows_state {
+            session.end().await;
+        } else {
+            session.close().await;
+        }
         Ok(())
     }
 
@@ -2828,15 +3059,39 @@ impl Providers {
         ids
     }
 
-    /// ACP sessions whose `hasPendingBackgroundWork` probe holds: a prompt still on the wire.
-    pub async fn busy_session_ids(&self) -> Vec<String> {
-        self.sessions
+    /// The sessions a command on this thread is decided against.
+    pub async fn live_sessions(&self, thread_id: &str) -> LiveSessions {
+        LiveSessions {
+            ids: self.live_session_ids().await,
+            busy: self.busy_session_ids(thread_id).await,
+        }
+    }
+
+    /// Sessions that run background work for this thread, which a release would end
+    /// (`sessionHasBackgroundWork`). An ACP session has some while its prompt is on the wire.
+    pub async fn busy_session_ids(&self, thread_id: &str) -> Vec<String> {
+        let mut busy: Vec<String> = self
+            .sessions
             .lock()
             .await
             .iter()
             .filter(|(_, session)| lock(&session.active).is_some())
             .map(|(id, _)| id.clone())
-            .collect()
+            .collect();
+        busy.extend(self.claude.busy_ids(thread_id).await);
+        busy.extend(self.codex.busy_ids(&self.engine, thread_id).await);
+        busy
+    }
+
+    /// `hasPendingBackgroundWork` of a session that serves one thread.
+    pub async fn runs_background_work(&self, provider_session_id: &str) -> bool {
+        self.claude.has_background_work(provider_session_id).await
+            || self
+                .sessions
+                .lock()
+                .await
+                .get(provider_session_id)
+                .is_some_and(|session| lock(&session.active).is_some())
     }
 
     /// `providerTurnControl.interruptAndAwaitTerminal`: cancels the turn and returns once its
@@ -2873,7 +3128,7 @@ impl Providers {
             return Ok(());
         }
         let mut ended = active.ended.subscribe();
-        let _ = active.interrupt.send(());
+        let _ = active.interrupt.send(tokio::sync::oneshot::channel().0);
         let _ = ended.wait_for(|ended| *ended).await;
         Ok(())
     }
@@ -3073,10 +3328,44 @@ impl Providers {
             .ok()
             .flatten();
         if let Some((session, native)) = target {
+            if let Some(codex) = self.codex.find(&session).await {
+                codex.apply_thread_name(&native, title).await;
+            }
             self.claude
                 .apply_thread_title(&session, &native, title)
                 .await;
         }
+    }
+
+    /// `applyModelSelection`: the running turn takes what its agent can change at once. A turn
+    /// that ended meanwhile leaves the selection to the next one.
+    pub async fn apply_model_selection(
+        &self,
+        thread_id: &str,
+        provider_thread_id: &str,
+        provider_session_id: &str,
+        selection: &Value,
+    ) {
+        let id = thread_id.to_owned();
+        let running = self
+            .engine
+            .read(move |connection| {
+                crate::orchestration::mutations::switchable_turn(connection, &id)
+            })
+            .await
+            .ok()
+            .flatten();
+        if running.is_none_or(|(thread, session)| {
+            thread != provider_thread_id || session != provider_session_id
+        }) {
+            return;
+        }
+        if let Some(codex) = self.codex.find(provider_session_id).await {
+            codex.apply_service_tier(thread_id, selection).await;
+        }
+        self.claude
+            .apply_live_selection(provider_session_id, selection)
+            .await;
     }
 
     pub async fn is_live(&self, provider_session_id: &str) -> bool {
@@ -3144,17 +3433,88 @@ impl Providers {
         }
     }
 
+    /// A session that serves other threads stays open, so what the detached thread still runs in
+    /// it is interrupted first.
+    async fn end_shared_turns(&self, thread_id: &str, provider_session_id: &str) {
+        if !self
+            .codex
+            .live_ids()
+            .await
+            .contains(&provider_session_id.to_owned())
+            && !self
+                .opencode
+                .live_ids()
+                .await
+                .contains(&provider_session_id.to_owned())
+        {
+            return;
+        }
+        // A start returns before Codex names its turn; Node's detach waits for that start.
+        let deadline = tokio::time::Instant::now() + SHARED_START_TIMEOUT;
+        while tokio::time::Instant::now() < deadline {
+            let id = thread_id.to_owned();
+            let starting = self
+                .engine
+                .read(move |connection| {
+                    connection.query_row(
+                        "SELECT EXISTS (
+                           SELECT 1 FROM orchestration_v2_projection_runs run
+                           WHERE run.thread_id = ?1 AND run.status = 'running' AND NOT EXISTS (
+                             SELECT 1 FROM orchestration_v2_projection_provider_turns turn
+                             WHERE turn.run_attempt_id = json_extract(run.payload_json, '$.activeAttemptId')))",
+                        [&id],
+                        |row| row.get::<_, bool>(0),
+                    )
+                })
+                .await
+                .unwrap_or(false);
+            if !starting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let keys = (thread_id.to_owned(), provider_session_id.to_owned());
+        let turns = self
+            .engine
+            .read(move |connection| {
+                connection
+                    .prepare(
+                        "SELECT turn.provider_thread_id, turn.provider_turn_id
+                         FROM orchestration_v2_projection_provider_turns turn
+                         JOIN orchestration_v2_projection_provider_threads thread
+                           ON thread.provider_thread_id = turn.provider_thread_id
+                         WHERE turn.thread_id = ?1 AND turn.status = 'running'
+                           AND json_extract(thread.payload_json, '$.providerSessionId') = ?2",
+                    )?
+                    .query_map([&keys.0, &keys.1], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await
+            .unwrap_or_default();
+        for (provider_thread_id, turn_id) in turns {
+            if let Err(error) = self
+                .stop_turn(provider_session_id, &provider_thread_id, &turn_id)
+                .await
+            {
+                eprintln!("provider: a detached thread's turn was not interrupted: {error}");
+            }
+        }
+    }
+
     /// The `provider-session.detach` effect. A Claude or ACP session serves one thread, so
     /// detaching releases its process; a thread detached from Codex's shared app-server is
     /// unloaded from it. Nothing is recorded for the detached thread. Archiving or deleting the
     /// thread also revokes its MCP credential (`revokeMcpCredential`).
     pub async fn detach(&self, thread_id: &str, provider_session_id: &str, revoke_mcp: bool) {
+        self.end_shared_turns(thread_id, provider_session_id).await;
         let released_at = now_iso();
         let threads = vec![thread_id.to_owned()];
         let released = released_work(&self.engine, threads, provider_session_id, false).await;
         if !self
             .codex
-            .detach(provider_session_id, thread_id, revoke_mcp)
+            .detach(&self.engine, provider_session_id, thread_id, revoke_mcp)
             .await
             && !self.claude.detach(provider_session_id).await
             && !self.pi.detach(provider_session_id).await
@@ -3180,6 +3540,24 @@ impl Providers {
         if revoke_mcp {
             self.mcp.clear(thread_id, None);
         }
+    }
+
+    /// Codex must close a thread before another account's app-server resumes it; other providers
+    /// let go when their process ends.
+    pub async fn release_for_handoff(
+        &self,
+        provider_session_id: &str,
+        provider_thread: &Value,
+        thread_id: &str,
+    ) -> Result<(), String> {
+        self.codex
+            .release_for_handoff(
+                &self.engine,
+                provider_session_id,
+                provider_thread,
+                thread_id,
+            )
+            .await
     }
 
     /// A person stops the command an agent runs under this name (`watchAgentCommandStops`).
@@ -3283,6 +3661,7 @@ impl Providers {
     pub async fn shutdown(&self) {
         // The stopped sessions are recorded by `Orchestrator::shutdown` (`shutdown_session_events`).
         self.closing.store(true, Ordering::SeqCst);
+        self.compactions.shutdown(self).await;
         let sessions: Vec<Arc<Session>> = self
             .sessions
             .lock()
@@ -3301,6 +3680,7 @@ impl Providers {
         }))
         .await;
         self.codex.shutdown().await;
+        self.status.managed.shutdown().await;
         self.claude.shutdown().await;
         self.pi.shutdown().await;
         self.muse.shutdown().await;
@@ -3728,7 +4108,7 @@ pub(crate) async fn record_failed_start(
     started: &Started,
     message: &str,
 ) -> Result<(), ProviderError> {
-    if engine.stopping.load(Ordering::SeqCst) {
+    if engine.stopping.load(Ordering::SeqCst) || run_settled(engine, &started.run_id).await {
         return Ok(());
     }
     let events = failed_start_terminal_with(engine, started, message).await;
@@ -4241,7 +4621,7 @@ async fn run_turn(
     session: Arc<Session>,
     active: Arc<ActiveTurn>,
     mut inbound: mpsc::UnboundedReceiver<Inbound>,
-    mut interrupts: mpsc::UnboundedReceiver<()>,
+    mut interrupts: mpsc::UnboundedReceiver<StopAnswer>,
     mut steers: mpsc::UnboundedReceiver<PromptSteer>,
     mut start: TurnStart,
     prompt_parts: Option<AcpPrompt>,
@@ -4259,6 +4639,13 @@ async fn run_turn(
     if let Some(notice) = skipped_mcp_servers_notice(&providers, &session, &turn) {
         emit(vec![notice]);
     }
+    let kimi = (session.flavor.agent == "kimi-code")
+        .then(|| {
+            let entry = instance_entry(&engine.config, &start.started.instance_id);
+            let home = cursor::instance_env_value(&entry, "KIMI_CODE_HOME");
+            acp_kimi::Watch::start(home, &native_id)
+        })
+        .flatten();
     let compaction = acp_kiro::compact(&client, &native_id);
     tokio::pin!(compaction);
     let compacting = prompt_parts.is_none() && !start.waking;
@@ -4412,14 +4799,16 @@ async fn run_turn(
                 cancel_at = None;
                 let _ = client.notify("session/cancel", json!({"sessionId": native_id})).await;
             }
-            Some(()) = interrupts.recv() => {
+            Some(answer) = interrupts.recv() => {
                 // Cancelling leaves an ACP v2 agent's own subagents alive; closing its session
                 // confirms that all of it stopped. A refused close leaves the turn running.
                 let closes = ends == Some(acp_wake::EndOfWork::State)
                     && !superseded(&engine, &start.started).await;
                 if closes {
-                    let close = client.request("session/close", json!({"sessionId": native_id}));
-                    if !matches!(tokio::time::timeout(STOP_CONFIRM_TIMEOUT, close).await, Ok(Ok(_))) {
+                    let closed = session.confirm_close().await;
+                    let refused = closed.is_err();
+                    let _ = answer.send(closed);
+                    if refused {
                         continue;
                     }
                     while let Ok(message) = inbound.try_recv() {
@@ -4469,7 +4858,7 @@ async fn run_turn(
             () = due(quiet_at) => break Ok(json!({"stopReason": "end_turn"})),
             () = &mut stopped, if !settled_by_stop => {
                 settled_by_stop = true;
-                let _ = active.interrupt.send(());
+                let _ = active.interrupt.send(tokio::sync::oneshot::channel().0);
             }
             () = due(flush_at) => {
                 flush_at = None;
@@ -4537,6 +4926,17 @@ async fn run_turn(
     };
     let mut failure = match &outcome {
         _ if turn.interrupted => None,
+        Ok(result) if result["stopReason"] == "end_turn" => {
+            let hidden = match kimi {
+                Some(kimi) => kimi.failure().await,
+                None => None,
+            };
+            if hidden.is_some() {
+                // The next turn starts a new process and loads the session there.
+                client.kill().await;
+            }
+            hidden
+        }
         Ok(result) => acp_adapter::stop_reason_failure(kind, result),
         Err(error) => Some(acp_adapter::prompt_failure(kind, error, &exit_reason)),
     };

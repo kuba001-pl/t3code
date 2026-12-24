@@ -365,7 +365,7 @@ pub async fn repository_scopes_if_readable(
                 .into_iter()
                 .map(|folder| {
                     json!({
-                        "id": ids::repository_scope(thread_id, &folder.repository),
+                        "id": ids::repository_scope(thread_id, folder.repository()),
                         "threadId": thread_id,
                         "runId": root_scope["runId"],
                         "nodeId": root_scope["nodeId"],
@@ -376,7 +376,7 @@ pub async fn repository_scopes_if_readable(
                         "advancesAppRunCount": false,
                         "cwd": folder.path,
                         "label": folder.name,
-                        "repositoryPath": folder.repository,
+                        "repositoryPath": folder.repository(),
                         "createdAt": root_scope["createdAt"],
                     })
                 })

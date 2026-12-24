@@ -532,7 +532,7 @@ pub fn decide_sync(
     connection: &Connection,
     cmd: &Cmd<'_>,
     now: &str,
-    live: &[String],
+    live: &crate::provider::LiveSessions,
     settings: &serde_json::Map<String, Value>,
 ) -> Result<Plan, Refusal> {
     let tid = cmd.thread_id;
