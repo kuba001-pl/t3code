@@ -428,7 +428,8 @@ impl Session {
     pub fn primary(&self) -> &Machine {
         let mut on = self.machines.iter().filter(|machine| machine.saved.enabled);
         on.clone()
-            .find(|machine| machine.saved.is_loopback())
+            .find(|machine| machine.saved.own)
+            .or_else(|| on.clone().find(|machine| machine.saved.is_loopback()))
             .or_else(|| on.next())
             .map_or(&*self.no_machine, Rc::as_ref)
     }
@@ -468,11 +469,79 @@ impl Session {
     }
 
     pub(super) fn load_machines(&mut self, cx: &mut Context<Self>) {
-        for saved in environments::load() {
+        let mut saved = environments::load();
+        let own = crate::local_server::status(cx);
+        if own.is_none() {
+            saved.retain(|saved| !saved.own);
+        } else if !saved.iter().any(|saved| saved.own) {
+            saved.insert(
+                0,
+                SavedEnvironment {
+                    own: true,
+                    ..SavedEnvironment::default()
+                },
+            );
+        }
+        for saved in saved {
             self.add_machine(saved, cx);
+        }
+        if let Some(status) = own {
+            Self::follow_own_server(status, cx);
         }
         self.current = self.primary().key;
         self.restore_kept(cx);
+    }
+
+    fn follow_own_server(
+        mut status: watch::Receiver<crate::local_server::Status>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let now = status.borrow_and_update().clone();
+                if let crate::local_server::Status::Ready(access) = now {
+                    let known = this.update(cx, |this, cx| this.reach_own_server(access, cx));
+                    if known.is_err() {
+                        return;
+                    }
+                }
+                if status.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// This computer's server is ready, at first or again.
+    fn reach_own_server(&mut self, access: crate::local_server::Access, cx: &mut Context<Self>) {
+        // It may have been paired with by hand before the app ran it itself.
+        let same = |machine: &Machine| {
+            !machine.saved.own && machine.environment_id() == Some(&access.environment_id)
+        };
+        let paired = self.machines.iter().find(|machine| same(machine));
+        if let Some(key) = paired.map(|machine| machine.key) {
+            self.unlink(key, cx);
+            self.machines.retain(|machine| machine.key != key);
+        }
+        let own = self.machines.iter().find(|machine| machine.saved.own);
+        let Some(key) = own.map(|machine| machine.key) else {
+            return;
+        };
+        let saved = &mut self.machine_mut(key).saved;
+        saved.id = Some(access.environment_id);
+        saved.label = access.label;
+        saved.routes = vec![environments::SavedRoute {
+            url: access.url.to_string(),
+            token: access.token,
+        }];
+        if self.links.contains_key(&key) {
+            self.routes_changed(key);
+            self.retry(key, cx);
+        } else {
+            self.link(key, cx);
+        }
+        self.save_machines(cx);
     }
 
     fn add_machine(&mut self, saved: SavedEnvironment, cx: &mut Context<Self>) -> ServerKey {
@@ -490,6 +559,10 @@ impl Session {
     /// depends on the server being up.
     fn link(&mut self, key: ServerKey, cx: &mut Context<Self>) {
         let saved = &self.machine(key).saved;
+        if saved.own && saved.routes.is_empty() {
+            self.machine_mut(key).status = ConnectionStatus::Connecting;
+            return;
+        }
         let options = ConnectOptions {
             environment_id: saved.id.clone(),
             routes: saved.client_routes(),
@@ -591,6 +664,11 @@ impl Session {
                 .saved
                 .token_for(route)
                 .map(|token| (route.clone(), token.to_owned()));
+        }
+        if machine.saved.own
+            && matches!(&machine.status, ConnectionStatus::Blocked(error) if error.is_refusal())
+        {
+            crate::local_server::renew(cx);
         }
         let connected = machine.is_connected();
         if connected {

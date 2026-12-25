@@ -468,7 +468,7 @@ impl Session {
         match self.machines.as_slice() {
             [] => true,
             [only] => {
-                matches!(&only.status, ConnectionStatus::Blocked(error) if error.is_refusal())
+                !only.saved.own && matches!(&only.status, ConnectionStatus::Blocked(error) if error.is_refusal())
             }
             _ => false,
         }

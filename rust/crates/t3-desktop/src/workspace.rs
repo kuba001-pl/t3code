@@ -2639,7 +2639,9 @@ impl Render for Workspace {
             }));
         let session = self.session.read(cx);
         // Until the only server has answered there is nothing to show but how that is going.
-        let waiting = !session.has_several_machines() && session.client().is_none();
+        // The threads of this computer's own server are known from the last time.
+        let known = session.saved.own && !session.shell.projects.is_empty();
+        let waiting = !session.has_several_machines() && session.client().is_none() && !known;
         match session.failure() {
             error if session.needs_pairing() => {
                 let error = session.pairing.error.clone().or(error);
@@ -2650,6 +2652,14 @@ impl Render for Workspace {
             _ if self.welcome_open && session.client().is_some() => {
                 root.child(self.welcome.clone())
             }
+            None if waiting && session.saved.own => root.child(
+                div()
+                    .flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .child(gpui_kit::img("images/app-icon.png").size(dp(64.))),
+            ),
             None if waiting => root.child(
                 div()
                     .flex()

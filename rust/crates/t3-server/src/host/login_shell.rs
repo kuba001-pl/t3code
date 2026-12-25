@@ -21,34 +21,39 @@ fn trim_non_empty(value: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// `readUserLoginShell`: the account's shell from the password database.
-fn user_login_shell() -> Option<String> {
-    use std::os::unix::fs::MetadataExt as _;
-    let uid = std::fs::metadata("/proc/self").ok()?.uid().to_string();
-    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
-    let fields: Vec<&str> = passwd
-        .lines()
-        .map(|line| line.split(':').collect::<Vec<_>>())
-        .find(|fields| fields.get(2) == Some(&uid.as_str()))?;
-    trim_non_empty(fields.get(6).copied())
+fn account() -> Option<nix::unistd::User> {
+    nix::unistd::User::from_uid(nix::unistd::Uid::current()).ok()?
 }
 
-/// `listLoginShellCandidates` on Linux: `$SHELL`, the account's shell, then `/bin/bash`.
-fn candidates() -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for candidate in [
-        trim_non_empty(std::env::var("SHELL").ok().as_deref()),
-        user_login_shell(),
-        Some("/bin/bash".to_owned()),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !out.contains(&candidate) {
-            out.push(candidate);
-        }
+/// The account's home folder, for a process started without `HOME`.
+pub fn account_home() -> Option<std::path::PathBuf> {
+    account().map(|account| account.dir)
+}
+
+/// `listUserShells`: `$SHELL`, then the account's shell.
+pub fn user_shells() -> Vec<String> {
+    let own = account().map(|account| account.shell.to_string_lossy().into_owned());
+    let chosen = std::env::var("SHELL").ok();
+    let mut shells: Vec<String> = [chosen, own]
+        .iter()
+        .filter_map(|shell| trim_non_empty(shell.as_deref()))
+        .collect();
+    shells.dedup();
+    shells
+}
+
+/// `listLoginShellCandidates`: the user's shells, then the system's usual one.
+pub fn candidates() -> Vec<String> {
+    let mut shells = user_shells();
+    let usual = if cfg!(target_os = "macos") {
+        "/bin/zsh"
+    } else {
+        "/bin/bash"
+    };
+    if !shells.iter().any(|shell| shell == usual) {
+        shells.push(usual.to_owned());
     }
-    out
+    shells
 }
 
 fn start_marker(name: &str) -> String {
@@ -194,27 +199,38 @@ fn extract_value(output: &str, name: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-async fn read_output(shell: &str, names: &[String]) -> Option<String> {
-    let mut child = tokio::process::Command::new(shell)
-        .args(["-ilc", &capture_command(shell, names)])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
+/// What a login shell said when it was asked for some variables.
+pub enum Answer {
+    /// Those it sets; none when it failed.
+    Values(HashMap<String, String>),
+    TimedOut,
+}
+
+pub async fn ask(shell: &str, names: &[String], timeout: Duration) -> Answer {
     let run = async {
-        let mut text = String::new();
-        let _ = stdout.read_to_string(&mut text).await;
+        let mut child = tokio::process::Command::new(shell)
+            .args(["-ilc", &capture_command(shell, names)])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let mut text = Vec::new();
+        let _ = child.stdout.take()?.read_to_end(&mut text).await;
         let status = child.wait().await.ok()?;
-        Some(if status.success() {
-            text
-        } else {
-            String::new()
-        })
+        status
+            .success()
+            .then(|| String::from_utf8_lossy(&text).into_owned())
     };
-    tokio::time::timeout(TIMEOUT, run).await.ok().flatten()
+    let Ok(output) = tokio::time::timeout(timeout, run).await else {
+        return Answer::TimedOut;
+    };
+    let output = output.unwrap_or_default();
+    let values = names
+        .iter()
+        .filter_map(|name| extract_value(&output, name).map(|value| (name.clone(), value)));
+    Answer::Values(values.collect())
 }
 
 /// `readLoginShellVariables`: the named variables the login shell sets; nothing when it can't be
@@ -226,13 +242,10 @@ pub async fn read_variables(names: &[String]) -> HashMap<String, String> {
     let Some(shell) = candidates().into_iter().next() else {
         return HashMap::new();
     };
-    let Some(output) = read_output(&shell, names).await else {
-        return HashMap::new();
-    };
-    names
-        .iter()
-        .filter_map(|name| extract_value(&output, name).map(|value| (name.clone(), value)))
-        .collect()
+    match ask(&shell, names, TIMEOUT).await {
+        Answer::Values(values) => values,
+        Answer::TimedOut => HashMap::new(),
+    }
 }
 
 #[cfg(test)]

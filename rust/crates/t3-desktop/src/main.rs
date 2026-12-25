@@ -2,6 +2,7 @@
 
 #[macro_use]
 mod i18n;
+mod activation;
 mod activity;
 mod add_project;
 mod add_to_machine;
@@ -49,6 +50,7 @@ mod issues;
 mod keybindings;
 mod linked_items;
 mod list_states;
+mod local_server;
 mod locale;
 mod lucide;
 mod math;
@@ -402,13 +404,17 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
     ]
 }
 
+pub fn app_id() -> String {
+    std::env::var("T3_DESKTOP_APP_ID").unwrap_or_else(|_| "t3code".into())
+}
+
 fn open_main_window(cx: &mut App) {
     let options = WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some("T3 Code".into()),
             ..Default::default()
         }),
-        app_id: Some(std::env::var("T3_DESKTOP_APP_ID").unwrap_or_else(|_| "t3code".into())),
+        app_id: Some(app_id()),
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
             size(px(1200.), dp(800.)),
@@ -419,25 +425,27 @@ fn open_main_window(cx: &mut App) {
     let opened = gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| Workspace::new(window, cx))
     });
-    // Debug builds can be driven through `T3_DESKTOP_AUTOMATION` (see `automation.rs`).
-    #[cfg(automation)]
     cx.spawn(async move |cx| {
         let (window, workspace): (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Workspace>) =
             opened.await?;
+        cx.update(|cx| activation::listen(window, workspace.read(cx).session.clone(), cx));
+        // Debug builds can be driven through `T3_DESKTOP_AUTOMATION` (see `automation.rs`).
+        #[cfg(automation)]
         if let Ok(path) = std::env::var("T3_DESKTOP_AUTOMATION") {
             cx.update(|cx| automation::start(path, window, workspace.downgrade(), cx));
         }
         gpui_kit::Result::<()>::Ok(())
     })
     .detach_and_log_err(cx);
-    #[cfg(not(automation))]
-    opened.detach_and_log_err(cx);
 }
 
 fn main() -> std::process::ExitCode {
     if std::env::args().nth(1).as_deref() == Some(preview::ARGUMENT) {
         return t3_preview::run(&assets::INTER);
     }
+    let Some(_instance) = activation::claim() else {
+        return std::process::ExitCode::SUCCESS;
+    };
     frames::launched();
     gpui_kit::application()
         .with_assets(assets::Assets)
@@ -495,6 +503,8 @@ fn main() -> std::process::ExitCode {
                     cx,
                 );
             });
+            local_server::start(cx);
+            local_server::quit_on_signals(cx);
             open_main_window(cx);
             cx.activate(true);
         });

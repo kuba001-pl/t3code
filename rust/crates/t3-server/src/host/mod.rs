@@ -15,6 +15,7 @@ pub mod keybindings;
 pub mod lifecycle;
 pub mod local_servers;
 pub mod login_shell;
+pub mod shell_environment;
 pub mod managed_policy;
 mod managed_providers;
 mod managed_settings;
