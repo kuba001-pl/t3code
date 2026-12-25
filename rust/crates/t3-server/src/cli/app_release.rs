@@ -221,6 +221,13 @@ fn adopt(runtime: &Path) -> Result<(), String> {
 pub async fn run(args: &[String]) -> Outcome {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let runtime = |home: &str| PathBuf::from(home).join("runtime");
+    if !matches!(words.first(), Some(&("switch" | "adopt"))) {
+        // The app holds the other end: what it no longer waits for ends with it.
+        std::thread::spawn(|| {
+            let _ = std::io::stdin().read_to_end(&mut Vec::new());
+            std::process::exit(1);
+        });
+    }
     let result = match words[..] {
         ["support", home, channel] => {
             source(&runtime(home), channel).map(|_| say(&Line::Supported))

@@ -218,7 +218,8 @@ fn ask(step: &str, home: &Home, args: &[&str]) -> mpsc::UnboundedReceiver<Line> 
         .args([COMMAND, step])
         .arg(&home.base)
         .args(args)
-        .stdin(Stdio::null())
+        // Closed when this app ends, which ends the updater too.
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);

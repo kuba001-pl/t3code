@@ -338,7 +338,7 @@ fn custom_endpoints() -> Vec<Endpoint> {
         Endpoint {
             key: format!("manual:public:{}:{label}", url.scheme()),
             label,
-            url: url.as_str().trim_end_matches('/').to_owned(),
+            url: url.into(),
             available: true,
             is_loopback: false,
         }
@@ -392,10 +392,24 @@ pub async fn read(home: Home, port: u16, environment: String) -> Exposure {
             });
         }
     }
+    for endpoint in &mut endpoints {
+        endpoint.url = base_url(&endpoint.url);
+    }
     Exposure {
         settings,
         endpoints,
     }
+}
+
+/// `normalizeHttpBaseUrl`: only the origin, which ends in a slash.
+fn base_url(url: &str) -> String {
+    let Ok(mut parsed) = Url::parse(url) else {
+        return url.to_owned();
+    };
+    parsed.set_path("/");
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    parsed.into()
 }
 
 #[cfg(test)]
