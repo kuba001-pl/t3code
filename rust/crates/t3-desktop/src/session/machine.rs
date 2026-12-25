@@ -269,6 +269,18 @@ impl Machine {
         self.supports("peerLinks") && *policy != Value::Bool(false)
     }
 
+    /// `managedTelemetryOffMessage`: an administrator turned product usage data off.
+    pub fn telemetry_off(&self) -> Option<String> {
+        let policy = &self.server_config["managedPolicy"];
+        let organization = policy["organization"].as_str()?;
+        (policy["limits"]["telemetry"] == Value::Bool(false)).then(|| {
+            tr!(
+                "{organization} turned off product usage data.",
+                organization
+            )
+        })
+    }
+
     /// The server's Thread groups setting (Settings → Labs).
     pub fn thread_groups(&self) -> bool {
         self.server_settings["threadGroupsEnabled"] == Value::Bool(true)
@@ -663,7 +675,7 @@ impl Session {
                     }
                 }
                 Ok(StreamEvent::Resubscribed) => {}
-                Err(error) => self.notice = Some(error.to_string().into()),
+                Err(error) => self.report(Some(error.to_string().into()), cx),
             }
         }
         if keys_changed
@@ -764,7 +776,7 @@ impl Session {
                     resync = true;
                     break;
                 }
-                Err(error) => self.notice = Some(error.to_string().into()),
+                Err(error) => self.report(Some(error.to_string().into()), cx),
             }
         }
         if resync {

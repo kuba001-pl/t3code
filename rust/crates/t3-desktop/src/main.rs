@@ -5,6 +5,7 @@ mod i18n;
 mod activity;
 mod add_project;
 mod add_to_machine;
+mod alert;
 mod announce;
 mod approval;
 mod assets;
@@ -18,8 +19,10 @@ mod callouts;
 mod chat_header;
 mod chat_images;
 mod chips;
+mod citation;
 mod clone_url;
 mod code_block;
+mod codex_directives;
 mod composer;
 mod context_menu;
 mod copy_reference;
@@ -47,6 +50,7 @@ mod guest_share;
 mod highlight;
 mod issues;
 mod keybindings;
+mod link_menu;
 mod linked_items;
 mod list_states;
 mod locale;
@@ -57,6 +61,7 @@ mod mentions;
 mod menu;
 mod message_footer;
 mod minimap;
+mod missing_folder;
 mod model_name;
 mod motion;
 mod notify;
@@ -71,6 +76,7 @@ mod prefs;
 mod preview;
 mod project_groups;
 mod project_icon;
+mod provider_banner;
 mod pull_requests;
 mod qr;
 mod reactions;
@@ -150,6 +156,7 @@ actions!(
         SettleThread,
         /// `chat.find`.
         FindInThread,
+        CiteSelection,
         PinThread,
         CopyReference,
         UndoThreadAction,

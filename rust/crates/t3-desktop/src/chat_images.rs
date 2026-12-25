@@ -145,7 +145,7 @@ fn sound(picture: &Picture, source: &Source, cx: &App) -> AudioSlot {
         place: Place::Text,
         read,
         open: file.flatten().map(|file| {
-            let open: Open = Rc::new(move |_, cx| crate::file_link::open(&file, None, cx));
+            let open: Open = Rc::new(move |_, cx| crate::file_link::open(&file, cx));
             open
         }),
     }
@@ -168,23 +168,41 @@ fn short(url: &str) -> &str {
 
 /// Whether `url` is a picture as far as its name tells: a file is one only by its extension.
 fn shows(url: &str) -> bool {
-    let address = Source::address(url).is_some();
+    names_picture(url) || (Source::address(url).is_some() && !names_sound_or_film(url))
+}
+
+fn extension(url: &str) -> Option<String> {
     let path = url.split(['?', '#']).next().unwrap_or(url);
-    let extension = path
-        .rsplit('/')
+    path.rsplit('/')
         .next()
         .and_then(|name| name.rsplit_once('.'))
-        .map(|(_, extension)| extension.to_ascii_lowercase());
-    match extension.as_deref() {
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+}
+
+pub fn names_picture(url: &str) -> bool {
+    matches!(
+        extension(url).as_deref(),
         Some(
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "avif" | "tif"
-            | "tiff",
-        ) => true,
-        Some("mp4" | "webm" | "mov" | "m4v" | "mp3" | "wav" | "m4a" | "ogg" | "opus" | "flac") => {
-            false
-        }
-        _ => address,
-    }
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "svg"
+                | "bmp"
+                | "ico"
+                | "avif"
+                | "tif"
+                | "tiff"
+        )
+    )
+}
+
+fn names_sound_or_film(url: &str) -> bool {
+    matches!(
+        extension(url).as_deref(),
+        Some("mp4" | "webm" | "mov" | "m4v" | "mp3" | "wav" | "m4a" | "ogg" | "opus" | "flac")
+    )
 }
 
 /// `classifyMarkdownImageSource`, for the thread on screen.

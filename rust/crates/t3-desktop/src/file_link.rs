@@ -11,14 +11,17 @@ use gpui_kit::component::text::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ClickEvent, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div,
+    App, ClickEvent, InteractiveElement, IntoElement, Modifiers, MouseButton, ParentElement,
+    Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
 
+use crate::link_menu::Target;
 use crate::prefs::dp;
 use crate::session::SessionHandle;
 use crate::ui::Tipped as _;
 use crate::ui::theme;
+
+mod lookup;
 
 const NODE: &str = "t3-file-link";
 
@@ -53,8 +56,9 @@ pub struct OpenFileLink {
 }
 
 struct FileRef {
+    /// As the message writes it, with its position.
+    written: SharedString,
     path: SharedString,
-    line: Option<usize>,
     label: SharedString,
 }
 
@@ -100,12 +104,10 @@ pub fn spoken_link(label: &str, url: &str) -> Option<Spoken> {
 
 /// A path with an optional position, and how its chip names it.
 fn reference(code: &str) -> FileRef {
-    let mut at = None;
     let (path, line) = match POSITION.captures(code) {
         Some(found) => {
             let number = |index: usize| found.get(index).map(|m| m.as_str());
             let line = number(1).or(number(4));
-            at = line.and_then(|line| line.parse().ok());
             let column = number(2).or(number(5));
             let end = number(3).or(number(6));
             let suffix = line.map(|line| match (end, column) {
@@ -132,29 +134,194 @@ fn reference(code: &str) -> FileRef {
         None => base.to_owned(),
     };
     FileRef {
+        written: code.to_owned().into(),
         path: path.to_owned().into(),
-        line: at,
         label: label.into(),
     }
 }
 
-/// Shows `path` in the right panel.
-pub fn open(path: &str, line: Option<usize>, cx: &mut App) {
+/// Where a file a message names is on the thread's machine (`resolvePathLinkTarget`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub path: String,
+    pub line: Option<usize>,
+    column: Option<usize>,
+}
+
+impl Place {
+    pub fn of(written: &str, root: &str) -> Self {
+        let found = POSITION.captures(written);
+        let number = |one: usize, other: usize| {
+            let found = found.as_ref()?;
+            let digits = found.get(one).or_else(|| found.get(other))?;
+            digits.as_str().parse().ok().filter(|number| *number > 0)
+        };
+        let end = found.as_ref().and_then(|found| found.get(0));
+        let path = &written[..end.map_or(written.len(), |end| end.start())];
+        let drive = path.as_bytes().get(1) == Some(&b':');
+        let path = if let Some(rest) = path.strip_prefix("~/") {
+            home_of(root).map_or_else(|| path.to_owned(), |home| format!("{home}/{rest}"))
+        } else if path.starts_with(['/', '\\']) || drive || root.is_empty() {
+            path.to_owned()
+        } else {
+            let mut rest = path;
+            while let Some(shorter) = rest.strip_prefix("./") {
+                rest = shorter;
+            }
+            format!("{}/{rest}", root.trim_end_matches('/'))
+        };
+        Self {
+            path,
+            line: number(1, 4),
+            column: number(2, 5),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        let path = self.path.trim_end_matches(['/', '\\']);
+        path.rsplit(['/', '\\']).next().unwrap_or(path)
+    }
+
+    /// The path from the workspace's folder, for a file in it.
+    pub fn inside(&self, root: &str) -> Option<&str> {
+        let rest = self.path.strip_prefix(root.trim_end_matches('/'))?;
+        rest.strip_prefix('/').filter(|_| !root.is_empty())
+    }
+
+    /// `path` with this place's position (`formatFilePathPosition`).
+    pub fn at(&self, path: &str) -> String {
+        match (self.line, self.column) {
+            (Some(line), Some(column)) => format!("{path}:{line}:{column}"),
+            (Some(line), None) => format!("{path}:{line}"),
+            (None, _) => path.to_owned(),
+        }
+    }
+}
+
+/// `inferHomeFromCwd`.
+fn home_of(root: &str) -> Option<String> {
+    if root == "/root" || root.starts_with("/root/") {
+        return Some("/root".into());
+    }
+    let mut parts = root.split('/').skip(1);
+    let above = parts
+        .next()
+        .filter(|above| ["Users", "home"].contains(above))?;
+    let user = parts.next().filter(|user| !user.is_empty())?;
+    Some(format!("/{above}/{user}"))
+}
+
+/// Finds the file a message means, then goes on with where it is: a name alone, or a path from
+/// a folder of the workspace, is looked for in the project.
+pub fn locate(written: &str, cx: &mut App, then: impl FnOnce(Place, &mut App) + 'static) {
     let session = cx.global::<SessionHandle>().0.clone();
-    session.update(cx, |session, cx| {
-        let root = session.workspace_folder().unwrap_or_default();
-        let inside = path
-            .strip_prefix(root.trim_end_matches('/'))
-            .and_then(|rest| rest.strip_prefix('/'))
-            .filter(|_| !root.is_empty());
-        let path = inside.unwrap_or(path);
-        let path = path.strip_prefix("./").unwrap_or(path).to_owned();
-        cx.emit(OpenFileLink { path, line });
+    let read = session.read(cx);
+    let root = read.workspace_folder().unwrap_or_default();
+    let place = Place::of(written, &root);
+    let position = POSITION
+        .find(written)
+        .map_or(written.len(), |at| at.start());
+    let named = written[..position].trim().to_owned();
+    let client = read.client().filter(|_| lookup::may_be_elsewhere(&named));
+    let Some(client) = client.cloned().filter(|_| !root.is_empty()) else {
+        return then(place, cx);
+    };
+    let selection = read.selection.clone();
+    let project = read.current_project(cx);
+    let others = (read.shell.projects.iter())
+        .filter(|other| Some(&other.id) != project.as_ref())
+        .map(|other| other.workspace_root.clone())
+        .filter(|other| *other != root)
+        .collect();
+    let found = crate::bridge::spawn(lookup::find(client, named, root, others));
+    cx.spawn(async move |cx| {
+        let found = found.await.flatten();
+        cx.update(|cx| {
+            // Another thread is on screen now, and has another panel.
+            if session.read(cx).selection != selection {
+                return;
+            }
+            let path = found.unwrap_or_else(|| place.path.clone());
+            then(Place { path, ..place }, cx);
+        });
+    })
+    .detach();
+}
+
+/// Shows a file in the right panel.
+pub fn open(written: &str, cx: &mut App) {
+    locate(written, cx, |place, cx| {
+        let session = cx.global::<SessionHandle>().0.clone();
+        session.update(cx, |session, cx| {
+            let root = session.workspace_folder().unwrap_or_default();
+            let path = place.inside(&root).unwrap_or(&place.path).to_owned();
+            let line = place.line;
+            cx.emit(OpenFileLink { path, line });
+        });
     });
 }
 
+/// Opens a file in the preferred editor of the thread's machine, at its line.
+pub fn edit(session: &gpui_kit::Entity<crate::session::Session>, place: &Place, cx: &mut App) {
+    session.update(cx, |session, cx| {
+        let Some(editor) = session.editor_choice(cx).preferred else {
+            return;
+        };
+        let target = if editor == "file-manager" {
+            place.path.clone()
+        } else {
+            place.at(&place.path)
+        };
+        let payload = serde_json::json!({ "cwd": target, "editor": editor });
+        session.open_on_host(payload, crate::i18n::t("Unable to open file"), cx);
+    });
+}
+
+/// A click on a file chip (`shouldOpenMarkdownFileLinkInEditor`): in the panel, or with the
+/// platform's modifier in the editor.
+pub fn pressed(written: &str, event: &ClickEvent, cx: &mut App) {
+    let keys = event.modifiers();
+    let elsewhere = if cfg!(target_os = "macos") {
+        keys.platform && !keys.control
+    } else {
+        keys.control && !keys.platform
+    };
+    let session = cx.global::<SessionHandle>().0.clone();
+    if !elsewhere || !session.read(cx).on_this_machine() {
+        return open(written, cx);
+    }
+    locate(written, cx, move |place, cx| edit(&session, &place, cx));
+}
+
+pub fn menu(target: Target, at: Point<Pixels>, cx: &mut App) {
+    let session = cx.global::<SessionHandle>().0.clone();
+    session.update(cx, |_, cx| cx.emit(crate::link_menu::Open { target, at }));
+}
+
+/// `useOpenChangeRequestLink`: a pull request opens in the panel of the thread it is read in.
+fn open_pull_request(url: &str, event: &ClickEvent, cx: &mut App) -> bool {
+    let keys = event.modifiers();
+    let external = keys.platform || keys.control || keys.shift || keys.alt;
+    let setting = crate::settings::store::client_value("pullRequestLinksOpenInApp", cx);
+    if external || event.is_middle_click() || setting == serde_json::Value::Bool(false) {
+        return false;
+    }
+    let session = cx.global::<SessionHandle>().0.clone();
+    let crate::session::Selection::Thread(thread_id) = session.read(cx).selection.clone() else {
+        return false;
+    };
+    if crate::pr_detail::PrRef::from_url("", url).is_none() {
+        return false;
+    }
+    let url = url.to_owned();
+    session.update(cx, |_, cx| {
+        cx.emit(crate::session::OpenPullRequest { thread_id, url });
+    });
+    true
+}
+
 /// A click on a link in a message: a file opens in the panel, anything else as a page.
-pub fn follow(url: &str, _: &ClickEvent, cx: &mut App) {
+pub fn follow(url: &str, event: &ClickEvent, cx: &mut App) {
     let file = if url
         .get(..7)
         .is_some_and(|s| s.eq_ignore_ascii_case("file://"))
@@ -166,24 +333,30 @@ pub fn follow(url: &str, _: &ClickEvent, cx: &mut App) {
     } else {
         crate::chips::link_file(url).filter(|path| !path.starts_with(['#', '?']))
     };
+    let page = url.starts_with("http://") || url.starts_with("https://");
     let Some(file) = file else {
-        if url.contains(':') {
+        if event.is_right_click() {
+            if page {
+                menu(Target::Page(url.to_owned()), event.position(), cx);
+            }
+        } else if page
+            && crate::chat_images::names_picture(url)
+            && event.modifiers() == Modifiers::none()
+        {
+            if let Some(source) = crate::chat_images::source_of(url, cx) {
+                let name = Place::of(url, "").name().to_owned();
+                crate::pictures::open(vec![(source.clone(), name)], &source, cx);
+            }
+        } else if url.contains(':') && !open_pull_request(url, event, cx) {
             cx.open_url(url);
         }
         return;
     };
-    let (path, line) = match POSITION.captures(&file) {
-        Some(found) => {
-            let line = found.get(1).or_else(|| found.get(4));
-            let start = found.get(0).map_or(file.len(), |of| of.start());
-            (
-                &file[..start],
-                line.and_then(|line| line.as_str().parse().ok()),
-            )
-        }
-        None => (file.as_str(), None),
-    };
-    open(path, line, cx);
+    if event.is_right_click() {
+        menu(Target::File(file), event.position(), cx);
+    } else {
+        pressed(&file, event, cx);
+    }
 }
 
 /// `isMarkdownFileLinkLabel` with the chip it makes: a link whose words are the file it leads to.
@@ -250,9 +423,11 @@ impl MarkdownPlugin for FileLinks {
             return div().child(node.as_text().to_owned()).into_any_element();
         };
         let ink = crate::chips::ink_of(&file.path, theme);
-        let path = file.path.clone();
+        let written = file.written.clone();
+        let root = cx.global::<SessionHandle>().0.read(cx).workspace_folder();
+        let place = Place::of(&written, &root.unwrap_or_default());
         div()
-            .id(SharedString::from(format!("file-link-{path}")))
+            .id(SharedString::from(format!("file-link-{written}")))
             .flex()
             .items_center()
             .gap(dp(2.8))
@@ -265,13 +440,17 @@ impl MarkdownPlugin for FileLinks {
             .child(file.label.clone())
             .cursor_pointer()
             .on_click({
-                let (path, line) = (path.clone(), file.line);
-                move |_, _, cx| {
+                let written = written.clone();
+                move |event, _, cx| {
                     cx.stop_propagation();
-                    open(&path, line, cx);
+                    pressed(&written, event, cx);
                 }
             })
-            .tip(path)
+            .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                cx.stop_propagation();
+                menu(Target::File(written.to_string()), event.position, cx);
+            })
+            .tip(place.at(&place.path))
             .into_any_element()
     }
 
@@ -288,10 +467,25 @@ impl MarkdownPlugin for FileLinks {
 
 #[cfg(test)]
 mod tests {
-    use super::candidate;
+    use super::{Place, candidate};
 
     fn label(code: &str) -> Option<String> {
         candidate(code).map(|file| file.label.to_string())
+    }
+
+    #[test]
+    fn places_files_on_the_machine() {
+        let at = |written: &str| {
+            let place = Place::of(written, "/home/me/app");
+            place.at(&place.path)
+        };
+        assert_eq!(at("./src/a.rs:4:2"), "/home/me/app/src/a.rs:4:2");
+        assert_eq!(at("src/a.rs#L3-L9"), "/home/me/app/src/a.rs:3");
+        assert_eq!(at("~/notes.md"), "/home/me/notes.md");
+        assert_eq!(at("/etc/hosts"), "/etc/hosts");
+        let place = Place::of("src/a.rs:4", "/home/me/app/");
+        assert_eq!(place.inside("/home/me/app/"), Some("src/a.rs"));
+        assert_eq!(place.inside("/home/me/ap"), None);
     }
 
     #[test]

@@ -27,12 +27,21 @@ use crate::toast::{self, Kind, Toast};
 use crate::ui::{Tipped as _, icon};
 use crate::usage::compact::{self, Report};
 
-const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/#settings/Usage";
-const CHATGPT_LIMIT: &str = "subscription_sharing_usage_limit_exceeded";
-const CHATGPT_WORKSPACE_LIMIT: &str =
+pub const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/#settings/Usage";
+pub const CHATGPT_LIMIT: &str = "subscription_sharing_usage_limit_exceeded";
+pub const CHATGPT_WORKSPACE_LIMIT: &str =
     "subscription_sharing_workplace_individual_usage_limit_exceeded";
 /// OpenAI's partner guidelines fix this wording.
 const ADMIN_REQUEST: &str = "I've reached the limit for using my ChatGPT plan in T3 Code. Could you increase our workspace's usage limits so I can continue?\n\nGo to admin.openai.com → Workspace → Usage limits. Thank you!";
+
+pub fn copy_admin_request(cx: &mut App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(ADMIN_REQUEST.into()));
+    let copied = Toast::new(Kind::Success, t("Request copied"));
+    toast::show(
+        copied.description(t("Send it to your workspace admin.")),
+        cx,
+    );
+}
 
 #[derive(Default)]
 pub(super) struct Banners {
@@ -287,12 +296,7 @@ impl Composer {
                 t("You've reached your workspace's limit for using your ChatGPT plan in other apps.")
                     .to_owned(),
                 notice_button("limit-ask-admin", t("Copy request for admin"), theme).on_click(
-                    |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(ADMIN_REQUEST.into()));
-                        let text = t("Send it to your workspace admin.");
-                        let copied = Toast::new(Kind::Success, t("Request copied"));
-                        toast::show(copied.description(text), cx);
-                    },
+                    |_, _, cx| copy_admin_request(cx),
                 ),
             )
         } else {
@@ -449,6 +453,14 @@ impl Composer {
         }
         let key = format!("{thread}:{ran_on}:{current}");
         Some((ran_on, current, cwd, key))
+    }
+
+    /// The turn that is sent now takes the thread to the branch its checkout is on.
+    pub(super) fn note_branch(&self, cx: &mut Context<Self>) {
+        let moved = self.mismatch(cx).map(|(_, current, ..)| current);
+        let moved = self.open_thread(cx).zip(moved);
+        self.session
+            .update(cx, |session, _| session.moved_branch = moved);
     }
 
     /// The composer's focus says nothing about the user's intent, so the notice waits for a

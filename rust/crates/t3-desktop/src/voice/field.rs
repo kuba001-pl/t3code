@@ -4,9 +4,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui_kit::component::input::TextareaState;
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement, IntoElement as _,
     ParentElement, SharedString, Styled as _, Subscription, Window, deferred, div,
 };
 use t3_client::t3_protocol::common::ProjectId;
@@ -160,52 +159,59 @@ impl Field {
         })
     }
 
-    /// `TextFieldDictationCover`: the level in the place of an empty field, or over one that has
-    /// text.
-    pub fn cover<E: ParentElement + IntoElement>(
-        &self,
-        field: E,
-        pad: f32,
-        theme: &Theme,
-        cx: &App,
-    ) -> E {
-        let seen = self.target.as_ref().zip(handle(cx));
-        let shows = seen.map(|(target, voice)| {
-            let voice = voice.read(cx);
-            let seen = voice.view(&target.owner, false);
-            (seen.phase, seen.covers_draft(), seen.level_floats())
-        });
-        let (Some((phase, covers, floats)), Some(meter)) = (shows, &self.meter) else {
+    /// The meter, and whether it stands in for the empty field or beside its text.
+    fn level(&self, cx: &App) -> Option<(&Entity<Meter>, Phase, bool, bool)> {
+        let voice = handle(cx)?;
+        let seen = voice.read(cx).view(&self.target.as_ref()?.owner, false);
+        Some((
+            self.meter.as_ref()?,
+            seen.phase,
+            seen.covers_draft(),
+            seen.level_floats(),
+        ))
+    }
+
+    /// The level beside the controls, while the field has text.
+    pub fn compact_level(&self, cx: &App) -> Option<AnyElement> {
+        let (meter, phase, _, floats) = self.level(cx)?;
+        let line = level_row(meter, phase).h(dp(20.)).min_w(dp(24.)).flex_1();
+        floats.then(|| line.into_any_element())
+    }
+
+    /// The level in the place of an empty field.
+    pub fn cover_empty<E: ParentElement>(&self, field: E, pad: f32, cx: &App) -> E {
+        let Some((meter, phase, covers, _)) = self.level(cx) else {
             return field;
         };
-        field
-            .when(covers, |field| {
-                field.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .px(dp(pad))
-                        .child(level_row(meter, phase)),
-                )
-            })
-            .when(floats, |field| {
-                field.child(
-                    deferred(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom_full()
-                            .mb_1()
-                            .flex()
-                            .justify_center()
-                            .child(level_pill(meter, phase, theme)),
-                    )
-                    .with_priority(2),
-                )
-            })
+        let level = covers.then(|| {
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .px(dp(pad))
+                .child(level_row(meter, phase))
+        });
+        field.children(level)
+    }
+
+    /// `TextFieldDictationCover`: the level in the place of an empty field, or over one that has
+    /// text.
+    pub fn cover<E: ParentElement>(&self, field: E, pad: f32, theme: &Theme, cx: &App) -> E {
+        let field = self.cover_empty(field, pad, cx);
+        let Some((meter, phase, _, true)) = self.level(cx) else {
+            return field;
+        };
+        let pill = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_full()
+            .mb_1()
+            .flex()
+            .justify_center()
+            .child(level_pill(meter, phase, theme));
+        field.child(deferred(pill).with_priority(2))
     }
 
     /// Lets the shortcut dictate into this field while it has the focus.

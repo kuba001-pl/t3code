@@ -29,7 +29,7 @@ use crate::ui::{Tipped, icon, popup, theme};
 const CONDENSE_AT: f32 = 108. + 32.;
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Outline,
     Primary,
     Ghost,
@@ -39,7 +39,7 @@ pub(super) enum Kind {
 
 /// `Button size="xs"`: 24px, `px-[7px]` inside a 1px border, 12px medium text, 14px icons
 /// pulled in by `-mx-0.5`.
-pub(super) fn xs_button(
+pub(crate) fn xs_button(
     id: impl Into<ElementId>,
     icon_name: Option<&'static str>,
     label: Option<SharedString>,

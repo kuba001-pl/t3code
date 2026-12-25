@@ -243,7 +243,28 @@ pub fn about(
     let open_url = |url: &'static str| {
         move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| cx.open_url(url)
     };
-    let app = vec![
+    let primary = view.host.read(cx).primary();
+    let usage_data = match primary.telemetry_off() {
+        None => t("How we handle your data, including the pseudonymous product usage data T3 Code collects.").to_owned(),
+        Some(off) => tr!("How we handle your data. {telemetryOff}", telemetryOff = off),
+    };
+    let policy = &primary.server_config["managedPolicy"];
+    let managed = policy["organization"].as_str().map(|organization| {
+        let row = Row::new(t("Organization")).description(tr!(
+            "This environment is managed by {organization}. Some settings and features follow its policy.",
+            organization
+        ));
+        match policy["supportUrl"].as_str().map(str::to_owned) {
+            Some(url) => row.control(
+                widgets::outline_button("managed-support", None, t("Get help"), false, theme)
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
+            ),
+            None => row,
+        }
+        .render(theme)
+    });
+    let mut app: Vec<AnyElement> = managed.into_iter().collect();
+    app.extend([
         Row::new("")
             .title_element(version_title)
             .description(t("Current version of the application."))
@@ -293,19 +314,19 @@ pub fn about(
                 ),
             )
             .render(theme),
-    ];
+    ]);
     let legal = vec![
         Row::new(title("privacy-policy"))
-            .description(
-                t("How we handle your data, including the pseudonymous product usage data T3 Code collects."),
-            )
+            .description(usage_data)
             .control(
                 widgets::outline_button("privacy-policy", None, t("View policy"), false, theme)
                     .on_click(open_url("https://t3.codes/privacy-policy")),
             )
             .render(theme),
         Row::new(title("open-source-licenses"))
-            .description(t("Notices for dependencies, assets, and optional tools used by T3 Code."))
+            .description(t(
+                "Notices for dependencies, assets, and optional tools used by T3 Code.",
+            ))
             .control(
                 widgets::outline_button("view-licenses", None, t("View licenses"), false, theme)
                     .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Licenses, cx))),

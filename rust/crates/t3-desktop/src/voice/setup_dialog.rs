@@ -488,6 +488,7 @@ impl Render for SetupDialog {
             .justify_center()
             .p_4()
             .bg(crate::ui::backdrop(theme))
+            .child(crate::ui::frost())
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,

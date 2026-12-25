@@ -737,7 +737,7 @@ pub(super) fn own_model(
         super::threads::usable_model(session, held, !guide)
     };
     let usable = !start.is_null();
-    let picker = (on && usable).then(|| view.model_picker(id, key, false, theme, cx));
+    let picker = (on && usable).then(|| view.model_control(id, key, false, theme, cx));
     let toggle = widgets::switch(
         SharedString::from(format!("{id}-switch")),
         on,

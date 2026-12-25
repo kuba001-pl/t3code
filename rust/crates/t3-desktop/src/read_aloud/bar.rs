@@ -271,7 +271,7 @@ impl Render for Bar {
 
 /// A reply's markdown as the chat draws it, which the highlight counts in.
 pub fn shown(text: &str) -> SharedString {
-    crate::math::prepare(&crate::callouts::insights(text))
+    crate::codex_directives::prepare(&crate::callouts::insights(text))
         .into_owned()
         .into()
 }

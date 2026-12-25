@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use gpui_kit::base::text::{CaretAffinity, RangeHighlight, RenderedText, TextViewState as State};
 use gpui_kit::{
-    AnyElement, App, Bounds, Element, ElementId, Entity, GlobalElementId, HighlightStyle,
+    AnyElement, App, Bounds, Element, ElementId, Entity, GlobalElementId, HighlightStyle, Hsla,
     InspectorElementId, IntoElement, LayoutId, Pixels, Point, ScrollHandle, SharedString,
     WeakEntity, Window, rgb,
 };
@@ -104,7 +104,7 @@ impl Painting {
         hits(query, &text).partition_point(|hit| hit.end <= below.start)
     }
 
-    fn colors(selected: bool) -> (gpui_kit::Hsla, gpui_kit::Hsla) {
+    fn colors(selected: bool) -> (Hsla, Hsla) {
         let background = if selected { 0xee_a5_2b } else { 0xff_de_8b };
         (rgb(background).into(), rgb(0x21_18_0a).into())
     }
@@ -166,11 +166,15 @@ fn source_of(text: &RenderedText, at: usize) -> usize {
     low.min(source.len())
 }
 
+/// A passage marked for another reason, and its colour.
+pub type Passage = (Range<usize>, Hsla);
+
 /// What one text view paints.
 #[derive(Default)]
 struct Painted {
     by: Option<Rc<Painting>>,
     marks: Option<Marks>,
+    passage: Option<Passage>,
     dark: bool,
     text: Option<RenderedText>,
     hits: Rc<[Range<usize>]>,
@@ -180,6 +184,7 @@ struct Painted {
 pub struct InCard {
     painting: Option<Rc<Painting>>,
     marks: Option<Marks>,
+    passage: Option<Passage>,
     text: RenderedText,
     hits: Rc<[Range<usize>]>,
     /// The selected match, when it is in this message.
@@ -212,6 +217,7 @@ fn paint(
     state: &Entity<State>,
     painting: Option<&Rc<Painting>>,
     marks: Option<&Marks>,
+    passage: Option<Passage>,
     selected: Option<usize>,
     sideways: Option<&ScrollHandle>,
     window: &mut Window,
@@ -230,6 +236,7 @@ fn paint(
             _ => false,
         }
         && last.marks.as_ref() == marks
+        && last.passage == passage
         && last.dark == dark;
     let found = if is_painted {
         last.hits.clone()
@@ -243,8 +250,10 @@ fn paint(
             let (background, ink) = Painting::colors(selected == Some(index));
             RangeHighlight::new(range.clone(), background).ink(ink)
         });
-        // Find paints over read aloud where they overlap.
-        let highlights: Vec<_> = read.into_iter().flatten().chain(found_marks).collect();
+        let marked = (passage.clone()).map(|(range, color)| RangeHighlight::new(range, color));
+        // Find paints over the others where they overlap.
+        let highlights = read.into_iter().flatten().chain(marked).chain(found_marks);
+        let highlights: Vec<_> = highlights.collect();
         state.update(cx, |state, cx| {
             state.set_hit_testable(true, cx);
             // The ranges are the text's own, so they are never refused.
@@ -263,6 +272,7 @@ fn paint(
             *painted = Painted {
                 by: painting.cloned(),
                 marks: marks.cloned(),
+                passage: passage.clone(),
                 dark,
                 text: Some(text.clone()),
                 hits: found.clone(),
@@ -273,6 +283,7 @@ fn paint(
     InCard {
         painting: painting.cloned(),
         marks: marks.cloned(),
+        passage,
         text,
         hits: found,
         selected,
@@ -309,11 +320,13 @@ pub fn message_text(
     before: usize,
     painting: Option<&Rc<Painting>>,
     marks: Option<&Marks>,
+    passage: impl FnOnce(&Entity<State>, &mut App) -> Option<Passage>,
     window: &mut Window,
     cx: &mut App,
 ) -> (Entity<State>, Option<InCard>) {
     let state = text_state(id, source, window, cx);
-    if painting.is_none() && marks.is_none() {
+    let passage = passage(&state, cx);
+    if painting.is_none() && marks.is_none() && passage.is_none() {
         unpaint(id, &state, window, cx);
         return (state, None);
     }
@@ -326,7 +339,9 @@ pub fn message_text(
             .then(|| painting.occurrence.checked_sub(before))
             .flatten()
     });
-    let within = paint(id, &state, painting, marks, selected, None, window, cx);
+    let within = paint(
+        id, &state, painting, marks, passage, selected, None, window, cx,
+    );
     (state, Some(within))
 }
 
@@ -338,6 +353,14 @@ impl InCard {
         let card = self.text.range_for_source(source)?;
         let first = self.hits.partition_point(|hit| hit.start < card.start);
         (card.contains(&hit.start)).then(|| selected - first)
+    }
+
+    /// The part of the marked passage that is in the card drawn from `source`.
+    fn passage_in(&self, source: &Range<usize>) -> Option<Passage> {
+        let (passage, color) = self.passage.as_ref()?;
+        let card = self.text.range_for_source(source.clone())?;
+        let (from, to) = (passage.start.max(card.start), passage.end.min(card.end));
+        (from < to).then(|| (from - card.start..to - card.start, *color))
     }
 
     /// What is read of the code drawn from `source`, in the text `card` its card holds.
@@ -378,7 +401,7 @@ pub fn is_selected(source: Option<Range<usize>>) -> bool {
 }
 
 /// The tint of what is drawn whole from `source`, such as a formula, while it is read.
-pub fn tint(source: Option<Range<usize>>, cx: &App) -> Option<gpui_kit::Hsla> {
+pub fn tint(source: Option<Range<usize>>, cx: &App) -> Option<Hsla> {
     let source = source?;
     MESSAGE.with_borrow(|message| {
         let reading = message.as_ref()?.marks.as_ref()?.reading.as_ref()?;
@@ -408,7 +431,8 @@ pub fn card_text(
         return state;
     };
     let marks = (source.as_ref()).and_then(|source| message.read_in(source, text));
-    if message.painting.is_none() && marks.is_none() {
+    let passage = (source.as_ref()).and_then(|source| message.passage_in(source));
+    if message.painting.is_none() && marks.is_none() && passage.is_none() {
         unpaint(id, &state, window, cx);
         return state;
     }
@@ -418,6 +442,7 @@ pub fn card_text(
         &state,
         message.painting.as_ref(),
         marks.as_ref(),
+        passage,
         selected,
         Some(sideways),
         window,

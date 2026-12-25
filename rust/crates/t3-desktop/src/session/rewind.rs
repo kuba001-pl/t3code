@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use gpui_kit::{Context, Entity, EventEmitter, SharedString, Task};
+use gpui_kit::{Context, Entity, EventEmitter, Task};
 use serde_json::{Value, json};
 use t3_client::Client;
 use t3_client::store::ThreadDetail;
@@ -272,8 +272,7 @@ impl Session {
             None
         };
         if let Some(refusal) = refusal {
-            self.notice = Some(SharedString::from(refusal));
-            cx.notify();
+            self.report(Some(refusal.into()), cx);
             return;
         }
         let files = detail.thread.worktree_path.is_some()
@@ -293,11 +292,10 @@ impl Session {
     }
 
     pub fn rewind(&mut self, target: Target, restore_files: bool, cx: &mut Context<Self>) {
-        self.notice = None;
+        self.report(None, cx);
         if let Err(error) = self.start_rewind(target, restore_files, cx) {
-            self.notice = Some(error.into());
+            self.report(Some(error.into()), cx);
         }
-        cx.notify();
     }
 
     fn start_rewind(
@@ -516,7 +514,7 @@ impl Session {
                     focus: true,
                 });
             }
-            Err(error) => self.notice = Some(error.into()),
+            Err(error) => self.fail(&rewinding.thread, error, cx),
         }
         cx.notify();
     }

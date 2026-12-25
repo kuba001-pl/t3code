@@ -772,6 +772,7 @@ impl Render for CustomSnooze {
             .justify_center()
             .p_4()
             .bg(crate::ui::backdrop(&theme))
+            .child(crate::ui::frost())
             .occlude()
             .track_focus(&self.focus)
             .on_mouse_down(

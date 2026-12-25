@@ -5,7 +5,7 @@ use gpui_kit::base::slider::{SliderIndicator, SliderState, SliderThumb, SliderTr
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, BoxShadow, Div, ElementId, Entity, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ParentElement, ScrollHandle, SharedString, Stateful,
+    IntoElement, ParentElement, Pixels, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled, Window, div, point, px, relative,
 };
 
@@ -837,6 +837,64 @@ fn ghost_colored(
                 .map(|name| icon(name, dp(icon_size), theme.muted_foreground).mx(dp(ICON_INSET))),
         )
         .children(label);
+    tabbed(control, theme)
+}
+
+/// `Button size="sm" variant="ghost"` with an icon and a text.
+pub fn ghost_small(
+    id: impl Into<ElementId>,
+    icon_name: &'static str,
+    label: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    ghost_colored(
+        id,
+        Some(icon_name),
+        16.,
+        Some(label.into()),
+        28.,
+        theme.foreground,
+        theme,
+    )
+    .px(dp(10.))
+    .text_sm()
+    .line_height(dp(20.))
+}
+
+/// How wide `ghost_small` is with `label`.
+pub fn ghost_small_width(label: &str, window: &Window) -> Pixels {
+    crate::ui::text_width(label, dp(14.), window) + dp(2. * 10. + 16. + 2. * ICON_INSET + 6.)
+}
+
+/// `Button size="sm"`: the filled one, with an icon after its text.
+pub fn primary_small(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    trailing: Option<&'static str>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let (hover, ink) = (theme.primary_hover, theme.primary_foreground);
+    let control = div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap(dp(6.))
+        .h(dp(28.))
+        .px(dp(9.))
+        .rounded(radius())
+        .border_1()
+        .border_color(theme.primary)
+        .bg(theme.primary)
+        .text_sm()
+        .line_height(dp(20.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(ink)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .child(label)
+        .children(trailing.map(|name| icon(name, dp(14.), ink).mx(dp(ICON_INSET))));
     tabbed(control, theme)
 }
 

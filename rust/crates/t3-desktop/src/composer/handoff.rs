@@ -22,19 +22,23 @@ impl Composer {
         if session.grants.deny("orchestration:operate") {
             return Some(t("This connection cannot change threads.").into());
         }
-        if let Some(reason) = session.clone_block() {
-            return Some(reason.into());
+        // Saving a queued message sends nothing.
+        if self.editing.is_none() && session.missing_folder().is_some() {
+            return Some(t("Workspace folder missing").into());
         }
-        let Selection::Thread(id) = &session.selection else {
-            return None;
+        let handoff = || {
+            let Selection::Thread(id) = &session.selection else {
+                return None;
+            };
+            let handoff = session.shell.threads.get(id)?.extra.get("handoff")?;
+            let machine = text(&handoff["label"]);
+            match handoff["state"].as_str()? {
+                "departing" => Some(tr!("Moving to {machine}", machine)),
+                "departed" => Some(tr!("Continues on {machine}", machine)),
+                _ => None,
+            }
         };
-        let handoff = session.shell.threads.get(id)?.extra.get("handoff")?;
-        let machine = text(&handoff["label"]);
-        match handoff["state"].as_str()? {
-            "departing" => Some(tr!("Moving to {machine}", machine)),
-            "departed" => Some(tr!("Continues on {machine}", machine)),
-            _ => None,
-        }
+        handoff().or_else(|| session.clone_block().map(Into::into))
     }
 
     /// `useProjectCloneBanner`: the open project is still being cloned, or its clone failed.

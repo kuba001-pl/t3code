@@ -3304,6 +3304,7 @@ pub(crate) fn link_picker<T: 'static>(
         .items_center()
         .justify_center()
         .bg(crate::ui::backdrop(theme))
+        .child(crate::ui::frost())
         .on_mouse_down(
             gpui_kit::MouseButton::Left,
             cx.listener(move |this, _, _, cx| {

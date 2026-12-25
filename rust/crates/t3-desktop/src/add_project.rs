@@ -15,6 +15,16 @@ pub fn is_browse_query(query: &str) -> bool {
         .any(|prefix| query.starts_with(prefix))
 }
 
+/// `getCloneDestinationForPickedFolder`: the clone's own folder in the one picked, unless that is it.
+pub fn clone_into(picked: &str, folder: &str) -> String {
+    let picked = picked.trim_end_matches('/');
+    if picked.rsplit('/').next() == Some(folder) {
+        picked.to_owned()
+    } else {
+        format!("{picked}/{folder}")
+    }
+}
+
 /// `getAddProjectInitialQuery`: `~/` unless the settings name a base directory.
 pub fn initial_query(base_directory: Option<&str>) -> String {
     let trimmed = base_directory.map(str::trim).unwrap_or_default();

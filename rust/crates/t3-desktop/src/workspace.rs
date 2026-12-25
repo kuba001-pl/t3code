@@ -112,6 +112,7 @@ pub struct Workspace {
     /// Names the draft that is dictated to while another one shows.
     voice_indicator: Entity<crate::voice::ui::Indicator>,
     voice_setup: Entity<crate::voice::setup_dialog::SetupDialog>,
+    link_menu: Entity<crate::link_menu::LinkMenu>,
     _voice_keys: gpui_kit::Subscription,
     /// The sidebar was open when Workflows collapsed it.
     sidebar_before_workflows: bool,
@@ -269,6 +270,20 @@ impl Workspace {
         let voice_indicator = cx.new(|cx| crate::voice::ui::Indicator::new(voice.clone(), cx));
         let voice_setup =
             cx.new(|cx| crate::voice::setup_dialog::SetupDialog::new(voice.clone(), window, cx));
+        let link_menu = cx.new(|cx| crate::link_menu::LinkMenu::new(session.clone(), window, cx));
+        cx.subscribe(&link_menu, |this, _, event, cx| {
+            this.right_panel.update(cx, |panel, cx| match event {
+                crate::link_menu::Request::TurnFile { run, path } => {
+                    panel.open(crate::right_panel::Surface::Diff, cx);
+                    let diff = panel.diff.clone();
+                    diff.update(cx, |diff, cx| diff.select_file(run, path, cx));
+                }
+                crate::link_menu::Request::Download(path) => {
+                    panel.files.update(cx, |files, cx| files.download(path, cx));
+                }
+            });
+        })
+        .detach();
         let composer = cx.new(|cx| Composer::new(session.clone(), window, cx));
         let sidebar = cx.new(|cx| Sidebar::new(session.clone(), window, cx));
         let branch_toolbar = cx.new(|cx| {
@@ -524,11 +539,27 @@ impl Workspace {
         cx.subscribe_in(
             &session,
             window,
+            |this, _, event: &crate::session::OpenProvider, window, cx| {
+                this.open_settings("/settings/providers", window, cx);
+                if let Some(settings) = &this.settings {
+                    let provider = event.0.clone();
+                    settings.update(cx, |settings, cx| {
+                        settings.selected_provider = Some(provider);
+                        cx.notify();
+                    });
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
             |this, _, event: &crate::session::OpenProjectSettings, window, cx| {
                 this.open_settings("/settings/projects", window, cx);
                 if let Some(settings) = &this.settings {
                     settings.update(cx, |settings, cx| {
                         settings.selected_project = Some(event.0.clone());
+                        settings.checkout = None;
                         cx.notify();
                     });
                 }
@@ -715,9 +746,21 @@ impl Workspace {
             &session,
             window,
             |this, _, event: &crate::session::RequestThreadMove, window, cx| {
-                let (thread, project) = (event.thread.clone(), event.project.clone());
+                let thread = event.thread.clone();
+                if let crate::session::Whereto::Folder(kind) = event.to {
+                    if this.palette.is_none() {
+                        this.toggle_palette(window, cx);
+                    }
+                    if let Some(palette) = this.palette.clone() {
+                        palette.update(cx, |palette, cx| {
+                            palette.choose_folder(thread, kind, window, cx);
+                        });
+                    }
+                    return;
+                }
+                let to = event.to.clone();
                 this.show_thread_dialog(window, cx, |session, window, cx| {
-                    crate::thread_move::MoveDialog::new(session, thread, project, window, cx)
+                    crate::thread_move::MoveDialog::new(session, thread, to, window, cx)
                 });
             },
         )
@@ -947,6 +990,7 @@ impl Workspace {
             voice,
             voice_indicator,
             voice_setup,
+            link_menu,
             _voice_keys: voice_keys,
             theme_editor: None,
             issues: None,
@@ -1499,6 +1543,25 @@ impl Workspace {
                     this.open_theme_editor(session.clone(), window, cx);
                 }
                 SettingsEvent::AddTheme => this.open_theme_add(window, cx),
+                SettingsEvent::SignIn { machine, server } => {
+                    let settings = this.settings.as_ref().map(Entity::downgrade);
+                    this.show_thread_dialog(window, cx, |session, window, cx| {
+                        let asked = (*machine, server.clone());
+                        crate::mcp_sign_in::SignInDialog::of_gateway(
+                            session,
+                            asked,
+                            move |cx| {
+                                let settings =
+                                    settings.as_ref().and_then(gpui_kit::WeakEntity::upgrade);
+                                if let Some(settings) = settings {
+                                    settings.update(cx, crate::settings::pages::tools::check);
+                                }
+                            },
+                            window,
+                            cx,
+                        )
+                    });
+                }
                 SettingsEvent::EditScript { project, script } => {
                     this.edit_project_script(project.clone(), script.as_ref(), window, cx);
                 }
@@ -1717,6 +1780,28 @@ impl Workspace {
                         let _ = this.update_in(cx, |this, window, cx| {
                             this.close_palette(false, window, cx);
                             this.set_project_icon(&path, cx);
+                        });
+                    })
+                    .detach();
+                }
+                PaletteEvent::BrowseFolder => {
+                    let picked = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+                        files: false,
+                        directories: true,
+                        multiple: false,
+                        prompt: None,
+                    });
+                    let palette = this.palette.clone();
+                    cx.spawn_in(window, async move |this, cx| {
+                        let Ok(Ok(Some(paths))) = picked.await else {
+                            return;
+                        };
+                        let _ = this.update(cx, |this, cx| {
+                            let asked = this.palette.clone().filter(|_| this.palette == palette);
+                            if let (Some(palette), Some(path)) = (asked, paths.first()) {
+                                let path = path.display().to_string();
+                                palette.update(cx, |palette, cx| palette.picked_folder(&path, cx));
+                            }
                         });
                     })
                     .detach();
@@ -2601,6 +2686,10 @@ impl Render for Workspace {
                     this.toggle_finder(true, window, cx);
                 }),
             )
+            .on_action(cx.listener(|this, _: &crate::CiteSelection, window, cx| {
+                let quotes = this.thread_view_entity.read(cx).quotes.clone();
+                quotes.update(cx, |quotes, cx| quotes.cite(window, cx));
+            }))
             .on_action(cx.listener(|this, _: &crate::FindInThread, window, cx| {
                 if this.palette.is_some() {
                     this.close_palette(false, window, cx);
@@ -2698,11 +2787,11 @@ impl Render for Workspace {
         let waiting = !session.has_several_machines() && session.client().is_none();
         match session.failure() {
             error if session.needs_pairing() => {
-                let error = session.pairing.error.clone().or(error);
+                let error = session.pairing.error.clone().or(error.cloned());
                 let busy = session.pairing.busy;
                 root.child(self.pairing_screen(error, busy, cx))
             }
-            Some(message) if waiting => root.child(self.failed_screen(message, cx)),
+            Some(message) if waiting => root.child(self.failed_screen(message.clone(), cx)),
             _ if self.welcome_open && session.client().is_some() => {
                 root.child(self.welcome.clone())
             }
@@ -2865,6 +2954,7 @@ impl Render for Workspace {
         )
         .children(self.theme_add.clone())
         .children(self.device_setup.clone())
+        .child(self.link_menu.clone())
         .child(self.voice_setup.clone())
         .child(self.voice_indicator.clone())
         .children(self.confirm_dialog(cx))

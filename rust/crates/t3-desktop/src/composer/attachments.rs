@@ -717,8 +717,7 @@ impl Composer {
             }
         }
         self.session.update(cx, |session, cx| {
-            session.notice = error.map(Into::into);
-            cx.notify();
+            session.report(error.map(Into::into), cx);
         });
         // `imageAttachmentsGetChips`: an image is named in the text once there is text.
         let chips = key.starts_with("question:")
@@ -856,8 +855,7 @@ impl Composer {
                 list.retain(|image| image.id != id);
                 self.attachments.held = false;
                 self.session.update(cx, |session, cx| {
-                    session.notice = Some(message.into());
-                    cx.notify();
+                    session.report(Some(message.into()), cx);
                 });
             }
         }

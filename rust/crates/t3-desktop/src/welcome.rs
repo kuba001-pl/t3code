@@ -368,6 +368,7 @@ impl Render for WelcomeView {
         let settings = session.server_settings.clone();
         let providers = session.providers.clone();
         let environment_label = session.environment_label().to_owned();
+        let telemetry_off = session.telemetry_off();
         let loaded = !providers.is_empty();
         let groups = group(&providers, &settings, loaded);
         if self.more_open.is_none()
@@ -728,9 +729,18 @@ impl Render for WelcomeView {
             );
 
         let link_color = fade(theme.muted_foreground, 0.7);
-        let [privacy_before, privacy_link, privacy_after] = crate::i18n::around(tr_pieces!(
-            "T3 Code collects pseudonymous product usage data to improve the app. To opt out, see the privacy policy."
-        ));
+        let [mut privacy_before, privacy_link, privacy_after] = crate::i18n::around(
+            if telemetry_off.is_some() {
+                tr_pieces!("See the privacy policy.")
+            } else {
+                tr_pieces!(
+                    "T3 Code collects pseudonymous product usage data to improve the app. To opt out, see the privacy policy."
+                )
+            },
+        );
+        if let Some(off) = telemetry_off {
+            privacy_before = format!("{off} {privacy_before}");
+        }
         let telemetry = div()
             .mt_auto()
             .pt_12()

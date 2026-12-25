@@ -18,7 +18,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 use t3_client::voice::{CLOUD, Endpoint, LONG, SHORT, VoiceError};
 
-pub use bar::{Bar, button, speed_label};
+pub use bar::{Bar, button, shown, speed_label};
 pub use follow::{Follower, Marks, colors, on_page, reply_id, scroll_watch};
 use playback::{Playback, State as Sound};
 pub use speech::Reading;

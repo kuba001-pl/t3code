@@ -1581,7 +1581,7 @@ fn combo_popup(
 }
 
 /// `ToggleGroup` (segmented): the schedule types.
-fn segmented(
+pub(super) fn segmented(
     options: Vec<(&'static str, &'static str, bool)>,
     current: &str,
     theme: &Theme,

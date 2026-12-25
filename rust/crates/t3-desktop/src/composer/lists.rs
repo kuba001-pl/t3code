@@ -1,6 +1,7 @@
 //! Lists that go on as they are typed (`composer-list-continuation.ts`): a new line starts the
 //! next item, an empty item ends the list, and Tab moves an item in and out.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// Text to put in place of `range`, and where the caret goes.
@@ -92,6 +93,117 @@ pub(super) fn marker(line: &str) -> Option<Marker<'_>> {
                 1
             },
     })
+}
+
+/// Where an item stands, in the widths of the web's lists: `.composer-tiptap ul`, `ol` and
+/// `ul[data-type="taskList"]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Place {
+    /// How many bullet lists the item is nested in.
+    pub depth: usize,
+    /// From the edge of the prompt to the marker's gutter, or to the checkbox.
+    pub left: f32,
+    /// The gutter the marker ends in; none for a checkbox.
+    pub gutter: f32,
+}
+
+const GUTTER: f32 = 20.;
+const CHECKBOX: f32 = 23.2;
+/// The width of a digit, `1ch`, at the prompt's 14px.
+const DIGIT: f32 = 8.7;
+
+/// The places of the items of `text`, by the start of their line.
+pub(super) fn places(text: &str) -> HashMap<usize, Place> {
+    struct Item {
+        at: usize,
+        content: usize,
+        parent: Option<usize>,
+        list: usize,
+        task: bool,
+        digits: Option<usize>,
+    }
+    let mut items: Vec<Item> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut lists: Vec<usize> = Vec::new();
+    let (mut at, mut after_blank) = (0, false);
+    for line in text.split('\n') {
+        let start = at;
+        at += line.len() + 1;
+        let blank = line.trim().is_empty();
+        let columns = width(line, 0);
+        let Some(item) = marker(line).filter(|item| item.spaced) else {
+            if after_blank && !blank {
+                open.retain(|item| items[*item].content <= columns);
+            }
+            after_blank = blank;
+            continue;
+        };
+        after_blank = false;
+        let mut sibling = None;
+        while let Some(last) = open.last().copied()
+            && items[last].content > columns
+        {
+            sibling = open.pop();
+        }
+        let digits = match item.kind {
+            Kind::Ordered(number, _) => Some(number.len() + 1),
+            Kind::Bullet(_) => None,
+        };
+        let task = item.task && digits.is_none();
+        let sibling = sibling
+            .map(|sibling| &items[sibling])
+            .filter(|sibling| sibling.digits.is_some() == digits.is_some() && sibling.task == task);
+        let list = match (sibling, digits) {
+            (Some(sibling), Some(digits)) => {
+                lists[sibling.list] = lists[sibling.list].max(digits);
+                sibling.list
+            }
+            (Some(sibling), None) => sibling.list,
+            (None, digits) => {
+                lists.push(digits.unwrap_or(0));
+                lists.len() - 1
+            }
+        };
+        let parent = open.last().copied();
+        open.push(items.len());
+        items.push(Item {
+            at: start,
+            content: item.content,
+            parent,
+            list,
+            task,
+            digits,
+        });
+    }
+    // An item's own text, which its nested lists start from, and the bullet lists around that.
+    let mut texts: Vec<(f32, usize)> = Vec::with_capacity(items.len());
+    let mut places = HashMap::with_capacity(items.len());
+    for item in &items {
+        let (edge, depth) = item.parent.map_or((0., 0), |parent| texts[parent]);
+        let inner = item.parent.is_some_and(|parent| items[parent].task);
+        #[allow(clippy::cast_precision_loss)]
+        let place = match (item.digits, item.task) {
+            (Some(_), _) => Place {
+                depth,
+                left: edge,
+                gutter: GUTTER.max((lists[item.list] + 1) as f32 * DIGIT),
+            },
+            (None, true) => Place {
+                depth,
+                left: edge + if inner { 22. } else { 0. },
+                gutter: 0.,
+            },
+            (None, false) => Place {
+                depth,
+                left: edge,
+                gutter: GUTTER,
+            },
+        };
+        let text = place.left + if item.task { CHECKBOX } else { place.gutter };
+        texts.push((text, depth + usize::from(item.digits.is_none())));
+        places.insert(item.at, place);
+    }
+    places
 }
 
 fn next_number(number: &str) -> String {
@@ -322,6 +434,30 @@ pub(super) fn outdent(text: &str, caret: usize) -> Option<Edit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn items_stand_where_the_lists_of_the_web_put_them() {
+        let text = "- a\n  - b\n1. c\n10. d\n    - [ ] e\n      - [x] f\n\ng\n  - h";
+        let places = places(text);
+        let mut lines: Vec<_> = places.iter().collect();
+        lines.sort_by_key(|(at, _)| **at);
+        let found: Vec<_> = (lines.iter())
+            .map(|(_, place)| (place.depth, place.left.round(), place.gutter.round()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (0, 0., 20.),
+                (1, 20., 20.),
+                // Both numbers end where the wider one needs it.
+                (0, 0., 35.),
+                (0, 0., 35.),
+                (0, 35., 0.),
+                (1, 80., 0.),
+                (0, 0., 20.),
+            ]
+        );
+    }
 
     /// Applies `edit` at `|`.
     fn run(edit: fn(&str, usize) -> Option<Edit>, text: &str) -> Option<String> {

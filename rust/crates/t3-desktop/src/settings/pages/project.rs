@@ -92,6 +92,7 @@ fn shown(view: &SettingsView, id: &ProjectId, cx: &App) -> Option<Shown> {
         .find(|group| group.contains(id))?;
     let checkouts: Vec<Checkout> = (group.members.iter())
         .filter(|member| view.scope.is_none_or(|scope| member.server == scope))
+        .filter(|member| (view.checkout.as_ref()).is_none_or(|picked| member.id == *picked))
         .map(|member| {
             let machine = host.machine(member.server);
             Checkout {
@@ -477,8 +478,9 @@ fn new_threads(
     vec![
         Row::new(t("Model"))
             .description(t("Model for new threads in this project."))
+            .status_when(view.default_model_note(&view.value("defaultModelSelection", cx), cx))
             .reset(view.reset_for("project-model", "defaultModelSelection", theme, cx))
-            .control(view.model_picker("project-model", "defaultModelSelection", false, theme, cx))
+            .control(view.model_control("project-model", "defaultModelSelection", false, theme, cx))
             .render(theme),
         Row::new(t("Workspace"))
             .description(t("Where new threads in this project start."))
@@ -1265,6 +1267,7 @@ fn remove(view: &mut SettingsView, leaving: Vec<Checkout>, cx: &mut Context<Sett
                 }
                 let _ = this.update(cx, |this, cx| {
                     this.selected_project = stays;
+                    this.checkout = None;
                     this.inputs.clear();
                     cx.notify();
                 });

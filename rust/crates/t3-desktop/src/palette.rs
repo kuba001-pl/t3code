@@ -30,7 +30,7 @@ use crate::prefs::dp;
 use crate::project_icon::project_icon;
 use crate::right_panel::Surface;
 use crate::session::machine::Machine;
-use crate::session::{OpenProjectSettings, OpenUsage, Page, Selection, Session};
+use crate::session::{Folder, OpenProjectSettings, OpenUsage, Page, Selection, Session};
 use crate::settings::ThemeCard;
 use crate::theme::{Appearance, AppearanceMode, Theme, radius, radius_2xl};
 use crate::thread_menu::{self, ThreadAct};
@@ -78,6 +78,8 @@ enum View {
     /// The repository to clone, then where to (`AddProjectCloneFlow`), as a `Browse` view.
     Repository,
     Browse,
+    /// The folder a thread goes to (`change-workspace-folder`).
+    Folder,
     /// The open project's files, and what they contain (`finder.rs`).
     Files,
     Contents,
@@ -88,6 +90,13 @@ struct Source {
     /// A host's kind, or "url".
     kind: String,
     label: String,
+}
+
+/// The thread whose folder is picked (`WorkspaceFolderPickerTarget`).
+struct FolderFor {
+    thread: ThreadId,
+    kind: Folder,
+    error: Option<String>,
 }
 
 /// `AddProjectCloneFlow`'s confirm step: the repository found.
@@ -274,6 +283,8 @@ pub enum PaletteEvent {
     PickIcon(String),
     /// The same with a file from anywhere on this computer.
     BrowseIcon,
+    /// Pick a folder in the system's own dialog.
+    BrowseFolder,
 }
 
 /// The folder listing for the typed directory (`filesystem.browse`).
@@ -312,6 +323,7 @@ pub struct Palette {
     hosts: Option<(ServerKey, Value)>,
     source: Option<Source>,
     found: Option<Found>,
+    folder: Option<FolderFor>,
     messages: Messages,
     highlight: Option<String>,
     /// Typing or opening a submenu drops the row highlight until an arrow key brings it back
@@ -390,6 +402,7 @@ impl Palette {
             hosts: None,
             source: None,
             found: None,
+            folder: None,
             messages: Messages::default(),
             highlight: None,
             highlight_cleared: false,
@@ -485,6 +498,7 @@ impl Palette {
             View::Root => t("Search commands, projects, and threads..."),
             View::NewProject => t("Project name"),
             View::Browse => t("Enter path (e.g. ~/projects/my-app)"),
+            View::Folder => t("Choose a workspace folder"),
             _ => t("Search..."),
         };
         self.input.update(cx, |input, cx| {
@@ -497,7 +511,12 @@ impl Palette {
     /// Folder browsing: the Local folder view, or a path typed at the root (`root-browse`).
     fn browsing(&self, cx: &App) -> bool {
         self.view == View::Browse
-            || (self.view == View::Root && add_project::is_browse_query(&self.query(cx)))
+            || (self.is_first() && add_project::is_browse_query(&self.query(cx)))
+    }
+
+    /// The view the palette opened with, which has none under it.
+    fn is_first(&self) -> bool {
+        matches!(self.view, View::Root | View::Folder)
     }
 
     /// Lists the typed directory unless it is listed or loading.
@@ -593,7 +612,7 @@ impl Palette {
     /// `willCreateProjectPath`: Enter would make the folder before adding it.
     fn will_create(&self, items: &[Item], cx: &App) -> bool {
         let query = self.query(cx);
-        if query.trim().is_empty() || self.browse_item_highlighted(items) {
+        if self.folder.is_some() || query.trim().is_empty() || self.browse_item_highlighted(items) {
             return false;
         }
         let (_, exact, listed) = self.browse_entries(cx);
@@ -619,7 +638,11 @@ impl Palette {
                 "This connection needs permission to write source control and add projects.",
             ));
         }
-        operate.then_some(t("This connection cannot add projects."))
+        operate.then_some(if self.folder.is_some() {
+            t("This connection cannot change threads.")
+        } else {
+            t("This connection cannot add projects.")
+        })
     }
 
     /// `submitBrowseFolder`: adds the typed folder (absolute, via the listing).
@@ -634,6 +657,26 @@ impl Palette {
             .as_ref()
             .map(|(directory, absolute, _)| (directory.as_str(), absolute.as_str()));
         let path = add_project::resolve(&query, listed);
+        self.submit_folder(path, cx);
+    }
+
+    /// A folder picked in the system's dialog.
+    pub fn picked_folder(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.refusal(cx).is_some() {
+            return;
+        }
+        let path = match &self.found {
+            Some(found) => add_project::clone_into(path, &found.folder),
+            None => path.to_owned(),
+        };
+        self.submit_folder(path, cx);
+    }
+
+    fn submit_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.folder.is_some() {
+            self.move_thread(path, cx);
+            return;
+        }
         let server = self.adding_on(self.session.read(cx));
         if let Some(found) = &self.found {
             let remote = found.remote.clone();
@@ -644,6 +687,84 @@ impl Palette {
             .update(cx, |session, cx| session.add_project(server, path, cx));
         cx.emit(PaletteEvent::Close {
             focus_composer: true,
+        });
+    }
+
+    /// `openThreadWorkspaceDialog` for a folder: the palette picks where `thread` goes on.
+    pub fn choose_folder(
+        &mut self,
+        thread: ThreadId,
+        kind: Folder,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let machine = self.session.read(cx).machine_of_thread(&thread);
+        self.on = Some(machine.key);
+        let path = add_project::initial_query(machine.add_project_base_directory.as_deref());
+        let path = if path.starts_with('.') {
+            "~/".to_owned()
+        } else {
+            path
+        };
+        self.folder = Some(FolderFor {
+            thread,
+            kind,
+            error: None,
+        });
+        self.stack.clear();
+        self.show(View::Folder, path, window, cx);
+    }
+
+    fn move_thread(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(folder) = self.folder.as_mut().filter(|_| !self.creating) else {
+            return;
+        };
+        folder.error = None;
+        let (thread, kind) = (folder.thread.clone(), folder.kind);
+        self.creating = true;
+        cx.notify();
+        let to = match kind {
+            Folder::Project => "project-directory",
+            Folder::Thread => "directory",
+        };
+        let input = serde_json::json!({
+            "threadId": thread,
+            "target": { "type": to, "path": path },
+        });
+        let this = cx.weak_entity();
+        self.session.update(cx, |session, cx| {
+            let server = session.machine_of_thread(&thread).key;
+            let method = "threads.moveWorkspace";
+            session.rpc_on(server, method, input, cx, move |_, result, cx| {
+                use crate::toast::{Kind, Toast, show};
+                let failed = result.err();
+                if failed.is_none() {
+                    let title = match kind {
+                        Folder::Project => t("Project folder updated"),
+                        Folder::Thread => t("Thread workspace updated"),
+                    };
+                    show(Toast::new(Kind::Success, title), cx);
+                }
+                let shown = this.update(cx, |this, cx| {
+                    this.creating = false;
+                    cx.notify();
+                    if this.leaving {
+                        return false;
+                    }
+                    match (&failed, &mut this.folder) {
+                        (None, _) => cx.emit(PaletteEvent::Close {
+                            focus_composer: true,
+                        }),
+                        (error, Some(folder)) => folder.error.clone_from(error),
+                        _ => return false,
+                    }
+                    true
+                });
+                if let Some(error) = failed.filter(|_| !shown.unwrap_or(false)) {
+                    let toast = Toast::new(Kind::Error, t("Could not change the workspace."));
+                    show(toast.description(error), cx);
+                }
+            });
         });
     }
 
@@ -1962,14 +2083,17 @@ impl Palette {
                 label: t("Sources"),
                 items: self.source_items(session),
             }],
-            View::NewProject | View::Browse | View::Repository | View::Files | View::Contents => {
-                Vec::new()
-            }
+            View::NewProject
+            | View::Browse
+            | View::Folder
+            | View::Repository
+            | View::Files
+            | View::Contents => Vec::new(),
         };
         let Some(query) = query else {
             return (view_groups, actions_only);
         };
-        if self.view != View::Root {
+        if !self.is_first() {
             let scoped = rank(session, view_groups, &query, |_, _| usize::MAX, |_| false);
             if !scoped.is_empty() {
                 return (scoped, actions_only);
@@ -2433,7 +2557,7 @@ impl Palette {
             "escape" => cx.emit(PaletteEvent::Close {
                 focus_composer: false,
             }),
-            "backspace" if self.view != View::Root && self.query(cx).is_empty() => {
+            "backspace" if !self.is_first() && self.query(cx).is_empty() => {
                 self.back(window, cx);
             }
             _ => return false,
@@ -3428,7 +3552,12 @@ impl Palette {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let foreground = theme.foreground;
-        let elsewhere = (self.picking_icon() == Some(true)).then(|| {
+        // The system's dialog shows this computer's folders only.
+        let browses = {
+            let session = self.session.read(cx);
+            self.browsing(cx) && self.adding_on(session) == session.primary().key
+        };
+        let elsewhere = (browses || self.picking_icon() == Some(true)).then(|| {
             let manager = if cfg!(target_os = "macos") {
                 "Finder"
             } else {
@@ -3438,10 +3567,19 @@ impl Palette {
                 .id("palette-elsewhere")
                 .px_2()
                 .text_xs()
-                .cursor_pointer()
-                .hover(move |style| style.text_color(foreground))
                 .child(tr!("Open in {fileManager}", fileManager = manager))
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(PaletteEvent::BrowseIcon)))
+                .when(self.creating, |link| link.opacity(0.64))
+                .when(!self.creating, |link| {
+                    link.cursor_pointer()
+                        .hover(move |style| style.text_color(foreground))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(if browses {
+                                PaletteEvent::BrowseFolder
+                            } else {
+                                PaletteEvent::BrowseIcon
+                            });
+                        }))
+                })
         });
         let key_bg = theme.foreground.opacity(0.08);
         let hint = |keys: Vec<AnyElement>, label: &'static str| {
@@ -3490,7 +3628,7 @@ impl Palette {
                     .when_some(action, |row, action| {
                         row.child(hint(vec![text_key("Enter")], action))
                     })
-                    .when(self.view != View::Root && !self.finding(), |row| {
+                    .when(!self.is_first() && !self.finding(), |row| {
                         row.child(hint(vec![text_key("Backspace")], t("Back")))
                     })
                     .child(hint(
@@ -3531,7 +3669,8 @@ impl Render for Palette {
             .max(dp(16.));
         let dark = theme.is_dark();
         // Opened from the settings, the picker is a nested dialog, which has no backdrop.
-        let backdrop = if self.picking_icon().is_some() {
+        let nested = self.picking_icon().is_some();
+        let backdrop = if nested {
             gpui_kit::transparent_black()
         } else {
             crate::ui::backdrop(&theme)
@@ -3647,7 +3786,7 @@ impl Render for Palette {
             None
         };
         let show_empty = rows.is_empty() && !(browsing && browse_status.is_some());
-        let search_icon = if self.view != View::Root && !self.finding() {
+        let search_icon = if !self.is_first() && !self.finding() {
             div()
                 .id("palette-back")
                 .cursor_pointer()
@@ -3655,7 +3794,12 @@ impl Render for Palette {
                 .child(icon("arrow-left", dp(16.), theme.icon_muted))
                 .into_any_element()
         } else if browsing {
-            icon("folder-plus", dp(16.), theme.icon_muted).into_any_element()
+            let glyph = if self.folder.is_some() {
+                "folder"
+            } else {
+                "folder-plus"
+            };
+            icon(glyph, dp(16.), theme.icon_muted).into_any_element()
         } else {
             icon("search", dp(16.), theme.icon_muted).into_any_element()
         };
@@ -3677,6 +3821,8 @@ impl Render for Palette {
             Some((label, highlighted, enabled && refusal.is_none()))
         } else if browsing {
             let label = match (self.found.is_some(), will_create) {
+                _ if self.folder.is_some() && self.creating => t("Saving…"),
+                _ if self.folder.is_some() => t("Use folder"),
                 (true, true) => t("Create & Clone"),
                 (true, false) => t("Clone"),
                 (false, true) => t("Create & Add"),
@@ -3873,6 +4019,7 @@ impl Render for Palette {
             .pt(top)
             .pb(viewport * 0.1)
             .bg(backdrop)
+            .children((!nested).then(crate::ui::frost))
             .when(!self.leaving, |backdrop| {
                 backdrop.occlude().on_mouse_down(
                     gpui_kit::MouseButton::Left,
@@ -3916,7 +4063,8 @@ impl Render for Palette {
                                 .h(dp(36.))
                                 .pl(dp(33.))
                                 .when(accessory.is_some(), |row| {
-                                    row.pr(dp(if will_create || browse_highlighted {
+                                    let wide = will_create || browse_highlighted;
+                                    row.pr(dp(if wide || self.folder.is_some() {
                                         152.
                                     } else {
                                         128.
@@ -3946,6 +4094,20 @@ impl Render for Palette {
                         ),
                     )
                     .children(summary)
+                    .children(
+                        (self.folder.as_ref())
+                            .and_then(|folder| folder.error.clone())
+                            .map(|error| {
+                                div()
+                                    .flex_none()
+                                    .px_4()
+                                    .py_3()
+                                    .text_sm()
+                                    .line_height(dp(20.))
+                                    .text_color(theme.destructive)
+                                    .child(error)
+                            }),
+                    )
                     .children(browse_status.map(|status| {
                         div()
                             .flex_none()

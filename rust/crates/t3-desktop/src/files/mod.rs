@@ -716,6 +716,7 @@ impl FilesPanel {
             },
             "enter" | "space" => {
                 if let Some(row) = row {
+                    self.focus_code = !row.dir && takes_keys(&row.path, cx);
                     self.activate(&row, false, cx);
                 }
                 return true;
@@ -1318,7 +1319,7 @@ impl FilesPanel {
                     .find(|row| row.path == arg)
                     .ok_or("no such row")?;
                 self.focus.focus(window, cx);
-                self.focus_code = !row.dir && is_text(&row.path);
+                self.focus_code = !row.dir && takes_keys(&row.path, cx);
                 self.activate(&row, false, cx);
             }
             "key" => {
@@ -1405,7 +1406,7 @@ impl Text {
     }
 }
 
-fn reveal_label(config: &Value) -> &'static str {
+pub fn reveal_label(config: &Value) -> &'static str {
     match config["shellRevealInFileManagerKind"].as_str() {
         Some("finder") => t("Reveal in Finder"),
         Some("file-explorer") => t("Reveal in File Explorer"),
@@ -1454,7 +1455,9 @@ fn read_error_message(error: &CallError) -> String {
     }
 }
 
-/// The file shows as text, which takes the keyboard.
-pub fn is_text(path: &str) -> bool {
-    preview::kind_of(path, None).is_none() && !preview::unsupported(path)
+/// `mayOpenEditor`: the file shows as source, which takes the keyboard from the tree.
+pub fn takes_keys(path: &str, cx: &mut App) -> bool {
+    preview::kind_of(path, None).is_none()
+        && !preview::unsupported(path)
+        && !view::Rendered::of(model::name_of(path), None).is_some_and(|mode| mode.preferred(cx))
 }

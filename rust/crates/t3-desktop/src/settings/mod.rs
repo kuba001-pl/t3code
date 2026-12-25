@@ -505,6 +505,11 @@ pub enum SettingsEvent {
         answer: Option<&'static str>,
         action: ConfirmAction,
     },
+    /// Signs a machine's MCP gateway in to one of its servers.
+    SignIn {
+        machine: ServerKey,
+        server: String,
+    },
     /// Opens the theme editor over the app.
     EditTheme(crate::theme_editor::Session),
     AddTheme,
@@ -642,6 +647,8 @@ pub struct SettingsView {
     pub areas: HashMap<String, Entity<gpui_kit::component::input::TextareaState>>,
     /// Open collapsibles ("Advanced", folded cards) by id.
     pub unfolded: HashSet<String>,
+    /// The `t3.json` of the checkouts the page is about, `null` for none.
+    project_files: HashMap<(ServerKey, String), Value>,
     /// Server data per request key.
     pub data: HashMap<String, Load>,
     /// The scope sentence's environment pick (`?machine=`): "on <env>" instead of "across".
@@ -654,6 +661,8 @@ pub struct SettingsView {
     pub selected_provider: Option<String>,
     /// The project the Projects page manages (the scope sentence's project), by id.
     pub selected_project: Option<String>,
+    /// The one checkout of that project the pages are about.
+    pub(crate) checkout: Option<String>,
     /// Slider states by id (Appearance).
     pub sliders: HashMap<String, Entity<gpui_kit::component::slider::SliderState>>,
     /// Blur/Enter subscriptions of the text fields in `inputs`.
@@ -741,12 +750,14 @@ impl SettingsView {
             wide_nav: false,
             areas: HashMap::new(),
             unfolded: HashSet::new(),
+            project_files: HashMap::new(),
             data: HashMap::new(),
             scope: None,
             access: None,
             recording: None,
             selected_provider: None,
             selected_project: None,
+            checkout: None,
             sliders: HashMap::new(),
             field_subscriptions: Vec::new(),
             scratch: HashMap::new(),
@@ -794,6 +805,7 @@ impl SettingsView {
 
     pub fn set_scope(&mut self, scope: Option<ServerKey>, cx: &mut Context<Self>) {
         self.scope = scope;
+        self.checkout = None;
         self.follow_scope(cx);
         cx.notify();
     }
@@ -916,6 +928,7 @@ impl SettingsView {
     /// What a pressed "All projects" or a project's row does.
     pub(crate) fn pick_project(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         self.selected_project = id;
+        self.checkout = None;
         self.close_editors();
         cx.notify();
     }
@@ -926,8 +939,7 @@ impl SettingsView {
         let Some(id) = self.selected_project.as_ref().filter(|_| self.in_project()) else {
             return Vec::new();
         };
-        let one = (self.page.single_environment()).then(|| self.session.read(cx).key);
-        let one = self.scope.or(one);
+        let one = self.shown_scope(cx);
         let host = self.host.read(cx);
         let group = crate::project_groups::groups(host, cx)
             .into_iter()
@@ -935,6 +947,7 @@ impl SettingsView {
         let mut members: Vec<(ServerKey, String)> = (group.iter())
             .flat_map(|group| &group.members)
             .filter(|member| one.is_none_or(|one| member.server == one))
+            .filter(|member| (self.checkout.as_ref()).is_none_or(|picked| member.id == *picked))
             .filter(|member| host.machine(member.server).is_connected())
             .map(|member| (member.server, member.id.clone()))
             .collect();
@@ -1897,7 +1910,8 @@ impl SettingsView {
 
 impl SettingsView {
     /// `SettingsScopeSentence`: "Applying settings for [All projects] across [All environments]",
-    /// or "on [environment]" once one is picked or the page edits one environment.
+    /// or "on [environment]" once one is picked or the page edits one environment, then
+    /// "in [checkout]" where one machine has several of the project.
     fn scope_sentence(
         &mut self,
         theme: &Theme,
@@ -1915,15 +1929,24 @@ impl SettingsView {
                 .child(text)
         };
         // Each language puts the two menus where its sentence has them.
-        const MENUS: [char; 2] = ['\u{e000}', '\u{e001}'];
-        let sentence = if on {
-            tr!("Applying settings for{}on{}", _ = MENUS[0], _ = MENUS[1])
-        } else {
-            tr!(
-                "Applying settings for{}across{}",
-                _ = MENUS[0],
-                _ = MENUS[1]
-            )
+        const MENUS: [char; 3] = ['\u{e000}', '\u{e001}', '\u{e002}'];
+        let [first, second, third] = MENUS;
+        let checkouts = self.checkout_choices(cx);
+        let sentence = match (on, checkouts.is_empty()) {
+            (true, true) => tr!("Applying settings for{}on{}", _ = first, _ = second),
+            (false, true) => tr!("Applying settings for{}across{}", _ = first, _ = second),
+            (true, false) => tr!(
+                "Applying settings for{}on{}in{}",
+                _ = first,
+                _ = second,
+                _ = third
+            ),
+            (false, false) => tr!(
+                "Applying settings for{}across{}in{}",
+                _ = first,
+                _ = second,
+                _ = third
+            ),
         };
         let mut parts: Vec<AnyElement> = Vec::new();
         for piece in sentence.split_inclusive(MENUS) {
@@ -1935,6 +1958,8 @@ impl SettingsView {
                 parts.push(self.scope_projects(theme, window, cx));
             } else if piece.ends_with(MENUS[1]) {
                 parts.push(self.scope_environments(theme, cx));
+            } else if piece.ends_with(MENUS[2]) {
+                parts.push(self.scope_checkouts(&checkouts, theme, window, cx));
             }
         }
         div()
@@ -2002,38 +2027,169 @@ impl SettingsView {
         listed.collect()
     }
 
-    /// `ProjectScopeMenu`: a menu, or with more than six projects a list to search.
+    /// `ProjectScopeMenu`.
     fn scope_projects(
         &mut self,
         theme: &Theme,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        const ID: &str = "scope-project";
-        const SEARCH: &str = "scope-project-search";
-        const SEARCHED_FROM: usize = 7;
         let choices = self.project_choices(cx);
         let picked = choices.iter().find(|choice| choice.picked);
-        let label = match picked {
-            Some(choice) => choice.label.clone(),
-            None if self.selected_project.is_some() => t("Unavailable project").into(),
-            None => t("All projects").into(),
-        };
         let mark = |choice: &ProjectChoice| {
             let project = Some(&choice.project);
             crate::project_icon::project_icon(project, &choice.label, dp(14.), theme)
+                .into_any_element()
         };
-        let leading = picked.map(mark).map(IntoElement::into_any_element);
-        let trigger = scope_trigger(ID, leading, label, theme, cx);
-        if self.open_menu.as_deref() != Some(ID) {
-            self.inputs.remove(SEARCH);
+        let menu = ScopeMenu {
+            id: "scope-project",
+            search: "scope-project-search",
+            placeholder: t("Search projects"),
+            leading: picked.map(mark),
+            label: match picked {
+                Some(choice) => choice.label.clone(),
+                None if self.selected_project.is_some() => t("Unavailable project").into(),
+                None => t("All projects").into(),
+            },
+            all: t("All projects"),
+            all_picked: self.selected_project.is_none(),
+            pick_all: Rc::new(|this, cx| this.pick_project(None, cx)),
+        };
+        let options = choices.iter().map(|choice| {
+            let mut place: Vec<&str> = Vec::new();
+            place.extend(choice.archived.then(|| t("Archived")));
+            place.extend((!choice.place.is_empty()).then_some(choice.place.as_str()));
+            let id = choice.project.id.clone();
+            ScopeOption {
+                id: id.clone(),
+                label: choice.label.clone(),
+                place: place.join(" · "),
+                mark: Some(mark(choice)),
+                picked: choice.picked,
+                pick: Rc::new(move |this, cx| this.pick_project(Some(id.clone()), cx)),
+            }
+        });
+        let options = options.collect();
+        self.scope_menu(menu, options, theme, window, cx)
+    }
+
+    /// `settingsScopeCheckoutChoices`: the checkouts of the picked project where all in scope are
+    /// on one machine, which only their own menu can tell apart.
+    fn checkout_choices(&self, cx: &gpui_kit::App) -> Vec<(ServerKey, String, String)> {
+        let Some(id) = self.selected_project.as_ref().filter(|_| self.in_project()) else {
+            return Vec::new();
+        };
+        let host = self.host.read(cx);
+        let machine = self.shown_scope(cx);
+        let groups = crate::project_groups::groups(host, cx);
+        let group = groups.iter().find(|group| group.contains(id));
+        let members: Vec<(ServerKey, String, String)> = group
+            .into_iter()
+            .flat_map(|group| &group.members)
+            .filter(|member| machine.is_none_or(|machine| member.server == machine))
+            .map(|member| {
+                let root = member.workspace_root.clone();
+                (member.server, member.id.clone(), root)
+            })
+            .collect();
+        let together = members.iter().all(|(server, ..)| *server == members[0].0);
+        if members.len() > 1 && together {
+            members
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The one machine the scope is about, if it is.
+    fn shown_scope(&self, cx: &gpui_kit::App) -> Option<ServerKey> {
+        let one = (self.page.single_environment()).then(|| self.session.read(cx).key);
+        self.scope.or(one)
+    }
+
+    /// `CheckoutScopeMenu`.
+    fn scope_checkouts(
+        &mut self,
+        checkouts: &[(ServerKey, String, String)],
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = |root: &str| {
+            let folder = root.trim_end_matches(['/', '\\']);
+            folder
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(folder)
+                .to_owned()
+        };
+        let is_picked = |id: &String| self.checkout.as_ref() == Some(id);
+        let picked = checkouts.iter().find(|(_, id, _)| is_picked(id));
+        let label = match picked {
+            Some((_, _, root)) => {
+                let own = name(root);
+                let alike = checkouts.iter().filter(|(_, _, other)| name(other) == own);
+                if alike.count() > 1 { root.clone() } else { own }
+            }
+            None if self.checkout.is_some() => t("Unavailable checkout").into(),
+            None => t("All checkouts").into(),
+        };
+        let menu = ScopeMenu {
+            id: "scope-checkout",
+            search: "scope-checkout-search",
+            placeholder: t("Search checkouts"),
+            leading: Some(icon("folder", dp(14.), theme.muted_foreground).into_any_element()),
+            label,
+            all: t("All checkouts"),
+            all_picked: self.checkout.is_none(),
+            pick_all: Rc::new(|this, cx| {
+                this.checkout = None;
+                this.close_editors();
+                cx.notify();
+            }),
+        };
+        let options = checkouts.iter().map(|(server, id, root)| {
+            let (server, chosen) = (*server, id.clone());
+            ScopeOption {
+                id: id.clone(),
+                label: name(root),
+                place: root.clone(),
+                mark: None,
+                picked: is_picked(id),
+                pick: Rc::new(move |this, cx| {
+                    this.set_scope(Some(server), cx);
+                    this.checkout = Some(chosen.clone());
+                    this.close_editors();
+                }),
+            }
+        });
+        let options = options.collect();
+        self.scope_menu(menu, options, theme, window, cx)
+    }
+
+    /// `ScopeMenu`: a menu, or with more than six options a list to search.
+    fn scope_menu(
+        &mut self,
+        menu: ScopeMenu,
+        options: Vec<ScopeOption>,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const SEARCHED_FROM: usize = 7;
+        let ScopeMenu {
+            id: menu_id,
+            search,
+            ..
+        } = menu;
+        let trigger = scope_trigger(menu_id, menu.leading, menu.label, theme, cx);
+        if self.open_menu.as_deref() != Some(menu_id) {
+            self.inputs.remove(search);
             return div().relative().child(trigger).into_any_element();
         }
-        let searched = choices.len() >= SEARCHED_FROM;
+        let searched = options.len() >= SEARCHED_FROM;
         let field = searched.then(|| {
-            let placeholder = t("Search projects");
-            let fresh = !self.inputs.contains_key(SEARCH);
-            let input = self.input(SEARCH, placeholder, "", window, cx);
+            let fresh = !self.inputs.contains_key(search);
+            let input = self.input(search, menu.placeholder, "", window, cx);
             if fresh {
                 let typed = cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
@@ -2046,64 +2202,54 @@ impl SettingsView {
         });
         let query = field.as_ref().map(|input| input.read(cx).value());
         let query = normalize(query.unwrap_or_default().trim());
-        let none = self.selected_project.is_none();
-        let row =
-            |id: SharedString, content: AnyElement, checked: bool, project, cx: &Context<Self>| {
-                crate::menu::radio_row(id, content, checked, theme)
-                    .children(crate::menu::tick(checked, theme))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let project: &Option<String> = &project;
-                        this.pick_project(project.clone(), cx);
-                    }))
-                    .into_any_element()
-            };
+        let row = |id: String, content: AnyElement, checked: bool, pick: Action| {
+            let id = SharedString::from(format!("{menu_id}-{id}"));
+            crate::menu::radio_row(id, content, checked, theme)
+                .children(crate::menu::tick(checked, theme))
+                .on_click(cx.listener(move |this, _, _, cx| pick(this, cx)))
+                .into_any_element()
+        };
         let mut rows = Vec::new();
-        if normalize(t("All projects")).contains(&query) {
-            let all = div().flex_1().min_w_0().truncate().child(t("All projects"));
+        if normalize(menu.all).contains(&query) {
+            let all = div().flex_1().min_w_0().truncate().child(menu.all);
             let all = all.into_any_element();
-            rows.push(row("scope-project-all".into(), all, none, None, cx));
-            if !searched && !choices.is_empty() {
+            rows.push(row("all".into(), all, menu.all_picked, menu.pick_all));
+            if !searched && !options.is_empty() {
                 rows.push(crate::menu::separator(theme).into_any_element());
             }
         }
-        for choice in &choices {
-            let found = format!("{} {}", choice.label, choice.place);
+        for option in options {
+            let found = format!("{} {}", option.label, option.place);
             if !normalize(&found).contains(&query) {
                 continue;
             }
-            let archived = t("Archived");
-            let mut place: Vec<&str> = choice.archived.then_some(archived).into_iter().collect();
-            place.extend((!choice.place.is_empty()).then_some(choice.place.as_str()));
-            let place = place.join(" · ");
             let line = div().flex().h(dp(20.)).items_center();
+            let place = (!option.place.is_empty()).then(|| {
+                div()
+                    .truncate()
+                    .text_xs()
+                    .line_height(dp(16.))
+                    .text_color(theme.muted_foreground)
+                    .child(option.place)
+            });
             let content = div()
                 .flex()
                 .flex_1()
                 .min_w_0()
                 .items_start()
                 .gap_2()
-                .child(line.child(mark(choice)))
+                .children(option.mark.map(|mark| line.child(mark)))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(div().truncate().child(choice.label.clone()))
-                        .when(!place.is_empty(), |text| {
-                            text.child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .line_height(dp(16.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(place),
-                            )
-                        }),
+                        .child(div().truncate().child(option.label))
+                        .children(place),
                 );
-            let id = choice.project.id.clone();
-            let name = SharedString::from(format!("scope-project-{id}"));
             let content = content.into_any_element();
-            rows.push(row(name, content, choice.picked, Some(id), cx));
+            rows.push(row(option.id, content, option.picked, option.pick));
         }
+        let popup_id = SharedString::from(format!("{menu_id}-popup"));
         let popup = match field {
             Some(input) => {
                 let handle = input.read(cx).focus_handle(cx);
@@ -2117,10 +2263,10 @@ impl SettingsView {
                         .text_color(theme.muted_foreground)
                         .child(t("No matches found."))
                 });
-                let list = crate::menu::List::new("scope-project-list");
+                let list = crate::menu::List::new(SharedString::from(format!("{menu_id}-list")));
                 crate::menu::panel(theme)
                     .searched_by(handle, !query.is_empty())
-                    .id("scope-project-popup")
+                    .id(popup_id)
                     .w(dp(320.))
                     .child(crate::menu::search_field_sized(
                         &input, focused, None, theme,
@@ -2131,7 +2277,7 @@ impl SettingsView {
                     })
             }
             None => crate::menu::surface(theme)
-                .id("scope-project-popup")
+                .id(popup_id)
                 .w(dp(298.))
                 .children(rows),
         };
@@ -2226,6 +2372,29 @@ impl SettingsView {
             .children(popup)
             .into_any_element()
     }
+}
+
+/// One of the menus of the scope sentence.
+struct ScopeMenu {
+    id: &'static str,
+    /// The key of its search field.
+    search: &'static str,
+    placeholder: &'static str,
+    leading: Option<AnyElement>,
+    label: String,
+    /// The first row, which picks none in particular.
+    all: &'static str,
+    all_picked: bool,
+    pick_all: Action,
+}
+
+struct ScopeOption {
+    id: String,
+    label: String,
+    place: String,
+    mark: Option<AnyElement>,
+    picked: bool,
+    pick: Action,
 }
 
 /// A project the page can be about.
@@ -2364,6 +2533,7 @@ impl Render for SettingsView {
             self.unfolded.insert(fold.to_owned());
         }
         jump::follow(&self.scroll);
+        self.read_project_files(cx);
         let backdrop = crate::ui::backdrop(&theme);
         let viewport = window.viewport_size();
         // `sm:p-6 lg:p-10`; the popup stops at 80rem x 60rem.
@@ -2397,6 +2567,7 @@ impl Render for SettingsView {
             .justify_center()
             .p(inset)
             .bg(backdrop)
+            .child(crate::ui::frost())
             .when(!leaving, |backdrop| {
                 backdrop.occlude().on_mouse_down(
                     gpui_kit::MouseButton::Left,

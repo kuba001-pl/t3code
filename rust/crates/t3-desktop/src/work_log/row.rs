@@ -1161,7 +1161,7 @@ fn subagent(at: usize, place: &Place, cx: &mut App) -> Option<Card> {
             .iter()
             .find(|agent| agent["id"].as_str() == id);
         let session = place.session.read(cx);
-        Card::new(&row.item, agent, &session.providers).reach(session)
+        Card::new(&row.item, agent, session).reach(session)
     };
     if card.is_live() {
         place.model.read(cx).working_drawn.set(true);

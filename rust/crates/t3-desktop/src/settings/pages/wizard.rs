@@ -70,6 +70,7 @@ pub fn overlay(
             .justify_center()
             .p_4()
             .bg(crate::ui::backdrop(theme))
+            .child(crate::ui::frost())
             .occlude()
             // The dialog sits beside the settings popup, so its fields' keys never reach the
             // popup's handler: Esc closes an open menu, else the dialog alone.

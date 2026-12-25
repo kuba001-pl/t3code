@@ -26,6 +26,8 @@ mod keybinding_when;
 pub mod keybindings;
 pub mod links;
 mod maintenance;
+mod mcp_server;
+mod model_options;
 mod more;
 pub mod pairing_link;
 mod scheduled_deliveries;
@@ -43,6 +45,7 @@ mod source_control_hosts;
 mod storage;
 mod theme_collection;
 mod threads;
+pub(crate) mod tools;
 pub mod voice;
 pub mod wizard;
 mod worktrees;
@@ -241,7 +244,7 @@ pub fn render(
         Page::SourceControl => source_control::render(view, theme, window, cx),
         Page::Projects => agents::projects(view, theme, window, cx),
         Page::ScheduledTasks => scheduled_tasks::page(view, theme, window, cx),
-        Page::Tools => agents::tools(view, theme, window, cx),
+        Page::Tools => tools::render(view, theme, window, cx),
         Page::Connections => environments::render(view, theme, window, cx),
         Page::Access => connections::access(view, theme, window, cx),
         Page::Diagnostics => diagnostics::render(view, theme, window, cx),
@@ -837,7 +840,10 @@ impl SettingsView {
         let current = if self.mixed(key, cx) {
             Value::from(t("Mixed"))
         } else {
-            self.value(key, cx)
+            match self.value(key, cx) {
+                Value::Null => super::value_source::built_in(key).map_or(Value::Null, Value::from),
+                value => value,
+            }
         };
         let control = self.select(
             id,

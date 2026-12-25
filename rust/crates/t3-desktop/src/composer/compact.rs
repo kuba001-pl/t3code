@@ -125,7 +125,8 @@ fn due(session: &Session, model: &ModelSelection, cx: &App) -> Option<(f64, i64)
         })
         || mode(session, &provider.instance_id) == "off"
         || hands_over(detail, provider, &session.providers)
-        || is_dismissed(detail);
+        || is_dismissed(detail)
+        || session.missing_folder().is_some();
     if blocked {
         return None;
     }

@@ -5323,6 +5323,33 @@ impl Window {
         }
     }
 
+    /// Blur all that is painted so far, over the whole window, as CSS's
+    /// `backdrop-filter: blur()` does behind a full-size element.
+    ///
+    /// Only the wgpu renderer blurs; the others draw nothing for it.
+    pub fn paint_backdrop_blur(&mut self, deviation: Pixels) {
+        self.invalidator.debug_assert_paint();
+        // An element that fades in blurs less at first.
+        let deviation = deviation * self.element_opacity();
+        if deviation <= Pixels::ZERO {
+            return;
+        }
+        let bounds = self.cover_bounds(Bounds::new(Point::default(), self.viewport_size));
+        self.next_frame.scene.insert_primitive(Shadow {
+            order: 0,
+            // A shadow with a negative blur stands for it in the scene.
+            blur_radius: -deviation.scale(self.scale_factor()),
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
+            color: crate::transparent_black(),
+            shape_bounds: bounds,
+            shape_corner_radii: Corners::default(),
+            inset: false.into(),
+            pad: 0,
+        });
+    }
+
     /// Paint the inset shadows from `shadows` into the scene at the current z-index. Should
     /// be called after the element's background so the shadow layers on top of the fill.
     /// Drop shadows are skipped; paint those with [`Self::paint_drop_shadows`] before the background.
