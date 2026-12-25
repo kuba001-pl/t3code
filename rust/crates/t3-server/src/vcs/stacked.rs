@@ -761,6 +761,38 @@ async fn run(
     Ok(result)
 }
 
+/// `linkCreatedPullRequest`: the pull request the action opened belongs to the thread it ran for.
+/// The action already succeeded, so a link that cannot be made is dropped.
+async fn link_created_pull_request(state: &SharedState, thread_id: &str, pr: &Value) {
+    let Some(url) = pr["url"].as_str().filter(|_| {
+        matches!(pr["status"].as_str(), Some("created" | "opened_existing"))
+            && pr["number"].is_u64()
+    }) else {
+        return;
+    };
+    let Some(link) = crate::mcp::tools::pull_requests::parse_change_request_url(url) else {
+        return;
+    };
+    let command = json!({
+        "type": "thread.pull-request.link",
+        "commandId": format!("server:pr-created-link:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "host": link.host,
+        "repository": link.repository,
+        "number": link.number,
+        "url": url,
+        "source": "created",
+    });
+    if state
+        .orchestrator
+        .dispatch_server_json(command)
+        .await
+        .is_err()
+    {
+        eprintln!("vcs: failed to link the created pull request to thread {thread_id}");
+    }
+}
+
 /// Starts the action; its events arrive on the feed, then its exit.
 pub fn start(
     state: SharedState,
@@ -790,7 +822,12 @@ pub fn start(
         let mut state_run = Run::default();
         let outcome = run(&state, &input, &progress, &mut state_run).await;
         let exit = match outcome {
-            Ok(_) => Exit::Success { value: Value::Null },
+            Ok(result) => {
+                if let Some(thread_id) = input["threadId"].as_str() {
+                    link_created_pull_request(&state, thread_id, &result["pr"]).await;
+                }
+                Exit::Success { value: Value::Null }
+            }
             Err(error) => {
                 let mut extra = json!({"phase": state_run.phase, "message": error.message});
                 if let Some(branch) = &state_run.created_branch {
