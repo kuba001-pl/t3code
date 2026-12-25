@@ -8,13 +8,14 @@
 //! child thread without a run of their own. The registry is the session's
 //! (`sessionSubagentsByTaskId`): it outlives the turn that launched a subagent.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::claude_adapter::{ClaudeTurn, DRIVER, Tool};
 use super::claude_catalog::Scope;
+use super::claude_wake::Retired;
 use crate::orchestration::sink::Event;
 use crate::orchestration::{ids, str_field};
 use crate::time::now_iso;
@@ -275,7 +276,31 @@ pub fn result_settles(is_error: bool, output: Option<&Value>) -> bool {
         || (super::claude_workflows::run_handles(output).is_none() && !is_async_launch_ack(output))
 }
 
+/// `claudeSettledSubagentToolUseIds`: the calls a root tool result ends.
+pub fn settled_tool_uses(frame: &Value) -> Vec<String> {
+    if frame["type"] != "user" || !frame["parent_tool_use_id"].is_null() {
+        return Vec::new();
+    }
+    super::claude_tools::result_entries(frame)
+        .into_iter()
+        .filter(|(result, output)| {
+            result_settles(
+                super::claude_tools::is_result_error(result),
+                output.value().as_ref(),
+            )
+        })
+        .filter_map(|(result, _)| result["tool_use_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
 impl Registry {
+    /// The wake a closed CLI left is still shown by the run it was offered to.
+    pub fn inherit_wake(&mut self, previous: &mut Self, held: usize) {
+        self.wake = std::mem::take(&mut previous.wake);
+        self.wake.inherited(held);
+        self.roster.inherit_replayed(&mut previous.roster);
+    }
+
     fn remember_launch(&mut self, tool_use_id: &str, launch: PendingLaunch) {
         if let Some((_, existing)) = self
             .pending_launches
@@ -401,8 +426,9 @@ impl Registry {
 
     /// A frame read while no turn runs (the idle path of `handleSdkMessage`): whether it is held
     /// for the wake, and whether it shows the wake began so a continuation is asked for.
-    pub fn on_idle_frame(&mut self, message: &Value, held: &[Value]) -> (bool, bool) {
+    pub fn on_idle_frame(&mut self, message: &Value, stash: &mut VecDeque<Value>) -> (bool, bool) {
         self.note_nested(message);
+        let held: &[Value] = stash.make_contiguous();
         let system = |subtype: &str| message["type"] == "system" && message["subtype"] == subtype;
         let task = message["task_id"].as_str().unwrap_or_default();
         let notification = system("task_notification");
@@ -436,20 +462,27 @@ impl Registry {
         if !evidence {
             return (false, false);
         }
-        if super::claude_echo::is_root_turn_frame(message) {
-            self.wake.absorbed = false;
+        match self.wake.retired() {
+            Some(Retired::Unopened) if pending_task || pending_subagent => self.wake.release(),
+            Some(_) if super::claude_echo::is_empty_notification_success(message) => {
+                self.wake.set_retired(Retired::Unopened);
+                return (false, false);
+            }
+            Some(_) if message["type"] == "result" => {
+                self.wake.release();
+                return (false, self.wake.is_held_in(held));
+            }
+            Some(_) if super::claude_echo::is_root_turn_frame(message) => {
+                self.wake.set_retired(Retired::Opened);
+                let settled = settled_tool_uses(message).into_iter().collect();
+                self.wake.drop_settled(stash, &settled);
+                return (false, false);
+            }
+            Some(_) if message["type"] == "rate_limit_event" => return (false, false),
+            _ => {}
         }
-        let first_start = turn_start
-            && !held
-                .iter()
-                .any(|frame| frame["type"] == "system" && frame["subtype"] == "init");
-        if first_start {
-            self.wake.monitor_event = self.roster.runs_monitor();
-        }
-        if notification && let Some(summary) = message["summary"].as_str().filter(|s| !s.is_empty())
-        {
-            self.wake.detail = Some(summary.to_owned());
-        }
+        self.wake
+            .hold(message, held.len(), self.roster.runs_monitor());
         if pending_task {
             let report = self.roster.wake_report(message);
             self.wake.record(task, report);

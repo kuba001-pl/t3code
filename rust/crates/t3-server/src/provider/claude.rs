@@ -441,7 +441,14 @@ impl ClaudeSession {
         if *live == wanted {
             return Ok(());
         }
-        if live.0 != wanted.0 {
+        lock(&self.pending_selection).take();
+        // Until Claude took all of it, the next turn sends it again (`queryIdentity: ""`).
+        let sets_model = live.0 != wanted.0 || live.1.is_null();
+        live.1 = Value::Null;
+        // The next usage reads the new model's point.
+        lock(&self.compaction_point.tokens).take();
+        self.compaction_point.stale.store(true, Ordering::SeqCst);
+        if sets_model {
             self.client
                 .control(json!({"subtype": "set_model", "model": wanted.0}))
                 .await
@@ -452,10 +459,23 @@ impl ClaudeSession {
             .await
             .map_err(|error| failed(error.to_string()))?;
         *live = wanted;
-        // The next usage reads the new model's point.
-        lock(&self.compaction_point.tokens).take();
-        self.compaction_point.stale.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// `applySelectionBeforeWake`: a wake may be in flight, which a failed or unanswered change
+    /// must not cost.
+    async fn apply_selection_before_wake(&self, scope: &Scope, selection: &Value) {
+        let applied = tokio::time::timeout(
+            LIVE_SELECTION_TIMEOUT,
+            self.apply_selection(scope, selection),
+        );
+        match applied.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                eprintln!("provider: Claude did not take the changed selection: {error}");
+            }
+            Err(_) => eprintln!("provider: Claude did not answer the changed selection"),
+        }
     }
 }
 
@@ -643,6 +663,10 @@ pub struct ClaudeSession {
     /// `awaitBackgroundTasks` calls for whichever reader holds the roster: the running turn,
     /// or the between-turns reader.
     waits: Mutex<Vec<WaitRequest>>,
+    /// A model picked while a turn ran, for the wakes after it (`pendingSelection`).
+    pub(super) pending_selection: Mutex<Option<Value>>,
+    /// Offered wakes no run will take, for the same reader.
+    unwanted_wakes: Mutex<Vec<u64>>,
     wait_ready: tokio::sync::Notify,
     pub(super) cwd: String,
     /// The folder list it was told and granted at launch.
@@ -677,7 +701,8 @@ impl ClaudeSession {
 
     /// The live process runs this model selection as it is.
     pub(super) async fn runs_selection(&self, selection: &Value) -> bool {
-        *self.selection.lock().await == compiled(&self.scope(), selection)
+        lock(&self.pending_selection).is_none()
+            && *self.selection.lock().await == compiled(&self.scope(), selection)
     }
 
     /// Closing the process now would drop what it still owes the agent, such as an idle task
@@ -771,21 +796,77 @@ pub struct WaitRequest {
     pub reply: tokio::sync::oneshot::Sender<(Vec<String>, Option<&'static str>)>,
 }
 
-/// Applies the waits queued for this roster; the provider thread is republished when one matched.
-fn apply_waits(session: &ClaudeSession, turn: &mut ClaudeTurn) -> Vec<Event> {
-    let waits = std::mem::take(&mut *lock(&session.waits));
-    let mut events = Vec::new();
-    for wait in waits {
-        let (matched, unmatched) =
-            turn.subagents
+/// Applies the waits queued for this roster and drops the wakes nobody will show; whether the
+/// provider thread has to be republished.
+fn apply_requests(
+    providers: &Arc<Providers>,
+    session: &ClaudeSession,
+    registry: &mut super::claude_subagents::Registry,
+    running_turn: Option<&str>,
+) -> bool {
+    let mut changed = false;
+    for wait in std::mem::take(&mut *lock(&session.waits)) {
+        let answer =
+            registry
                 .roster
                 .await_tasks(&wait.task_ids, wait.awaited, wait.needs_user_action);
-        if !matched.is_empty() {
-            events.extend(turn.roster_update());
-        }
-        let _ = wait.reply.send((matched, unmatched));
+        changed |= !answer.0.is_empty();
+        let _ = wait.reply.send(answer);
     }
-    events
+    for token in std::mem::take(&mut *lock(&session.unwanted_wakes)) {
+        let mut stash = lock(&session.stash);
+        let Some((tasks, ended)) = registry.wake.retire(token, &mut stash) else {
+            continue;
+        };
+        registry.roster.retire(&tasks, running_turn);
+        changed = true;
+        if ended && registry.wake.is_held_in(stash.make_contiguous()) {
+            offer_wake(
+                providers,
+                session,
+                registry,
+                stash.make_contiguous(),
+                &session.thread_id,
+            );
+        }
+    }
+    changed
+}
+
+/// A wake a continuation run was asked for.
+struct OfferedWake {
+    providers: std::sync::Weak<Providers>,
+    provider_session_id: String,
+    token: u64,
+}
+
+#[async_trait::async_trait]
+impl super::continuations::Waiting for OfferedWake {
+    async fn dispatch(
+        &self,
+        dispatch: futures_util::future::BoxFuture<
+            '_,
+            Result<i64, crate::orchestration::engine::CommitError>,
+        >,
+    ) -> Option<Result<i64, crate::orchestration::engine::CommitError>> {
+        Some(dispatch.await)
+    }
+
+    async fn clear(&self) {
+        let Some(providers) = self.providers.upgrade() else {
+            return;
+        };
+        // A CLI that replaced the one that woke took its wake over.
+        let sessions = providers.claude.by_session.lock().await;
+        if let Some(session) = sessions.get(&self.provider_session_id) {
+            lock(&session.unwanted_wakes).push(self.token);
+            session.wait_ready.notify_one();
+        }
+    }
+
+    fn clears_unstarted(&self) -> bool {
+        true
+    }
 }
 
 impl ClaudeSession {
@@ -812,6 +893,16 @@ impl ClaudeSession {
         events
     }
 
+    /// A wake the CLI before this one left is still shown by the run it was offered to.
+    fn inherit_wake(&self, previous: &Self) {
+        if !previous.is_native(&self.native_id()) {
+            return;
+        }
+        let held = std::mem::take(&mut *lock(&previous.stash));
+        lock(&self.subagents).inherit_wake(&mut lock(&previous.subagents), held.len());
+        *lock(&self.stash) = held;
+    }
+
     /// The CLI ended by itself while no turn ran: the thread's agent hears what work it lost, and
     /// the next turn resumes the session in a new process.
     async fn exited_idle(&self, engine: &crate::orchestration::engine::Engine) {
@@ -822,7 +913,7 @@ impl ClaudeSession {
         let lost: Vec<Value> = {
             let mut registry = lock(&self.subagents);
             let mut stash = lock(&self.stash);
-            let wakes = registry.wake.offered;
+            let wakes = registry.wake.is_offered();
             let reported: HashSet<String> = stash
                 .make_contiguous()
                 .iter()
@@ -1311,7 +1402,7 @@ impl Sessions {
     }
 
     /// `applyModelSelection`: effort and the other flags change at once; a changed model waits for
-    /// the next turn, so the running one keeps its model.
+    /// the running turn to settle, so its run keeps one model.
     pub(super) async fn apply_live_selection(&self, provider_session_id: &str, selection: &Value) {
         let session = self
             .by_session
@@ -1323,11 +1414,13 @@ impl Sessions {
             return;
         };
         let scope = session.scope();
-        let keeps_model = session.selection.lock().await.0 == compiled(&scope, selection).0;
-        if keeps_model
-            && session.switches_to(&scope, selection).await
-            && let Err(error) = session.apply_selection(&scope, selection).await
-        {
+        let live = session.selection.lock().await.clone();
+        let wanted = compiled(&scope, selection);
+        if live == wanted || !session.switches_to(&scope, selection).await {
+            lock(&session.pending_selection).take();
+        } else if live.0 != wanted.0 {
+            *lock(&session.pending_selection) = Some(selection.clone());
+        } else if let Err(error) = session.apply_selection(&scope, selection).await {
             eprintln!("provider: Claude did not take the changed selection: {error}");
         }
     }
@@ -1715,6 +1808,8 @@ async fn open_session(
         subagents: Mutex::new(registry),
         settled: Mutex::new(None),
         waits: Mutex::new(Vec::new()),
+        pending_selection: Mutex::new(None),
+        unwanted_wakes: Mutex::new(Vec::new()),
         wait_ready: tokio::sync::Notify::new(),
         cwd: start.cwd.clone(),
         workspace: start.workspace.clone(),
@@ -2112,6 +2207,7 @@ pub(crate) async fn start_turn(
                 Ok(session) => {
                     if let Some(previous) = &previous {
                         *lock(&session.grants) = std::mem::take(&mut *lock(&previous.grants));
+                        session.inherit_wake(previous);
                     }
                     session
                 }
@@ -2143,10 +2239,16 @@ pub(crate) async fn start_turn(
     let generation = session.turns.fetch_add(1, Ordering::Relaxed) + 1;
     session.compaction_point.stale.store(true, Ordering::SeqCst);
     *lock(&session.scope) = scope.clone();
-    session
-        .apply_selection(&scope, &start.run["modelSelection"])
-        .await
-        .map_err(|error| failed(error.to_string()))?;
+    let selection = &start.run["modelSelection"];
+    if !start.provider_continuation {
+        session
+            .apply_selection(&scope, selection)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+    } else if session.switches_to(&scope, selection).await {
+        // The wake already runs on the CLI's model; this is for the ones after it.
+        session.apply_selection_before_wake(&scope, selection).await;
+    }
     session.restore_mode().await?;
     session.apply_title(&start.thread_title).await;
     // Stop arrived while the CLI opened and already settled the run: the prompt is dropped.
@@ -2222,9 +2324,7 @@ pub(crate) async fn start_turn(
     turn.continuation = start.provider_continuation;
     turn.wants_auto = !turn.continuation
         && permission_mode(&start.runtime_mode, &start.interaction_mode) == "auto";
-    if turn.continuation {
-        turn.subagents.wake.offered = false;
-    } else {
+    if !turn.continuation {
         turn.subagents.wake.start_user_turn();
     }
     turn.outcome.overage_model = providers.status.claude_overage_model(&instance_id);
@@ -2865,6 +2965,8 @@ const MCP_APP_CAPTURE: Duration = Duration::from_secs(20);
 
 /// `CLAUDE_WAKE_TURN_START_DEADLINE`.
 const WAKE_TURN_START_DEADLINE: Duration = Duration::from_secs(120);
+/// `CLAUDE_LIVE_SELECTION_TIMEOUT_MS`.
+const LIVE_SELECTION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `interruptTurn`: asks Claude to stop, then closes the query, which ends its frames.
 fn stop_process(session: &Arc<ClaudeSession>) {
@@ -2883,40 +2985,53 @@ fn stop_process(session: &Arc<ClaudeSession>) {
 /// `bufferWakeMessage`: keeps a wake's frame for a continuation run and asks for that run once
 /// the wake has begun.
 fn hold_wake_frame(
-    providers: &Providers,
+    providers: &Arc<Providers>,
     session: &ClaudeSession,
     registry: &mut super::claude_subagents::Registry,
     thread_id: &str,
     frame: Value,
 ) {
     let mut stash = lock(&session.stash);
-    let (hold, offers) = registry.on_idle_frame(&frame, stash.make_contiguous());
+    let (hold, offers) = registry.on_idle_frame(&frame, &mut stash);
     if hold {
         stash.push_back(frame);
     }
-    drop(stash);
     if offers {
-        offer_wake(providers, registry, thread_id);
+        offer_wake(
+            providers,
+            session,
+            registry,
+            stash.make_contiguous(),
+            thread_id,
+        );
     }
 }
 
 /// `offerWakeContinuation`.
 fn offer_wake(
-    providers: &Providers,
+    providers: &Arc<Providers>,
+    session: &ClaudeSession,
     registry: &mut super::claude_subagents::Registry,
+    held: &[Value],
     thread_id: &str,
 ) {
-    if std::mem::replace(&mut registry.wake.offered, true) {
-        return;
-    }
     let message_id = format!(
         "message:thread:{}:ordinal:1:{}",
         ids::enc(thread_id),
         ids::uuid()
     );
-    providers
-        .continuations
-        .offer(registry.wake.continuation(thread_id, &message_id));
+    if let Some((command, token)) = registry.wake.offer(held, thread_id, &message_id) {
+        providers.continuations.offer(super::continuations::Offer {
+            command,
+            work: Some(Arc::new(OfferedWake {
+                providers: Arc::downgrade(providers),
+                provider_session_id: str_field(&session.payload, "id")
+                    .unwrap_or_default()
+                    .to_owned(),
+                token,
+            })),
+        });
+    }
 }
 
 use crate::orchestration::sink::Event;
@@ -2939,11 +3054,18 @@ async fn run_turn(
     session.turn_wanted.notify_waiters();
     let mut inbound = session.inbound.lock().await;
     // A held wake waits for a continuation of its own; a user turn leaves it.
+    let mut leaves_later_wake = false;
+    // The held frames were all there is, so a missing result says nothing about the CLI.
+    let mut ends_with_wake = false;
     let mut wake = if turn.continuation {
-        let absorbed = std::mem::take(&mut turn.subagents.wake.absorbed);
-        super::claude_echo::drain_wake(&mut lock(&session.stash), absorbed, |task| {
-            turn.subagents.roster.replayed(task)
-        })
+        let drained = turn.subagents.wake.drain(&mut lock(&session.stash));
+        leaves_later_wake = drained.leaves_later;
+        super::claude_echo::drain_wake(
+            drained.frames,
+            drained.absorbed,
+            drained.is_cut_off,
+            |task| turn.subagents.roster.replayed(task),
+        )
     } else {
         super::claude_echo::WakeReplay::default()
     };
@@ -2967,8 +3089,9 @@ async fn run_turn(
     let (status, result, ledger) = loop {
         if !wake_shown && wake.frames.is_empty() {
             wake_shown = true;
-            if wake.ends {
-                break ("completed", None, None);
+            if let Some(status) = wake.ends {
+                ends_with_wake = true;
+                break (status, None, None);
             }
             writer.emit(vec![turn.current_thread()]);
         }
@@ -3147,7 +3270,7 @@ async fn run_turn(
                         active.steered.store(false, Ordering::Relaxed);
                         writer.emit(turn.models_from_transcripts());
                         if !turn.continuation {
-                            turn.subagents.wake.mark_absorbed(lock(&session.stash).iter());
+                            turn.subagents.wake.mark_absorbed(&lock(&session.stash));
                         }
                         let (status, reason) = turn.settle_result(&message);
                         // Claude ends its native turn but still owes a steer it echoed it will read.
@@ -3358,6 +3481,7 @@ async fn run_turn(
             }
             () = tokio::time::sleep_until(wake_deadline), if !wake_started => {
                 eprintln!("claude: a wake's turn never opened");
+                ends_with_wake = true;
                 break ("completed", None, None);
             }
             () = &mut stopped, if !settled_by_stop => {
@@ -3369,7 +3493,10 @@ async fn run_turn(
                 writer.emit(turn.flush_text());
             }
             () = session.wait_ready.notified() => {
-                writer.emit(apply_waits(&session, &mut turn));
+                let turn_id = turn.ctx.provider_turn_id();
+                if apply_requests(&providers, &session, &mut turn.subagents, Some(&turn_id)) {
+                    writer.emit(turn.roster_update());
+                }
             }
         }
         if let Some(usage) = turn.take_usage() {
@@ -3400,6 +3527,17 @@ async fn run_turn(
         _ => status,
     };
     *lock(&session.active) = None;
+    if !session.stopping.load(Ordering::Relaxed)
+        && let Some(selection) = lock(&session.pending_selection).take()
+    {
+        let session = session.clone();
+        tokio::spawn(async move {
+            let scope = session.scope();
+            session
+                .apply_selection_before_wake(&scope, &selection)
+                .await;
+        });
+    }
     // A steer still unread settles with the turn (`finalizeActiveTurn`'s dropped steers).
     let unread: Vec<Steer> = std::mem::take(&mut *lock(&active.steers));
     // Nothing can read a steer once the CLI exited; it stays pending and runs as the next turn.
@@ -3479,8 +3617,8 @@ async fn run_turn(
     // Without a result the CLI exited; the next turn resumes the session in a new process.
     let was_gone = session
         .process_gone
-        .fetch_or(result.is_none(), Ordering::Relaxed);
-    let is_gone = was_gone || result.is_none();
+        .fetch_or(result.is_none() && !ends_with_wake, Ordering::Relaxed);
+    let is_gone = was_gone || (result.is_none() && !ends_with_wake);
     if is_gone {
         *lock(&session.phase) = Some("launch");
         // With no CLI left, the session shows the next turn's launch (`nextTurnLaunches`).
@@ -3532,6 +3670,20 @@ async fn run_turn(
         .clone()
         .filter(|_| status == "completed");
     *lock(&session.settled) = Some(turn);
+    if leaves_later_wake {
+        let mut registry = lock(&session.subagents);
+        let mut stash = lock(&session.stash);
+        let held = stash.make_contiguous();
+        if registry.wake.is_held_in(held) {
+            offer_wake(
+                &providers,
+                &session,
+                &mut registry,
+                held,
+                &started.thread_id,
+            );
+        }
+    }
     if is_gone || session.process_gone.load(Ordering::Relaxed) {
         let events = session.end_subagents(status == "interrupted");
         if !events.is_empty()
@@ -3711,24 +3863,15 @@ fn read_between_turns(
                     let events = {
                         let mut registry = lock(&session.subagents);
                         let mut settled = lock(&session.settled);
-                        match settled.as_mut() {
+                        let changed = apply_requests(&providers, &session, &mut registry, None);
+                        match settled.as_mut().filter(|_| changed) {
                             Some(turn) => {
                                 turn.subagents = std::mem::take(&mut *registry);
-                                let events = apply_waits(&session, turn);
+                                let events = turn.roster_update();
                                 *registry = std::mem::take(&mut turn.subagents);
                                 events
                             }
-                            None => {
-                                for wait in std::mem::take(&mut *lock(&session.waits)) {
-                                    let answer = registry.roster.await_tasks(
-                                        &wait.task_ids,
-                                        wait.awaited,
-                                        wait.needs_user_action,
-                                    );
-                                    let _ = wait.reply.send(answer);
-                                }
-                                Vec::new()
-                            }
+                            None => Vec::new(),
                         }
                     };
                     if !events.is_empty()
@@ -3805,7 +3948,7 @@ fn read_between_turns(
                 let (hold, offers) = if owned {
                     (false, false)
                 } else {
-                    registry.on_idle_frame(&message, stash.make_contiguous())
+                    registry.on_idle_frame(&message, &mut stash)
                 };
                 let applied_to_turn = owned || (notified && hold);
                 if let Some(turn) = settled.as_mut().filter(|_| applied_to_turn) {
@@ -3827,7 +3970,13 @@ fn read_between_turns(
                     stash.push_back(message);
                 }
                 if offers {
-                    offer_wake(&providers, &mut registry, &thread_id);
+                    offer_wake(
+                        &providers,
+                        &session,
+                        &mut registry,
+                        stash.make_contiguous(),
+                        &thread_id,
+                    );
                 }
                 events
             };
