@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::auth::{self, Auth};
 use crate::config::{DEFAULT_PORT, ServerConfig};
-use crate::host::managed_policy;
+use crate::host::{managed_policy, self_update};
 use crate::orchestration::runtime::Orchestrator;
 use crate::ownership::{Ownership, OwnershipError};
 use crate::persistence::Db;
@@ -33,6 +33,14 @@ pub enum ServeError {
     /// `ManagedPolicyFileError`: the policy cannot be enforced; the message says why.
     #[error("{0}")]
     ManagedPolicy(String),
+    /// `BootServiceUpdatingError`.
+    #[error(
+        "The T3 Code background service for {0} is updating. Wait for the update to finish or roll back, then retry."
+    )]
+    ServiceUpdating(String),
+    /// `ServiceLauncherClientError`.
+    #[error("{0}")]
+    Launcher(String),
 }
 
 fn io(context: impl Into<String>) -> impl FnOnce(std::io::Error) -> ServeError {
@@ -64,8 +72,8 @@ fn assemble(
     orchestrator: Arc<Orchestrator>,
 ) -> SharedState {
     let settings = server_config::read_settings(&config.settings_path());
-    let machine_descriptor =
-        environment::descriptor(&environment_id, &environment::machine_label(&config.cwd));
+    let label = environment::machine_label(&config.cwd);
+    let machine_descriptor = environment::descriptor(&environment_id, &label, config.mode);
     let named = environment::named(&machine_descriptor, &settings);
     let host = crate::host::HostState::new(&config, &named);
     Arc::new(AppState {
@@ -144,6 +152,12 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     config
         .prepare_directories()
         .map_err(io(format!("prepare {}", config.base_dir.display())))?;
+    self_update::find_launcher().map_err(ServeError::Launcher)?;
+    if self_update::service_is_updating(&config.base_dir) {
+        return Err(ServeError::ServiceUpdating(
+            config.base_dir.display().to_string(),
+        ));
+    }
     let ownership = Ownership::acquire(&config.state_dir)?;
     let db = Arc::new(Db::open(&config.db_path())?);
     crate::host::settings::SettingsStore::new(config.settings_path(), config.secrets_dir())
@@ -183,6 +197,15 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         config.settings_path(),
         config.secrets_dir(),
     ));
+    // Everything that can keep this version from serving is behind it, and nothing ran yet.
+    let update_outcome = match self_update::launcher() {
+        Some(launcher) => launcher
+            .settle(&config.base_dir)
+            .await
+            .map_err(|error| ServeError::Launcher(error.into()))?,
+        None => None,
+    };
+    self_update::prune_on_start(&config);
     orchestrator.start().await?;
     crate::workspace::projects::probe_scratch_root(&config.base_dir).await;
     crate::terminal::manager::get().set_logs_dir(config.logs_dir().join("terminals"));
@@ -197,6 +220,9 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         orchestrator.clone(),
     );
     orchestrator.attach(&state);
+    if let Some(outcome) = update_outcome {
+        let _ = state.host.update_outcome.set(outcome);
+    }
     state
         .connect
         .key()

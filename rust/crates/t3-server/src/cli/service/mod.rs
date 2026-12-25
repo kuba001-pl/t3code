@@ -1,23 +1,25 @@
 //! `t3 service` (`cli/service.ts`).
 
+pub mod backup;
 pub mod env_file;
+pub mod launcher;
 pub mod manager;
 pub mod protection;
+pub mod state;
 
 use std::path::{Path, PathBuf};
 
-use manager::{Host, Platform, Restarted, Service, Status};
+use manager::{Host, InstallOptions, Installed, Platform, Restarted, Service, Status};
 use protection::{DropIn, State, System};
 
 use crate::config::{ServeFlags, ServerConfig};
+use crate::host::{managed_policy, release};
 
 use super::invocation::host_cli_hint;
 use super::parser::Args;
 use super::{Failure, Outcome, prompt};
 
 const MEMORY_CONTROLLER_DISABLED: &str = "the kernel's memory cgroup controller is disabled. Add `cgroup_enable=memory` to the kernel command line and reboot.";
-/// The service runs a Node release under a launcher of its own, which this build does not have.
-pub const CANNOT_INSTALL: &str = "This build of T3 Code cannot install the background service.";
 const UNSUPPORTED: &str = "Service protection needs Linux with systemd.";
 
 /// `formatBootServiceBaseDirOption`.
@@ -206,28 +208,29 @@ fn uninstall(args: &Args, host: &Host) -> Outcome {
 }
 
 /// `BootServiceOtherBaseDirError`.
-pub fn serves_other_home(other: &str, config: &ServerConfig) -> Failure {
+pub fn serves_other_home(other: &str, base_dir: &Path) -> Failure {
     let option = base_dir_option(other);
     Failure::User(format!(
         "The T3 Code service on this machine serves {other}, not {}. Pass {option} to manage it, or run `t3 service uninstall {option}` first to move it; both data directories are kept.",
-        config.base_dir.display()
+        base_dir.display()
     ))
 }
 
-/// Everything an install checks before it downloads a runtime.
 fn install(args: &Args, host: &Host, deprecated: bool) -> Outcome {
-    with_service(args.owned("base-dir"), host, |service, config| {
+    let base_dir = args.owned("base-dir");
+    with_service(base_dir.clone(), host, |service, config| {
         if deprecated {
             println!(
                 "`t3 service update` is deprecated: run `t3 update` to move to a newer release, or `t3 service install` to repair the service. Repairing now."
             );
         }
-        let status = service.status();
         let version = crate::server_version();
-        if let Some(other) = &status.other_base_dir {
-            return Err(serves_other_home(other, config));
-        }
-        if status.current {
+        let options = InstallOptions {
+            allow_downgrade: args.flag("allow-downgrade"),
+            start: true,
+        };
+        let changed = super::wait(reconcile(service, config, options))?;
+        let Some(change) = changed else {
             let state = if deprecated {
                 "already using"
             } else {
@@ -238,43 +241,96 @@ fn install(args: &Args, host: &Host, deprecated: bool) -> Outcome {
                 super::invocation::entry_path().display()
             );
             return Ok(());
+        };
+        println!("{}", change.shown(service));
+        if !change.was_there && !deprecated {
+            let up = host_cli_hint("up", base_dir.as_deref(), &[]);
+            println!("Run `{up}` to choose how your other devices reach it.");
         }
-        refuse_downgrade(&status, args.flag("allow-downgrade"))?;
-        service.require_supported()?;
-        Err(Failure::User(format!(
-            "{CANNOT_INSTALL} Nothing was changed."
-        )))
+        Ok(())
     })
 }
 
-fn refuse_downgrade(status: &Status, allowed: bool) -> Outcome {
-    let version = crate::server_version();
-    match &status.installed_version {
-        Some(installed) if !allowed && manager::compare_versions(version, installed).is_lt() => {
-            Err(Failure::error(
-                "BootServiceDowngradeRefusedError",
-                format!(
-                    "Refusing to replace t3@{installed} with older t3@{version}. Run the command again with --allow-downgrade to continue."
-                ),
-            ))
-        }
-        _ => Ok(()),
+fn refuse_downgrade(installed: &str, version: &str, allowed: bool) -> Outcome {
+    if allowed || !manager::compare_versions(version, installed).is_lt() {
+        return Ok(());
+    }
+    Err(Failure::error(
+        "BootServiceDowngradeRefusedError",
+        format!(
+            "Refusing to replace t3@{installed} with older t3@{version}. Run the command again with --allow-downgrade to continue."
+        ),
+    ))
+}
+
+pub struct Change {
+    pub was_there: bool,
+    pub installed: Installed,
+}
+
+impl Change {
+    /// `formatServiceChange`.
+    pub fn shown(&self, service: &Service) -> String {
+        let version = crate::server_version();
+        let what = match (&self.installed, self.was_there) {
+            (Installed::HandedOff, _) => {
+                format!("Service update to t3@{version} queued. This session will disconnect.")
+            }
+            (Installed::Done, true) => format!("Service updated · t3@{version}"),
+            (Installed::Done, false) => format!("Service installed · t3@{version}"),
+        };
+        format!("{what}\nLog: {}", service.status().log_path)
     }
 }
 
-/// `reconcileService`: fine when this version is installed and current. Otherwise it would
-/// install the service, which this build cannot.
-pub fn reconcile(service: &Service, config: &ServerConfig) -> Outcome {
+/// `reconcileService`: nothing when this version is installed and current, otherwise an install.
+pub async fn reconcile(
+    service: &Service<'_>,
+    config: &ServerConfig,
+    options: InstallOptions,
+) -> Result<Option<Change>, Failure> {
     let status = service.status();
     if let Some(other) = &status.other_base_dir {
-        return Err(serves_other_home(other, config));
+        return Err(serves_other_home(other, &config.base_dir));
     }
     if status.installed && status.current {
-        return Ok(());
+        return Ok(None);
     }
-    refuse_downgrade(&status, false)?;
-    service.require_supported()?;
-    Err(Failure::User(CANNOT_INSTALL.into()))
+    if status.supported && !status.installed {
+        // A new service listens on this machine only, until `t3 up` opens the local network.
+        let mut env = env_file::ServiceEnv::read(&config.base_dir)?;
+        if env.get("T3CODE_LAN").is_none() && env.get("T3CODE_HOST").is_none() {
+            env.set("T3CODE_LAN", Some("false"))?;
+        }
+    }
+    let version = crate::server_version();
+    if let Some(installed) = &status.installed_version {
+        refuse_downgrade(installed, version, options.allow_downgrade)?;
+    }
+    let service = service.ready_to_install()?;
+    ensure_runtime(config).await?;
+    let installed = service.install(options)?;
+    Ok(Some(Change {
+        was_there: status.installed,
+        installed,
+    }))
+}
+
+/// Puts this version into the home: a copy of the release this program runs from, or else a
+/// download.
+async fn ensure_runtime(config: &ServerConfig) -> Outcome {
+    let root = config.base_dir.join("runtime");
+    let unpacked = match release::install_own(&root) {
+        Some(copied) => copied.map(drop),
+        None => async {
+            let source = release::Source::configured(managed_policy::current())?;
+            let manifest = source.exact(crate::server_version()).await?;
+            source.install(&manifest, &root, None, &|_| {}).await
+        }
+        .await
+        .map(drop),
+    };
+    unpacked.map_err(|error| Failure::User(error.to_string()))
 }
 
 /// Asks unless `yes`; leaving the question ends the command.

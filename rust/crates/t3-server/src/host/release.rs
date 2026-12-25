@@ -30,6 +30,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
 use tokio::time::timeout;
 
+use super::managed_policy::Policy;
 use crate::cli::service::launcher::INSTALL_COMPLETE;
 use crate::cli::service::manager::is_exact_version;
 use crate::cli::service::state::{create_private_dir, sync_dir};
@@ -82,8 +83,9 @@ pub enum ReleaseError {
     NoAddress,
     #[error("This build of T3 Code has no key to check updates with, so it cannot update itself.")]
     NoKey,
-    #[error("{0} is not an HTTPS address, or an HTTP one on this machine.")]
-    Address(String),
+    /// Without the address, whose query can hold a secret.
+    #[error("The address of T3 Code's updates is not one that starts with https://.")]
+    Address,
     #[error("No release was found for {0}.")]
     NotFound(String),
     #[error("Could not download {name}: {reason}.")]
@@ -133,12 +135,13 @@ pub struct Source {
 }
 
 impl Source {
-    /// The configured source.
-    pub fn configured() -> Result<Self, ReleaseError> {
+    /// The mirror a managed policy names, which a user cannot change, or the configured address.
+    pub fn configured(policy: Option<&Policy>) -> Result<Self, ReleaseError> {
+        let mirror = policy.and_then(|it| it.document["limits"]["updates"]["feedUrl"].as_str());
         let named = std::env::var(BASE_URL_ENV).ok();
         let named = named.as_deref().map(str::trim).filter(|url| !url.is_empty());
         let built_in = option_env!("T3_RELEASE_BASE_URL").filter(|url| !url.is_empty());
-        let base = named.or(built_in).ok_or(ReleaseError::NoAddress)?;
+        let base = mirror.or(named).or(built_in).ok_or(ReleaseError::NoAddress)?;
         let key = option_env!("T3_RELEASE_PUBLIC_KEY").unwrap_or_default();
         Self::new(base, key)
     }
@@ -149,11 +152,10 @@ impl Source {
         if key.len() != 32 {
             return Err(ReleaseError::NoKey);
         }
-        let address = || ReleaseError::Address(base.to_owned());
-        let mut url = reqwest::Url::parse(base).map_err(|_| address())?;
+        let mut url = reqwest::Url::parse(base).map_err(|_| ReleaseError::Address)?;
         let is_here = url.host_str().is_some_and(crate::host_address::is_loopback_name);
         if url.scheme() != "https" && !(url.scheme() == "http" && is_here) {
-            return Err(address());
+            return Err(ReleaseError::Address);
         }
         if !url.path().ends_with('/') {
             url.set_path(&format!("{}/", url.path()));
@@ -162,7 +164,7 @@ impl Source {
             .connect_timeout(STALL)
             .read_timeout(STALL)
             .build()
-            .map_err(|_| address())?;
+            .map_err(|_| ReleaseError::Address)?;
         Ok(Self {
             base: url,
             key,
@@ -589,7 +591,7 @@ enum Preflight {
 
 /// `runStagedServicePreflight`: asks an unpacked version whether it starts here at all, which it
 /// says is itself, and whether it runs on the database.
-async fn preflight(
+pub async fn preflight(
     folder: &Path,
     version: &str,
     database: Option<&Path>,
@@ -629,29 +631,4 @@ pub fn print_preflight(database: Option<&Path>) {
         },
     };
     println!("{}", serde_json::to_string(&answer).unwrap_or_default());
-}
-
-/// Removes the versions nobody needs: neither named in `keep` nor newer than the last hour, which
-/// may be one another process just unpacked.
-pub fn prune(root: &Path, keep: &[String]) -> Vec<String> {
-    const FRESH: Duration = Duration::from_secs(60 * 60);
-    let mut removed = Vec::new();
-    for entry in std::fs::read_dir(root.join("versions")).into_iter().flatten().flatten() {
-        let Ok(version) = entry.file_name().into_string() else {
-            continue;
-        };
-        let made = std::fs::metadata(entry.path().join(INSTALL_COMPLETE))
-            .and_then(|marker| marker.modified())
-            .ok()
-            .and_then(|made| made.elapsed().ok());
-        let is_old = made.is_some_and(|age| age > FRESH);
-        if is_exact_version(&version)
-            && !keep.contains(&version)
-            && is_old
-            && std::fs::remove_dir_all(entry.path()).is_ok()
-        {
-            removed.push(version);
-        }
-    }
-    removed
 }

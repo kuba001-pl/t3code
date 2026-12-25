@@ -141,6 +141,8 @@ impl State {
 pub struct Context {
     pub protocol: u8,
     pub child_version: String,
+    /// The launcher's process, which tells its server from what that starts.
+    pub launcher: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<Update>,
 }

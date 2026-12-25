@@ -1,7 +1,7 @@
 //! `subscribeServerLifecycle` (`apps/server/src/serverLifecycleEvents.ts`): the welcome and ready
 //! events this server published at startup, replayed to each subscriber in sequence order. The
-//! stream then stays open; this server publishes nothing after `ready` (no self-update outcome
-//! and no legacy v1 thread migration).
+//! stream then stays open; this server publishes nothing after `ready` (no legacy v1 thread
+//! migration).
 
 use serde_json::{Value, json};
 
@@ -39,12 +39,16 @@ pub fn events(config: &ServerConfig, environment: &Value, ready_at: &str) -> Vec
     ]
 }
 
-/// The events with `targets` in the welcome one.
+/// The events with `targets` in the welcome one and `update` in the ready one.
 pub fn with_targets(
     events: &[Value],
     targets: Option<&serde_json::Map<String, Value>>,
+    update: Option<&Value>,
 ) -> Vec<Value> {
     let mut events = events.to_vec();
+    if let Some(update) = update {
+        events[1]["payload"]["updateOutcome"] = update.clone();
+    }
     if let Some(targets) = targets
         && let Some(payload) = events[0]["payload"].as_object_mut()
     {

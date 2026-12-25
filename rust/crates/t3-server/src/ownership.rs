@@ -26,6 +26,20 @@ pub enum OwnershipError {
     Failed { dir: String, cause: String },
 }
 
+/// A lock other processes can see. It is let go when this is dropped or the process ends.
+pub struct HeldLock {
+    _lock: Connection,
+}
+
+impl HeldLock {
+    pub fn take(path: &Path) -> Option<Self> {
+        let lock = Connection::open(path).ok()?;
+        lock.execute_batch("PRAGMA busy_timeout = 250; BEGIN EXCLUSIVE;")
+            .ok()?;
+        Some(Self { _lock: lock })
+    }
+}
+
 pub struct Ownership {
     // Held for its open transaction; dropping it releases the lock.
     _lock: Connection,
@@ -130,6 +144,9 @@ impl Ownership {
         let policy =
             crate::host::managed_policy::current().map(crate::host::managed_policy::Policy::loaded);
         state.insert("managedPolicy".into(), json!(policy));
+        if crate::host::self_update::launcher().is_some() {
+            state.insert("serviceManaged".into(), json!(true));
+        }
         state.insert("ownerId".into(), json!(self.owner_id));
         let text = format!("{}\n", Value::Object(state));
         if let Err(error) = write_atomically(&self.runtime_state_path, text.as_bytes()) {
@@ -234,10 +251,17 @@ fn is_locked(path: &Path) -> Option<bool> {
 
 /// Whether a server holds the home at `base_dir`, or a background service is about to start one.
 pub fn is_home_owned(base_dir: &Path) -> bool {
+    is_service_serving(base_dir) || is_state_owned(base_dir)
+}
+
+/// Whether the background service of the home at `base_dir` runs a server or is about to.
+pub fn is_service_serving(base_dir: &Path) -> bool {
     let serving = base_dir.join("runtime").join("service-serving.lock");
-    if serving.exists() && is_locked(&serving) == Some(true) {
-        return true;
-    }
+    serving.exists() && is_locked(&serving) == Some(true)
+}
+
+/// Whether a server holds the home at `base_dir`.
+pub fn is_state_owned(base_dir: &Path) -> bool {
     let state_dir = base_dir.join("userdata");
     match is_locked(&state_dir.join("server-owner.sqlite")) {
         None => false,

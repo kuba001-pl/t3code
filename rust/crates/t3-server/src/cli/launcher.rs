@@ -175,10 +175,20 @@ pub fn owns(launcher: &Path, versions: &Path) -> bool {
 
 /// `findPosixLauncher`: the launcher the user most likely ran to start this process.
 pub fn started_from(machine: &Machine, versions: &Path) -> Option<PathBuf> {
-    let launched_as = machine.launched_as()?;
+    all_started_from(machine, versions).into_iter().next()
+}
+
+/// `findPosixLaunchers`: the link this process was started through, if any, then every unedited
+/// script that runs this program, the ones on PATH first.
+pub fn all_started_from(machine: &Machine, versions: &Path) -> Vec<PathBuf> {
+    let mut launchers = Vec::new();
+    let Some(launched_as) = machine.launched_as() else {
+        return launchers;
+    };
     let real_versions = real(versions);
     if let Ok(link) = std::fs::read_link(&launched_as) {
-        let target = absolute(&launched_as.parent()?.join(link));
+        let folder = launched_as.parent().unwrap_or(Path::new("/"));
+        let target = absolute(&folder.join(link));
         // The link and the T3 home may name the same folder through different links.
         let through_links = || {
             let folder = real(target.parent()?)?;
@@ -188,28 +198,35 @@ pub fn started_from(machine: &Machine, versions: &Path) -> Option<PathBuf> {
                 &folder.join(target.file_name()?),
             ))
         };
-        let ours = is_version_executable(versions, &target) || through_links() == Some(true);
-        return ours.then_some(launched_as);
+        if !is_version_executable(versions, &target) && through_links() != Some(true) {
+            return launchers;
+        }
+        launchers.push(launched_as.clone());
     }
-    let executable = real(&launched_as)?;
-    if !is_version_executable(&real_versions?, &executable) {
-        return None;
+    let (Some(executable), Some(real_versions)) = (real(&launched_as), real_versions) else {
+        return launchers;
+    };
+    if !is_version_executable(&real_versions, &executable) {
+        return launchers;
     }
     let on_path = machine
         .search_path()
         .map(|dir| absolute(&Path::new(if dir.is_empty() { "." } else { dir }).join("t3")));
+    let recorded = versions.parent().map(recorded).unwrap_or_default();
     let candidates = on_path
         .chain([machine.bin_dir().join("t3")])
-        .chain(recorded(versions.parent()?));
-    candidates
+        .chain(recorded)
         .filter(|candidate| candidate.is_absolute())
         // The script itself, so an alias that links to it keeps working.
-        .filter_map(|candidate| real(&candidate))
-        .find(|launcher| {
-            is_executable(launcher)
-                && script_target(launcher)
-                    .and_then(|target| real(&target))
-                    .as_ref()
-                    == Some(&executable)
-        })
+        .filter_map(|candidate| real(&candidate));
+    for script in candidates {
+        let target = script_target(&script).and_then(|target| real(&target));
+        if is_executable(&script)
+            && target.as_ref() == Some(&executable)
+            && !launchers.contains(&script)
+        {
+            launchers.push(script);
+        }
+    }
+    launchers
 }

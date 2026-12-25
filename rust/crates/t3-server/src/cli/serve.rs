@@ -108,6 +108,8 @@ fn run(config: ServerConfig) -> Outcome {
         let tag = match &error {
             ServeError::Ownership(OwnershipError::AlreadyRunning(_)) => "ServerAlreadyRunningError",
             ServeError::Ownership(OwnershipError::Failed { .. }) => "ServerOwnershipError",
+            ServeError::ServiceUpdating(_) => "BootServiceUpdatingError",
+            ServeError::Launcher(_) => "ServiceLauncherClientError",
             ServeError::ManagedPolicy(_) => "ManagedPolicyFileError",
             ServeError::PolicyRefused(_) => "ManagedPolicyRefusedError",
             ServeError::Db(_) | ServeError::Pairing(_) => "SqlError",
@@ -118,6 +120,8 @@ fn run(config: ServerConfig) -> Outcome {
     // A server ends when it is told to, which Node reports as an interrupted process.
     stopped.and(Err(Failure::Exit(130)))
 }
+
+const SERVICE_LAUNCHER: &str = "__service-launcher";
 
 /// `--flag value` pairs of the commands this build adds to Node's.
 fn pairs(args: &[String]) -> Result<Vec<(&str, &str)>, Failure> {
@@ -176,6 +180,11 @@ pub fn run_worker(args: &[String]) -> Option<i32> {
             shell_environment::print().await;
             Ok(())
         }),
+        SERVICE_LAUNCHER => service_launcher(),
+        crate::host::release::PREFLIGHT => {
+            crate::host::release::print_preflight(args.first().map(std::path::Path::new));
+            Ok(())
+        }
         "__managed-chatgpt-token" => managed_chatgpt_token(args),
         "__document-text" => document_text(args),
         "__bundle-node" => bundle_node(args),
@@ -203,6 +212,21 @@ pub fn run_worker(args: &[String]) -> Option<i32> {
         }
         Err(Failure::Help(_)) => 1,
     })
+}
+
+/// What the background service's unit starts.
+fn service_launcher() -> Outcome {
+    use super::service::{launcher, manager};
+    let failed = |error: Box<dyn std::error::Error + Send + Sync>| {
+        eprintln!("[service-launcher] {error}");
+        Failure::Exit(1)
+    };
+    let config = ServerConfig::resolve(ServeFlags::default())?;
+    let host = manager::Host::this();
+    let service = super::service::service_of(&config, &host);
+    // Only a launcher the service manager started may change the unit.
+    let service = (!host.inside_unit.is_empty()).then_some(&service);
+    launcher::run(&config.base_dir, service).map_err(failed)
 }
 
 /// A managed Codex's `auth.command`: the bare token on stdout.

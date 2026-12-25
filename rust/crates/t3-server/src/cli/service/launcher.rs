@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-use nix::sys::signal::{SigSet, Signal, kill};
+use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 
 use super::backup::{Backup, free_bytes};
@@ -404,6 +404,7 @@ impl<'a> Launcher<'a> {
         let context = serde_json::to_string(&Context {
             protocol: PROTOCOL,
             child_version: version.to_owned(),
+            launcher: nix::unistd::getpid().as_raw(),
             update,
         })?;
         let (socket, theirs) = UnixStream::pair()?;
@@ -737,19 +738,37 @@ fn read_state(base_dir: &Path, service: Option<&Service>) -> Result<State, Faile
     Ok(state)
 }
 
+fn stop_on_signals(stopper: Stopper) -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (mut terminate, mut interrupt) = {
+        let _runtime = runtime.enter();
+        (
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::interrupt())?,
+        )
+    };
+    std::thread::spawn(move || {
+        runtime.block_on(async {
+            loop {
+                tokio::select! {
+                    _ = terminate.recv() => {}
+                    _ = interrupt.recv() => {}
+                }
+                stopper.stop();
+            }
+        });
+    });
+    Ok(())
+}
+
 pub fn run(base_dir: &Path, service: Option<&Service>) -> Result<(), Failed> {
-    // Before any thread starts, so that all of them leave the signals to the one that waits.
-    let signals = SigSet::from_iter([Signal::SIGTERM, Signal::SIGINT]);
-    signals.thread_block()?;
     let environment = environment(base_dir)?;
     let state = read_state(base_dir, service)?;
     let launcher = Launcher::new(base_dir, state, service, environment, Waits::DEFAULT);
-    let stopper = launcher.stopper();
-    std::thread::spawn(move || {
-        while signals.wait().is_ok() {
-            stopper.stop();
-        }
-    });
+    stop_on_signals(launcher.stopper())?;
     if let Some(log) = service.and_then(Service::unit_log) {
         std::thread::spawn(move || {
             loop {

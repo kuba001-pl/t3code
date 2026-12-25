@@ -11,13 +11,14 @@ mod feedback;
 mod home;
 mod install;
 pub mod invocation;
-mod launcher;
+pub(crate) mod launcher;
 mod output;
 mod pair;
 mod parser;
 mod policy;
 mod project;
 mod prompt;
+pub(crate) mod prune;
 mod running_server;
 mod serve;
 pub(crate) mod service;
@@ -35,7 +36,8 @@ mod trace;
 mod triage;
 mod uninstall;
 mod up;
-mod update;
+pub(crate) mod update;
+mod update_progress;
 pub mod values;
 mod workflow;
 
@@ -68,6 +70,18 @@ impl Failure {
         Self::Error {
             tag: tag.into(),
             message: message.to_string(),
+        }
+    }
+}
+
+impl Failure {
+    /// What it says, for a message about something larger.
+    fn shown(&self) -> String {
+        match self {
+            Self::User(message) | Self::Error { message, .. } | Self::Line { message, .. } => {
+                message.clone()
+            }
+            Self::Help(_) | Self::Exit(_) => String::new(),
         }
     }
 }
@@ -108,7 +122,7 @@ pub(crate) fn warn(message: &str) {
 /// A supervisor tells these apart from a crash.
 fn exit_code(tag: &str) -> i32 {
     match tag {
-        "ServerAlreadyRunningError" => crate::ownership::EXIT_CODE_STATE_DIR_OWNED,
+        "ServerAlreadyRunningError" | "BootServiceUpdatingError" => crate::ownership::EXIT_CODE_STATE_DIR_OWNED,
         "ManagedPolicyFileError" => crate::host::managed_policy::EXIT_CODE,
         _ => 1,
     }
@@ -269,7 +283,7 @@ fn run_command(path: &[&str], args: &Args) -> Outcome {
         ["feedback"] => wait(feedback::submit(args)),
         ["feedback", "list"] => feedback::list(args),
         ["up"] => wait(up::run(args)),
-        ["update"] => update::run(args),
+        ["update"] => wait(update::run(args)),
         ["status"] => setup::status(args),
         ["service", command] => service::run(command, args),
         ["install"] => install::run(),
