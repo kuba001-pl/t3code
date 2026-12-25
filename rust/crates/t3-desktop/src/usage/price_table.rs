@@ -1,6 +1,7 @@
 //! The edits of the price table and what they change on each machine (`usagePriceForm.ts`,
 //! `usagePriceTable.ts`).
 
+use crate::i18n::t;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -146,7 +147,9 @@ impl Cell {
 
     /// Whether an edit has brought the saved value back.
     pub fn is_saved(&self, value: &str) -> bool {
-        !matches!(self.placeholder, "Mixed" | "Unavailable") && self.value == value
+        self.placeholder != crate::i18n::meaning(0xbb45_f1f3_e73b_1a88, "Mixed")
+            && self.placeholder != t("Unavailable")
+            && self.value == value
     }
 }
 
@@ -157,17 +160,17 @@ fn differ<T: PartialEq>(values: &[T]) -> bool {
 /// `usageAliasCell`.
 pub fn alias_cell(targets: &[Target], model: &str) -> Cell {
     if targets.iter().any(|target| target.aliases.is_none()) {
-        return Cell::none("Unavailable");
+        return Cell::none(t("Unavailable"));
     }
     let values: Vec<&str> = (targets.iter())
         .map(|target| target.alias(model).unwrap_or_default())
         .collect();
     if differ(&values) {
-        return Cell::none("Mixed");
+        return Cell::none(crate::i18n::meaning(0xbb45_f1f3_e73b_1a88, "Mixed"));
     }
     Cell {
         value: values.first().copied().unwrap_or_default().to_owned(),
-        placeholder: "None",
+        placeholder: crate::i18n::meaning(0xba30_0074_2703_0d21, "None"),
     }
 }
 
@@ -175,19 +178,19 @@ pub fn alias_cell(targets: &[Target], model: &str) -> Cell {
 pub fn price_cell(targets: &[Target], model: &str, field: usize) -> Cell {
     let (name, _, optional) = FIELDS[field];
     if targets.iter().any(|target| target.prices.is_none()) {
-        return Cell::none("Unavailable");
+        return Cell::none(t("Unavailable"));
     }
     let values: Vec<Option<String>> = (targets.iter())
         .map(|target| Some(number(&target.price(model)?[name])))
         .collect();
     if differ(&values) {
-        return Cell::none("Mixed");
+        return Cell::none(crate::i18n::meaning(0xbb45_f1f3_e73b_1a88, "Mixed"));
     }
     match values.into_iter().next().flatten() {
-        None => Cell::none("Automatic"),
+        None => Cell::none(crate::i18n::meaning(0x7649_181b_d217_3f19, "Automatic")),
         Some(value) => Cell {
             value,
-            placeholder: if optional { "Input rate" } else { "0.00" },
+            placeholder: if optional { t("Input rate") } else { "0.00" },
         },
     }
 }
@@ -223,9 +226,13 @@ fn priced(target: &Target, draft: &Draft, model: &str) -> Result<Option<Value>, 
         let missing = (texts.iter().zip(FIELDS))
             .find(|((_, text), (_, _, optional))| !optional && blank(text));
         return Err(match missing {
-            _ if model.is_empty() => "Enter a model ID.".into(),
-            Some((_, (_, label, _))) => format!("{label} is required on {}.", target.label),
-            None => "Use non-negative numbers for prices.".into(),
+            _ if model.is_empty() => t("Enter a model ID.").into(),
+            Some((_, (_, label, _))) => tr!(
+                "{field} is required on {target}.",
+                field = label,
+                target = target.label
+            ),
+            None => t("Use non-negative numbers for prices.").into(),
         });
     };
     for ((value, (saved, _)), (name, ..)) in numbers.into_iter().zip(&texts).zip(FIELDS) {
@@ -256,14 +263,14 @@ pub fn changes(target: &Target, drafts: &[Draft]) -> Changes {
         let alias = draft.alias.as_deref().or(mapped).unwrap_or_default().trim();
         if !alias.is_empty() {
             if draft.alias.is_none() && draft.values.iter().any(Option::is_some) {
-                fail(format!(
-                    "{} maps this model. Remove it from \"Apply to\" or clear its mapping first.",
-                    target.label
+                fail(tr!(
+                    "{target} maps this model. Remove it from \"Apply to\" or clear its mapping first.",
+                    target = target.label
                 ));
             } else if model.is_empty() {
-                fail("Enter a model ID.".into());
+                fail(t("Enter a model ID.").into());
             } else if alias == model {
-                fail("Map to a different model.".into());
+                fail(t("Map to a different model.").into());
             } else {
                 if mapped != Some(alias) {
                     out.aliases.insert(model.into(), alias.into());
@@ -315,7 +322,10 @@ fn cycles(target: &Target, drafts: &[Draft], out: &mut Changes) {
         let mut seen = HashSet::new();
         while let Some(next) = aliases.get(model) {
             if !seen.insert(model) {
-                let error = format!("Model mappings cannot form a cycle on {}.", target.label);
+                let error = tr!(
+                    "Model mappings cannot form a cycle on {target}.",
+                    target = target.label
+                );
                 errors.push((draft.id.clone(), error));
                 break;
             }

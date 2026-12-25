@@ -9,6 +9,7 @@ use t3_client::t3_protocol::terminal_output::command_item_output;
 use t3_client::t3_protocol::thread::{ItemStatus, TurnItem, TurnItemBody};
 
 use super::{Action, fields, is_js_repl, kind, one_line, read_paths, skill, text, trimmed};
+use crate::i18n::t;
 
 /// One argument of a tool call.
 #[derive(Debug, PartialEq)]
@@ -621,7 +622,7 @@ pub fn excerpt(item: &TurnItem) -> Option<Excerpt> {
     let numbering = if end.is_some()
         || group(&more, 3).is_some()
         || open_code
-        || has("Path")
+        || has(t("Path"))
         || has("AbsolutePath")
         || has("absolute_path")
     {

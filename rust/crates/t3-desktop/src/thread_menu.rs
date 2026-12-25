@@ -7,6 +7,7 @@ use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::{ThreadShell, ThreadStatus};
 
 use crate::context_menu::Item;
+use crate::i18n::t;
 use crate::session::{RequestThreadExit, Session, ThreadExit};
 use crate::thread_list::Group;
 
@@ -100,7 +101,7 @@ pub fn run(
             command(
                 "thread.metadata.update",
                 json!({"regenerateTitle": true}),
-                "Failed to regenerate title",
+                t("Failed to regenerate thread title"),
             ),
         ),
         ThreadAct::MarkUnread => session.update(
@@ -112,7 +113,7 @@ pub fn run(
             command(
                 "thread.auto-settle.set",
                 json!({"enabled": enabled}),
-                "Failed to update auto-settle",
+                t("Failed to update auto-settle"),
             ),
         ),
         ThreadAct::Archive => exit(session, ThreadExit::Archive, thread_id, cx),
@@ -149,7 +150,10 @@ pub fn run(
         }),
         ThreadAct::MoveToProject => {
             session.update(cx, |_, cx| {
-                cx.emit(crate::session::RequestThreadMove(thread_id));
+                cx.emit(crate::session::RequestThreadMove {
+                    thread: thread_id,
+                    project: None,
+                });
             });
             return None;
         }
@@ -209,7 +213,7 @@ pub fn snooze_items(
         })
         .collect();
     act("snooze:custom".into(), ThreadSnooze::Custom);
-    let custom = Item::new("snooze:custom", "Custom…");
+    let custom = Item::new("snooze:custom", t("Custom…"));
     items.push(if items.is_empty() {
         custom
     } else {
@@ -252,7 +256,7 @@ fn joinable_groups(session: &Session, thread: &ThreadShell) -> Vec<Group> {
     groups
 }
 
-fn regenerating(thread: &ThreadShell) -> bool {
+pub fn regenerating(thread: &ThreadShell) -> bool {
     let state = thread.extra.get("titleRegeneration");
     state.is_some_and(|state| !state.is_null())
 }
@@ -261,11 +265,11 @@ fn regenerating(thread: &ThreadShell) -> bool {
 fn copy_items(session: &Session, thread: &ThreadShell) -> Vec<(Item, ThreadAct)> {
     let mut items = vec![
         (
-            Item::new("copy-thread-id", "Thread ID").icon("hash"),
+            Item::new("copy-thread-id", t("Thread ID")).icon("hash"),
             ThreadAct::Copy(thread.id.clone()),
         ),
         (
-            Item::new("copy-thread", "Thread link").icon("message-square"),
+            Item::new("copy-thread", t("Thread link")).icon("message-square"),
             ThreadAct::CopyReference,
         ),
     ];
@@ -275,11 +279,15 @@ fn copy_items(session: &Session, thread: &ThreadShell) -> Vec<(Item, ThreadAct)>
         .or_else(|| session.project_root(&thread.project_id));
     let mut workspace = Vec::new();
     if let Some(branch) = thread.branch.clone() {
-        let item = Item::new("copy-branch", "Branch").icon("git-branch");
+        let item = Item::new(
+            "copy-branch",
+            crate::i18n::meaning(0xe33e_526a_47f7_ef55, "Branch"),
+        )
+        .icon("git-branch");
         workspace.push((item, ThreadAct::Copy(branch)));
     }
     if let Some(root) = root {
-        let item = Item::new("copy-path", "Path").icon("folder");
+        let item = Item::new("copy-path", t("Path")).icon("folder");
         workspace.push((item, ThreadAct::Copy(root)));
     }
     if let Some((first, _)) = workspace.first_mut() {
@@ -354,37 +362,45 @@ pub fn header_items(
     if let Some(branch) = &thread.branch {
         items.push(add(
             "new-thread-on-branch",
-            &format!("New thread on {branch}"),
+            &tr!("New thread on {branch}", branch),
             "message-square-plus",
             ThreadAct::NewOnBranch,
         ));
     }
     items.push(if crate::thread_list::is_pinned(thread) {
-        add("unpin", "Unpin thread", "pin-off", ThreadAct::Pin(false))
+        add("unpin", t("Unpin thread"), "pin-off", ThreadAct::Pin(false))
     } else {
-        add("pin", "Pin thread", "pin", ThreadAct::Pin(true))
+        add("pin", t("Pin thread"), "pin", ThreadAct::Pin(true))
     });
     items.push(if crate::thread_list::is_settled(thread) {
         let act = ThreadAct::Unsettle;
-        add("unsettle", "Un-settle thread", "circle-check", act)
+        add("unsettle", t("Un-settle thread"), "circle-check", act)
     } else {
-        add("settle", "Settle thread", "circle-check", ThreadAct::Settle)
+        add(
+            "settle",
+            t("Settle thread"),
+            "circle-check",
+            ThreadAct::Settle,
+        )
     });
     items.push(if crate::snooze::effective(thread, crate::time::now_ms()) {
-        add("unsnooze", "Wake thread", "clock", ThreadAct::Wake)
+        add("unsnooze", t("Wake thread"), "clock", ThreadAct::Wake)
     } else {
         let children = snooze_items(session, |id, snooze| snoozes.push((id, snooze.into())));
-        Item::new("snooze", "Snooze")
-            .icon("clock")
-            .disabled(!crate::snooze::can_snooze(thread))
-            .submenu(children)
+        Item::new(
+            "snooze",
+            crate::i18n::meaning(0x05c1_a270_adf3_cba8, "Snooze"),
+        )
+        .icon("clock")
+        .disabled(!crate::snooze::can_snooze(thread))
+        .submenu(children)
     });
     if session.machine(thread.server).thread_groups() {
         let grouped = crate::thread_list::group(thread).is_some();
         let label = if grouped {
-            "Move to group"
+            t("Move to group")
         } else {
-            "Add to group"
+            t("Add to group")
         };
         let groups = joinable_groups(session, thread);
         items.push(if groups.is_empty() {
@@ -403,7 +419,7 @@ pub fn header_items(
                     )
                 })
                 .collect();
-            let new = add("group", "New group…", "list-tree", ThreadAct::Group);
+            let new = add("group", t("New group…"), "list-tree", ThreadAct::Group);
             children.push(Item { icon: None, ..new }.separated());
             Item::new("groups", label)
                 .icon("list-tree")
@@ -411,42 +427,47 @@ pub fn header_items(
         });
         if grouped {
             let act = ThreadAct::Ungroup;
-            items.push(add("ungroup", "Remove from group", "ungroup", act));
+            items.push(add("ungroup", t("Remove from group"), "ungroup", act));
         }
     }
     items.push(
-        Item::new("rename", "Rename thread")
+        Item::new("rename", t("Rename thread"))
             .icon("pencil")
             .separated(),
     );
     let regenerating = regenerating(thread);
     let label = if regenerating {
-        "Regenerating…"
+        t("Regenerating…")
     } else {
-        "Regenerate title"
+        t("Regenerate title")
     };
     let act = ThreadAct::RegenerateTitle;
     items.push(add("regenerate-title", label, "refresh-cw", act).disabled(regenerating));
     if thread.status == ThreadStatus::Completed {
         let act = ThreadAct::MarkUnread;
-        items.push(add("mark-unread", "Mark unread", "mail-open", act));
+        items.push(add("mark-unread", t("Mark unread"), "mail-open", act));
     }
     if crate::guest_share::available(session) {
         let act = ThreadAct::ShareWithGuest;
-        items.push(add("share-guest", "Share with guest", "user-plus", act));
+        items.push(add("share-guest", t("Share with guest"), "user-plus", act));
     }
     if crate::thread_move::can_move(session, thread) {
         let act = ThreadAct::MoveToProject;
-        items.push(add("move-workspace", "Move to project…", "folder", act).disabled(busy));
+        items.push(add("move-workspace", t("Move to project…"), "folder", act).disabled(busy));
     }
     if crate::thread_move::can_continue_elsewhere(session, thread) {
-        let label = "Continue on another machine…";
+        let label = t("Continue on another machine…");
         let act = ThreadAct::ContinueElsewhere;
         items.push(add("continue-elsewhere", label, "monitor-up", act).disabled(busy));
     }
     if crate::thread_move::can_become_project(session, thread) {
         let act = ThreadAct::TurnIntoProject;
-        let item = add("turn-into-project", "Turn into project", "folder-plus", act);
+        let item = add(
+            "turn-into-project",
+            t("Turn into project"),
+            "folder-plus",
+            act,
+        );
         items.push(item.disabled(busy));
     }
     let disabled_at = thread.extra.get("autoSettleDisabledAt");
@@ -454,35 +475,45 @@ pub fn header_items(
     let choice = |item: Item, checked: bool| Item { icon: None, ..item }.checked(checked);
     let on = add(
         "auto-settle:enabled",
-        "Follow settings",
+        t("Follow settings"),
         "timer",
         ThreadAct::AutoSettle(true),
     );
     let off = add(
         "auto-settle:disabled",
-        "Never",
+        t("Never"),
         "timer",
         ThreadAct::AutoSettle(false),
     );
     items.push(
-        Item::new("auto-settle", "Auto-settle behavior")
+        Item::new("auto-settle", t("Auto-settle behavior"))
             .icon("timer")
             .submenu(vec![choice(on, follows), choice(off, !follows)]),
     );
     let settings = add(
         "project-settings",
-        "Project settings",
+        t("Project settings"),
         "settings",
         ThreadAct::ProjectSettings,
     );
-    let archive = add("archive", "Archive thread", "archive", ThreadAct::Archive);
-    let delete = add("delete", "Delete", "trash-2", ThreadAct::Delete);
+    let archive = add(
+        "archive",
+        t("Archive thread"),
+        "archive",
+        ThreadAct::Archive,
+    );
+    let delete = add(
+        "delete",
+        crate::i18n::meaning(0x22cd_d22b_ba83_0acc, "Delete"),
+        "trash-2",
+        ThreadAct::Delete,
+    );
     let copy = copy_items(session, thread).into_iter().map(|(item, act)| {
         entries.push((item.id.clone(), Entry::Act(act)));
         item
     });
     items.push(
-        Item::new("copy", "Copy")
+        Item::new("copy", t("Copy"))
             .icon("copy")
             .submenu(copy.collect())
             .separated(),
@@ -524,42 +555,48 @@ pub fn sidebar_items(
     let pin = shortcut("thread.pin", "mod+shift+p");
     let settle = shortcut("thread.settle", "mod+shift+s");
     let mut items = vec![if crate::thread_list::is_pinned(thread) {
-        Item::new(act("unpin", Entry::Act(ThreadAct::Pin(false))), "Unpin").detail(pin)
+        Item::new(act("unpin", Entry::Act(ThreadAct::Pin(false))), t("Unpin")).detail(pin)
     } else {
-        Item::new(act("pin", Entry::Act(ThreadAct::Pin(true))), "Pin").detail(pin)
+        Item::new(act("pin", Entry::Act(ThreadAct::Pin(true))), t("Pin")).detail(pin)
     }];
     items.push(if crate::snooze::effective(thread, crate::time::now_ms()) {
-        Item::new(act("unsnooze", Entry::Act(ThreadAct::Wake)), "Wake")
+        Item::new(
+            act("unsnooze", Entry::Act(ThreadAct::Wake)),
+            crate::i18n::meaning(0x7e90_2de2_e09b_5afc, "Wake"),
+        )
     } else {
         let children = snooze_items(session, |id, snooze| snoozes.push((id, snooze.into())));
-        Item::new("snooze", "Snooze")
-            .disabled(!crate::snooze::can_snooze(thread))
-            .submenu(children)
+        Item::new(
+            "snooze",
+            crate::i18n::meaning(0x05c1_a270_adf3_cba8, "Snooze"),
+        )
+        .disabled(!crate::snooze::can_snooze(thread))
+        .submenu(children)
     });
     items.push(if crate::thread_list::is_settled(thread) {
         Item::new(
             act("unsettle", Entry::Act(ThreadAct::Unsettle)),
-            "Un-settle",
+            t("Un-settle"),
         )
         .detail(settle)
     } else {
-        Item::new(act("settle", Entry::Act(ThreadAct::Settle)), "Settle").detail(settle)
+        Item::new(act("settle", Entry::Act(ThreadAct::Settle)), t("Settle")).detail(settle)
     });
     if thread.status == ThreadStatus::Completed {
         items.push(Item::new(
             act("mark-unread", Entry::Act(ThreadAct::MarkUnread)),
-            "Mark unread",
+            t("Mark unread"),
         ));
     }
-    items.push(Item::new(act("rename", Entry::Rename), "Rename…").separated());
+    items.push(Item::new(act("rename", Entry::Rename), t("Rename…")).separated());
     let regenerating = regenerating(thread);
     items.push(
         Item::new(
             act("regenerate-title", Entry::Act(ThreadAct::RegenerateTitle)),
             if regenerating {
-                "Regenerating…"
+                t("Regenerating…")
             } else {
-                "Regenerate title"
+                t("Regenerate title")
             },
         )
         .disabled(regenerating)
@@ -571,15 +608,15 @@ pub fn sidebar_items(
         organize.push(Item::new(
             act("group", Entry::Act(ThreadAct::Group)),
             if grouped {
-                "Move to group…"
+                t("Move to group…")
             } else {
-                "Add to group…"
+                t("Add to group…")
             },
         ));
         if grouped {
             organize.push(Item::new(
                 act("ungroup", Entry::Act(ThreadAct::Ungroup)),
-                "Remove from group",
+                t("Remove from group"),
             ));
         }
     }
@@ -587,7 +624,7 @@ pub fn sidebar_items(
         organize.push(
             Item::new(
                 act("move-workspace", Entry::Act(ThreadAct::MoveToProject)),
-                "Move to project…",
+                t("Move to project…"),
             )
             .disabled(busy),
         );
@@ -596,12 +633,16 @@ pub fn sidebar_items(
         organize.push(
             Item::new(
                 act("turn-into-project", Entry::Act(ThreadAct::TurnIntoProject)),
-                "Turn into project",
+                t("Turn into project"),
             )
             .disabled(busy),
         );
     }
-    items.extend(submenu_or_single("organize", "Organize", organize));
+    items.extend(submenu_or_single(
+        "organize",
+        crate::i18n::meaning(0xfcde_c250_6ba5_2c87, "Organize"),
+        organize,
+    ));
     let copy: Vec<Item> = copy_items(session, thread)
         .into_iter()
         .map(|(item, act)| {
@@ -609,7 +650,7 @@ pub fn sidebar_items(
             Item { icon: None, ..item }
         })
         .collect();
-    let copy = Item::new("copy", "Copy").submenu(copy);
+    let copy = Item::new("copy", t("Copy")).submenu(copy);
     let mut hand_off = Vec::new();
     if crate::thread_move::can_continue_elsewhere(session, thread) {
         hand_off.push(
@@ -618,7 +659,7 @@ pub fn sidebar_items(
                     "continue-elsewhere",
                     Entry::Act(ThreadAct::ContinueElsewhere),
                 ),
-                "Continue on another machine…",
+                t("Continue on another machine…"),
             )
             .disabled(busy),
         );
@@ -626,10 +667,10 @@ pub fn sidebar_items(
     if crate::guest_share::available(session) {
         hand_off.push(Item::new(
             act("share-guest", Entry::Act(ThreadAct::ShareWithGuest)),
-            "Share with guest…",
+            t("Share with guest…"),
         ));
     }
-    let transfer = submenu_or_single("hand-off", "Hand off", hand_off)
+    let transfer = submenu_or_single("hand-off", t("Hand off"), hand_off)
         .into_iter()
         .chain([copy]);
     items.extend(transfer.enumerate().map(
@@ -638,7 +679,7 @@ pub fn sidebar_items(
         },
     ));
     items.push(
-        Item::new(act("archive", Entry::Act(ThreadAct::Archive)), "Archive")
+        Item::new(act("archive", Entry::Act(ThreadAct::Archive)), t("Archive"))
             .disabled(busy)
             .separated(),
     );
@@ -647,9 +688,9 @@ pub fn sidebar_items(
         Item::new(
             act("delete", Entry::Act(ThreadAct::Delete)),
             if confirms == Value::Bool(false) {
-                "Delete"
+                crate::i18n::meaning(0x22cd_d22b_ba83_0acc, "Delete")
             } else {
-                "Delete…"
+                t("Delete…")
             },
         )
         .destructive(),

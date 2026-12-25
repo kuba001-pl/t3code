@@ -1,14 +1,16 @@
 //! The settings building blocks, measured from the web app at 1200x800 (`settingsLayout.tsx`,
 //! `SettingsGroup.tsx`, `ui/switch.tsx`, `ui/select.tsx`, `ui/button.tsx`, `ui/badge.tsx`).
 
+use gpui_kit::base::slider::{SliderIndicator, SliderState, SliderThumb, SliderTrack};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, BoxShadow, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled,
-    div, point, px,
+    AnyElement, App, BoxShadow, Div, ElementId, Entity, FontWeight, Hsla, InteractiveElement,
+    IntoElement, ParentElement, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled, Window, div, point, px, relative,
 };
 
-use crate::theme::{RADIUS, RADIUS_XL, Theme};
+use crate::prefs::dp;
+use crate::theme::{Theme, radius, radius_xl};
 use crate::ui::icon;
 
 /// Scales a colour's alpha (`border/60` on an already translucent token).
@@ -37,6 +39,112 @@ pub fn nav_bg(theme: &Theme) -> Hsla {
     theme.settings_nav
 }
 
+/// `settings-slider`: the thumb's whole width stays on the track, so its centre runs from half a
+/// thumb after the start to half a thumb before the end.
+pub fn range(
+    state: &Entity<SliderState>,
+    label: &'static str,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    let focus = window
+        .use_keyed_state(("range-focus", state.entity_id()), cx, |_, cx| {
+            cx.focus_handle()
+        })
+        .read(cx)
+        .clone();
+    let part = state.read(cx).percentage().end;
+    let ringed = focus.is_focused(window) && window.last_input_was_keyboard();
+    let bar = || div().absolute().top(dp(9.)).h(dp(6.)).rounded_full();
+    let shade = theme.foreground;
+    let face = div()
+        .id("range-face")
+        .absolute()
+        .inset_0()
+        .rounded_full()
+        .border(px(2.))
+        .border_color(theme.primary)
+        .bg(theme.background)
+        .shadow(vec![crate::ui::css_shadow(shade.opacity(0.12), 1., 2., 0.)])
+        .group_hover("range", move |face| {
+            face.inset(dp(-0.64)).shadow(vec![crate::ui::css_shadow(
+                shade.opacity(0.2),
+                1.,
+                3.,
+                0.,
+            )])
+        })
+        .group_active("range", |face| face.inset(dp(0.48)))
+        .when(ringed, |face| {
+            face.p(px(1.)).child(
+                div()
+                    .size_full()
+                    .rounded_full()
+                    .border(px(2.))
+                    .border_color(theme.ring),
+            )
+        });
+    let slider = gpui_kit::base::Slider::new(state)
+        .track_focus(&focus.tab_stop(true))
+        .accessibility_label(label)
+        .w_full()
+        .cursor_pointer();
+    let slider = slider.child(
+        SliderTrack::new(state)
+            .relative()
+            .w_full()
+            .h(dp(24.))
+            .child(
+                bar()
+                    .left_0()
+                    .right_0()
+                    .bg(theme.muted_foreground.opacity(0.22)),
+            )
+            .child(
+                SliderIndicator::new(state)
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(dp(8.))
+                    .right(dp(8.))
+                    .child(
+                        bar()
+                            .left(dp(-8.))
+                            .right(relative(1. - part))
+                            .rounded_r_none()
+                            .bg(theme.primary),
+                    ),
+            )
+            .child(
+                bar()
+                    .left_0()
+                    .right_0()
+                    .border_1()
+                    .border_color(theme.border.opacity(0.55)),
+            )
+            // Beside the indicator rather than in it, to lie over the track's outline.
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(dp(8.))
+                    .right(dp(8.))
+                    .child(
+                        SliderThumb::new(state)
+                            .absolute()
+                            .top(dp(4.))
+                            .left(relative(part))
+                            .ml(dp(-8.))
+                            .size(dp(16.))
+                            .child(face),
+                    ),
+            ),
+    );
+    div().group("range").flex_1().min_w_0().child(slider)
+}
+
 /// `shadow-xs/5`.
 pub fn shadow_xs(theme: &Theme) -> Vec<BoxShadow> {
     if theme.is_dark() {
@@ -60,39 +168,41 @@ pub fn section(
     group: impl IntoElement,
     theme: &Theme,
 ) -> Stateful<Div> {
+    let title: SharedString = title.into();
     div()
         .id(id)
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(dp(10.))
         .child(
             div()
+                .relative()
+                .children(super::jump::mark(&title, theme))
                 .flex()
                 .flex_wrap()
                 .items_start()
                 .justify_between()
                 .gap_x_4()
                 .gap_y_1()
-                .min_h(px(28.))
+                .min_h(dp(28.))
                 .px_4()
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .min_h(px(28.))
+                        .min_h(dp(28.))
                         .text_base()
-                        .line_height(px(24.))
+                        .line_height(dp(24.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
                         .gap_2()
                         .map(|heading| {
-                            let title: SharedString = title.into();
                             match title
                                 .strip_prefix("icon:")
                                 .and_then(|rest| rest.split_once('|'))
                             {
                                 Some((name, text)) => heading
-                                    .child(icon(name, px(16.), theme.foreground))
+                                    .child(icon(name, dp(16.), theme.foreground))
                                     .child(SharedString::from(text.to_owned())),
                                 None => heading.child(title),
                             }
@@ -103,15 +213,15 @@ pub fn section(
                         .flex()
                         .items_center()
                         .justify_end()
-                        .min_h(px(28.))
-                        .min_w(px(28.))
+                        .min_h(dp(28.))
+                        .min_w(dp(28.))
                         .child(action)
                 }))
                 .children(description.map(|description| {
                     div()
                         .w_full()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
                         .child(description)
                 })),
@@ -125,7 +235,7 @@ pub fn group(rows: Vec<AnyElement>, theme: &Theme) -> Div {
     div()
         .flex()
         .flex_col()
-        .rounded(RADIUS_XL)
+        .rounded(radius_xl())
         .border_1()
         .border_color(fade(theme.border, 0.6))
         .bg(if theme.is_dark() {
@@ -141,6 +251,29 @@ pub fn group(rows: Vec<AnyElement>, theme: &Theme) -> Div {
         }))
 }
 
+/// The width of a row's content under which its control goes below the words
+/// (`@min-[32rem]/settings-row`).
+const NARROW: f32 = 512.;
+
+thread_local! {
+    static PLACE: std::cell::Cell<f32> = const { std::cell::Cell::new(f32::MAX) };
+}
+
+/// The width of the card the next rows stand in; a row's container query, asked while the page
+/// is built. Gives back what was set.
+pub fn set_place(width: f32) -> f32 {
+    PLACE.replace(width)
+}
+
+pub fn place() -> f32 {
+    PLACE.get()
+}
+
+/// A row here has its control under the words.
+pub fn is_narrow() -> bool {
+    PLACE.get() - 32. < NARROW
+}
+
 /// What a row shows beside its title.
 pub struct Row {
     pub title: SharedString,
@@ -152,9 +285,8 @@ pub struct Row {
     pub control: Option<AnyElement>,
     pub children: Option<AnyElement>,
     pub disabled: bool,
-    /// The narrow layout (`@container/settings-row` under 32rem): the control on its own line
-    /// under the title, full width, 12px below.
-    pub stacked: bool,
+    /// A row inside another (`px-0 py-2`).
+    pub nested: bool,
 }
 
 impl Row {
@@ -168,13 +300,26 @@ impl Row {
             control: None,
             children: None,
             disabled: false,
-            stacked: false,
+            nested: false,
         }
     }
 
-    pub fn stacked(mut self) -> Self {
-        self.stacked = true;
-        self
+    /// Rows on a rule under this one.
+    pub fn with_nested(self, rows: Row, theme: &Theme) -> Self {
+        self.children(
+            div()
+                .my_2()
+                .border_l_2()
+                .border_color(theme.border.opacity(0.6))
+                .pl_3()
+                .child(
+                    Row {
+                        nested: true,
+                        ..rows
+                    }
+                    .render(theme),
+                ),
+        )
     }
 
     pub fn title_element(mut self, element: impl IntoElement) -> Self {
@@ -198,6 +343,13 @@ impl Row {
         self
     }
 
+    pub fn status_when(self, text: Option<String>) -> Self {
+        match text {
+            Some(text) => self.status(text),
+            None => self,
+        }
+    }
+
     pub fn reset(mut self, saved: impl Into<super::lock::Saved>) -> Self {
         self.reset = saved.into();
         self
@@ -213,6 +365,7 @@ impl Row {
         self
     }
 
+    /// `[&_h3]:opacity-64 [&_p]:opacity-64`: the words step back, a control does so by itself.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
@@ -222,7 +375,7 @@ impl Row {
     /// left, the control on the right, 32px apart; `py-3`, or `pt-3 pb-1` with children.
     pub fn render(self, theme: &Theme) -> AnyElement {
         let has_children = self.children.is_some();
-        let stacked = self.stacked;
+        let stacked = !self.nested && is_narrow();
         let muted = theme.muted_foreground;
         let locked = self.reset.locked;
         let name = SharedString::from(format!("locked:{}", self.title));
@@ -232,12 +385,14 @@ impl Row {
         };
         div()
             .group(super::value_source::ROW_GROUP)
+            .relative()
+            .children(super::jump::mark(&self.title, theme))
             .flex()
             .flex_col()
             .px_4()
             .pt_3()
-            .pb(if has_children { px(4.) } else { px(12.) })
-            .when(self.disabled, |row| row.opacity(0.64))
+            .pb(if has_children { dp(4.) } else { dp(12.) })
+            .when(self.nested, |row| row.px_0().py_2())
             .child(
                 div()
                     .flex()
@@ -254,19 +409,16 @@ impl Row {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.))
-                                    .min_h(px(20.))
+                                    .gap(dp(6.))
+                                    .min_h(dp(20.))
                                     .child(
                                         div()
                                             .min_w_0()
                                             .text_sm()
-                                            .line_height(px(20.))
+                                            .line_height(dp(20.))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if self.disabled {
-                                                muted
-                                            } else {
-                                                theme.foreground
-                                            })
+                                            .text_color(theme.foreground)
+                                            .when(self.disabled, |title| title.opacity(0.64))
                                             .child(match self.title_element {
                                                 Some(element) => element,
                                                 None => self.title.into_any_element(),
@@ -276,8 +428,8 @@ impl Row {
                                         div()
                                             .flex()
                                             .flex_none()
-                                            .h(px(20.))
-                                            .min_w(px(20.))
+                                            .h(dp(20.))
+                                            .min_w(dp(20.))
                                             .items_center()
                                             .justify_center()
                                             .child(reset)
@@ -285,17 +437,18 @@ impl Row {
                             )
                             .children(self.description.map(|description| {
                                 div()
-                                    .max_w(px(672.))
+                                    .max_w(dp(672.))
                                     .text_xs()
-                                    .line_height(px(18.))
+                                    .line_height(dp(18.))
                                     .text_color(muted)
+                                    .when(self.disabled, |text| text.opacity(0.64))
                                     .child(description)
                             }))
                             .children(self.status.map(|status| {
                                 div()
-                                    .pt(px(2.))
+                                    .pt(dp(2.))
                                     .text_xs()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .text_color(muted)
                                     .child(status)
                             })),
@@ -316,19 +469,34 @@ impl Row {
     }
 }
 
-/// A sentence with a link in it. Words are laid out one by one, so the link wraps with them.
+/// A stretch of a sentence with links in it.
+pub enum Part {
+    Words(String),
+    Link(AnyElement),
+}
+
+/// A sentence with links in it. Words are laid out one by one, so a link wraps with them.
+pub fn with_links(parts: impl IntoIterator<Item = Part>) -> Div {
+    let mut sentence = div().flex().flex_wrap();
+    for part in parts {
+        sentence = match part {
+            Part::Words(text) => sentence.children(
+                text.split_inclusive(' ')
+                    .map(|word| SharedString::from(word.replace(' ', "\u{a0}")))
+                    .collect::<Vec<_>>(),
+            ),
+            Part::Link(link) => sentence.child(link),
+        };
+    }
+    sentence
+}
+
 pub fn with_link(before: &str, link: impl IntoElement, after: &str) -> Div {
-    let words = |text: &str| -> Vec<_> {
-        text.split_inclusive(' ')
-            .map(|word| SharedString::from(word.replace(' ', "\u{a0}")))
-            .collect()
-    };
-    div()
-        .flex()
-        .flex_wrap()
-        .children(words(before))
-        .child(link)
-        .children(words(after))
+    with_links([
+        Part::Words(before.to_owned()),
+        Part::Link(link.into_any_element()),
+        Part::Words(after.to_owned()),
+    ])
 }
 
 /// `Switch`: a 30x18 pill, 2px inset, 14px thumb; `bg-input` off, `bg-primary` on.
@@ -348,9 +516,9 @@ pub fn switch(
         .flex()
         .flex_none()
         .items_center()
-        .w(px(30.))
-        .h(px(18.))
-        .p(px(2.))
+        .w(dp(30.))
+        .h(dp(18.))
+        .p(dp(2.))
         .rounded_full()
         .bg(if checked { theme.primary } else { theme.input })
         .when(checked, Styled::justify_end)
@@ -358,11 +526,22 @@ pub fn switch(
         .when(!disabled, |track| tabbed(track.cursor_pointer(), theme))
         .child(
             div()
-                .size(px(14.))
+                .size(dp(14.))
                 .rounded_full()
                 .bg(thumb)
                 .shadow(shadow_xs(theme)),
         )
+}
+
+/// A control that is dimmed and takes neither the pointer nor the keyboard while `on` is false.
+pub fn usable(id: impl Into<ElementId>, control: AnyElement, on: bool) -> AnyElement {
+    if on {
+        return control;
+    }
+    div()
+        .opacity(0.64)
+        .child(super::lock::held(id, control))
+        .into_any_element()
 }
 
 /// `Switch mixed`: the thumb rests halfway on the off track.
@@ -378,12 +557,12 @@ pub fn mixed_switch(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
         .flex_none()
         .items_center()
         .justify_center()
-        .w(px(30.))
-        .h(px(18.))
+        .w(dp(30.))
+        .h(dp(18.))
         .rounded_full()
         .bg(theme.input)
         .cursor_pointer()
-        .child(div().size(px(14.)).rounded_full().bg(fade(thumb, 0.7)));
+        .child(div().size(dp(14.)).rounded_full().bg(fade(thumb, 0.7)));
     tabbed(control, theme)
 }
 
@@ -430,7 +609,7 @@ pub fn select_trigger(
     let edge = theme.ring;
     let ring = BoxShadow {
         color: fade(edge, 0.24),
-        spread_radius: px(3.),
+        spread_radius: dp(3.),
         ..crate::work_log::ring(theme)
     };
     div()
@@ -441,18 +620,18 @@ pub fn select_trigger(
         .flex_none()
         .items_center()
         .justify_between()
-        .gap(px(4.))
-        .w(px(width))
-        .h(px(28.))
-        .pl(px(9.))
-        .pr(px(5.))
-        .rounded(RADIUS)
+        .gap(dp(4.))
+        .w(dp(width))
+        .h(dp(28.))
+        .pl(dp(9.))
+        .pr(dp(5.))
+        .rounded(radius())
         .border_1()
         .border_color(theme.input)
         .bg(field_bg(theme))
         .shadow(shadow_xs(theme))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(theme.foreground)
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
@@ -460,7 +639,7 @@ pub fn select_trigger(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .flex_1()
                 .min_w_0()
                 .children(lead)
@@ -474,7 +653,7 @@ pub fn select_trigger(
                         .child(label.into()),
                 ),
         )
-        .child(icon("chevron-down", px(14.), fade(theme.icon_muted, 0.7)).flex_none())
+        .child(icon("chevron-down", dp(14.), fade(theme.icon_muted, 0.7)).flex_none())
 }
 
 /// `Button variant="outline"` at a given size: `xs` 24px/12px text, `sm` 28px/14px.
@@ -495,6 +674,14 @@ pub fn outline_button(
     )
 }
 
+/// `[&_svg]:-mx-0.5`: a button's icon stands closer to the edge and to the label than its box says.
+pub const ICON_INSET: f32 = -2.;
+
+/// `Button size="default"` from the small one: 32px high with wider padding.
+pub fn full_size(button: Stateful<Div>) -> Stateful<Div> {
+    button.h(dp(32.)).px(dp(11.)).gap(dp(8.))
+}
+
 /// `outline_button` with any leading element (a machine icon at its own size).
 pub fn outline_button_with(
     id: impl Into<ElementId>,
@@ -508,6 +695,7 @@ pub fn outline_button_with(
     } else {
         theme.accent
     };
+    let label = label.into();
     // The web's padding counts the border in: 8px and 10px to the edge.
     let (height, pad) = if small { (24., 7.) } else { (28., 9.) };
     let control = div()
@@ -516,22 +704,22 @@ pub fn outline_button_with(
         .flex_none()
         .items_center()
         .justify_center()
-        .gap(px(if small { 4. } else { 6. }))
-        .h(px(height))
+        .gap(dp(6.))
+        .h(dp(height))
         .px(px(pad))
-        .rounded(RADIUS)
+        .rounded(radius())
         .border_1()
         .border_color(theme.input)
         .bg(outline_bg(theme))
         .shadow(shadow_xs(theme))
-        .when(small, |button| button.text_xs().line_height(px(16.)))
-        .when(!small, |button| button.text_sm().line_height(px(20.)))
+        .when(small, |button| button.text_xs().line_height(dp(16.)))
+        .when(!small, |button| button.text_sm().line_height(dp(20.)))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .children(leading)
-        .child(label.into());
+        .children(leading.map(|leading| div().mx(dp(ICON_INSET)).child(leading)))
+        .when(!label.is_empty(), |button| button.child(label));
     tabbed(control, theme)
 }
 
@@ -543,7 +731,8 @@ pub fn ghost_button(
     height: f32,
     theme: &Theme,
 ) -> Stateful<Div> {
-    ghost_colored(id, icon_name, label, height, theme.foreground, theme)
+    let size = ghost_icon(label.is_none(), height);
+    ghost_colored(id, icon_name, size, label, height, theme.foreground, theme)
 }
 
 /// `variant="ghost-muted"`: its text is muted until hovered.
@@ -554,12 +743,44 @@ pub fn ghost_muted_button(
     height: f32,
     theme: &Theme,
 ) -> Stateful<Div> {
-    ghost_colored(id, icon_name, label, height, theme.muted_foreground, theme)
+    let size = ghost_icon(label.is_none(), height);
+    ghost_colored(
+        id,
+        icon_name,
+        size,
+        label,
+        height,
+        theme.muted_foreground,
+        theme,
+    )
+}
+
+/// The one of 24px whose icon has `size-3`.
+pub fn ghost_muted_small(
+    id: impl Into<ElementId>,
+    icon_name: &'static str,
+    label: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    ghost_colored(
+        id,
+        Some(icon_name),
+        12.,
+        Some(label.into()),
+        24.,
+        theme.muted_foreground,
+        theme,
+    )
+}
+
+fn ghost_icon(square: bool, height: f32) -> f32 {
+    if square && height >= 28. { 16. } else { 14. }
 }
 
 fn ghost_colored(
     id: impl Into<ElementId>,
     icon_name: Option<&'static str>,
+    icon_size: f32,
     label: Option<SharedString>,
     height: f32,
     text: Hsla,
@@ -573,24 +794,21 @@ fn ghost_colored(
         .flex_none()
         .items_center()
         .justify_center()
-        .gap_1()
-        .h(px(height))
-        .when(square, |button| button.w(px(height)))
+        .gap(dp(6.))
+        .h(dp(height))
+        .when(square, |button| button.w(dp(height)))
         .when(!square, Styled::px_2)
-        .rounded(RADIUS)
+        .rounded(radius())
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(text)
         .cursor_pointer()
         .hover(move |style| style.bg(hover).text_color(ink))
-        .children(icon_name.map(|name| {
-            icon(
-                name,
-                px(if square && height >= 28. { 16. } else { 14. }),
-                theme.muted_foreground,
-            )
-        }))
+        .children(
+            icon_name
+                .map(|name| icon(name, dp(icon_size), theme.muted_foreground).mx(dp(ICON_INSET))),
+        )
         .children(label);
     tabbed(control, theme)
 }
@@ -603,26 +821,26 @@ pub fn reset_button(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
         .flex()
         .items_center()
         .justify_center()
-        .size(px(20.))
-        .rounded(px(6.))
+        .size(dp(20.))
+        .rounded(dp(6.))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .child(icon("undo-2", px(12.), theme.muted_foreground));
+        .child(icon("undo-2", dp(12.), theme.muted_foreground));
     tabbed(control, theme)
 }
 
-/// `Badge`: a 20px rounded-sm pill, 12px medium text.
+/// `Badge size="sm"`: a 16px pill, 10px medium text.
 pub fn badge(label: impl Into<SharedString>, color: Hsla, bg: Hsla) -> Div {
     div()
         .flex()
         .flex_none()
         .items_center()
-        .h(px(20.))
-        .px(px(6.))
-        .rounded(px(4.))
+        .h(dp(16.))
+        .px_1()
+        .rounded(dp(4.))
         .bg(bg)
-        .text_xs()
-        .line_height(px(16.))
+        .text_size(dp(10.))
+        .line_height(dp(10.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(color)
         .child(label.into())
@@ -649,13 +867,13 @@ pub fn empty(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(40.))
-                .rounded(RADIUS)
+                .size(dp(40.))
+                .rounded(radius())
                 .border_1()
                 .border_color(theme.border)
                 .bg(theme.card)
                 .shadow(shadow_xs(theme))
-                .child(icon(icon_name, px(20.), theme.foreground)),
+                .child(icon(icon_name, dp(20.), theme.foreground)),
         )
         .child(
             div()
@@ -663,11 +881,11 @@ pub fn empty(
                 .flex_col()
                 .items_center()
                 .gap_1()
-                .max_w(px(384.))
+                .max_w(dp(384.))
                 .child(
                     div()
                         .text_base()
-                        .line_height(px(24.))
+                        .line_height(dp(24.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
                         .child(title.into()),
@@ -675,7 +893,7 @@ pub fn empty(
                 .children(description.map(|description| {
                     div()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .text_color(theme.muted_foreground)
                         .child(description)
                 })),
@@ -690,13 +908,13 @@ pub fn kbd(label: impl Into<SharedString>, theme: &Theme) -> Div {
         .flex_none()
         .items_center()
         .justify_center()
-        .h(px(20.))
-        .min_w(px(20.))
+        .h(dp(20.))
+        .min_w(dp(20.))
         .px_1()
-        .rounded(px(4.))
+        .rounded(dp(4.))
         .bg(fade(theme.sidebar_foreground, 0.071))
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.muted_foreground)
         .child(label.into())
@@ -731,11 +949,11 @@ pub fn select_item(
         .flex()
         .items_center()
         .gap_2()
-        .h(px(28.))
+        .h(dp(28.))
         .px_2()
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(theme.foreground)
         .cursor_pointer()
         // A picked select row keeps its fill under the pointer.
@@ -746,10 +964,10 @@ pub fn select_item(
             row.child(
                 div()
                     .flex()
-                    .size(px(16.))
+                    .size(dp(16.))
                     .items_center()
                     .justify_center()
-                    .children(selected.then(|| icon("check", px(16.), theme.foreground))),
+                    .children(selected.then(|| icon("check", dp(16.), theme.foreground))),
             )
         })
         .children(lead)
@@ -793,16 +1011,16 @@ pub fn select_row_fill<E: Styled>(row: E, highlighted: bool, picked: bool, theme
     }
 }
 
-/// The bordered box of `Input size="sm"`: 28px, `px-2.5`, text-sm.
+/// The bordered box of `Input size="sm"`: 28px, `px-2.5` with the border, text-sm.
 pub fn field(theme: &Theme, width: Option<f32>) -> Div {
     div()
         .flex()
         .flex_none()
         .items_center()
-        .when_some(width, |field, width| field.w(px(width)))
-        .h(px(28.))
-        .px(px(10.))
-        .rounded(RADIUS)
+        .when_some(width, |field, width| field.w(dp(width)))
+        .h(dp(28.))
+        .px(dp(9.))
+        .rounded(radius())
         .border_1()
         .border_color(theme.input)
         .bg(field_bg(theme))
@@ -817,7 +1035,7 @@ pub fn focus_ring(field: Div, theme: &Theme) -> Div {
         color: theme.ring.opacity(0.24),
         offset: point(px(0.), px(0.)),
         blur_radius: px(0.),
-        spread_radius: px(4.),
+        spread_radius: dp(4.),
         inset: true,
     }])
 }
@@ -826,18 +1044,19 @@ pub fn focus_ring(field: Div, theme: &Theme) -> Div {
 /// container, so this stops the wheel at the inner area until it reaches its
 /// edge, like the browser's scroll chaining.
 pub fn nested_scroll(element: Stateful<Div>, handle: &ScrollHandle) -> Stateful<Div> {
+    keeps_wheel(element.overflow_y_scroll().track_scroll(handle), handle)
+}
+
+/// The same for an area whose child scrolls, such as a list that draws only what is in view.
+pub fn keeps_wheel(element: Stateful<Div>, handle: &ScrollHandle) -> Stateful<Div> {
     let inner = handle.clone();
-    element
-        .overflow_y_scroll()
-        .track_scroll(handle)
-        .on_scroll(move |event, window, cx| {
-            let delta = event.delta.pixel_delta(window.line_height()).y;
-            let before = inner.offset().y - delta;
-            let max = inner.max_offset().y;
-            let can_scroll =
-                (delta < px(0.) && before > -max) || (delta > px(0.) && before < px(0.));
-            if can_scroll {
-                cx.stop_propagation();
-            }
-        })
+    element.on_scroll(move |event, window, cx| {
+        let delta = event.delta.pixel_delta(window.line_height()).y;
+        let before = inner.offset().y - delta;
+        let max = inner.max_offset().y;
+        let can_scroll = (delta < px(0.) && before > -max) || (delta > px(0.) && before < px(0.));
+        if can_scroll {
+            cx.stop_propagation();
+        }
+    })
 }

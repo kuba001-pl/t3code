@@ -7,11 +7,13 @@ use std::collections::BTreeMap;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px, rgb,
+    SharedString, StatefulInteractiveElement, Styled, div, rgb,
 };
 
 use super::patch::Change;
 use super::{DiffPanel, Entry};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon};
 
@@ -157,16 +159,16 @@ pub fn render(
         .into_iter()
         .enumerate()
         .map(|(index, row)| {
-            let indent = px(23. + row.depth as f32 * 19.);
+            let indent = dp(23. + row.depth as f32 * 19.);
             let base = div()
                 .id(("tree-row", index))
                 .flex()
                 .items_center()
-                .h(px(24.))
+                .h(dp(24.))
                 .pl(indent)
-                .pr(px(16.))
-                .text_size(px(12.))
-                .rounded(px(6.))
+                .pr(dp(16.))
+                .text_size(dp(12.))
+                .rounded(dp(6.))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover));
             if let Some((path, label)) = row.folder {
@@ -175,14 +177,14 @@ pub fn render(
                 let dot = folder_change(entries, &path)
                     .map(|_| status_color(Change::Modified, theme).opacity(0.5));
                 let toggle = path.clone();
-                base.gap(px(5.))
+                base.gap(dp(5.))
                     .child(icon(
                         if open {
                             "chevron-down"
                         } else {
                             "chevron-right"
                         },
-                        px(16.),
+                        dp(16.),
                         theme.muted_foreground,
                     ))
                     .child(
@@ -193,7 +195,7 @@ pub fn render(
                             .text_color(theme.foreground)
                             .child(label),
                     )
-                    .children(dot.map(|dot| div().size(px(5.)).rounded_full().bg(dot)))
+                    .children(dot.map(|dot| div().size(dp(5.)).rounded_full().bg(dot)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.tree_folds.remove(&toggle) {
                             this.tree_folds.insert(toggle.clone());
@@ -214,11 +216,11 @@ pub fn render(
                 let color = status_color(entry.change, theme);
                 let path = entry.path.clone();
                 let is_selected = selected.as_deref() == Some(entry.path.as_str());
-                base.gap(px(4.))
+                base.gap(dp(4.))
                     .when(is_selected, |row| row.bg(selected_bg))
                     .child(icon(
                         glyph,
-                        px(16.),
+                        dp(16.),
                         rgb(if theme.is_dark() { dark } else { light }).into(),
                     ))
                     .child(
@@ -232,7 +234,7 @@ pub fn render(
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(11.))
+                            .text_size(dp(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(color)
                             .child(status_letter(entry.change)),
@@ -263,7 +265,7 @@ pub fn render(
                 .flex_none()
                 .items_center()
                 .gap_1()
-                .h(px(28.))
+                .h(dp(28.))
                 .mb_3()
                 .px_2()
                 .text_xs()
@@ -273,7 +275,7 @@ pub fn render(
                         .px_1()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child("Files"),
+                        .child(t("Files")),
                 )
                 .child(div().ml_auto().child(entries.len().to_string()))
                 .when(has_folders, |header| {
@@ -283,8 +285,8 @@ pub fn render(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(24.))
-                            .rounded(px(8.))
+                            .size(dp(24.))
+                            .rounded(dp(8.))
                             .cursor_pointer()
                             .hover(|style| style.bg(theme.accent))
                             .child(icon(
@@ -293,13 +295,13 @@ pub fn render(
                                 } else {
                                     "chevrons-up-down"
                                 },
-                                px(14.),
+                                dp(14.),
                                 theme.muted_foreground,
                             ))
                             .tip(if all_expanded {
-                                "Collapse all folders"
+                                t("Collapse all folders")
                             } else {
-                                "Expand all folders"
+                                t("Expand all folders")
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.tree_folds.is_empty() {

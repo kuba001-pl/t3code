@@ -4,13 +4,15 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Context, Entity, EventEmitter, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
+    KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::common::RuntimeMode;
 
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::{Selection, Session};
-use crate::theme::RADIUS;
+use crate::theme::radius;
 use crate::ui::{icon, popup, runtime_mode_label, theme};
 
 /// `runtimeModeOptions`, from the least to the most access.
@@ -24,10 +26,10 @@ pub const MODES: [RuntimeMode; 4] = [
 /// `runtimeModeConfig[mode].description`.
 pub fn description(mode: RuntimeMode) -> &'static str {
     match mode {
-        RuntimeMode::ApprovalRequired => "Ask before commands and file changes.",
-        RuntimeMode::AutoAcceptEdits => "Auto-approve edits, ask before other actions.",
-        RuntimeMode::Auto => "Supported providers approve routine actions; others still ask.",
-        RuntimeMode::FullAccess => "Allow commands and edits without prompts.",
+        RuntimeMode::ApprovalRequired => t("Ask before commands and file changes."),
+        RuntimeMode::AutoAcceptEdits => t("Auto-approve edits, ask before other actions."),
+        RuntimeMode::Auto => t("Supported providers approve routine actions; others still ask."),
+        RuntimeMode::FullAccess => t("Allow commands and edits without prompts."),
     }
 }
 
@@ -41,10 +43,10 @@ fn limit_message(limits: &[Value], mode: RuntimeMode) -> Option<&'static str> {
         .iter()
         .find(|limit| parse(&limit["mode"]) == Some(mode))?;
     Some(match limit["reason"].as_str()? {
-        "managed-settings" => "Your organization's Claude settings turn auto mode off.",
-        "user-settings" => "Your Claude settings turn auto mode off.",
-        "project-settings" => "This project's Claude settings turn auto mode off.",
-        _ => "Claude's settings turn auto mode off.",
+        "managed-settings" => t("Your organization's Claude settings turn auto mode off."),
+        "user-settings" => t("Your Claude settings turn auto mode off."),
+        "project-settings" => t("This project's Claude settings turn auto mode off."),
+        _ => t("Claude's settings turn auto mode off."),
     })
 }
 
@@ -53,10 +55,10 @@ fn denial(policy: &Value, mode: RuntimeMode) -> Option<String> {
     let ceiling = parse(&policy["limits"]["maxRuntimeMode"])?;
     let rank = |mode| MODES.iter().position(|other| *other == mode);
     (rank(mode) > rank(ceiling)).then(|| {
-        format!(
-            "{} limits threads to {}.",
-            policy["organization"].as_str().unwrap_or_default(),
-            runtime_mode_label(ceiling).0
+        tr!(
+            "{organization} limits threads to {mode}.",
+            organization = policy["organization"].as_str().unwrap_or_default(),
+            mode = runtime_mode_label(ceiling).0
         )
     })
 }
@@ -133,6 +135,8 @@ pub struct PermissionsMenu {
     provider: Option<String>,
     /// Hover or the arrow keys preview a mode's name and description before a pick.
     preview: Option<RuntimeMode>,
+    /// The arrow keys chose the preview, which shows the focus ring.
+    by_key: bool,
     /// `server.getProviderRuntimeModeLimits` for the provider in the thread's folder.
     limits: Vec<Value>,
     focus: FocusHandle,
@@ -147,6 +151,7 @@ impl PermissionsMenu {
             open: false,
             provider: None,
             preview: None,
+            by_key: false,
             limits: Vec::new(),
             focus: cx.focus_handle(),
             over_trigger: false,
@@ -167,6 +172,7 @@ impl PermissionsMenu {
     ) {
         self.open = !self.open;
         self.preview = None;
+        self.by_key = false;
         self.provider = provider;
         self.limits.clear();
         if self.open {
@@ -227,9 +233,13 @@ impl PermissionsMenu {
             .unwrap_or(0);
         match event.keystroke.key.as_str() {
             "left" | "up" => {
+                self.by_key = true;
                 self.preview = modes.get((at + modes.len() - 1) % modes.len()).copied();
             }
-            "right" | "down" => self.preview = modes.get((at + 1) % modes.len()).copied(),
+            "right" | "down" => {
+                self.by_key = true;
+                self.preview = modes.get((at + 1) % modes.len()).copied();
+            }
             "enter" | "space" => {
                 let mode = self.preview.unwrap_or(current);
                 self.pick(mode, cx);
@@ -278,9 +288,9 @@ impl Render for PermissionsMenu {
                     .flex_1()
                     .items_center()
                     .justify_center()
-                    .h(px(24.))
-                    .when(index == 0, |item| item.rounded_l(px(6.)))
-                    .when(index == last, |item| item.rounded_r(px(6.)))
+                    .h(dp(24.))
+                    .when(index == 0, |item| item.rounded_l(dp(6.)))
+                    .when(index == last, |item| item.rounded_r(dp(6.)))
                     .when(checked, |item| item.bg(theme.input.opacity(0.72)))
                     .when(!checked && self.preview == Some(mode), |item| {
                         item.bg(theme.accent)
@@ -295,10 +305,22 @@ impl Render for PermissionsMenu {
                     .aria_label(label)
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         this.preview = hovered.then_some(mode);
+                        this.by_key = false;
                         cx.notify();
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| this.pick(mode, cx)))
-                    .child(icon(glyph, px(14.), ink))
+                    .child(icon(glyph, dp(14.), ink))
+                    .when(self.by_key && self.preview == Some(mode), |item| {
+                        item.relative().child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .when(index == 0, |ring| ring.rounded_l(dp(6.)))
+                                .when(index == last, |ring| ring.rounded_r(dp(6.)))
+                                .border_2()
+                                .border_color(theme.ring),
+                        )
+                    })
             })
             .collect();
         popup(&theme)
@@ -316,23 +338,23 @@ impl Render for PermissionsMenu {
                 div()
                     .flex()
                     .flex_col()
-                    .w(px(288.))
-                    .gap(px(6.))
+                    .w(dp(288.))
+                    .gap(dp(6.))
                     .px_2()
-                    .py(px(6.))
+                    .py(dp(6.))
                     .child(
                         div()
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("Permissions"),
+                            .child(t("Permissions")),
                     )
                     .child(
                         div()
                             .flex()
-                            .p(px(2.))
-                            .rounded(RADIUS)
+                            .p(dp(2.))
+                            .rounded(radius())
                             .bg(theme.input.opacity(0.4))
                             .children(options),
                     )
@@ -340,11 +362,11 @@ impl Render for PermissionsMenu {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
+                            .gap(dp(2.))
                             .child(
                                 div()
                                     .text_sm()
-                                    .line_height(px(20.))
+                                    .line_height(dp(20.))
                                     .text_color(if shown == current {
                                         theme.foreground
                                     } else {
@@ -354,9 +376,9 @@ impl Render for PermissionsMenu {
                             )
                             .child(
                                 div()
-                                    .min_h(px(32.))
+                                    .min_h(dp(32.))
                                     .text_xs()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .text_color(theme.muted_foreground)
                                     .child(detail),
                             ),

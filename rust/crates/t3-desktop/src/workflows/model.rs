@@ -8,6 +8,7 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::i18n::t;
 use crate::time::{format_duration, parse_iso_ms};
 
 #[derive(Clone, Debug, Deserialize)]
@@ -400,21 +401,33 @@ pub enum Tone {
 /// `workflowRunState`: a run's state as one word.
 pub fn run_state(node: &Node) -> (&'static str, Tone) {
     if !node.questions.is_empty() {
-        return ("Needs you", Tone::Input);
+        return (t("Needs you"), Tone::Input);
     }
     let detail = node.run.detail.as_deref().unwrap_or_default();
     match node.run.status.as_str() {
-        "paused" => ("Paused", Tone::Failed),
-        "completed" => ("Done", Tone::Done),
-        "stopped" => ("Stopped", Tone::Quiet),
-        "skipped" => ("Skipped", Tone::Quiet),
-        "cancelled" => ("Cancelled", Tone::Quiet),
-        _ if node.children.iter().any(Node::needs_person) => ("Needs you", Tone::Input),
-        "running" => ("Working", Tone::Working),
-        _ if detail.starts_with("agent ") => ("Working", Tone::Working),
-        _ if detail.starts_with("sleep ") => ("Sleeping", Tone::Quiet),
-        _ if detail.starts_with("queue ") => ("Queued", Tone::Quiet),
-        _ => ("Waiting", Tone::Quiet),
+        "paused" => (t("Paused"), Tone::Failed),
+        "completed" => (
+            crate::i18n::meaning(0xec64_197f_38b8_217c, "Done"),
+            Tone::Done,
+        ),
+        "stopped" => (
+            crate::i18n::meaning(0x68bb_d009_a6d1_b2d9, "Stopped"),
+            Tone::Quiet,
+        ),
+        "skipped" => (
+            crate::i18n::meaning(0x942c_f857_5f9f_220f, "Skipped"),
+            Tone::Quiet,
+        ),
+        "cancelled" => (t("Cancelled"), Tone::Quiet),
+        _ if node.children.iter().any(Node::needs_person) => (t("Needs you"), Tone::Input),
+        "running" => (t("Working"), Tone::Working),
+        _ if detail.starts_with("agent ") => (t("Working"), Tone::Working),
+        _ if detail.starts_with("sleep ") => (t("Sleeping"), Tone::Quiet),
+        _ if detail.starts_with("queue ") => (t("Queued"), Tone::Quiet),
+        _ => (
+            crate::i18n::meaning(0x5502_3ba0_bf45_e03e, "Waiting"),
+            Tone::Quiet,
+        ),
     }
 }
 
@@ -434,13 +447,13 @@ pub fn run_now(node: &Node) -> String {
     if let Some(asked) = node.questions.first() {
         let question = asked.view().title;
         return match node.questions.len() - 1 {
-            0 => format!("Asks: {question}"),
-            more => format!("Asks: {question} and {more} more"),
+            0 => tr!("Asks: {question}", question),
+            more => tr!("Asks: {question} and {more} more", question, more),
         };
     }
     let below = node.below();
     match run.status.as_str() {
-        "paused" if detail.is_empty() => "A step failed".into(),
+        "paused" if detail.is_empty() => t("A step failed").into(),
         "paused" => first_line(detail),
         "running" | "waiting" => {
             let holding = below
@@ -450,33 +463,35 @@ pub fn run_now(node: &Node) -> String {
                 return format!("{}: {}", holding.run.title, run_now(holding));
             }
             if run.status == "running" {
-                return "Running its own steps".into();
+                return t("Running its own steps").into();
             }
             if let Some(step) = detail.strip_prefix("agent ") {
-                return format!("{step} is working");
+                return tr!("{step} is working", step);
             }
             if let Some(step) = detail.strip_prefix("sleep ") {
-                return format!("Sleeping at {step}");
+                return tr!("Sleeping at {step}", step);
             }
             if let Some(pool) = detail.strip_prefix("queue ") {
-                return format!("Queued for {pool}");
+                return tr!("Queued for {pool}", pool);
             }
             let open: Vec<_> = below
                 .iter()
                 .filter(|child| child.run.ended_at.is_none())
                 .collect();
             match open.as_slice() {
-                [] if detail.is_empty() => "Waiting".into(),
-                [] => format!("Waiting for {detail}"),
-                [only] => format!("Runs {}", only.run.title),
-                many => format!("{} runs under way", many.len()),
+                [] if detail.is_empty() => {
+                    crate::i18n::meaning(0x5502_3ba0_bf45_e03e, "Waiting").into()
+                }
+                [] => tr!("Waiting for {step}", step = detail),
+                [only] => tr!("Runs {run}", run = only.run.title),
+                many => tr!("{count} runs under way", count = many.len()),
             }
         }
         "completed" => match result_lines(&run.result).first() {
-            None => "Finished".into(),
+            None => crate::i18n::meaning(0x96e2_61ec_462a_e465, "Finished").into(),
             Some(line) => first_line(&line.text()),
         },
-        _ if detail.is_empty() => "Ended early".into(),
+        _ if detail.is_empty() => t("Ended early").into(),
         _ => first_line(detail),
     }
 }
@@ -995,11 +1010,12 @@ pub fn one_line(text: &str) -> String {
 /// `workflowStepTime`: 0.3s, 9.7s, 12s, then minutes.
 pub fn step_time(ms: i64) -> String {
     if ms < 9_950 && ms % 1000 != 0 {
-        return format!("{:.1}s", ms.max(100) as f64 / 1000.);
+        let seconds = format!("{:.1}", ms.max(100) as f64 / 1000.);
+        return meant!(0x714f_c585_94f9_60e9, "{seconds}s", seconds);
     }
     let seconds = (ms as f64 / 1000.).round() as i64;
     if seconds < 60 {
-        return format!("{seconds}s");
+        return meant!(0x714f_c585_94f9_60e9, "{seconds}s", seconds);
     }
     format_duration(ms as f64 / 1000.)
 }
@@ -1010,13 +1026,7 @@ pub fn duration(ms: i64) -> String {
 
 /// `nthTry`.
 pub fn nth_try(count: u64) -> String {
-    let suffix = match (count % 10, count % 100) {
-        (1, rest) if rest != 11 => "st",
-        (2, rest) if rest != 12 => "nd",
-        (3, rest) if rest != 13 => "rd",
-        _ => "th",
-    };
-    format!("{count}{suffix} try")
+    tr!("{count}th try", count)
 }
 
 /// `workflowChip`: two letters and one of five colours, the same every time.

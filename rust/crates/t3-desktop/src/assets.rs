@@ -9,11 +9,9 @@ use gpui_kit::{App, AssetSource, Result, SharedString};
 
 include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
 
-pub static INTER: [&[u8]; 5] = [
+pub static INTER: [&[u8]; 4] = [
     include_bytes!("../assets/fonts/Inter-Regular.ttf"),
     include_bytes!("../assets/fonts/Inter-Medium.ttf"),
-    // A preview file tab's title (`italic`, medium).
-    include_bytes!("../assets/fonts/Inter-MediumItalic.ttf"),
     include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
     include_bytes!("../assets/fonts/Inter-Bold.ttf"),
 ];
@@ -21,12 +19,23 @@ pub const UI_FONT: &str = "Inter";
 /// `ui-monospace, …, "Liberation Mono", monospace` resolves to Liberation Mono on Linux.
 pub const MONO_FONT: &str = "Liberation Mono";
 
-/// Colour emoji before cosmic-text's Unix list, which reaches DejaVu Sans (monochrome emoticons)
+/// What every text of the window inherits: whole-pixel letters where Chromium has them, and
+/// colour emoji before cosmic-text's Unix list, which reaches DejaVu Sans (monochrome emoticons)
 /// first; browsers draw emoji from the emoji font. Needs the vendored `gpui-pre-wgpu` patch.
-pub fn emoji_fallbacks<E: gpui_kit::Styled>(mut element: E) -> E {
+/// The Chinese, Japanese and Korean face is named because cosmic-text only takes a face of the
+/// exact weight, which for semibold is a serif one.
+pub fn base_text<E: gpui_kit::Styled>(mut element: E) -> E {
+    let wide = match crate::i18n::language() {
+        "zh" => "Noto Sans CJK SC",
+        "ko" => "Noto Sans CJK KR",
+        _ => "Noto Sans CJK JP",
+    };
     element.text_style().font_fallbacks = Some(gpui_kit::FontFallbacks::from_fonts(vec![
         "Noto Color Emoji".into(),
+        "DejaVu Sans".into(),
+        wide.into(),
     ]));
+    element.text_style().font_features = Some(crate::prefs::font_features(&[]));
     element
 }
 
@@ -55,6 +64,9 @@ impl AssetSource for Assets {
                 Some(svg) => Cow::Owned(svg),
                 None => Cow::Borrowed(*bytes),
             }));
+        }
+        if let Some(name) = path.strip_prefix(crate::lucide::PREFIX) {
+            return Ok(crate::lucide::svg(name).map(Cow::Owned));
         }
         gpui_kit::assets::Assets.load(path)
     }

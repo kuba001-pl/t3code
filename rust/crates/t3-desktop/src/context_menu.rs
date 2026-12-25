@@ -17,6 +17,7 @@ use gpui_kit::{
     point, px,
 };
 
+use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::ui::{icon, popup};
 
@@ -282,14 +283,14 @@ fn row(
         .id(id)
         .flex()
         .w_full()
-        .min_h(px(28.))
+        .min_h(dp(28.))
         .items_center()
         .gap_2()
         .px_2()
         .py_1()
-        .rounded(px(4.))
+        .rounded(dp(4.))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(if item.destructive {
             theme.error_foreground
         } else {
@@ -306,17 +307,17 @@ fn row(
             })
         })
         .children(item.checked.map(|checked| {
-            div().flex_none().size(px(16.)).when(checked, |place| {
-                place.child(icon("check", px(16.), theme.muted_foreground))
+            div().flex_none().size(dp(16.)).when(checked, |place| {
+                place.child(icon("check", dp(16.), theme.muted_foreground))
             })
         }))
         .children(item.icon.map(|glyph| {
             if item.destructive {
-                icon(glyph, px(16.), theme.error_foreground).when(app_menu, |icon| icon.mx(px(-2.)))
+                icon(glyph, dp(16.), theme.error_foreground).when(app_menu, |icon| icon.mx(dp(-2.)))
             } else if app_menu {
-                icon(glyph, px(16.), theme.muted_foreground.opacity(0.8)).mx(px(-2.))
+                icon(glyph, dp(16.), theme.muted_foreground.opacity(0.8)).mx(dp(-2.))
             } else {
-                icon(glyph, px(16.), theme.muted_foreground)
+                icon(glyph, dp(16.), theme.muted_foreground)
             }
         }))
         .child(
@@ -390,10 +391,10 @@ pub fn render(
                 .child(
                     icon(
                         "chevron-right",
-                        px(16.),
+                        dp(16.),
                         theme.muted_foreground.opacity(0.8),
                     )
-                    .mr(px(-2.))
+                    .mr(dp(-2.))
                     .ml_auto(),
                 )
                 .child(
@@ -447,12 +448,12 @@ pub fn render(
             anchored()
                 .attach(bounds, Anchor::TopRight)
                 .anchor(Anchor::TopLeft)
-                .offset(point(px(4.), px(0.)))
+                .offset(point(dp(4.), px(0.)))
                 .child(
                     popup(theme)
                         .id("context-submenu")
-                        .min_w(px(128.))
-                        .max_w(px(384.))
+                        .min_w(dp(128.))
+                        .max_w(dp(384.))
                         .p_1()
                         .on_hover(move |hovered, _, _| over.set(*hovered))
                         .children(children),
@@ -465,12 +466,12 @@ pub fn render(
         anchored()
             .position(state.position)
             .anchor(state.corner)
-            .snap_to_window_with_margin(px(4.))
+            .snap_to_window_with_margin(dp(4.))
             .child(
                 popup(theme)
                     .id("context-menu")
-                    .min_w(px(128.))
-                    .max_w(px(384.))
+                    .min_w(dp(128.))
+                    .max_w(dp(384.))
                     .p_1()
                     .on_mouse_down_out(move |_, window, cx| {
                         if !over_child.get() {

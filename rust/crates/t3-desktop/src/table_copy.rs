@@ -9,9 +9,11 @@ use gpui_kit::component::text::TableData;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClipboardItem, ElementId, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, deferred, div, px,
+    StatefulInteractiveElement, Styled, Window, deferred, div,
 };
 
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::ui::Tipped as _;
 use crate::ui::{icon, theme};
 
@@ -54,14 +56,14 @@ pub fn actions(data: &TableData, window: &mut Window, cx: &mut App) -> AnyElemen
         .flex()
         .items_center()
         .justify_center()
-        .size(px(24.))
-        .rounded(px(6.))
+        .size(dp(24.))
+        .rounded(dp(6.))
         .cursor_pointer()
         .when(is_open, |button| button.bg(hover))
         .hover(move |style| style.bg(hover))
         .child(icon(
             if is_copied { "check" } else { "copy" },
-            px(12.),
+            dp(12.),
             if is_open {
                 theme.foreground
             } else {
@@ -69,7 +71,11 @@ pub fn actions(data: &TableData, window: &mut Window, cx: &mut App) -> AnyElemen
             },
         ))
         .when(!is_open, |button| {
-            button.tip(if is_copied { "Copied" } else { "Copy table" })
+            button.tip(if is_copied {
+                t("Copied")
+            } else {
+                t("Copy table")
+            })
         })
         .on_click({
             let open = open.clone();
@@ -97,7 +103,7 @@ pub fn actions(data: &TableData, window: &mut Window, cx: &mut App) -> AnyElemen
             let data = data.clone();
             let copied = copied.clone();
             let close = close.clone();
-            crate::menu::item(("table-copy-item", index), *label, &theme).on_click(
+            crate::menu::item(("table-copy-item", index), t(label), &theme).on_click(
                 move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(serialize(&data, format)));
                     close(cx);
@@ -119,7 +125,7 @@ pub fn actions(data: &TableData, window: &mut Window, cx: &mut App) -> AnyElemen
         });
         let close_out = close.clone();
         deferred(
-            div().absolute().top(px(28.)).right_0().child(
+            div().absolute().top(dp(28.)).right_0().child(
                 crate::menu::surface(&theme)
                     .id(id("menu"))
                     .on_mouse_down_out(move |_, _, cx| close_out(cx))
@@ -133,8 +139,8 @@ pub fn actions(data: &TableData, window: &mut Window, cx: &mut App) -> AnyElemen
     div()
         .flex()
         .justify_end()
-        .mt(px(-2.))
-        .mr(px(-4.))
+        .mt(dp(-2.))
+        .mr(dp(-4.))
         .child(div().relative().child(trigger).children(menu))
         .into_any_element()
 }

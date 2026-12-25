@@ -9,6 +9,8 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use crate::device_panel::{DevicePanel, DeviceState, Host};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::settings::pages::wizard;
 use crate::settings::widgets::{ghost_button, outline_button, switch};
@@ -105,7 +107,7 @@ fn platform_status(state: &DeviceState, platform: &str) -> (bool, String) {
     {
         return (
             false,
-            "The Android device list may be incomplete. Check the device host and try again."
+            t("The Android device list may be incomplete. Check the device host and try again.")
                 .into(),
         );
     }
@@ -124,7 +126,7 @@ fn platform_status(state: &DeviceState, platform: &str) -> (bool, String) {
         let reason = entries.first().and_then(|(_, entry)| entry.reason.clone());
         return (
             false,
-            reason.unwrap_or_else(|| format!("{name} support was not detected.")),
+            reason.unwrap_or_else(|| tr!("{platform} support was not detected.", platform = name)),
         );
     }
     let ready: Vec<&&Host> = supporting
@@ -141,17 +143,22 @@ fn platform_status(state: &DeviceState, platform: &str) -> (bool, String) {
         {
             return (
                 false,
-                format!(
-                    "No {name} devices were listed because device discovery reported a problem."
+                tr!(
+                    "No {platform} devices were listed because device discovery reported a problem.",
+                    platform = name
                 ),
             );
         }
         let message = if platform == "ios" {
-            "Xcode is installed, but no iOS Simulator is available. Install a runtime in Xcode \
-             Settings → Components."
+            t(
+                "Xcode is installed, but no iOS Simulator is available. Install a runtime in Xcode \
+             Settings → Components.",
+            )
         } else {
-            "The Android SDK is installed, but no Android device was found. Connect a phone with \
-             USB debugging on, or create a virtual device in Android Studio → Device Manager."
+            t(
+                "The Android SDK is installed, but no Android device was found. Connect a phone with \
+             USB debugging on, or create a virtual device in Android Studio → Device Manager.",
+            )
         };
         return (false, message.into());
     }
@@ -160,23 +167,26 @@ fn platform_status(state: &DeviceState, platform: &str) -> (bool, String) {
         .all(|host| host.kind != "local")
         .then(|| supporting[0]);
     let message = match (remote, platform) {
-        (Some(host), "ios") if host.kind == "eas" => format!(
-            "{} starts iOS Simulators in the cloud with Expo Simulators.",
-            host.label
+        (Some(host), "ios") if host.kind == "eas" => tr!(
+            "{host} starts iOS Simulators in the cloud with Expo Simulators.",
+            host = host.label
         ),
-        (Some(host), _) if host.kind == "eas" => format!(
-            "{} starts Android emulators in the cloud with Expo Simulators.",
-            host.label
+        (Some(host), _) if host.kind == "eas" => tr!(
+            "{host} starts Android emulators in the cloud with Expo Simulators.",
+            host = host.label
         ),
         (Some(host), "ios") => {
-            format!("Xcode and iOS Simulator are available on {}.", host.label)
+            tr!(
+                "Xcode and iOS Simulator are available on {host}.",
+                host = host.label
+            )
         }
-        (Some(host), _) => format!(
-            "The Android SDK and Emulator are available on {}.",
-            host.label
+        (Some(host), _) => tr!(
+            "The Android SDK and Emulator are available on {host}.",
+            host = host.label
         ),
-        (None, "ios") => "Xcode and iOS Simulator are available.".into(),
-        (None, _) => "The Android SDK is available.".into(),
+        (None, "ios") => t("Xcode and iOS Simulator are available.").into(),
+        (None, _) => t("The Android SDK is available.").into(),
     };
     (true, message)
 }
@@ -189,7 +199,7 @@ pub fn success() -> Hsla {
 fn heading(text: &'static str, theme: &Theme) -> Div {
     div()
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
         .child(text)
@@ -198,7 +208,7 @@ fn heading(text: &'static str, theme: &Theme) -> Div {
 fn note(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(theme.muted_foreground)
         .child(text.into())
 }
@@ -206,15 +216,15 @@ fn note(text: impl Into<SharedString>, theme: &Theme) -> Div {
 fn status_line(pending: bool, text: &'static str, theme: &Theme) -> Div {
     div()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(theme.muted_foreground)
         .flex()
         .items_center()
         .gap_2()
         .child(if pending {
-            icon("loader-circle", px(12.), theme.muted_foreground)
+            icon("loader-circle", dp(12.), theme.muted_foreground)
         } else {
-            icon("check", px(12.), success())
+            icon("check", dp(12.), success())
         })
         .child(text)
 }
@@ -222,7 +232,7 @@ fn status_line(pending: bool, text: &'static str, theme: &Theme) -> Div {
 /// `Button` at its default size: 32px tall.
 fn tall(button: Stateful<Div>, pad: f32, disabled: bool) -> Stateful<Div> {
     button
-        .h(px(32.))
+        .h(dp(32.))
         .px(px(pad))
         .when(disabled, |button| button.opacity(0.64).cursor_default())
 }
@@ -370,9 +380,9 @@ impl DeviceSetup {
             .filter_map(|host| {
                 let status = state.host_statuses.get(&host.id)?;
                 let fallback = match status["status"].as_str()? {
-                    "failed" => "Device support could not start.",
-                    "installing" => "Installing device tools…",
-                    "starting" => "Starting device tools…",
+                    "failed" => t("Device support could not start."),
+                    "installing" => t("Installing device tools…"),
+                    "starting" => t("Starting device tools…"),
                     _ => return None,
                 };
                 let detail = status["detail"].as_str().unwrap_or(fallback).to_owned();
@@ -381,13 +391,13 @@ impl DeviceSetup {
                         .flex()
                         .flex_col()
                         .mb_2()
-                        .px(px(11.))
-                        .py(px(7.))
-                        .rounded(px(8.))
+                        .px(dp(11.))
+                        .py(dp(7.))
+                        .rounded(dp(8.))
                         .border_1()
                         .border_color(theme.border.opacity(0.6))
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .child(
                             div()
                                 .font_weight(FontWeight::MEDIUM)
@@ -398,8 +408,8 @@ impl DeviceSetup {
                         .when(status["status"] == "failed", |card| {
                             card.child(
                                 note(
-                                    "Check the host connection and network access, then retry. \
-                                     Your device settings are saved.",
+                                    t("Check the host connection and network access, then retry. \
+                                     Your device settings are saved."),
                                     theme,
                                 )
                                 .mt_1(),
@@ -432,7 +442,7 @@ impl DeviceSetup {
                     .flex_1()
                     .min_w_0()
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .text_color(theme.muted_foreground)
                     .child(text),
             )
@@ -463,7 +473,7 @@ impl DeviceSetup {
             .flex_col()
             .items_start()
             .gap_3()
-            .child(heading("Check simulator support", theme))
+            .child(heading(t("Check simulator support"), theme))
             .children(
                 [("iOS", "ios"), ("Android", "android")].map(|(name, platform)| {
                     let (ready, message) = platform_status(state, platform);
@@ -471,15 +481,15 @@ impl DeviceSetup {
                         .flex()
                         .w_full()
                         .gap_2()
-                        .px(px(11.))
-                        .py(px(7.))
-                        .rounded(px(8.))
+                        .px(dp(11.))
+                        .py(dp(7.))
+                        .rounded(dp(8.))
                         .border_1()
                         .border_color(theme.border.opacity(0.6))
-                        .child(div().flex_none().mt(px(2.)).child(if ready {
-                            icon("check", px(16.), success())
+                        .child(div().flex_none().mt(dp(2.)).child(if ready {
+                            icon("check", dp(16.), success())
                         } else {
-                            icon("circle-alert", px(16.), theme.muted_foreground)
+                            icon("circle-alert", dp(16.), theme.muted_foreground)
                         }))
                         .child(
                             div()
@@ -488,7 +498,7 @@ impl DeviceSetup {
                                 .child(
                                     div()
                                         .text_sm()
-                                        .line_height(px(20.))
+                                        .line_height(dp(20.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.foreground)
                                         .child(name),
@@ -507,8 +517,8 @@ impl DeviceSetup {
                 )
             })
             .child(note(
-                "You can use either platform. Fixing a missing platform does not block the other \
-                 one.",
+                t("You can use either platform. Fixing a missing platform does not block the other \
+                 one."),
                 theme,
             ))
             .child(
@@ -516,17 +526,17 @@ impl DeviceSetup {
                     "device-setup-check",
                     checking.then_some("loader-circle"),
                     if checking {
-                        "Checking…"
+                        t("Checking…")
                     } else {
-                        "Check again"
+                        t("Check again")
                     },
                     true,
                     theme,
                 )
-                .h(px(28.))
-                .gap(px(6.))
+                .h(dp(28.))
+                .gap(dp(6.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .when(disabled, |button| button.opacity(0.64).cursor_default())
                 .when(!disabled, |button| {
                     button.on_click(
@@ -554,11 +564,11 @@ impl DeviceSetup {
                 self.pending == Some(Pending::Hub) || busy && self.pending != Some(Pending::Agent);
             body = body.child(
                 section()
-                    .child(heading("Enable the device hub", theme))
+                    .child(heading(t("Enable the device hub"), theme))
                     .child(self.switch_row(
                         "device-setup-hub",
-                        "Enable this environment to open simulators and emulators, whether they \
-                         run here or on a remote device host.",
+                        t("Enable this environment to open simulators and emulators, whether they \
+                         run here or on a remote device host."),
                         enabled,
                         blocked,
                         Self::toggle_hub,
@@ -569,10 +579,10 @@ impl DeviceSetup {
                         section.child(status_line(
                             pending,
                             match (pending, state.host_status.as_str()) {
-                                (false, _) => "Device hub is ready.",
-                                (true, "installing") => "Installing device hub…",
-                                (true, "starting") => "Starting device hub…",
-                                (true, _) => "Updating device hub…",
+                                (false, _) => t("Device hub is ready."),
+                                (true, "installing") => t("Installing device hub…"),
+                                (true, "starting") => t("Starting device hub…"),
+                                (true, _) => t("Updating device hub…"),
                             },
                             theme,
                         ))
@@ -592,11 +602,11 @@ impl DeviceSetup {
                 && state.hosts.iter().any(|host| host.agent_device_installed);
             body = body.child(
                 section()
-                    .child(heading("Allow agent control", theme))
+                    .child(heading(t("Allow agent control"), theme))
                     .child(self.switch_row(
                         "device-setup-agent",
-                        "Allow new agent sessions in this environment to start and control local \
-                         and remote devices, with required tools set up automatically.",
+                        t("Allow new agent sessions in this environment to start and control local \
+                         and remote devices, with required tools set up automatically."),
                         state.agent_access_enabled,
                         !enabled || blocked,
                         Self::toggle_agent,
@@ -607,17 +617,17 @@ impl DeviceSetup {
                         section.child(status_line(
                             pending,
                             match (pending, state.host_status.as_str()) {
-                                (false, _) => "Agent tools are ready.",
-                                (true, "installing") => "Installing agent tools…",
-                                (true, "starting") => "Starting agent tools…",
-                                (true, _) => "Updating agent access…",
+                                (false, _) => t("Agent tools are ready."),
+                                (true, "installing") => t("Installing agent tools…"),
+                                (true, "starting") => t("Starting agent tools…"),
+                                (true, _) => t("Updating agent access…"),
                             },
                             theme,
                         ))
                     })
                     .child(note(
-                        "Leave this off to keep manual device controls without giving agents \
-                         access.",
+                        t("Leave this off to keep manual device controls without giving agents \
+                         access."),
                         theme,
                     )),
             );
@@ -650,7 +660,7 @@ impl Render for DeviceSetup {
         });
         let steps = wizard::steps(
             "device-setup",
-            &["Device hub", "Simulators", "Agent access"],
+            &[t("Device hub"), t("Simulators"), t("Agent access")],
             step,
             Some(on_step),
             theme,
@@ -658,7 +668,7 @@ impl Render for DeviceSetup {
         );
         let leave = if step == 0 {
             tall(
-                outline_button("device-setup-cancel", None, "Cancel", false, theme),
+                outline_button("device-setup-cancel", None, t("Cancel"), false, theme),
                 11.,
                 false,
             )
@@ -666,7 +676,7 @@ impl Render for DeviceSetup {
         } else {
             let blocked = busy || waiting;
             tall(
-                outline_button("device-setup-back", None, "Back", false, theme),
+                outline_button("device-setup-back", None, t("Back"), false, theme),
                 11.,
                 blocked,
             )
@@ -676,9 +686,9 @@ impl Render for DeviceSetup {
         };
         let blocked = !ready || waiting;
         let label = match (step, self.pending) {
-            (0 | 1, _) => "Continue",
-            (_, Some(Pending::Complete)) => "Saving…",
-            _ => "Done",
+            (0 | 1, _) => t("Continue"),
+            (_, Some(Pending::Complete)) => t("Saving…"),
+            _ => t("Done"),
         };
         let advance = tall(
             wizard::primary_button("device-setup-next", label, blocked, theme),
@@ -699,10 +709,10 @@ impl Render for DeviceSetup {
                 "Set up devices",
                 Some(
                     div()
-                        .child(
+                        .child(t(
                             "Review what runs on this environment before using simulators and \
                              emulators.",
-                        )
+                        ))
                         .into_any_element(),
                 ),
                 Some(steps),

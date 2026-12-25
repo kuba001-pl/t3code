@@ -15,6 +15,8 @@ use gpui_kit::{
 
 use super::{PanelState, RightPanel, Surface};
 use crate::context_menu::{self, Item, KeyOutcome, MenuState};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::ghost_button;
 use crate::subagents::logic;
 use crate::theme::{INFO, Theme};
@@ -103,7 +105,7 @@ impl RightPanel {
                     .tab_title(cx)
                     .map(|title| title.to_string())
             })
-            .unwrap_or_else(|| "Device".to_owned());
+            .unwrap_or_else(|| t("Device").to_owned());
         let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
         input.update(cx, |input, cx| {
             input.focus(window, cx);
@@ -131,9 +133,9 @@ impl RightPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
-            .w(px(96.))
+            .w(dp(96.))
             .px_1()
-            .rounded(px(4.))
+            .rounded(dp(4.))
             .border_1()
             .border_color(theme.ring)
             .bg(theme.background)
@@ -149,7 +151,7 @@ impl RightPanel {
                 Input::new(input)
                     .appearance(false)
                     .px_0()
-                    .h(px(16.))
+                    .h(dp(16.))
                     .text_xs(),
             )
             .into_any_element()
@@ -171,25 +173,25 @@ impl RightPanel {
         let count = state.surfaces.len();
         let mut items = Vec::new();
         match &surface {
-            Surface::Thread(_) => items.push(Item::new("main", "Open in main view")),
-            Surface::Device => items.push(Item::new("rename", "Rename")),
+            Surface::Thread(_) => items.push(Item::new("main", t("Open in main view"))),
+            Surface::Device => items.push(Item::new("rename", t("Rename"))),
             Surface::File(_) => {
                 if state.preview.as_ref() == Some(&surface) {
-                    items.push(Item::new("keep", "Keep open"));
+                    items.push(Item::new("keep", t("Keep open")));
                 }
-                items.push(Item::new("copy", "Copy path"));
+                items.push(Item::new("copy", t("Copy path")));
             }
             _ => {}
         }
         items.push(if self.selected(state).contains(&surface) {
-            Item::new("selected", "Close selected tabs")
+            Item::new("selected", t("Close selected tabs"))
         } else {
-            Item::new("close", "Close")
+            Item::new("close", t("Close"))
         });
         items.extend([
-            Item::new("others", "Close others").disabled(count <= 1),
-            Item::new("right", "Close to the right").disabled(index + 1 >= count),
-            Item::new("all", "Close all"),
+            Item::new("others", t("Close others")).disabled(count <= 1),
+            Item::new("right", t("Close to the right")).disabled(index + 1 >= count),
+            Item::new("all", t("Close all")),
         ]);
         self.menu = Some((MenuState::new(items, position), surface));
         window.focus(&self.menu_focus, cx);
@@ -352,18 +354,18 @@ impl RightPanel {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(2.))
+                .gap(dp(2.))
                 .child(arrow(
                     "tabs-left",
                     "chevron-left",
-                    "Scroll tabs left",
+                    t("Scroll tabs left"),
                     overflow.left,
                     -1.,
                 ))
                 .child(arrow(
                     "tabs-right",
                     "chevron-right",
-                    "Scroll tabs right",
+                    t("Scroll tabs right"),
                     overflow.right,
                     1.,
                 ))
@@ -408,12 +410,12 @@ impl RightPanel {
         let mut tint = None;
         let mut dot = None;
         let (glyph, title): (&str, SharedString) = match &surface {
-            Surface::Diff => ("file-diff", "Diff".into()),
-            Surface::Files => ("files", "Files".into()),
-            Surface::LinkedItems => ("link-2", "Linked items".into()),
+            Surface::Diff => ("file-diff", t("Diff").into()),
+            Surface::Files => ("files", t("Files").into()),
+            Surface::LinkedItems => ("link-2", t("Linked items").into()),
             Surface::Subagents => {
                 dot = self.subagents_dot(theme, cx);
-                ("bot", "Subagents".into())
+                ("bot", t("Subagents").into())
             }
             Surface::File(_) => {
                 let path = surface.file_path().unwrap_or_default();
@@ -446,7 +448,7 @@ impl RightPanel {
                         ("bot", logic::display_title(&chat.title).into())
                     }
                     Some(chat) => ("messages-square", chat.title.clone().into()),
-                    None => ("messages-square", "Thread".into()),
+                    None => ("messages-square", t("Thread").into()),
                 }
             }
             Surface::Device => (
@@ -455,7 +457,7 @@ impl RightPanel {
                     .and_then(|state| state.device_title.clone())
                     .map(SharedString::from)
                     .or_else(|| self.device.read(cx).tab_title(cx))
-                    .unwrap_or_else(|| "Device".into()),
+                    .unwrap_or_else(|| t("Device").into()),
             ),
             Surface::Terminal(id) => (
                 "square-terminal",
@@ -507,7 +509,7 @@ impl RightPanel {
         let renamed = surface == Surface::Device && self.renaming.is_some();
         let hover = theme.accent.opacity(0.6);
         let foreground = theme.foreground;
-        let close_label: SharedString = format!("Close {title}").into();
+        let close_label: SharedString = tr!("Close {title}", title).into();
         div()
             .id(SharedString::from(format!("tab-{surface:?}")))
             .group(group.clone())
@@ -515,12 +517,12 @@ impl RightPanel {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(2.))
-            .h(px(24.))
-            .max_w(px(144.))
-            .pl(px(6.))
-            .pr(px(8.))
-            .rounded(px(6.))
+            .gap(dp(2.))
+            .h(dp(24.))
+            .max_w(dp(144.))
+            .pl(dp(6.))
+            .pr(dp(8.))
+            .rounded(dp(6.))
             .text_xs()
             .font_weight(FontWeight::MEDIUM)
             .cursor_pointer()
@@ -536,7 +538,7 @@ impl RightPanel {
                                 .top_0()
                                 .left_0()
                                 .size_full()
-                                .rounded(px(6.))
+                                .rounded(dp(6.))
                                 .border_1()
                                 .border_color(theme.primary.opacity(0.5)),
                         )
@@ -616,15 +618,15 @@ impl RightPanel {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .size(px(16.))
-                    .rounded(px(4.))
+                    .size(dp(16.))
+                    .rounded(dp(4.))
                     .hover(|style| style.bg(theme.muted))
                     .child(
                         div()
                             .relative()
                             .group_hover(group.clone(), Styled::invisible)
                             .child(
-                                icon(glyph, px(12.), gpui_kit::transparent_black()).text_color(
+                                icon(glyph, dp(12.), gpui_kit::transparent_black()).text_color(
                                     tint.unwrap_or(if active {
                                         theme.foreground
                                     } else {
@@ -635,9 +637,9 @@ impl RightPanel {
                             .children(dot.map(|ink| {
                                 div()
                                     .absolute()
-                                    .top(px(-2.))
-                                    .right(px(-2.))
-                                    .size(px(6.))
+                                    .top(dp(-2.))
+                                    .right(dp(-2.))
+                                    .size(dp(6.))
                                     .rounded_full()
                                     .bg(ink)
                             })),
@@ -645,11 +647,11 @@ impl RightPanel {
                     .child(
                         div()
                             .absolute()
-                            .top(px(2.))
-                            .left(px(2.))
+                            .top(dp(2.))
+                            .left(dp(2.))
                             .invisible()
                             .group_hover(group, Styled::visible)
-                            .child(icon("x", px(12.), theme.foreground)),
+                            .child(icon("x", dp(12.), theme.foreground)),
                     )
                     // GPUI keeps a tooltip up while the pointer is inside its trigger, even
                     // under a dialog opened from the keyboard; the web's closes with the dialog.

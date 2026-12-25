@@ -14,10 +14,13 @@ use t3_client::t3_protocol::common::ProjectId;
 
 use super::git_logic::Terms;
 use super::{Menu, Request, ThreadDetails, rows};
+use crate::i18n::t;
 use crate::pr_detail::render::{amber, check_glyph, emerald};
 use crate::pr_detail::{self, PrRef, logic};
+use crate::prefs::dp;
+use crate::session::checkout::Why;
 use crate::session::{Selection, request};
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::toast::{Kind, Toast};
 use crate::ui::{Tipped, host_mark, host_of_url, icon, popup};
 
@@ -48,8 +51,6 @@ pub struct Pulls {
     reads: HashMap<String, Read>,
     /// The action the host is running: the pull request and what was asked.
     acting: Option<(String, &'static str)>,
-    /// The checkout being prepared for a new thread: the pull request and why.
-    handoff: Option<(String, Action)>,
     issues: HashMap<String, Option<Value>>,
     /// The checks list shows the finished ones too.
     show_all: bool,
@@ -97,14 +98,20 @@ fn checks_count(checks: &[Value]) -> Option<String> {
         let status = |check: &&Value| states.contains(&text(check, "status"));
         checks.iter().filter(status).count()
     };
-    [
-        (count(&["failure", "cancelled"]), "failed"),
-        (count(&["action-required"]), "awaiting action"),
-        (count(&["pending"]), "running"),
-    ]
-    .into_iter()
-    .find(|(count, _)| *count > 0)
-    .map(|(count, what)| format!("{count} {what}"))
+    let failed = count(&["failure", "cancelled"]);
+    let waiting = count(&["action-required"]);
+    let running = count(&["pending"]);
+    if failed > 0 {
+        Some(meant!(
+            0xb769_9bf8_ae45_69c3,
+            "{count} failed",
+            count = failed
+        ))
+    } else if waiting > 0 {
+        Some(tr!("{count} awaiting action", count = waiting))
+    } else {
+        (running > 0).then(|| meant!(0x7a10_1ace_b804_5610, "{count} running", count = running))
+    }
 }
 
 /// `boundedField`: one line of the host's text, kept short.
@@ -118,7 +125,7 @@ fn bounded(value: &str) -> String {
 }
 
 /// `buildResolveConflictsPrompt`.
-fn resolve_prompt(detail: &Value, here: bool) -> String {
+pub fn resolve_prompt(detail: &Value, here: bool) -> String {
     let base = bounded(text(detail, "baseBranch"));
     let head = bounded(text(detail, "headBranch"));
     let checkout = if here {
@@ -145,7 +152,7 @@ fn resolve_prompt(detail: &Value, here: bool) -> String {
 
 /// `buildFixFindingsHandoff` for the failing checks.
 fn fix_prompt(detail: &Value, here: bool) -> String {
-    let Terms { short, long } = Terms::of(host_of_url(text(detail, "url")));
+    let Terms { short, long, .. } = Terms::of(host_of_url(text(detail, "url")));
     let checkout = if here {
         "Work on its branch, switching to it or checking it out first if this workspace is not on it"
     } else {
@@ -262,8 +269,13 @@ impl ThreadDetails {
             .extra
             .get("branchPullRequest")
             .filter(|pr| pr.is_object());
-        let status = toolbar.status.remote.as_ref().map(|remote| &remote["pr"]);
-        Self::branch_row(project, branch.or(status.filter(|pr| pr.is_object()))?)
+        let put_away = |pr: &Value| {
+            let links = thread.extra.get("pullRequests").and_then(Value::as_array);
+            let mut links = links.into_iter().flatten();
+            links.any(|link| link["source"] == "stack-dismissed" && link["url"] == pr["url"])
+        };
+        let shown = || toolbar.displayed_pr().filter(|pr| !put_away(pr));
+        Self::branch_row(project, branch.or_else(shown)?)
     }
 
     fn branch_row(project: &ProjectId, pr: &Value) -> Option<Rows> {
@@ -508,7 +520,7 @@ impl ThreadDetails {
         let (glyph, tone) = crate::branch_toolbar::pr_state_glyph(state, theme);
         let watching = row.watching && matches!(state, "open" | "draft");
         let number = row.reference.number;
-        let mark = icon(glyph, px(16.), tone);
+        let mark = icon(glyph, dp(16.), tone);
         let url = row.url.clone();
         let reference = row.reference.clone();
         let open = cx.listener(
@@ -539,9 +551,9 @@ impl ThreadDetails {
         {
             let title = rows::row(("details-pr", index), theme)
                 .h_auto()
-                .min_h(px(32.))
+                .min_h(dp(32.))
                 .items_start()
-                .pt(px(7.))
+                .pt(dp(7.))
                 .pb(px(1.))
                 .child(mark.mt(px(1.)))
                 .child(
@@ -549,6 +561,7 @@ impl ThreadDetails {
                         .flex_1()
                         .min_w_0()
                         .line_clamp(2)
+                        .text_ellipsis()
                         .child(text(detail, "title").to_owned()),
                 )
                 .tooltip(pr_tip(detail.clone(), theme.clone()))
@@ -557,13 +570,13 @@ impl ThreadDetails {
                 div()
                     .flex()
                     .items_center()
-                    .h(px(20.))
+                    .h(dp(20.))
                     .min_w_0()
-                    .gap(px(2.))
-                    .pl(px(36.))
-                    .pr(px(10.))
+                    .gap(dp(2.))
+                    .pl(dp(36.))
+                    .pr(dp(10.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .child(div().flex_none().mr_1().child(format!("#{number}")))
                     .children(rollup.map(|state| self.checks(index, state, &checks, theme, cx)))
@@ -577,7 +590,7 @@ impl ThreadDetails {
                     .children(action.map(|action| {
                         self.action_pill(index, action, row, detail, &key, theme, cx)
                     }));
-            return div().pb(px(6.)).child(title).child(meta).into_any_element();
+            return div().pb(dp(6.)).child(title).child(meta).into_any_element();
         }
         let title = detail
             .as_ref()
@@ -647,14 +660,14 @@ impl ThreadDetails {
             "failing" => (
                 "circle-x",
                 theme.destructive,
-                "Some checks were not successful",
+                t("Some checks were not successful"),
             ),
             "pending" => (
                 "circle-dot",
                 amber(theme, true),
-                "Some checks haven't completed yet",
+                t("Some checks haven't completed yet"),
             ),
-            _ => ("circle-check", emerald(theme), "All checks have passed"),
+            _ => ("circle-check", emerald(theme), t("All checks have passed")),
         };
         let menu = Menu::Checks(index);
         let open = self.menu == Some(menu);
@@ -663,15 +676,15 @@ impl ThreadDetails {
             .id(("details-checks", index))
             .flex()
             .items_center()
-            .h(px(24.))
+            .h(dp(24.))
             .gap_1()
-            .px(px(7.))
-            .rounded(px(6.))
+            .px(dp(7.))
+            .rounded(dp(6.))
             .font_weight(FontWeight::MEDIUM)
             .cursor_pointer()
             .when(open, |button| button.bg(fill))
             .hover(move |style| style.bg(fill))
-            .child(icon(glyph, px(14.), tone))
+            .child(icon(glyph, dp(14.), tone))
             .children(checks_count(checks))
             .on_hover(cx.listener(|this, hovered: &bool, _, _| this.over_trigger = *hovered))
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -684,10 +697,10 @@ impl ThreadDetails {
             .when(open, |anchor| {
                 anchor.child(
                     gpui_kit::deferred(
-                        div().absolute().top(px(28.)).left_0().child(
+                        div().absolute().top(dp(28.)).left_0().child(
                             popup(theme)
                                 .id("details-checks-popover")
-                                .w(px(320.))
+                                .w(dp(320.))
                                 .p_4()
                                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                                     if !this.over_trigger {
@@ -698,7 +711,7 @@ impl ThreadDetails {
                                     div()
                                         .mb_2()
                                         .text_sm()
-                                        .line_height(px(20.))
+                                        .line_height(dp(20.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.foreground)
                                         .child(label),
@@ -707,7 +720,7 @@ impl ThreadDetails {
                                     div()
                                         .mb_2()
                                         .text_xs()
-                                        .line_height(px(16.))
+                                        .line_height(dp(16.))
                                         .text_color(theme.muted_foreground)
                                         .child(logic::checks_summary(checks)),
                                 )
@@ -745,8 +758,8 @@ impl ThreadDetails {
                 .items_center()
                 .gap_2()
                 .text_xs()
-                .line_height(px(16.))
-                .child(icon(glyph, px(14.), tone))
+                .line_height(dp(16.))
+                .child(icon(glyph, dp(14.), tone))
                 .child(
                     div()
                         .id(("details-check", index))
@@ -771,7 +784,7 @@ impl ThreadDetails {
                         .text_color(theme.primary)
                         .cursor_pointer()
                         .hover(Styled::underline)
-                        .child("Details")
+                        .child(t("Details"))
                         .on_click(move |_, _, cx| cx.open_url(&url))
                 }))
         });
@@ -782,7 +795,7 @@ impl ThreadDetails {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .max_h(px(256.))
+                    .max_h(dp(256.))
                     .overflow_y_scroll()
                     .children(list),
             )
@@ -792,7 +805,7 @@ impl ThreadDetails {
                         crate::settings::widgets::ghost_button(
                             "details-checks-all",
                             None,
-                            Some(if all { "Show less" } else { "Show all" }.into()),
+                            Some(if all { t("Show less") } else { t("Show all") }.into()),
                             24.,
                             theme,
                         )
@@ -820,42 +833,61 @@ impl ThreadDetails {
         let here = self.hands_off_here(cx);
         let terms = Terms::of(host_of_url(&row.url));
         let acting = self.pulls.acting.as_ref().is_some_and(|(at, _)| at == key);
-        let preparing = self
-            .pulls
-            .handoff
-            .as_ref()
-            .is_some_and(|(at, kind)| at == key && *kind == action);
-        let busy = self.pulls.acting.is_some() || self.pulls.handoff.is_some();
+        let checkout = self.session.read(cx).pull_checkout.as_ref();
+        let preparing = checkout.is_some_and(|(at, why)| {
+            at == key
+                && match action {
+                    Action::Fix => *why == Why::Findings,
+                    Action::Resolve => *why == Why::Conflicts,
+                    _ => false,
+                }
+        });
+        let busy = self.pulls.acting.is_some() || checkout.is_some();
         let preferred = &self.session.read(cx).server_settings["pullRequestMergeMethod"];
         let method = logic::merge_method(detail, None, preferred.as_str());
         let destructive = matches!(action, Action::Resolve | Action::Fix);
         let (label, hint) = match action {
             Action::Resolve => (
-                if preparing { "Preparing..." } else { "Resolve" },
-                if here {
-                    "Resolve the conflicts in this thread".to_owned()
+                if preparing {
+                    t("Preparing...")
                 } else {
-                    "Check the branch out and resolve the conflicts in a new thread".to_owned()
+                    crate::i18n::meaning(0x6bc1_bca9_1978_38d8, "Resolve")
+                },
+                if here {
+                    t("Resolve the conflicts in this thread").to_owned()
+                } else {
+                    t("Check the branch out and resolve the conflicts in a new thread").to_owned()
                 },
             ),
             Action::Ready => (
-                if acting { "Marking..." } else { "Ready" },
-                format!("Mark this {} as ready for review", terms.long),
+                if acting {
+                    t("Marking...")
+                } else {
+                    crate::i18n::meaning(0xf483_7d40_caf9_1ef1, "Ready")
+                },
+                tr!(
+                    "Mark this pull request as ready for review",
+                    term = terms.term
+                ),
             ),
             Action::Fix => (
-                "Fix",
+                crate::i18n::meaning(0xd493_b422_8536_7fe2, "Fix"),
                 if here {
-                    "Fix the failing checks in this thread".to_owned()
+                    t("Fix the failing checks in this thread").to_owned()
                 } else {
-                    "Fix the failing checks in a new thread".to_owned()
+                    t("Fix the failing checks in a new thread").to_owned()
                 },
             ),
             Action::Merge => (
-                if acting { "Merging..." } else { "Merge" },
-                format!(
-                    "Merge this {} ({})",
-                    terms.long,
-                    method.as_deref().unwrap_or("merge")
+                if acting {
+                    t("Merging...")
+                } else {
+                    crate::i18n::meaning(0x1cbc_8b5d_b51b_4c77, "Merge")
+                },
+                tr!(
+                    "Merge this pull request (merge)",
+                    term = terms.term,
+                    method = method.as_deref().unwrap_or("merge")
                 ),
             ),
         };
@@ -888,15 +920,15 @@ impl ThreadDetails {
             .flex()
             .flex_none()
             .items_center()
-            .h(px(20.))
+            .h(dp(20.))
             .gap_1()
-            .px(px(7.))
-            .rounded(px(6.))
+            .px(dp(7.))
+            .rounded(dp(6.))
             .bg(fill)
             .font_weight(FontWeight::MEDIUM)
             .text_color(ink)
             .child(label)
-            .children(suffix.map(|name| icon(name, px(12.), ink)))
+            .children(suffix.map(|name| icon(name, dp(12.), ink)))
             .tip(hint)
             .map(|pill| {
                 if busy {
@@ -963,9 +995,9 @@ impl ThreadDetails {
                 match result {
                     Ok(_) => {
                         let title = if action == "merge" {
-                            "Merge requested"
+                            t("Merge requested")
                         } else {
-                            "Marked ready for review"
+                            t("Marked ready for review")
                         };
                         crate::toast::show(Toast::new(Kind::Success, title), cx);
                     }
@@ -981,8 +1013,7 @@ impl ThreadDetails {
         );
     }
 
-    /// `startHandoff`: checks the branch out for a new draft that starts with the prompt, or
-    /// writes the prompt in this thread's composer.
+    /// `startHandoff`: in a new thread on the checked out branch, or in this thread's composer.
     fn hand_off(
         &mut self,
         action: Action,
@@ -991,85 +1022,17 @@ impl ThreadDetails {
         here: bool,
         cx: &mut Context<Self>,
     ) {
-        if here {
-            cx.emit(Request::Compose(prompt));
-            let toast = Toast::new(Kind::Success, "Added to the composer")
-                .description("The task is in the composer. Read it over, then send.");
-            crate::toast::show(toast, cx);
-            return;
-        }
-        let url = text(detail, "url").to_owned();
-        let key = PrRef::of(detail).map(|reference| reference.key());
-        let (Some(key), Some(project)) = (key, detail["projectId"].as_str()) else {
-            return;
+        let why = match action {
+            Action::Fix => Why::Findings,
+            _ => Why::Conflicts,
         };
-        let project = project.to_owned();
-        let long = Terms::of(host_of_url(&url)).long;
-        let cwd = detail["workspaceRoot"].as_str().map(str::to_owned);
-        let cwd = cwd.or_else(|| self.session.read(cx).project_root(&project));
-        self.pulls.handoff = Some((key, action));
-        cx.notify();
-        let toast = format!("handoff-{url}");
-        crate::toast::show(
-            Toast::new(Kind::Info, format!("Preparing the {long} checkout..."))
-                .id(toast.clone())
-                .timeout(Duration::from_secs(3600)),
-            cx,
-        );
-        let (draft, thread) = self.session.update(cx, |session, cx| {
-            session.start_draft(project, cx);
-            (session.selection.clone(), session.surface_thread_id())
+        self.session.update(cx, |session, cx| {
+            if here {
+                session.compose_task(prompt, cx);
+            } else {
+                session.check_out_pull(detail, why, Some(prompt), cx);
+            }
         });
-        let input = json!({
-            "cwd": cwd,
-            "reference": url,
-            "mode": "worktree",
-            "threadId": thread,
-        });
-        let method = "git.preparePullRequestThread";
-        request(
-            &self.session,
-            method,
-            input,
-            cx,
-            move |this: &mut Self, result, cx| {
-                this.pulls.handoff = None;
-                cx.notify();
-                let prepared = result.and_then(|reply| {
-                    let branch = reply["branch"].as_str().map(str::to_owned);
-                    let worktree = reply["worktreePath"].as_str().map(str::to_owned);
-                    let seed = (branch.ok_or("The checkout has no branch.")?, worktree);
-                    Ok((seed, reply["isOnPullRequestHead"] != false))
-                });
-                let done = match prepared {
-                    Ok((seed, on_head)) => {
-                        // Another page may have opened meanwhile; its composer stays as it is.
-                        if this.session.read(cx).selection == draft {
-                            let (branch, worktree) = seed;
-                            this.session.update(cx, |session, cx| {
-                                session.start_on_branch(branch, worktree, cx);
-                            });
-                            cx.emit(Request::Compose(prompt));
-                        }
-                        if on_head {
-                            Toast::new(Kind::Success, "Checkout ready").description(
-                                "The task is in the composer. Read it over, then send.",
-                            )
-                        } else {
-                            let title = "Checked out, but not confirmed on the latest commit";
-                            Toast::new(Kind::Warning, title).description(format!(
-                            "This checkout could not be confirmed at the {long}'s latest commit, so its code may differ. Local commits or uncommitted work keep a checkout where it is."
-                        ))
-                        }
-                    }
-                    Err(error) => {
-                        let title = format!("Could not prepare the {long} checkout");
-                        Toast::new(Kind::Error, title).description(error)
-                    }
-                };
-                crate::toast::show(done.id(toast), cx);
-            },
-        );
     }
 
     fn issue_row(
@@ -1113,20 +1076,21 @@ impl ThreadDetails {
         let muted = theme.muted_foreground;
         let open = link.clone();
         div()
-            .pb(px(6.))
+            .pb(dp(6.))
             .child(
                 rows::row(("details-issue", index), theme)
                     .h_auto()
-                    .min_h(px(32.))
+                    .min_h(dp(32.))
                     .items_start()
-                    .pt(px(7.))
+                    .pt(dp(7.))
                     .pb(px(1.))
-                    .child(icon(glyph, px(16.), tone).mt(px(1.)))
+                    .child(icon(glyph, dp(16.), tone).mt(px(1.)))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .line_clamp(2)
+                            .text_ellipsis()
                             .child(title.to_owned()),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1138,15 +1102,15 @@ impl ThreadDetails {
                 div()
                     .flex()
                     .items_center()
-                    .h(px(20.))
-                    .gap(px(6.))
-                    .pl(px(36.))
-                    .pr(px(10.))
+                    .h(dp(20.))
+                    .gap(dp(6.))
+                    .pl(dp(36.))
+                    .pr(dp(10.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(muted)
                     .child(div().flex_none().child(text(link, "displayKey").to_owned()))
-                    .child(host_mark(text(link, "tracker"), px(12.), muted))
+                    .child(host_mark(text(link, "tracker"), dp(12.), muted))
                     .children(
                         detail
                             .and_then(|detail| detail["assignees"].as_array())
@@ -1156,8 +1120,8 @@ impl ThreadDetails {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(2.))
-                            .child(icon("message-square", px(12.), muted))
+                            .gap(dp(2.))
+                            .child(icon("message-square", dp(12.), muted))
                             .child(count.to_string())
                     })),
             )
@@ -1184,7 +1148,7 @@ fn watch_eye(
         .items_center()
         .justify_center()
         .size(px(size))
-        .rounded(if size < 32. { px(6.) } else { RADIUS })
+        .rounded(if size < 32. { dp(6.) } else { radius() })
         .cursor_pointer()
         .hover(move |style| style.bg(fill))
         .child(
@@ -1202,7 +1166,7 @@ fn watch_eye(
                 .child(icon("eye-off", px(glyph), muted)),
         )
         .tip(
-            "Watching: the agent wakes when checks finish, someone comments, or the branch conflicts. Click to stop.",
+            t("Watching: the agent wakes when checks finish, someone comments, or the branch conflicts. Click to stop."),
         )
 }
 
@@ -1239,10 +1203,10 @@ impl gpui_kit::Render for PrTip {
         };
         let (glyph, tone) = crate::branch_toolbar::pr_state_glyph(state, theme);
         let label = match state {
-            "draft" => "Draft",
-            "merged" => "Merged",
-            "closed" => "Closed",
-            _ => "Open",
+            "draft" => crate::i18n::meaning(0x5fff_6973_7b24_d87d, "Draft"),
+            "merged" => t("Merged"),
+            "closed" => crate::i18n::meaning(0xbcdb_d67c_1aa3_3eca, "Closed"),
+            _ => crate::i18n::meaning(0xc25a_f012_d8b6_0677, "Open"),
         };
         let line = |glyph: &'static str, tone, content: AnyElement| {
             div()
@@ -1250,7 +1214,7 @@ impl gpui_kit::Render for PrTip {
                 .items_center()
                 .gap_2()
                 .min_w_0()
-                .child(icon(glyph, px(12.), tone))
+                .child(icon(glyph, dp(12.), tone))
                 .child(content)
         };
         let words = |words: String| div().min_w_0().truncate().child(words).into_any_element();
@@ -1272,10 +1236,7 @@ impl gpui_kit::Render for PrTip {
         let size = div()
             .flex()
             .gap_1()
-            .child(format!(
-                "{files} {}",
-                if files == 1 { "file" } else { "files" }
-            ))
+            .child(crate::i18n::counted(files, "{n} file", "{n} files"))
             .child(
                 div()
                     .text_color(crate::diff::view::addition_foreground(theme))
@@ -1292,21 +1253,21 @@ impl gpui_kit::Render for PrTip {
                         crate::diff::view::compact_count(count("deletions"))
                     )),
             );
-        popup(theme)
+        crate::assets::base_text(popup(theme))
             .font_family(crate::prefs::ui_font())
-            .max_w(px(320.))
-            .px(px(12.))
-            .py(px(12.))
+            .max_w(dp(320.))
+            .px(dp(12.))
+            .py(dp(12.))
             .flex()
             .flex_col()
             .gap_2()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .text_color(ink)
             .child(
                 div()
                     .flex()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .min_w_0()
                     .child(
                         div()
@@ -1327,8 +1288,8 @@ impl gpui_kit::Render for PrTip {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
-                    .pl(px(2.))
+                    .gap(dp(6.))
+                    .pl(dp(2.))
                     .child(line(glyph, tone, words(label.into())))
                     .child(line(
                         "git-branch",
@@ -1345,9 +1306,9 @@ impl gpui_kit::Render for PrTip {
                             line(
                                 "triangle-alert",
                                 theme.destructive,
-                                words(format!(
+                                words(tr!(
                                     "Merge conflicts with {}",
-                                    text(detail, "baseBranch")
+                                    _ = text(detail, "baseBranch")
                                 )),
                             )
                             .text_color(theme.destructive),

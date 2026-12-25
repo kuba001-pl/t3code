@@ -2,11 +2,13 @@
 
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, deferred, div, px,
+    StatefulInteractiveElement, Styled, Window, deferred, div,
 };
 use serde_json::Value;
 
 use super::choices;
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section, store, title};
 use crate::theme::Theme;
@@ -45,13 +47,13 @@ pub fn render(
     let notifications = vec![
         view.select_row(
             "thread-notifications",
-            "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while T3 Code is open.",
+            t("System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while T3 Code is open."),
             "notificationMode",
             choices(&[
-                ("off", "Off"),
-                ("notifications", "Notifications only"),
-                ("sound", "Sound only"),
-                ("notifications-and-sound", "Notifications with sound"),
+                ("off", crate::i18n::meaning(0x353b_3edc_e762_f5cc, "Off")),
+                ("notifications", t("Notifications only")),
+                ("sound", t("Sound only")),
+                ("notifications-and-sound", t("Notifications with sound")),
             ]),
             224.,
             theme,
@@ -59,7 +61,7 @@ pub fn render(
         ),
         view.switch_row(
             "in-app-notifications",
-            "Show a toast when another thread finishes, fails, or needs input or approval while this app has focus.",
+            t("Show a toast when another thread finishes, fails, or needs input or approval while this app has focus."),
             "inAppNotificationsEnabled",
             theme,
             cx,
@@ -71,7 +73,7 @@ pub fn render(
     let sidebar = vec![
         navigation_entries(view, theme, cx),
         Row::new(title("project-grouping"))
-            .description("Combine matching repositories across environments.")
+            .description(t("Combine matching repositories across environments."))
             .reset(view.reset_for("project-grouping", "sidebarProjectGroupingMode", theme, cx))
             .control(view.switch(
                 "project-grouping",
@@ -102,12 +104,12 @@ pub fn render(
             .render(theme),
         view.select_row(
             "project-order",
-            "Order of projects in the sidebar project picker and command palette.",
+            t("Order of projects in the sidebar project picker and command palette."),
             "sidebarProjectSortOrder",
             choices(&[
-                ("updated_at", "Last user message"),
-                ("created_at", "Created at"),
-                ("manual", "Manual"),
+                ("updated_at", t("Last user message")),
+                ("created_at", t("Created at")),
+                ("manual", crate::i18n::meaning(0xa0d2_35e2_e38f_9a13, "Manual")),
             ]),
             176.,
             theme,
@@ -115,7 +117,7 @@ pub fn render(
         ),
         view.switch_row(
             "working-shelf",
-            "Fold working and monitoring threads into a Working section. They return to the top of the inbox when they need you. The boring sidebar in Labs has no Working section.",
+            t("Fold working and monitoring threads into a Working section. They return to the top of the inbox when they need you. The boring sidebar in Labs has no Working section."),
             "sidebarWorkingShelfEnabled",
             theme,
             cx,
@@ -125,29 +127,42 @@ pub fn render(
     let confirmations = vec![
         view.switch_row(
             "unpin-confirmation",
-            "Ask before unpinning a thread from the pinned section.",
+            t("Ask before unpinning a thread from the pinned section."),
             "confirmThreadUnpin",
             theme,
             cx,
         ),
         view.switch_row(
             "archive-confirmation",
-            "Require a second click on the inline archive action before a thread is archived.",
+            t("Require a second click on the inline archive action before a thread is archived."),
             "confirmThreadArchive",
             theme,
             cx,
         ),
         view.switch_row(
             "delete-confirmation",
-            "Ask before deleting a thread and its chat history.",
+            t("Ask before deleting a thread and its chat history."),
             "confirmThreadDelete",
             theme,
             cx,
         ),
         view.switch_row(
             "terminal-close-confirmation",
-            "Ask before closing terminals and stopping their running processes.",
+            t("Ask before closing terminals and stopping their running processes."),
             "confirmTerminalClose",
+            theme,
+            cx,
+        ),
+        view.select_row(
+            "quit-confirmation",
+            t("Hold mode also quits on two quick presses."),
+            "confirmQuit",
+            choices(&[
+                ("direct", "Direct"),
+                ("hold", "Hold"),
+                ("double-click", "Double press"),
+            ]),
+            160.,
             theme,
             cx,
         ),
@@ -156,14 +171,14 @@ pub fn render(
     let display = vec![
         view.switch_row(
             "usage-limits-show-used",
-            "Fill usage limit bars from 0% to 100% used instead of draining the remaining allowance.",
+            t("Fill usage limit bars from 0% to 100% used instead of draining the remaining allowance."),
             "usageLimitsShowUsed",
             theme,
             cx,
         ),
         view.select_row(
             "language",
-            "System default follows your browser or OS language.",
+            t("System default follows your browser or OS language."),
             "language",
             choices(LANGUAGES),
             160.,
@@ -172,10 +187,10 @@ pub fn render(
         ),
         view.select_row(
             "time-format",
-            "System default follows your browser or OS clock preference.",
+            t("System default follows your browser or OS clock preference."),
             "timestampFormat",
             choices(&[
-                ("locale", "System default"),
+                ("locale", t("System default")),
                 ("12-hour", "12-hour"),
                 ("24-hour", "24-hour"),
             ]),
@@ -186,10 +201,10 @@ pub fn render(
     ];
 
     vec![
-        page_section("notifications", "Notifications", notifications, theme),
-        page_section("sidebar", "Sidebar", sidebar, theme),
-        page_section("confirmations", "Confirmations", confirmations, theme),
-        page_section("display", "Display", display, theme),
+        page_section("notifications", t("Notifications"), notifications, theme),
+        page_section("sidebar", t("Sidebar"), sidebar, theme),
+        page_section("confirmations", t("Confirmations"), confirmations, theme),
+        page_section("display", t("Display"), display, theme),
     ]
 }
 
@@ -217,13 +232,13 @@ fn navigation_entries(
     let trigger = widgets::outline_button(
         menu_id.clone(),
         None,
-        format!("{visible} of {} on", NAVIGATION_ENTRIES.len()),
+        tr!("{} of {} on", _ = visible, _ = NAVIGATION_ENTRIES.len()),
         false,
         theme,
     )
-    .w(px(176.))
+    .w(dp(176.))
     .justify_between()
-    .child(icon("chevron-down", px(16.), theme.muted_foreground))
+    .child(icon("chevron-down", dp(16.), theme.muted_foreground).mx(dp(widgets::ICON_INSET)))
     .on_click(cx.listener({
         let menu_id = menu_id.clone();
         move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
@@ -232,6 +247,7 @@ fn navigation_entries(
         let rows: Vec<AnyElement> = NAVIGATION_ENTRIES
             .iter()
             .map(|(entry, label, icon_name)| {
+                let label = &t(label);
                 let checked = !hidden.iter().any(|hidden| hidden == entry);
                 let hover = theme.accent;
                 let hidden = hidden.clone();
@@ -241,26 +257,26 @@ fn navigation_entries(
                     .items_center()
                     .justify_between()
                     .gap_4()
-                    .h(px(32.))
+                    .h(dp(32.))
                     .px_2()
-                    .rounded(px(6.))
+                    .rounded(dp(6.))
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .text_color(theme.foreground)
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(icon(icon_name, px(14.), theme.muted_foreground))
+                            .child(icon(icon_name, dp(14.), theme.muted_foreground))
                             .child(*label),
                     )
                     .child(
                         div()
-                            .size(px(16.))
-                            .children(checked.then(|| icon("check", px(16.), theme.foreground))),
+                            .size(dp(16.))
+                            .children(checked.then(|| icon("check", dp(16.), theme.foreground))),
                     )
                     .on_click(cx.listener(move |_, _, _, cx| {
                         let mut next: Vec<Value> = hidden
@@ -281,10 +297,10 @@ fn navigation_entries(
             })
             .collect();
         deferred(
-            div().absolute().top(px(32.)).right_0().child(
+            div().absolute().top(dp(32.)).right_0().child(
                 crate::menu::surface(theme)
                     .id("navigation-entries-popup")
-                    .min_w(px(176.))
+                    .min_w(dp(176.))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .children(rows),
             ),
@@ -293,7 +309,7 @@ fn navigation_entries(
     });
     let reset = (!hidden.is_empty()).then(|| {
         widgets::reset_button("navigation-entries-reset", theme)
-            .tip("Reset to default")
+            .tip(t("Reset to default"))
             .on_click(cx.listener(|_, _, _, cx| {
                 store::set_client(
                     vec![("hiddenNavigationEntries".into(), Value::Array(Vec::new()))],
@@ -305,9 +321,12 @@ fn navigation_entries(
     });
     Row::new(title("navigation-entries"))
         .description(
-            "Choose which links appear in the sidebar. Settings always stays visible. Saved on this device.",
+            t("Choose which links appear in the sidebar. Settings always stays visible. Saved on this device."),
         )
-        .reset(reset)
+        .reset(crate::settings::lock::Saved {
+            marks: reset,
+            locked: view.device_lock(true),
+        })
         .control(div().relative().child(trigger).children(popup))
         .render(theme)
 }

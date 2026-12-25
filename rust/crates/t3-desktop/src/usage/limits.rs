@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use t3_client::t3_protocol::config::ServerProvider;
 use t3_client::t3_protocol::shell::ServerKey;
 
+use crate::i18n::t;
 use crate::settings::pages::providers::driver_label;
 pub use crate::thread_details::limits::{antigravity_order, duration, notice};
 use crate::time;
@@ -99,12 +100,25 @@ impl Window {
     }
 
     /// `formatResetsIn`: "resets in 2h 5m", with `lead` before the time instead.
-    pub fn resets_in(&self, now: i64, lead: &str) -> Option<String> {
+    pub fn resets_in(&self, now: i64, short: bool) -> Option<String> {
         Some(match self.resets_at()? - now {
-            ..=0 => "resets now".into(),
-            1..60_000 => "Resets momentarily".into(),
-            left => format!("{lead} {}", duration(left)),
+            ..=0 => t("resets now").into(),
+            1..60_000 => t("Resets momentarily").into(),
+            left if short => format!("↻ {}", duration(left)),
+            left => tr!("in {duration}", duration = duration(left)),
         })
+    }
+
+    /// `formatResetsIn`.
+    pub fn resets_text(&self, now: i64) -> Option<String> {
+        Some(match self.resets_at()? - now {
+            left @ 60_000.. => tr!("resets in {duration}", duration = duration(left)),
+            _ => return self.resets_in(now, false),
+        })
+    }
+
+    pub fn pace(&self, now: i64) -> Option<Pace> {
+        Some(pace(self.used, self.elapsed(now)?))
     }
 
     /// `WINDOW_KIND_ORDER`, and Antigravity's own.
@@ -603,6 +617,23 @@ pub fn pools(accounts: Vec<Account>, now: i64) -> Vec<Agent> {
     agents.collect()
 }
 
+/// `withOrderedWindows`: an account's own windows, in order and by the names they show.
+pub fn ordered(account: &Account, now: i64) -> Vec<Window> {
+    let members = std::slice::from_ref(account);
+    let pools = shown(&account.driver, pool_windows(&account.driver, members, now));
+    let windows = pools.into_iter().filter_map(|pool| {
+        let own = &account.windows;
+        let reported = own.iter().find(|window| {
+            window.id == pool.id || (window.kind == pool.kind && account.driver == "codex")
+        });
+        Some(Window {
+            label: pool.label,
+            ..reported?.clone()
+        })
+    });
+    windows.collect()
+}
+
 fn pool_windows(driver: &str, accounts: &[Account], now: i64) -> Vec<Pool> {
     let mut pools: Vec<(String, Vec<Member>)> = Vec::new();
     for account in accounts {
@@ -755,7 +786,7 @@ fn shown(driver: &str, mut pools: Vec<Pool>) -> Vec<Pool> {
     for pool in &mut pools {
         if let Some((_, label, _)) = CURSOR.iter().find(|(id, ..)| *id == pool.id) {
             // One allowance is the plan's, and needs no name.
-            pool.label = if single { "" } else { label }.to_owned();
+            pool.label = if single { "" } else { t(label) }.to_owned();
         }
     }
     pools
@@ -765,7 +796,7 @@ fn shown(driver: &str, mut pools: Vec<Pool>) -> Vec<Pool> {
 pub fn description(driver: &str, pool: &Pool) -> Option<&'static str> {
     let named = driver == "cursor" && !pool.label.is_empty();
     let known = CURSOR.iter().find(|(id, ..)| named && *id == pool.id);
-    known.map(|(.., text)| *text)
+    known.map(|(.., text)| t(text))
 }
 
 /// `collectHttpQuotaSources`: its label and accounts.
@@ -815,7 +846,7 @@ impl Link {
 
     pub fn text(&self) -> Option<String> {
         if self.is_chatgpt() {
-            return Some("T3 Code cannot show limits for ChatGPT connections. View your usage in ChatGPT, or use a Codex CLI subscription login to see limits here.".into());
+            return Some(t("T3 Code cannot show limits for ChatGPT connections. View your usage in ChatGPT, or use a Codex CLI subscription login to see limits here.").into());
         }
         self.message.clone()
     }
@@ -833,10 +864,10 @@ pub fn links(places: &[Place]) -> Vec<Link> {
                 continue;
             }
             let name = provider.display_name.as_ref();
-            let account = format!(
-                "{} on {}",
-                name.unwrap_or(&provider.instance_id),
-                place.label
+            let account = tr!(
+                "{provider} on {environment}",
+                provider = name.unwrap_or(&provider.instance_id),
+                environment = place.label
             );
             let message = filled(&limits["unavailable"]["message"]);
             let known =
@@ -926,12 +957,13 @@ pub fn notices(places: &[Place]) -> Vec<String> {
             if let Some(error) = source["error"].as_str() {
                 add(format!("{name}: {error}"));
             } else if accounts.is_empty() && !unread.is_empty() {
-                add(format!(
-                    "{name}: No Codex, Claude, or Grok accounts. Skipped {}.",
-                    unread.join(", ")
+                add(tr!(
+                    "{source}: No Codex, Claude, or Grok accounts. Skipped {providers}.",
+                    source = name,
+                    providers = unread.join(", ")
                 ));
             } else if read == 0 {
-                add(format!("{name}: No accounts reported."));
+                add(tr!("{source}: No accounts reported.", source = name));
             }
             for account in accounts {
                 let limits = &account["usageLimits"];
@@ -969,17 +1001,26 @@ pub fn credits(credits: &Value, input: &Value, now: i64) -> Vec<Credit> {
         let choice = |option: &Value| {
             let count = option["availableCount"].as_u64().unwrap_or_default();
             let label = option["label"].as_str().unwrap_or_default();
-            let mut summary = format!("{label} · {count} left");
-            if let Some(expires) = expires(&option["expiresAt"]) {
-                summary.push_str(&format!(" · expires in {expires}"));
-            }
+            let summary = match expires(&option["expiresAt"]) {
+                Some(expires) => tr!(
+                    "{label} · {count} left · expires in {expires}",
+                    label,
+                    count,
+                    expires
+                ),
+                None => tr!("{label} · {count} left", label, count),
+            };
             let mut input = input.clone();
             input["creditId"] = option["creditId"].clone();
             let about = option["description"].as_str().unwrap_or_default();
             Credit {
                 summary,
-                action: "Use",
-                description: format!("{label}: {about} This cannot be undone."),
+                action: t("Use"),
+                description: tr!(
+                    "{label}: {description} This cannot be undone.",
+                    label,
+                    description = about
+                ),
                 count,
                 input,
             }
@@ -987,14 +1028,14 @@ pub fn credits(credits: &Value, input: &Value, now: i64) -> Vec<Credit> {
         return options.iter().map(choice).collect();
     }
     let summary = match expires(&credits["nextExpiresAt"]) {
-        _ if count == 0 => "No reset credits banked".to_owned(),
-        Some(expires) => format!("{count} banked · expires in {expires}"),
-        None => format!("{count} banked"),
+        _ if count == 0 => t("No reset credits banked").to_owned(),
+        Some(expires) => tr!("{count} banked · expires in {expires}", count, expires),
+        None => tr!("{count} banked", count),
     };
     vec![Credit {
         summary,
-        action: "Use reset",
-        description: "This redeems one credit on your account and clears the current rate-limit windows. It cannot be undone.".into(),
+        action: t("Use reset"),
+        description: t("This redeems one credit on your account and clears the current rate-limit windows. It cannot be undone.").into(),
         count,
         input: input.clone(),
     }]

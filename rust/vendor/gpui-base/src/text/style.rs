@@ -43,6 +43,7 @@ pub struct TextViewStyle {
     /// The background of every second table row.
     table_stripe: Option<Hsla>,
     page_lists: bool,
+    decimal_lists: bool,
     is_dark: bool,
 }
 
@@ -70,6 +71,7 @@ impl PartialEq for TextViewStyle {
             && self.table_row_hover == other.table_row_hover
             && self.table_stripe == other.table_stripe
             && self.page_lists == other.page_lists
+            && self.decimal_lists == other.decimal_lists
             && self.is_dark == other.is_dark
     }
 }
@@ -120,6 +122,7 @@ impl TextViewStyle {
             table_row_hover: None,
             table_stripe: None,
             page_lists: false,
+            decimal_lists: false,
             is_dark,
         }
     }
@@ -301,6 +304,16 @@ impl TextViewStyle {
     pub fn with_page_lists(mut self) -> Self {
         self.page_lists = true;
         self
+    }
+
+    /// Numbers nested ordered lists too, instead of lettering them.
+    pub fn with_decimal_lists(mut self) -> Self {
+        self.decimal_lists = true;
+        self
+    }
+
+    pub fn decimal_lists(&self) -> bool {
+        self.decimal_lists
     }
 
     pub fn page_lists(&self) -> bool {

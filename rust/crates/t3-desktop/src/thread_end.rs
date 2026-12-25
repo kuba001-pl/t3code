@@ -7,7 +7,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight,
     InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Task, Window, div, px,
+    StatefulInteractiveElement, Styled, Task, Window, div,
 };
 use serde_json::{Value, json};
 use t3_client::store::ThreadDetail;
@@ -15,11 +15,14 @@ use t3_client::t3_protocol::shell::ThreadShell;
 use t3_client::t3_protocol::thread::{TurnItem, TurnItemBody};
 
 use crate::force_stop;
+use crate::i18n::t;
+use crate::prefs::dp;
+use crate::sent_message::{Origin, Sender};
 use crate::session::queue::{self, Queue, Queued};
 use crate::session::{Session, ThreadModel};
 use crate::settings::widgets::{ghost_button, ghost_muted_button, kbd};
 use crate::subagents::{Intent, logic::display_title};
-use crate::theme::{RADIUS_2XL, Theme};
+use crate::theme::{Theme, radius_2xl};
 use crate::thread_view::content_lane;
 use crate::time;
 use crate::ui::{Tipped, icon, link};
@@ -79,7 +82,7 @@ impl Elapsed {
 impl Render for Elapsed {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let elapsed = (time::now_ms() - self.since).max(1_000);
-        div()
+        crate::prefs::tabular(div())
             .flex_none()
             .child(time::format_duration(elapsed as f64 / 1_000.))
     }
@@ -120,14 +123,14 @@ impl Line {
                 .px_1()
                 .pb_2()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(muted)
-                .child(icon(self.glyph, px(14.), self.ink.unwrap_or(muted)))
+                .child(icon(self.glyph, dp(14.), self.ink.unwrap_or(muted)))
                 .child(
                     div()
                         .flex()
                         .min_w_0()
-                        .gap(px(5.))
+                        .gap(dp(5.))
                         .overflow_hidden()
                         .child(div().flex_none().max_w_full().truncate().child(self.title))
                         .children(self.description.map(|description| {
@@ -144,7 +147,7 @@ impl Line {
                             .flex()
                             .flex_none()
                             .ml_1p5()
-                            .gap(px(10.))
+                            .gap(dp(10.))
                             .children(actions),
                     )
                 }),
@@ -213,9 +216,9 @@ impl End<'_> {
         let action = force.then(|| {
             let busy = force_stop::is_stopping(&self.detail.thread.id, cx);
             let label = if busy {
-                "Force stopping..."
+                t("Force stopping...")
             } else {
-                "Force stop"
+                t("Force stop")
             };
             let (session, server) = (self.session.clone(), machine.key);
             let (thread, run) = (self.detail.thread.id.clone(), stop.run.clone());
@@ -227,9 +230,9 @@ impl End<'_> {
                 .into_any_element()
         });
         let title = if stop.unresponsive {
-            "Agent not responding to Stop"
+            t("Agent not responding to Stop")
         } else {
-            "Stopping"
+            t("Stopping")
         };
         Line {
             glyph: if stop.unresponsive {
@@ -240,7 +243,7 @@ impl End<'_> {
             ink: stop.unresponsive.then_some(theme.warning_foreground),
             title: title.into_any_element(),
             description: stop.unresponsive.then(|| {
-                "It may be short on memory. Force stop kills its processes.".into_any_element()
+                t("It may be short on memory. Force stop kills its processes.").into_any_element()
             }),
             since: stop.requested_at,
             actions: action.into_iter().collect(),
@@ -287,13 +290,17 @@ impl End<'_> {
         let locked = stopping || self.detail.activity_run().is_some() || !self.may_operate(cx);
         let details = {
             let session = self.session.clone();
-            link("background-details", "Details", false, theme).on_click(move |_, _, cx| {
+            link("background-details", t("Details"), false, theme).on_click(move |_, _, cx| {
                 session.update(cx, |_, cx| cx.emit(ShowBackgroundWork));
             })
         };
         let stop = {
             let (session, model) = (self.session.clone(), self.model.clone());
-            let label = if stopping { "Stopping..." } else { "Stop" };
+            let label = if stopping {
+                t("Stopping...")
+            } else {
+                crate::i18n::meaning(0x4bf9_3278_18b5_8241, "Stop")
+            };
             link("background-stop", label, false, theme)
                 .when(locked, |link| link.opacity(0.64))
                 .when(!locked, |link| {
@@ -358,9 +365,9 @@ impl End<'_> {
                 .children(comma)
         });
         let action = if approval(first) {
-            "Open approval"
+            t("Open approval")
         } else {
-            "Open question"
+            t("Open question")
         };
         Some(Line {
             glyph: if approval(first) {
@@ -401,12 +408,17 @@ impl End<'_> {
         };
         let mut actions = Vec::new();
         if can_resume {
-            let resume = send("goal-resume", "Resume", false, "/goal resume");
+            let resume = send("goal-resume", t("Resume"), false, "/goal resume");
             actions.push(resume.into_any_element());
             actions.push("·".into_any_element());
         }
         if can_clear {
-            let clear = send("goal-clear", "Clear", true, "/goal clear");
+            let clear = send(
+                "goal-clear",
+                crate::i18n::meaning(0x4263_54e3_2729_bb5a, "Clear"),
+                true,
+                "/goal clear",
+            );
             actions.push(clear.into_any_element());
         }
         let objective = goal["objective"].as_str().unwrap_or_default().to_owned();
@@ -445,9 +457,9 @@ impl End<'_> {
         let theme = self.theme;
         let toggle = folds.then(|| {
             let (label, glyph) = if state.show_all {
-                ("Show fewer".to_owned(), "chevron-up")
+                (t("Show fewer").to_owned(), "chevron-up")
             } else {
-                (format!("Show all {count} queued"), "chevron-down")
+                (tr!("Show all {count} queued", count), "chevron-down")
             };
             let model = self.model.clone();
             div().flex().justify_end().pr_1().child(
@@ -456,8 +468,8 @@ impl End<'_> {
                     .items_center()
                     .gap_1()
                     .text_xs()
-                    .line_height(px(16.))
-                    .child(icon(glyph, px(14.), theme.muted_foreground))
+                    .line_height(dp(16.))
+                    .child(icon(glyph, dp(14.), theme.muted_foreground))
                     .on_click(move |_, _, cx| {
                         model.update(cx, |model, cx| {
                             model.end.show_all = !model.end.show_all;
@@ -505,40 +517,62 @@ impl End<'_> {
             muted.opacity(0.4)
         };
         let guest = queued.guest().map(|guest| {
-            crate::guest_share::message_name(guest["name"].as_str().unwrap_or("Guest"), theme)
+            crate::guest_share::message_name(guest["name"].as_str().unwrap_or(t("Guest")), theme)
         });
-        let bubble = div()
+        let origin = queued.message.map(Origin::queued);
+        let from = origin.map_or(Sender::You, |origin| origin.sender());
+        let folds = matches!(from, Sender::Agent | Sender::Automation);
+        let fold = format!("queued-sender:{run}");
+        let open = !folds || self.model.read(cx).expanded.contains(&fold);
+        let header = origin.filter(|_| folds).map(|origin| {
+            let session = self.session.read(cx);
+            origin.header(fold, self.model, session, theme, cx)
+        });
+        let body = div()
+            .id(key("queued-body", run))
             .flex()
             .flex_col()
             .gap_2()
+            .when(folds, |body| {
+                body.max_h(dp(384.)).overflow_y_scroll().px_3().pb_2()
+            })
+            .children(images)
+            .children(text);
+        let bubble = div()
+            .flex()
+            .flex_col()
             .min_w_0()
             .max_w(gpui_kit::relative(0.8))
-            .rounded(RADIUS_2XL)
+            .when(folds && open, Styled::w_full)
+            .rounded(radius_2xl())
             .border_1()
             .border_dashed()
             .border_color(edge)
-            .px_3()
-            .py_2()
+            .when(!folds, |bubble| bubble.px_3().py_2())
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .text_color(if editing { theme.foreground } else { muted })
-            .children(images)
-            .children(text);
+            .children(header)
+            .when(open, |bubble| bubble.child(body));
         let sent = queued.message.map(|message| {
             div()
+                .flex()
+                .items_center()
+                .gap_2()
                 .mr_1()
                 .px_1()
                 .invisible()
                 .group_hover(GROUP, Styled::visible)
-                .child(time::day_clock(&message.created_at))
+                .children(origin.and_then(|origin| origin.link(self.session, theme, cx)))
+                .child(crate::message_footer::sent_at(&message.created_at, theme))
         });
         let mut controls = div()
             .flex()
             .items_center()
-            .gap(px(2.))
+            .gap(dp(2.))
             .pr_1()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .text_color(muted)
             .children(sent);
         if self.may_operate(cx) {
@@ -549,13 +583,13 @@ impl End<'_> {
                         div()
                             .px_1()
                             .text_color(theme.foreground)
-                            .child("Editing in the composer"),
+                            .child(t("Editing in the composer")),
                     )
                     .child(
                         ghost_button(
                             "cancel-queued-edit",
                             None,
-                            Some("Cancel".into()),
+                            Some(t("Cancel").into()),
                             24.,
                             theme,
                         )
@@ -581,6 +615,9 @@ impl End<'_> {
             .items_end()
             .w_full()
             .gap_1()
+            .when(from == Sender::App, |column| {
+                column.child(crate::sent_message::app_line(theme))
+            })
             .children(guest)
             .child(bubble)
             .child(controls)
@@ -646,20 +683,25 @@ impl End<'_> {
             .flex()
             .invisible()
             .group_hover(GROUP, Styled::visible)
-            .child(button("queue-up", "chevron-up", "Move up", up))
-            .child(button("queue-down", "chevron-down", "Move down", down))
+            .child(button(
+                "queue-up",
+                "chevron-up",
+                crate::i18n::meaning(0xd01c_bbcb_bb35_45c6, "Move up"),
+                up,
+            ))
+            .child(button("queue-down", "chevron-down", t("Move down"), down))
     }
 
     fn send_now(&self, queue: &Queue, index: usize, busy: bool, cx: &App) -> AnyElement {
         let queued = &queue.runs[index];
         let tip = if queue.idle {
-            "Start a turn with this message"
+            t("Start a turn with this message")
         } else if queue.skips_compaction {
-            "Skip compaction and send this message"
+            t("Skip compaction and send this message")
         } else if queued.moves_first() {
-            "Move this command to the front of the queue"
+            t("Move this command to the front of the queue")
         } else {
-            "Send into the current turn"
+            t("Send into the current turn")
         };
         let shortcut = (index == 0)
             .then(|| crate::keybindings::steer_queued_shortcut(cx))
@@ -687,7 +729,7 @@ impl End<'_> {
         ghost_muted_button(
             id,
             Some("arrow-up"),
-            Some("Send now".into()),
+            Some(t("Send now").into()),
             24.,
             self.theme,
         )
@@ -711,11 +753,14 @@ impl End<'_> {
     ) -> AnyElement {
         let asked = self.detail.pending_question().is_some();
         let tip = if asked {
-            "Answer the question to edit queued messages"
+            t("Answer the question to edit queued messages")
         } else if index + 1 == queue.runs.len() {
-            "Edit in the composer (Alt+Up)"
+            crate::i18n::once(tr!(
+                "Edit in the composer ({shortcut})",
+                shortcut = "Alt+Up"
+            ))
         } else {
-            "Edit in the composer"
+            t("Edit in the composer")
         };
         let run = queued.run.id.clone();
         let blocked = asked || busy || queued.guest().is_some() || queued.message.is_none();
@@ -746,7 +791,7 @@ impl End<'_> {
     fn remove(&self, run: &str, busy: bool) -> AnyElement {
         let thread = self.detail.thread.id.clone();
         ghost_muted_button(key("queue-remove", run), Some("x"), None, 24., self.theme)
-            .tip("Remove from queue")
+            .tip(t("Remove from queue"))
             .when(busy, |button| button.opacity(0.64))
             .on_click(self.act(run, move |session, run, done, cx| {
                 let fields = json!({ "runId": run });
@@ -813,8 +858,36 @@ fn kind(task: &Value) -> &str {
     task["kind"].as_str().unwrap_or("background_task")
 }
 
-fn noun(kind: &str) -> String {
-    kind.replace('_', " ")
+fn noun(kind: &str) -> &'static str {
+    match kind {
+        "subagent" => "subagent",
+        "command" => "command",
+        "monitor" => "monitor",
+        _ => "background task",
+    }
+}
+
+fn counted(kind: &str, count: usize) -> String {
+    match kind {
+        "subagent" => tr!("{count} subagents", count),
+        "command" => tr!("{count} commands", count),
+        "monitor" => tr!("{count} monitors", count),
+        _ => tr!("{count} background tasks", count),
+    }
+}
+
+/// `singleKindTitle`.
+fn single(kind: &str, waits: bool) -> &'static str {
+    match (kind, waits) {
+        ("subagent", true) => t("Waiting on a subagent"),
+        ("subagent", false) => t("Running a subagent"),
+        ("command", true) => t("Waiting on a command"),
+        ("command", false) => t("Running a command"),
+        ("monitor", true) => t("Waiting on a monitor"),
+        ("monitor", false) => t("Running a monitor"),
+        (_, true) => t("Waiting on a background task"),
+        (_, false) => t("Running a background task"),
+    }
 }
 
 struct Entry {
@@ -833,15 +906,13 @@ struct Background {
 
 impl Background {
     fn of(tasks: &[Value]) -> Option<Self> {
-        let state = if tasks.iter().any(holds) {
-            "Waiting"
-        } else {
-            "Running"
-        };
-        let on = if state == "Waiting" {
-            "Waiting on"
-        } else {
-            "Running"
+        let waits = tasks.iter().any(holds);
+        let on = |what: String| {
+            if waits {
+                tr!("Waiting on {groups}", groups = what)
+            } else {
+                tr!("Running {groups}", groups = what)
+            }
         };
         let mut items: Vec<Entry> = tasks
             .iter()
@@ -857,7 +928,11 @@ impl Background {
                 Entry {
                     task: at,
                     id: task["taskId"].as_str().unwrap_or_default().to_owned(),
-                    label: if label.is_empty() { noun(kind) } else { label },
+                    label: if label.is_empty() {
+                        t(noun(kind)).to_owned()
+                    } else {
+                        label
+                    },
                     kind: kind.to_owned(),
                 }
             })
@@ -866,15 +941,20 @@ impl Background {
         items.sort_by_key(|item| order.iter().position(|kind| *kind == item.kind));
         let title = match &items[..] {
             [] => return None,
-            [only] if only.label != noun(&only.kind) => format!("{state} \u{b7} {}", only.label),
-            [only] => format!("{on} a {}", noun(&only.kind)),
+            [only] if only.label != t(noun(&only.kind)) => {
+                if waits {
+                    tr!("Waiting · {label}", label = only.label)
+                } else {
+                    tr!("Running · {label}", label = only.label)
+                }
+            }
+            [only] => single(&only.kind, waits).to_owned(),
             _ => {
                 let groups = order.iter().filter_map(|kind| {
                     let count = items.iter().filter(|item| item.kind == *kind).count();
-                    let plural = if count == 1 { "" } else { "s" };
-                    (count > 0).then(|| format!("{count} {}{plural}", noun(kind)))
+                    (count > 0).then(|| counted(kind, count))
                 });
-                format!("{on} {}", join_with_and(groups.collect()))
+                on(join_with_and(&groups.collect::<Vec<_>>()))
             }
         };
         Some(Self { title, items })
@@ -899,7 +979,10 @@ impl Background {
         } else {
             watches.iter().map(|watch| (*watch).to_owned()).collect()
         };
-        let mut joined = Some(format!("Watching pull requests {}", join_with_and(names)));
+        let mut joined = Some(tr!(
+            "Watching pull requests {references}",
+            references = join_with_and(&names)
+        ));
         (self.items.iter())
             .filter_map(|item| {
                 if watched(&item) {
@@ -912,11 +995,11 @@ impl Background {
     }
 }
 
-fn join_with_and(names: Vec<String>) -> String {
-    match &names[..] {
-        [.., _] if names.len() < 3 => names.join(" and "),
-        [first @ .., last] => format!("{}, and {last}", first.join(", ")),
+fn join_with_and(names: &[String]) -> String {
+    match names {
         [] => String::new(),
+        [only] => only.clone(),
+        [items @ .., last] => tr!("{items} and {last}", items = items.join(", "), last),
     }
 }
 
@@ -932,18 +1015,13 @@ fn children_title(children: &[&ThreadShell], approval: impl Fn(&ThreadShell) -> 
     let side_chats = children.iter().filter(|child| child.is_side_chat()).count();
     let kind = match side_chats {
         0 => "subagent",
-        all if all == count => "side chat",
+        all if all == count => "sideChat",
         _ => "thread",
     };
     if count == 1 {
-        let kind = if side_chats == 1 {
-            "Side chat"
-        } else {
-            "Subagent"
-        };
-        format!("{kind} needs {need}")
+        tr!("Subagent needs you", kind, need)
     } else {
-        format!("{count} {kind}s need {need}")
+        tr!("{count} threads need you", kind, need, count)
     }
 }
 
@@ -959,20 +1037,24 @@ fn goal_title(goal: &Value, working: bool) -> String {
     };
     let mut parts = vec![
         match goal["status"].as_str().unwrap_or_default() {
-            "active" if !working => "Goal set",
-            "active" => "Pursuing goal",
-            "paused" => "Goal paused",
-            "blocked" => "Goal blocked",
-            "usage_limited" => "Goal hit a usage limit",
-            "budget_limited" => "Goal reached its token budget",
-            _ => "Goal complete",
+            "active" if !working => t("Goal set"),
+            "active" => t("Pursuing goal"),
+            "paused" => t("Goal paused"),
+            "blocked" => t("Goal blocked"),
+            "usage_limited" => t("Goal hit a usage limit"),
+            "budget_limited" => t("Goal reached its token budget"),
+            _ => t("Goal complete"),
         }
         .to_owned(),
     ];
     if let Some(used) = goal["tokensUsed"].as_u64().filter(|used| *used > 0) {
         parts.push(match goal["tokenBudget"].as_u64() {
-            Some(budget) => format!("{} / {} tokens", tokens(used), tokens(budget)),
-            None => format!("{} tokens", tokens(used)),
+            Some(budget) => tr!(
+                "{used} / {budget} tokens",
+                used = tokens(used),
+                budget = tokens(budget)
+            ),
+            None => tr!("{used} tokens", used = tokens(used)),
         });
     }
     if let Some(spent) = goal["timeUsedSeconds"]
@@ -983,8 +1065,7 @@ fn goal_title(goal: &Value, working: bool) -> String {
     }
     match goal["checks"].as_u64() {
         None | Some(0) => {}
-        Some(1) => parts.push("1 check".to_owned()),
-        Some(checks) => parts.push(format!("{checks} checks")),
+        Some(checks) => parts.push(tr!("{count} checks", count = checks)),
     }
     parts.join(" \u{b7} ")
 }
@@ -1019,15 +1100,15 @@ impl WorkDialog {
         let ran = task["command"].as_str().map(str::to_owned).or(ran);
         let described = task["description"].as_str().unwrap_or_default().trim();
         let title = match &ran {
-            Some(ran) if described.is_empty() || described == ran.trim() => "Command".to_owned(),
-            None if described.is_empty() => noun(kind(task)),
+            Some(ran) if described.is_empty() || described == ran.trim() => t("Command").to_owned(),
+            None if described.is_empty() => t(noun(kind(task))).to_owned(),
             _ => described.to_owned(),
         };
         let child = task["childThreadId"].as_str().map(|child| {
             let (session, child) = (self.session.clone(), child.to_owned());
             crate::ui::button(
                 format!("open-task-{at}"),
-                "Open subagent",
+                t("Open subagent"),
                 crate::ui::ButtonKind::Outline,
                 theme,
             )
@@ -1045,7 +1126,7 @@ impl WorkDialog {
             .items_start()
             .gap_2()
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .child(
                 div()
                     .flex()
@@ -1057,22 +1138,26 @@ impl WorkDialog {
                         div()
                             .flex_none()
                             .text_xs()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .text_color(theme.muted_foreground)
-                            .child(if holds(task) { "Waiting" } else { "Running" }),
+                            .child(if holds(task) {
+                                t("Waiting")
+                            } else {
+                                crate::i18n::meaning(0xd328_7679_a619_3a80, "Running")
+                            }),
                     ),
             )
             .children(ran.map(|ran| {
                 div()
                     .w_full()
-                    .rounded(px(6.))
+                    .rounded(dp(6.))
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.muted.opacity(0.2))
                     .p_3()
                     .font_family(crate::prefs::mono_font())
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .child(ran)
             }))
             .children(child)
@@ -1093,7 +1178,7 @@ impl Render for WorkDialog {
         crate::dialog::Frame {
             id: "background-work",
             width: 512.,
-            title: "Background work".into(),
+            title: t("Background work").into(),
             ..Default::default()
         }
         .render(

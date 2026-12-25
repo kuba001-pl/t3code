@@ -6,9 +6,11 @@ use gpui_kit::{
     px,
 };
 
-use super::{ICON_SIZE, Pick, Sidebar, draft_mark};
+use super::{Pick, Sidebar, draft_mark, icon_size};
 use crate::composer::{DraftRow, SavedDrafts};
 use crate::context_menu::{Item, MenuState};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::project_icon::project_icon;
 use crate::session::{OpenProjectSettings, Page, Session};
 use crate::theme::Theme;
@@ -29,6 +31,10 @@ impl Sidebar {
         let mut block: Vec<AnyElement> = SavedDrafts::rows(cx)
             .into_iter()
             .filter(|row| !session.shell.threads.contains_key(&row.id))
+            .filter(|row| {
+                let projects = self.arrangement.projects.as_ref();
+                projects.is_none_or(|projects| projects.contains(&row.home.project))
+            })
             .filter_map(|row| {
                 let active = open.as_ref() == Some(&row.id);
                 self.draft_row(row, active, session, theme, cx)
@@ -38,8 +44,8 @@ impl Sidebar {
             block.push(
                 div()
                     .flex_none()
-                    .mx(px(10.))
-                    .my(px(6.))
+                    .mx(dp(10.))
+                    .my(dp(6.))
                     .h(px(1.))
                     .bg(theme.sidebar_border.opacity(0.6))
                     .into_any_element(),
@@ -58,6 +64,7 @@ impl Sidebar {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let project = (session.shell.projects.iter()).find(|p| p.id == row.home.project)?;
+        let hint = self.list_row(super::Listed::Draft(row.id.clone(), row.home.clone()), cx);
         let name = self.project_name(project);
         let group = SharedString::from(format!("draft-row-{}", row.id));
         let ink = theme.foreground;
@@ -67,16 +74,16 @@ impl Sidebar {
                 .id("discard-draft")
                 .flex()
                 .items_center()
-                .h(px(20.))
+                .h(dp(20.))
                 .px_1()
-                .rounded(px(6.))
+                .rounded(dp(6.))
                 .cursor_pointer()
                 .opacity(0.)
                 .group_hover(group.clone(), |style| style.opacity(1.))
                 .text_color(theme.muted_foreground)
                 .hover(move |style| style.text_color(ink))
-                .tip("Discard draft")
-                .child(icon("x", px(12.), theme.muted_foreground))
+                .tip(t("Discard draft"))
+                .child(icon("x", dp(12.), theme.muted_foreground))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.session
@@ -87,17 +94,17 @@ impl Sidebar {
             .surface(active, true, false, None, theme)
             .flex()
             .flex_col()
-            .h(px(78.))
-            .px(px(10.))
-            .py(px(8.))
+            .h(super::row_layout::card_height(78.))
+            .px(dp(10.))
+            .py(dp(8.))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .h(px(20.))
+                    .gap(dp(6.))
+                    .h(dp(20.))
                     .child(draft_mark(theme))
-                    .child(project_icon(Some(project), name, ICON_SIZE, theme))
+                    .child(project_icon(Some(project), name, icon_size(), theme))
                     .child(
                         div()
                             .flex_1()
@@ -108,14 +115,14 @@ impl Sidebar {
                             .text_color(theme.secondary_label)
                             .child(name.to_owned()),
                     )
-                    .child(discard),
+                    .child(super::hinted(div().child(discard), hint, theme)),
             )
             .child(
                 div()
-                    .mt(px(2.))
+                    .mt(dp(2.))
                     .truncate()
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground.opacity(0.9))
                     .child(row.preview.clone()),
@@ -126,7 +133,7 @@ impl Sidebar {
                 .id(group.clone())
                 .group(group)
                 .flex_none()
-                .py(px(2.))
+                .py(super::row_layout::pad())
                 .mb(px(1.))
                 .child(surface)
                 .on_mouse_down(
@@ -156,7 +163,7 @@ impl Sidebar {
     ) {
         let path = self.session.read(cx).project_root(&row.home.project);
         let mut entries: Vec<(SharedString, Pick)> = Vec::new();
-        let copy = Item::new("copy", "Copy").icon("copy");
+        let copy = Item::new("copy", t("Copy")).icon("copy");
         let copy = match path {
             Some(path) => {
                 entries.push((
@@ -165,7 +172,7 @@ impl Sidebar {
                         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(path));
                     }),
                 ));
-                copy.submenu(vec![Item::new("copy-path", "Path").icon("folder")])
+                copy.submenu(vec![Item::new("copy-path", t("Path")).icon("folder")])
             }
             None => copy.disabled(true),
         };
@@ -187,8 +194,8 @@ impl Sidebar {
         ));
         let items = vec![
             copy,
-            Item::new("project-settings", "Project settings").icon("settings"),
-            Item::new("discard", "Discard draft")
+            Item::new("project-settings", t("Project settings")).icon("settings"),
+            Item::new("discard", t("Discard draft"))
                 .icon("trash-2")
                 .destructive()
                 .separated(),

@@ -178,6 +178,16 @@ pub fn review_guide_selection(
         .unwrap_or_else(|| writer_selection(state, settings, project_id))
 }
 
+/// The model of the server's setting `key`, else, when it is unset or cannot run, the text
+/// generation model.
+pub fn model_selection(
+    state: &SharedState,
+    settings: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Value {
+    ready_selection(state, settings, "", key).unwrap_or_else(|| title_settings(settings, "").0)
+}
+
 /// `isTextGenerationTargetUsable`.
 fn target_usable(
     state: &SharedState,

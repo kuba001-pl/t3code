@@ -10,8 +10,10 @@ use std::time::Duration;
 use gpui_kit::{Context, SharedString, Task};
 use serde_json::Value;
 use t3_client::store::{NeedsResync, ShellState};
-use t3_client::t3_protocol::common::{ProjectId, ThreadId};
-use t3_client::t3_protocol::config::{ServerConfigEvent, ServerConfigStreamEvent, ServerProvider};
+use t3_client::t3_protocol::common::{ModelSelection, ProjectId, ThreadId};
+use t3_client::t3_protocol::config::{
+    ProviderStatus, ServerConfigEvent, ServerConfigStreamEvent, ServerProvider,
+};
 use t3_client::t3_protocol::http::EnvironmentCapabilities;
 use t3_client::t3_protocol::shell::{ProjectShell, ServerKey, ShellStreamItem};
 use t3_client::{CallError, Client, ConnectOptions, ConnectionStatus, StreamEvent};
@@ -64,6 +66,8 @@ pub struct Machine {
     pub long_away: bool,
     /// The repositories it is cloning (`subscribeProjectClones`).
     pub clones: Vec<Value>,
+    /// The icons of the MCP servers T3 serves, by lowercase name, once asked for.
+    pub(super) tool_server_icons: Option<HashMap<String, String>>,
 }
 
 /// `EnvironmentMachineKind`, with `ENVIRONMENT_MACHINE_KIND_LABELS`.
@@ -111,6 +115,7 @@ impl Machine {
             reconnect_warning: false,
             long_away: false,
             clones: Vec::new(),
+            tool_server_icons: None,
         }
     }
 
@@ -269,11 +274,23 @@ impl Machine {
         self.server_settings["threadGroupsEnabled"] == Value::Bool(true)
     }
 
-    /// Providers a turn can use: enabled, installed and with models.
+    /// Whether the settings leave the provider on, here or in one project. A status keeps saying
+    /// so for a while after it was turned off, and names providers only one project uses.
+    pub fn has_on(&self, provider: &ServerProvider, project: Option<&ProjectId>) -> bool {
+        is_on(&self.server_settings, provider, project)
+    }
+
+    /// Providers a turn can use: on, installed and with models.
     pub fn usable_providers(&self) -> impl Iterator<Item = &ServerProvider> {
         self.providers.iter().filter(|provider| {
-            provider.enabled && provider.installed && !provider.models.is_empty()
+            self.has_on(provider, None) && provider.installed && !provider.models.is_empty()
         })
+    }
+
+    /// The model new work starts with when none is saved
+    /// (`resolveProjectDefaultProviderModelSelection`).
+    pub fn automatic_model(&self, project: Option<&ProjectId>) -> Option<ModelSelection> {
+        automatic_model(&self.providers, |provider| self.has_on(provider, project))
     }
 
     /// Applies one config event; whether anything a view reads changed.
@@ -805,7 +822,7 @@ impl Session {
         let time = |stamp: &str| crate::time::parse_iso_ms(stamp).unwrap_or(i64::MIN);
         let mut used: HashMap<&ProjectId, i64> = HashMap::new();
         for thread in self.shell.threads.values() {
-            if thread.is_listed() && thread.archived_at.is_none() {
+            if self.shell.family.is_listed(thread) && thread.archived_at.is_none() {
                 let sent = thread.extra.get("latestUserMessageAt");
                 let at = time(sent.and_then(Value::as_str).unwrap_or(&thread.updated_at));
                 let latest = used.entry(&thread.project_id).or_insert(at);
@@ -978,5 +995,129 @@ impl Session {
     /// The shell a view of only this session's machine shows.
     pub(super) fn shell_of(&self, key: ServerKey) -> ShellState {
         self.shell.of_server(key)
+    }
+}
+
+/// `resolveProjectProviderInstanceEnabled`.
+fn is_on(settings: &Value, provider: &ServerProvider, project: Option<&ProjectId>) -> bool {
+    if settings.is_null() {
+        return provider.enabled;
+    }
+    let id = provider.instance_id.as_str();
+    let instance = &settings["providerInstances"][id];
+    if instance["driver"] == "grok" {
+        return false;
+    }
+    let own = project.and_then(|project| {
+        settings["projectSettingsOverrides"][project]["providerInstances"][id]["enabled"].as_bool()
+    });
+    own.unwrap_or_else(|| {
+        if instance.is_null() {
+            matches!(id, "codex" | "claudeAgent")
+        } else {
+            crate::settings::pages::providers::instance_enabled(instance)
+        }
+    })
+}
+
+/// The first driver's instances go before any other's, and each driver's default instance first.
+fn automatic_model(
+    providers: &[ServerProvider],
+    on: impl Fn(&ServerProvider) -> bool,
+) -> Option<ModelSelection> {
+    let selectable = |provider: &ServerProvider| {
+        on(provider) && provider.availability.as_deref() != Some("unavailable")
+    };
+    let healthy = |provider: &ServerProvider| {
+        let backends = provider.extra.get("subProviders").and_then(Value::as_array);
+        selectable(provider)
+            && match provider.status {
+                ProviderStatus::Ready => true,
+                ProviderStatus::Warning => backends.into_iter().flatten().any(|backend| {
+                    backend["unavailableReason"].is_null()
+                        && provider
+                            .models
+                            .iter()
+                            .any(|model| model.extra.get("subProvider") == backend.get("name"))
+                }),
+                ProviderStatus::Error | ProviderStatus::Disabled => false,
+            }
+    };
+    let first = &providers.first()?.driver;
+    let mut order: Vec<&ServerProvider> = providers.iter().collect();
+    let place = |provider: &ServerProvider| {
+        let group = providers
+            .iter()
+            .position(|other| other.driver == provider.driver);
+        (group, provider.instance_id.as_str() != provider.driver)
+    };
+    order.sort_by_key(|provider| place(provider));
+    let pick = |among: &[&ServerProvider]| -> Option<ModelSelection> {
+        let provider = among
+            .iter()
+            .find(|provider| healthy(provider))
+            .or_else(|| {
+                among.iter().find(|provider| {
+                    selectable(provider) && provider.status != ProviderStatus::Error
+                })
+            })?;
+        let models = &provider.models;
+        let model = models
+            .iter()
+            .find(|model| model.is_default == Some(true) && !model.is_custom)
+            .or_else(|| models.iter().find(|model| !model.is_custom))
+            .or(models.first())?;
+        Some(ModelSelection::new(&provider.instance_id, &model.slug))
+    };
+    let group: Vec<_> = order
+        .iter()
+        .copied()
+        .filter(|provider| provider.driver == *first)
+        .collect();
+    pick(&group).or_else(|| pick(&order))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn provider(id: &str, driver: &str, models: &[&str]) -> ServerProvider {
+        let models: Vec<_> = (models.iter())
+            .map(
+                |slug| json!({"slug": slug, "name": slug, "isCustom": false, "capabilities": null}),
+            )
+            .collect();
+        serde_json::from_value(json!({
+            "instanceId": id, "driver": driver, "enabled": true, "installed": true,
+            "version": null, "status": "ready", "auth": {"status": "unknown"},
+            "checkedAt": "2026-12-24T00:00:00.000Z", "models": models,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_automatic_model_skips_providers_the_settings_turned_off() {
+        let providers = [
+            provider("codex", "codex", &["gpt"]),
+            provider("work", "claudeAgent", &["opus"]),
+            provider("claudeAgent", "claudeAgent", &["sonnet"]),
+        ];
+        let settings = json!({
+            "providerInstances": {
+                "codex": {"driver": "codex", "enabled": false},
+                "work": {"driver": "claudeAgent"},
+            },
+            "projectSettingsOverrides": {
+                "own": {"providerInstances": {"codex": {"enabled": true}}},
+            },
+        });
+        let pick = |project: Option<&ProjectId>| {
+            automatic_model(&providers, |provider| is_on(&settings, provider, project))
+                .map(|model| model.model)
+        };
+        assert_eq!(pick(None).as_deref(), Some("sonnet"));
+        assert_eq!(pick(Some(&"own".to_owned())).as_deref(), Some("gpt"));
     }
 }

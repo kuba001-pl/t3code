@@ -21,7 +21,9 @@ use t3_client::t3_protocol::shell::ThreadShell;
 use crate::branch_toolbar::pr_state_glyph;
 use crate::context_menu::{self, Item, KeyOutcome, MenuState};
 use crate::dialog::{self, Dismissed};
+use crate::i18n::t;
 use crate::pr_detail::{self, PrRef};
+use crate::prefs::dp;
 use crate::prefs::mono_font;
 use crate::pull_requests::{RowLines, checks_icon, diff_stat, review_icon, row_lines};
 use crate::session::{Session, request};
@@ -236,8 +238,8 @@ pub fn mini_row(
         .min_w_0()
         .items_center()
         .gap_2()
-        .pl(px(12. * depth.min(3) as f32))
-        .child(icon(glyph, px(12.), tone))
+        .pl(dp(12. * depth.min(3) as f32))
+        .child(icon(glyph, dp(12.), tone))
         .child(
             div()
                 .flex_none()
@@ -281,7 +283,7 @@ pub fn mini_rows(links: &[Value], theme: &Theme) -> (Vec<(String, Div)>, usize) 
                 .ml_auto()
                 .flex_none()
                 .pl_1()
-                .text_size(px(10.))
+                .text_size(dp(10.))
                 .child(format!("{kind} · {size}"))
         }));
         (text(&line.link, "url").to_owned(), row)
@@ -301,13 +303,13 @@ pub fn mini_list(links: &[Value], theme: &Theme) -> Option<Div> {
             .flex_col()
             .gap_1()
             .pt_2()
-            .pl(px(2.))
+            .pl(dp(2.))
             .border_t_1()
             .border_color(theme.border.opacity(0.6))
             .text_color(theme.muted_foreground)
             .children(rows.into_iter().map(|(_, row)| row))
             .when(hidden > 0, |list| {
-                list.child(div().px_1().child(format!("+{hidden} more")))
+                list.child(div().px_1().child(tr!("+{} more", _ = hidden)))
             }),
     )
 }
@@ -326,7 +328,7 @@ pub fn issue_preview(
     };
     row_frame(("issue-preview", index), theme)
         .pl_2()
-        .child(icon(glyph, px(16.), tone))
+        .child(icon(glyph, dp(16.), tone))
         .child(row_lines(
             RowLines {
                 number: div()
@@ -336,7 +338,7 @@ pub fn issue_preview(
                 signals: Vec::new(),
                 status: None,
                 meta: vec![
-                    host_mark(text(link, "tracker"), px(12.), muted).into_any_element(),
+                    host_mark(text(link, "tracker"), dp(12.), muted).into_any_element(),
                     div()
                         .min_w_0()
                         .truncate()
@@ -387,7 +389,7 @@ impl LinkedItems {
             session,
             thread,
             entries: Vec::new(),
-            list: ListState::new(0, ListAlignment::Top, px(440.)),
+            list: ListState::new(0, ListAlignment::Top, dp(440.)),
             issues: HashMap::new(),
             menu: None,
             focus: cx.focus_handle(),
@@ -485,20 +487,21 @@ impl LinkedItems {
             && open
             && (watching || self.shell(cx).is_some_and(can_start_watch));
         let mut items = vec![
-            Item::new("copy", "Copy link").icon("link"),
-            Item::new("open", "Open").icon("arrow-up-right"),
+            Item::new("copy", t("Copy link")).icon("link"),
+            Item::new("open", crate::i18n::meaning(0x115c_69de_3202_f664, "Open"))
+                .icon("arrow-up-right"),
         ];
         if watchable {
             items.push(if watching {
-                Item::new("watch", "Stop watching").icon("eye-off")
+                Item::new("watch", t("Stop watching")).icon("eye-off")
             } else {
-                Item::new("watch", "Watch for changes").icon("eye")
+                Item::new("watch", t("Watch for changes")).icon("eye")
             });
         }
         let unlink = if text(link, "source") == "stack" {
-            "Dismiss from thread"
+            t("Dismiss from thread")
         } else {
-            "Unlink from thread"
+            t("Unlink from thread")
         };
         items.push(Item::new("unlink", unlink).icon("unlink-2"));
         let mut menu = MenuState::new(items, position);
@@ -567,14 +570,14 @@ impl LinkedItems {
             div()
                 .py_1()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
                 .child(label)
         };
         let row = match self.entries.get(index) {
-            Some(Entry::IssuesHeading) => heading("Issues").px_2().into_any_element(),
-            Some(Entry::PullRequestsHeading { below }) => heading("Pull requests")
+            Some(Entry::IssuesHeading) => heading(t("Issues")).px_2().into_any_element(),
+            Some(Entry::PullRequestsHeading { below }) => heading(t("Pull requests"))
                 .px_3()
                 .when(*below, |row| {
                     row.mt_2()
@@ -588,9 +591,9 @@ impl LinkedItems {
             None => return div().into_any_element(),
         };
         div()
-            .px(px(6.))
-            .when(index == 0, |row| row.pt(px(6.)))
-            .when(index + 1 == self.entries.len(), |row| row.pb(px(6.)))
+            .px(dp(6.))
+            .when(index == 0, |row| row.pt(dp(6.)))
+            .when(index + 1 == self.entries.len(), |row| row.pb(dp(6.)))
             .child(row)
             .into_any_element()
     }
@@ -619,15 +622,15 @@ impl LinkedItems {
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .children(faces(&assignees, theme))
                 .children(comments.map(|count| {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(2.))
+                        .gap(dp(2.))
                         .text_color(muted)
-                        .child(icon("message-square", px(12.), muted))
+                        .child(icon("message-square", dp(12.), muted))
                         .child(count.to_string())
                 }))
                 .into_any_element()
@@ -646,7 +649,7 @@ impl LinkedItems {
                     cx.emit(LinkedItemsEvent::Issue(open.clone()));
                 }
             }))
-            .child(icon(glyph, px(16.), tone))
+            .child(icon(glyph, dp(16.), tone))
             .child(row_lines(
                 RowLines {
                     number: div()
@@ -661,7 +664,7 @@ impl LinkedItems {
                         .map(|author| author_label(author, theme))
                         .into_iter()
                         .chain([
-                            host_mark(text(link, "tracker"), px(12.), muted).into_any_element(),
+                            host_mark(text(link, "tracker"), dp(12.), muted).into_any_element(),
                             div()
                                 .min_w_0()
                                 .truncate()
@@ -701,10 +704,10 @@ impl LinkedItems {
         };
         let conflicting = known && open && !draft && snapshot["mergeability"] == "conflicting";
         let source = match text(link, "source") {
-            "created" => "Created from this thread",
-            "agent" => "Linked by the agent",
-            "stack" => "Found in the stack",
-            _ => "Linked by you",
+            "created" => t("Created from this thread"),
+            "agent" => t("Linked by the agent"),
+            "stack" => t("Found in the stack"),
+            _ => t("Linked by you"),
         };
         let now = crate::time::now();
         let linked = crate::time::relative_ago(text(link, "linkedAt"), now);
@@ -714,9 +717,9 @@ impl LinkedItems {
                 signals.push(
                     div()
                         .id(("linked-watch", index))
-                        .child(icon("eye", px(14.), theme.foreground))
+                        .child(icon("eye", dp(14.), theme.foreground))
                         .tip(
-                            "Watching: the agent wakes when checks finish, someone comments, or the branch conflicts",
+                            t("Watching: the agent wakes when checks finish, someone comments, or the branch conflicts"),
                         )
                         .into_any_element(),
                 );
@@ -735,9 +738,17 @@ impl LinkedItems {
         let mut meta = Vec::new();
         if let Some((native, size)) = line.stack {
             let label = if native {
-                format!("GitHub stack of {size}: merging a layer lands the ones below it.")
+                tr!(
+                    "{host} stack of {size}: merging a layer lands the ones below it.",
+                    host = "GitHub",
+                    size
+                )
             } else {
-                format!("{size} pull requests chained by base branch.")
+                tr!(
+                    "{size} pull requests chained by base branch.",
+                    size,
+                    terms = "other"
+                )
             };
             let ink = theme.foreground.opacity(0.7);
             meta.push(
@@ -746,9 +757,9 @@ impl LinkedItems {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(2.))
+                    .gap(dp(2.))
                     .text_color(ink)
-                    .child(icon("layers", px(12.), ink))
+                    .child(icon("layers", dp(12.), ink))
                     .child(size.to_string())
                     .tip(label)
                     .into_any_element(),
@@ -764,7 +775,7 @@ impl LinkedItems {
                     .id(("linked-repository", index))
                     .flex()
                     .min_w_0()
-                    .max_w(px(128.))
+                    .max_w(dp(128.))
                     .font_family(mono_font())
                     .child(middle_truncate(repository.clone()))
                     .tip(repository.clone())
@@ -807,20 +818,23 @@ impl LinkedItems {
             .relative()
             .flex()
             .flex_none()
-            .child(icon(glyph, px(16.), tone))
+            .child(icon(glyph, dp(16.), tone))
             .children(conflicting.then(|| {
                 div()
                     .id(("linked-conflict", index))
                     .absolute()
-                    .right(px(-4.))
-                    .bottom(px(-4.))
-                    .rounded(px(3.))
+                    .right(dp(-4.))
+                    .bottom(dp(-4.))
+                    .rounded(dp(3.))
                     .bg(theme.background)
-                    .child(icon("triangle-alert", px(12.), theme.destructive))
-                    .tip(format!("Conflicts with {}", text(snapshot, "baseBranch")))
+                    .child(icon("triangle-alert", dp(12.), theme.destructive))
+                    .tip(tr!(
+                        "Conflicts with {baseBranch}",
+                        baseBranch = text(snapshot, "baseBranch")
+                    ))
             }));
         #[allow(clippy::cast_precision_loss)]
-        let indent = px(8. + line.depth.min(3) as f32 * 20.);
+        let indent = dp(8. + line.depth.min(3) as f32 * 20.);
         let (click, right, dots) = (link.clone(), link.clone(), link.clone());
         row_frame(("linked-pr", index), theme)
             .group(group.clone())
@@ -840,8 +854,8 @@ impl LinkedItems {
                 row.child(
                     div()
                         .flex_none()
-                        .ml(px(-8.))
-                        .h(px(24.))
+                        .ml(dp(-8.))
+                        .h(dp(24.))
                         .w(px(1.))
                         .bg(theme.border.opacity(0.7)),
                 )
@@ -872,9 +886,9 @@ impl LinkedItems {
             .child(
                 div()
                     .absolute()
-                    .right(px(4.))
-                    .bottom(px(2.))
-                    .rounded(px(6.))
+                    .right(dp(4.))
+                    .bottom(dp(2.))
+                    .rounded(dp(6.))
                     .bg(theme.background)
                     .when(!menu_open, |dots| {
                         dots.invisible().group_hover(group, Styled::visible)
@@ -918,11 +932,16 @@ impl LinkedItems {
             .max();
         let mut summary = String::new();
         if linked > 0 {
-            summary = format!("{open} open \u{b7} {linked} linked");
+            summary = tr!(
+                "{openCount} open · {linkCount} linked",
+                openCount = open,
+                linkCount = linked
+            );
         }
         if let Some(at) = synced {
             let ago = crate::time::relative_ago(at, crate::time::now());
-            summary.push_str(&format!(" \u{b7} synced {ago}"));
+            summary.push_str(" \u{b7} ");
+            summary.push_str(&tr!("synced {}", _ = ago));
         }
         div()
             .flex()
@@ -930,18 +949,18 @@ impl LinkedItems {
             .items_center()
             .justify_between()
             .px_2()
-            .py(px(6.))
+            .py(dp(6.))
             .border_t_1()
             .border_color(theme.border.opacity(0.6))
-            .text_size(px(11.))
-            .line_height(px(16.))
+            .text_size(dp(11.))
+            .line_height(dp(16.))
             .text_color(theme.muted_foreground)
             .child(summary)
             .child(
                 widgets::ghost_button(
                     "link-pull-request",
                     Some("plus"),
-                    Some("Link pull request".into()),
+                    Some(crate::i18n::meaning(0x7d16_0729_d1af_cd58, "Link pull request").into()),
                     24.,
                     theme,
                 )
@@ -1000,7 +1019,7 @@ fn row_frame(id: (&'static str, usize), theme: &Theme) -> Stateful<Div> {
         .w_full()
         .items_center()
         .gap_2()
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .py_1()
         .pr_1()
         .cursor_pointer()
@@ -1019,7 +1038,9 @@ pub fn faces(assignees: &[Value], theme: &Theme) -> Option<Stateful<Div>> {
         .map(|(name, person)| name.unwrap_or_else(|| text(person, "login")))
         .collect();
     let names = match names.as_slice() {
-        [rest @ .., last] if rest.len() > 1 => format!("{}, and {last}", rest.join(", ")),
+        [rest @ .., last] if rest.len() > 1 => {
+            tr!("{first}, and {last}", first = rest.join(", "), last)
+        }
         names => names.join(" and "),
     };
     let shown = assignees.iter().take(3).enumerate();
@@ -1031,10 +1052,10 @@ pub fn faces(assignees: &[Value], theme: &Theme) -> Option<Stateful<Div>> {
             .items_center()
             .children(shown.map(|(at, person)| {
                 crate::issues::avatar(text(person, "login"), 14., theme)
-                    .when(at > 0, |face| face.ml(px(-4.)))
+                    .when(at > 0, |face| face.ml(dp(-4.)))
             }))
             .children((more > 0).then(|| div().ml_1().child(format!("+{more}"))))
-            .tip(format!("Assignees: {names}")),
+            .tip(tr!("Assignees: {names}", names)),
     )
 }
 
@@ -1046,7 +1067,7 @@ fn author_label(login: &str, theme: &Theme) -> AnyElement {
         .items_center()
         .gap_1()
         .child(crate::issues::avatar(login, 14., theme))
-        .child(div().max_w(px(112.)).truncate().child(login.to_owned()))
+        .child(div().max_w(dp(112.)).truncate().child(login.to_owned()))
         .into_any_element()
 }
 
@@ -1067,27 +1088,27 @@ impl Render for LinkedItems {
                 .gap_2()
                 .p_6()
                 .text_center()
-                .child(icon("link-2", px(24.), theme.muted_foreground.opacity(0.6)))
+                .child(icon("link-2", dp(24.), theme.muted_foreground.opacity(0.6)))
                 .child(
                     div()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::MEDIUM)
-                        .child("No linked pull requests"),
+                        .child(t("No linked pull requests")),
                 )
                 .child(
                     div()
-                        .max_w(px(240.))
+                        .max_w(dp(240.))
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
-                        .child("Pull requests the agent opens from this thread land here. Link one yourself from a URL or a number."),
+                        .child(t("Pull requests the agent opens from this thread land here. Link one yourself from a URL or a number.")),
                 )
                 .child(
                     widgets::outline_button(
                         "link-pull-request",
                         Some("plus"),
-                        "Link pull request",
+                        crate::i18n::meaning(0x7d16_0729_d1af_cd58, "Link pull request"),
                         false,
                         &theme,
                     )
@@ -1131,7 +1152,7 @@ fn resolve(
             Some(format!("{owner}/{}", identity["name"].as_str()?))
         });
     let Some(repository) = repository else {
-        return Some(Err("Paste the full pull request URL; this thread has no repository to resolve the number against.".into()));
+        return Some(Err(t("Paste the full pull request URL; this thread has no repository to resolve the number against.").into()));
     };
     let provider = text(identity, "provider");
     let site = identity["webUrl"]
@@ -1155,9 +1176,10 @@ fn resolve(
     Some(
         match url.and_then(|url| Some((PrRef::from_url(project, &url)?, url))) {
             Some(found) => Ok(found),
-            None => {
-                Err("Paste a full URL; this project's host has no known pull request URL.".into())
-            }
+            None => Err(tr!(
+                "Paste a full URL; this project's host has no known {changeRequest} URL.",
+                changeRequest = t("pull request")
+            )),
         },
     )
 }
@@ -1185,7 +1207,8 @@ impl LinkDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Pull request URL or #42"));
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("Pull request URL or #42")));
         let events = cx.subscribe(&input, |this, _, event: &InputEvent, cx| match event {
             InputEvent::Change => {
                 this.dirty = true;
@@ -1279,10 +1302,10 @@ impl Render for LinkDialog {
         let problem = if !self.dirty {
             None
         } else if typed.trim().is_empty() {
-            Some("Paste a pull request URL or enter 123 / #123.".to_owned())
+            Some(t("Paste a pull request URL or enter 123 / #123.").to_owned())
         } else {
             match &resolved {
-                None => Some("Use a pull request URL, 123, or #123.".to_owned()),
+                None => Some(t("Use a pull request URL, 123, or #123.").to_owned()),
                 Some(Err(error)) => Some(error.clone()),
                 Some(Ok(_)) => None,
             }
@@ -1293,7 +1316,7 @@ impl Render for LinkDialog {
             div()
                 .truncate()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(ink)
         };
         let body = div()
@@ -1326,7 +1349,11 @@ impl Render for LinkDialog {
             .child(
                 dialog::submit_button(
                     true,
-                    if self.pending { "Linking..." } else { "Link" },
+                    if self.pending {
+                        t("Linking...")
+                    } else {
+                        crate::i18n::meaning(0x3e42_814d_5a07_cf27, "Link")
+                    },
                     blocked,
                     link,
                     &theme,
@@ -1339,9 +1366,9 @@ impl Render for LinkDialog {
         dialog::Frame {
             id: "link-pull-request-dialog",
             width: 576.,
-            title: "Link pull request".into(),
+            title: crate::i18n::meaning(0x7d16_0729_d1af_cd58, "Link pull request").into(),
             description: Some(
-                "Attach a pull request to this thread by its URL, or by its number for this thread's repository."
+                t("Attach a pull request to this thread by its URL, or by its number for this thread's repository.")
                     .into(),
             ),
             stops: vec![self.input.read(cx).focus_handle(cx), cancel.clone(), link.clone()],

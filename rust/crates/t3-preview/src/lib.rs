@@ -16,9 +16,11 @@ mod mermaid;
 mod notebook;
 mod odf;
 mod odf_crypto;
+mod office;
 mod pdf;
 pub mod protocol;
 mod rtf;
+pub mod sound;
 mod sqlite;
 mod sqlite_schema;
 mod svg;
@@ -114,6 +116,8 @@ fn open(kind: Kind, name: &str, bytes: Vec<u8>, fonts: &'static [&'static [u8]])
         Kind::Archive => archive::open(name, bytes),
         Kind::Document => document::open(name, bytes),
         Kind::Epub => epub::open(bytes, fonts),
+        Kind::Office => office::open(name, bytes),
+        Kind::Sound => sound::open(name, bytes),
         Kind::Sqlite => sqlite::open(bytes),
     }
 }

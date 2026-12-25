@@ -64,7 +64,7 @@ const ACCESS_WRITE: &str = "access:write";
 
 /// Host-wide state for these RPCs.
 pub struct HostState {
-    pub settings: settings::SettingsStore,
+    pub settings: Arc<settings::SettingsStore>,
     pub connections: access::Connections,
     lifecycle: Vec<Value>,
     preview_themes: Mutex<HashMap<String, Vec<(u64, Value)>>>,
@@ -90,8 +90,10 @@ impl HostState {
         let previews = Arc::new(preview::Previews::default());
         let profiles = Arc::new(preview::Profiles::new(&config.state_dir));
         Self {
-            settings: settings::SettingsStore::new(config.settings_path(), config.secrets_dir())
-                .with_database(config.db_path()),
+            settings: Arc::new(
+                settings::SettingsStore::new(config.settings_path(), config.secrets_dir())
+                    .with_database(config.db_path()),
+            ),
             connections: access::Connections::default(),
             lifecycle: lifecycle::events(config, environment, &crate::time::now_iso()),
             preview_themes: Mutex::new(HashMap::new()),
@@ -119,7 +121,7 @@ impl HostState {
 }
 
 /// `requiredScopesForServerSettingsPatch` plus the provider-instance mutation rule.
-fn settings_update_scopes(payload: &Value) -> Vec<&'static str> {
+pub(crate) fn settings_update_scopes(payload: &Value) -> Vec<&'static str> {
     let empty = Map::new();
     let patch = payload
         .get("patch")

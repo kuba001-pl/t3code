@@ -4,16 +4,21 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Entity, FontWeight, ImageSource, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img, px,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
+    px,
 };
 use serde_json::Value;
 use t3_client::t3_protocol::common::ChatAttachment;
 use t3_client::t3_protocol::thread::TurnItemBody;
+use t3_preview::protocol::Kind;
 
 use crate::attachment_view::{Item, OpenAttachments};
 use crate::attachments::{self, Sent};
+use crate::i18n::t;
+use crate::prefs::dp;
+use crate::preview::audio::{AudioSlot, Place};
 use crate::session::{SessionHandle, ThreadModel};
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::{Tipped, icon};
 
 /// `USER_FILE_CARDS_FOLD_AT`.
@@ -33,6 +38,7 @@ pub struct SentAttachments {
     images: Vec<Sent>,
     videos: Vec<Sent>,
     files: Vec<File>,
+    sounds: Vec<Sent>,
 }
 
 impl SentAttachments {
@@ -41,12 +47,19 @@ impl SentAttachments {
             images: Vec::new(),
             videos: Vec::new(),
             files: Vec::new(),
+            sounds: Vec::new(),
         };
         for attachment in attachments {
             match attachment {
                 ChatAttachment::Image(fields) => sorted.images.push(fields.into()),
                 ChatAttachment::File(fields) if fields.mime_type.starts_with("video/") => {
                     sorted.videos.push(fields.into());
+                }
+                ChatAttachment::File(fields)
+                    if crate::preview::kind_of(&fields.name, Some(&fields.mime_type))
+                        == Some(Kind::Sound) =>
+                {
+                    sorted.sounds.push(fields.into());
                 }
                 ChatAttachment::File(fields) => sorted.files.push(File {
                     sent: fields.into(),
@@ -67,6 +80,35 @@ impl SentAttachments {
 
     pub fn has_files(&self) -> bool {
         !self.files.is_empty()
+    }
+
+    pub fn has_sounds(&self) -> bool {
+        !self.sounds.is_empty()
+    }
+
+    /// `audioOnly`: the message is nothing but sounds, each its own bubble.
+    pub fn only_sounds(&self, text: &str, context: Option<&Value>) -> bool {
+        self.has_sounds()
+            && !self.has_media()
+            && !self.has_files()
+            && self.stand_alone(text, context)
+    }
+
+    pub fn sounds(&self, place: Place, cx: &App) -> gpui_kit::Div {
+        let chips = self.sounds.iter().filter_map(|sound| {
+            let item = Item::sent(false, sound.clone());
+            let read = item.document(cx)?.read;
+            Some(AudioSlot {
+                id: format!("sound-{}", sound.id).into(),
+                name: sound.name.clone(),
+                place,
+                read,
+                open: Some(std::rc::Rc::new(move |_: &mut Window, cx: &mut App| {
+                    show(vec![item.clone()], 0, cx);
+                })),
+            })
+        });
+        div().flex().flex_col().gap_1().max_w_full().children(chips)
     }
 
     /// Whether the message has no words of its own: nothing, or only references to its files.
@@ -107,8 +149,8 @@ impl SentAttachments {
                     .relative()
                     .when_else(
                         single,
-                        |tile| tile.w(px(320.)).h(px(240.)),
-                        |tile| tile.w(px(156.)).h(px(117.)),
+                        |tile| tile.w(dp(320.)).h(dp(240.)),
+                        |tile| tile.w(dp(156.)).h(dp(117.)),
                     )
                     .child(child)
                     .child(edge(corners, theme))
@@ -117,7 +159,7 @@ impl SentAttachments {
                 .flex()
                 .flex_wrap()
                 .gap_2()
-                .w(px(320.))
+                .w(dp(320.))
                 .children((0..self.images.len()).map(|index| tile(cell(index, round), round)))
                 .children(self.videos.iter().map(|video| {
                     let corners = if single { corners } else { round };
@@ -130,13 +172,13 @@ impl SentAttachments {
                 .id(SharedString::from(format!("media-{}", self.images[0].id)))
                 .relative()
                 .max_w_full()
-                .min_w(px(96.))
+                .min_w(dp(96.))
                 .cursor_pointer()
                 .child(
                     corners.apply(
                         picture(&self.images[0], corners, true, theme)
-                            .h(px(192.))
-                            .min_w(px(96.))
+                            .h(dp(192.))
+                            .min_w(dp(96.))
                             .max_w_full()
                             .object_fit(ObjectFit::Contain),
                     ),
@@ -150,7 +192,7 @@ impl SentAttachments {
             .relative()
             .flex()
             .gap(px(1.))
-            .w(px(320.))
+            .w(dp(320.))
             .max_w_full()
             .bg(edge_color(theme));
         let none = Corners::all(0.);
@@ -168,13 +210,13 @@ impl SentAttachments {
         );
         let shape = match self.images.len() {
             2 => shape
-                .h(px(192.))
+                .h(dp(192.))
                 .child(div().flex_1().min_w_0().child(cell(0, left)))
                 .child(div().flex_1().min_w_0().child(cell(1, right))),
             3 => shape
-                .h(px(192.))
+                .h(dp(192.))
                 // `grid-cols-[3fr_2fr]` of the 319px beside the hairline.
-                .child(div().w(px(191.4)).min_w_0().child(cell(0, left)))
+                .child(div().w(dp(191.4)).min_w_0().child(cell(0, left)))
                 .child(
                     div()
                         .flex()
@@ -205,7 +247,7 @@ impl SentAttachments {
                     div()
                         .flex()
                         .gap(px(1.))
-                        .h(px(96.))
+                        .h(dp(96.))
                         .child(div().flex_1().min_w_0().child(cell(
                             start,
                             Corners {
@@ -253,10 +295,7 @@ impl SentAttachments {
             .into_any_element()
     }
 
-    fn open(
-        &self,
-        index: usize,
-    ) -> impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut App) + use<> {
+    fn open(&self, index: usize) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + use<> {
         let images = self.images.clone();
         move |_, _, cx| {
             show(
@@ -282,7 +321,7 @@ impl SentAttachments {
                 .children((0..self.images.len()).map(|index| {
                     corners
                         .apply(div())
-                        .size(px(32.))
+                        .size(dp(32.))
                         .border_1()
                         .border_color(theme.border.opacity(0.7))
                         .child(self.cell(index, Corners::all(5.), theme))
@@ -311,18 +350,18 @@ impl SentAttachments {
                 .id(SharedString::from(key.clone()))
                 .flex()
                 .items_center()
-                .h(px(24.))
-                .px(px(7.))
-                .rounded(RADIUS)
+                .h(dp(24.))
+                .px(dp(7.))
+                .rounded(radius())
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .child(if expanded {
-                    "Show less".to_owned()
+                    t("Show less").to_owned()
                 } else {
-                    format!("Show {} more", self.files.len() - shown)
+                    tr!("Show {} more", _ = self.files.len() - shown)
                 })
                 .on_click(move |_, _, cx| {
                     model.update(cx, |model, cx| model.toggle(key.clone(), cx));
@@ -348,8 +387,8 @@ impl SentAttachments {
         let tile = |child: AnyElement| {
             corners
                 .apply(div())
-                .w(px(101.))
-                .h(px(75.75))
+                .w(dp(101.))
+                .h(dp(75.75))
                 .border_1()
                 .border_color(border)
                 .child(child)
@@ -511,13 +550,13 @@ fn picture(sent: &Sent, corners: Corners, lone: bool, theme: &Theme) -> gpui_kit
                 .items_center()
                 .justify_center()
                 .size_full()
-                .when(lone, |name| name.w(px(256.)).h(px(192.)))
+                .when(lone, |name| name.w(dp(256.)).h(dp(192.)))
                 .px_2()
                 .py_3()
                 .bg(background)
                 .text_center()
-                .text_size(px(11.))
-                .line_height(px(16.))
+                .text_size(dp(11.))
+                .line_height(dp(16.))
                 .text_color(ink)
                 .child(name.clone())
                 .into_any_element()
@@ -543,11 +582,11 @@ fn video_tile(video: &Sent, corners: Corners) -> AnyElement {
         .size_full()
         .bg(gpui_kit::black())
         .px_2()
-        .text_size(px(11.))
-        .line_height(px(16.))
+        .text_size(dp(11.))
+        .line_height(dp(16.))
         .text_color(gpui_kit::white().opacity(0.7))
         .cursor_pointer()
-        .child(icon("play", px(16.), gpui_kit::white()))
+        .child(icon("play", dp(16.), gpui_kit::white()))
         .child(div().max_w_full().truncate().child(video.name.clone()))
         .on_click(move |_, _, cx| show(vec![item.clone()], 0, cx))
         .into_any_element()
@@ -556,7 +595,7 @@ fn video_tile(video: &Sent, corners: Corners) -> AnyElement {
 /// `UserFileCard`.
 fn card(file: &File, joined: bool, theme: &Theme) -> gpui_kit::Div {
     let label = if file.pasted_text {
-        "Pasted text".to_owned()
+        t("Pasted text").to_owned()
     } else {
         file.sent.name.clone()
     };
@@ -570,7 +609,10 @@ fn card(file: &File, joined: bool, theme: &Theme) -> gpui_kit::Div {
             (1..=8).contains(&extension.len())
                 && extension.chars().all(|c| c.is_ascii_alphanumeric())
         })
-        .map_or_else(|| "File".to_owned(), str::to_ascii_uppercase);
+        .map_or_else(
+            || crate::i18n::meaning(0x799e_c087_e40f_686e, "File").to_owned(),
+            str::to_ascii_uppercase,
+        );
     let detail = if file.pasted_text {
         size
     } else {
@@ -584,12 +626,12 @@ fn card(file: &File, joined: bool, theme: &Theme) -> gpui_kit::Div {
     let hover = theme.accent;
     div()
         .flex()
-        .w(px(256.))
+        .w(dp(256.))
         .max_w_full()
         .items_center()
         .gap_1()
-        .rounded(px(ROUND))
-        .when(joined, |card| card.rounded_br(px(TIGHT)))
+        .rounded(dp(ROUND))
+        .when(joined, |card| card.rounded_br(dp(TIGHT)))
         .bg(theme.message_surface)
         .py_2()
         .pl_2()
@@ -612,12 +654,12 @@ fn card(file: &File, joined: bool, theme: &Theme) -> gpui_kit::Div {
                         .flex_none()
                         .items_center()
                         .justify_center()
-                        .size(px(36.))
-                        .rounded(RADIUS)
+                        .size(dp(36.))
+                        .rounded(radius())
                         .bg(theme.background.opacity(0.6))
                         .child(crate::file_icons::entry_icon(
                             &file.sent.name,
-                            px(16.),
+                            dp(16.),
                             theme,
                         )),
                 )
@@ -629,7 +671,7 @@ fn card(file: &File, joined: bool, theme: &Theme) -> gpui_kit::Div {
                             div()
                                 .truncate()
                                 .text_sm()
-                                .line_height(px(20.))
+                                .line_height(dp(20.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .group_hover(group, Styled::underline)
                                 .child(label.clone()),
@@ -637,7 +679,7 @@ fn card(file: &File, joined: bool, theme: &Theme) -> gpui_kit::Div {
                         .child(
                             div()
                                 .text_xs()
-                                .line_height(px(16.))
+                                .line_height(dp(16.))
                                 .text_color(theme.muted_foreground)
                                 .child(detail),
                         ),
@@ -650,12 +692,12 @@ fn card(file: &File, joined: bool, theme: &Theme) -> gpui_kit::Div {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(24.))
-                .rounded(RADIUS)
+                .size(dp(24.))
+                .rounded(radius())
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
-                .child(icon("download", px(14.), theme.muted_foreground))
-                .tip(format!("Download {label}"))
+                .child(icon("download", dp(14.), theme.muted_foreground))
+                .tip(tr!("Download {label}", label))
                 .on_click(move |_, _, cx| crate::attachment_view::save(&item, cx)),
         )
 }

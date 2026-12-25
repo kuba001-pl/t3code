@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use crate::prefs::dp;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Div, ElementId, Entity, FocusHandle, Hsla,
     InteractiveElement, Interactivity, IntoElement, KeyDownEvent, MouseDownEvent, ParentElement,
@@ -350,7 +351,7 @@ fn pressed(
 
 /// Scrolls a long menu so far that the row is in view.
 fn show(row: &Bounds<Pixels>, scroll: &ScrollHandle) {
-    let (view, edge) = (scroll.bounds(), px(5.));
+    let (view, edge) = (scroll.bounds(), dp(5.));
     let below = row.bottom() + edge - view.bottom();
     let above = view.top() + edge - row.top();
     let by = below.max(px(0.)) - above.max(px(0.));
@@ -430,10 +431,20 @@ impl RenderOnce for List {
             move |_, _, _| NAMING.with_borrow(|names| names.borrow_mut().list = Some(own)),
             |_, (), _, _| {},
         );
-        self.0
+        let list = self
+            .0
             .overflow_y_scroll()
             .track_scroll(&scroll)
-            .child(probe.absolute().size_0())
+            .child(probe.absolute().size_0());
+        // `ScrollArea scrollFade` on the popup's glass.
+        let glass = crate::ui::theme(cx).glass;
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .child(list)
+            .child(crate::ui::scroll_fades(&scroll, 24., glass))
     }
 }
 

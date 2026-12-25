@@ -5,13 +5,15 @@ use std::collections::HashMap;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, div,
 };
 use serde_json::Value;
 use t3_client::store::ThreadDetail;
 
 use super::ThreadDetails;
 use super::rows::heading;
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::nested_scroll;
 use crate::theme::Theme;
 use crate::ui::icon;
@@ -46,7 +48,7 @@ impl ThreadDetails {
         let muted = theme.muted_foreground;
         let count = div()
             .flex_none()
-            .text_size(px(11.))
+            .text_size(dp(11.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(if done == steps.len() {
                 theme.success_foreground
@@ -60,17 +62,17 @@ impl ThreadDetails {
                 .flex()
                 .items_center()
                 .gap_2()
-                .h(px(24.))
-                .px(px(10.))
+                .h(dp(24.))
+                .px(dp(10.))
                 .text_xs()
-                .child(div().flex_none().text_color(muted).child("Tasks"))
+                .child(div().flex_none().text_color(muted).child(t("Tasks")))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
                         .text_color(theme.foreground.opacity(0.8))
-                        .child(current.map_or("All done".into(), text)),
+                        .child(current.map_or(t("All done").into(), text)),
                 )
                 .child(count);
             return Some(row.into_any_element());
@@ -81,10 +83,10 @@ impl ThreadDetails {
             .id("details-tasks-toggle")
             .flex()
             .items_center()
-            .gap(px(6.))
-            .h(px(20.))
-            .px(px(6.))
-            .rounded(px(6.))
+            .gap(dp(6.))
+            .h(dp(20.))
+            .px(dp(6.))
+            .rounded(dp(6.))
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
             .child(count)
@@ -94,7 +96,7 @@ impl ThreadDetails {
                 } else {
                     "chevron-right"
                 },
-                px(12.),
+                dp(12.),
                 muted,
             ))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -108,10 +110,10 @@ impl ThreadDetails {
         };
         let empty = shown.is_empty().then(|| {
             div()
-                .px(px(10.))
+                .px(dp(10.))
                 .py_1()
                 .text_color(muted.opacity(0.6))
-                .child("All done")
+                .child(t("All done"))
         });
         let rows = shown.into_iter().map(|step| {
             let (glyph, mark, ink) = match step["status"].as_str() {
@@ -120,10 +122,10 @@ impl ThreadDetails {
                 _ => ("circle", muted.opacity(0.4), muted),
             };
             let took = step["durationMs"].as_f64().map(|ms| {
-                div()
+                crate::prefs::tabular(div())
                     .flex_none()
-                    .text_size(px(10.))
-                    .line_height(px(16.))
+                    .text_size(dp(10.))
+                    .line_height(dp(16.))
                     .text_color(muted.opacity(0.5))
                     .child(crate::time::format_duration(ms / 1000.))
             });
@@ -132,15 +134,15 @@ impl ThreadDetails {
                 .flex_none()
                 .items_start()
                 .gap_2()
-                .px(px(10.))
+                .px(dp(10.))
                 .py_1()
                 .child(
                     div()
                         .flex()
                         .flex_none()
-                        .h(px(16.))
+                        .h(dp(16.))
                         .items_center()
-                        .child(icon(glyph, px(14.), mark)),
+                        .child(icon(glyph, dp(14.), mark)),
                 )
                 .child(div().flex_1().min_w_0().text_color(ink).child(text(step)))
                 .children(took)
@@ -149,15 +151,15 @@ impl ThreadDetails {
             .id("details-tasks")
             .flex()
             .flex_col()
-            .max_h(px(192.))
+            .max_h(dp(192.))
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .children(empty)
             .children(rows)
             .when(expanded, |list| nested_scroll(list, &self.tasks_scroll));
         Some(
             div()
-                .child(heading("Tasks", Some(toggle.into_any_element()), theme))
+                .child(heading(t("Tasks"), Some(toggle.into_any_element()), theme))
                 .child(list)
                 .into_any_element(),
         )

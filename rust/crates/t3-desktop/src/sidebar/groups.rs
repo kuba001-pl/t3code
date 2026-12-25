@@ -7,22 +7,25 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
     Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, point,
-    px,
+    px, relative,
 };
-use t3_client::store::{ThreadIndicator, unseen_completion};
+use t3_client::status::{Family, ThreadIndicator, unseen_completion};
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ThreadShell;
 
 use super::drag::Key;
-use super::{Pick, ROW_RADIUS, Section, Sidebar, draft_mark, is_open, snooze_label};
+use super::status;
+use super::{Pick, Section, Sidebar, draft_mark, is_open, snooze_label};
 use crate::context_menu::{Item, MenuState};
-use crate::project_icon::{ICON_SIZE, project_icon_with};
+use crate::i18n::t;
+use crate::prefs::dp;
+use crate::project_icon::{icon_size, project_icon_with};
 use crate::session::Session;
 use crate::theme::Theme;
 use crate::thread_groups::{self, Request};
 use crate::thread_list::{Group, group, is_pinned};
 use crate::thread_menu::ThreadSnooze;
-use crate::ui::{icon, indicator_style};
+use crate::ui::icon;
 use crate::{snooze, time};
 
 /// What every row of one frame reads.
@@ -59,8 +62,12 @@ pub(super) fn fold_key(section: Section, group: &Group) -> (String, bool) {
 }
 
 /// `resolveProjectFolderDot`: what a folded group has to say.
-fn dot(threads: &[&ThreadShell], theme: &Theme) -> Option<gpui_kit::Hsla> {
-    let indicators: Vec<_> = threads.iter().map(|t| ThreadIndicator::of(t)).collect();
+pub(super) fn dot(
+    threads: &[&ThreadShell],
+    family: &Family,
+    theme: &Theme,
+) -> Option<gpui_kit::Hsla> {
+    let indicators: Vec<_> = threads.iter().map(|t| family.indicator(t)).collect();
     let any = |test: fn(&ThreadIndicator) -> bool| indicators.iter().any(test);
     if any(|indicator| indicator.needs_attention()) {
         Some(theme.warning)
@@ -193,7 +200,7 @@ impl Sidebar {
         let (hover, lit) = (theme.sidebar_row_hover, theme.sidebar_foreground);
         let accent = theme.accent;
         let count = div()
-            .min_w(px(12.))
+            .min_w(dp(12.))
             .text_center()
             .text_xs()
             .font_weight(FontWeight::NORMAL)
@@ -209,12 +216,12 @@ impl Sidebar {
             .min_w_0()
             .items_center()
             .gap_2()
-            .pl(px(6.))
-            .pr(px(10.))
-            .rounded(ROW_RADIUS)
+            .pl(dp(6.))
+            .pr(dp(10.))
+            .rounded(dp(6.))
             .cursor_pointer()
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(if outline.active {
                 lit
@@ -228,7 +235,7 @@ impl Sidebar {
                 } else {
                     "chevron-down"
                 },
-                px(12.),
+                dp(12.),
                 theme.icon_muted,
             ))
             .child(
@@ -241,9 +248,9 @@ impl Sidebar {
             .children(
                 outline
                     .folded
-                    .then(|| dot(members, theme))
+                    .then(|| dot(members, &self.session.read(cx).shell.family, theme))
                     .flatten()
-                    .map(|color| div().flex_none().size(px(6.)).rounded_full().bg(color)),
+                    .map(|color| div().flex_none().size(dp(6.)).rounded_full().bg(color)),
             )
             .children(outline.wake.as_deref().map(|wake| {
                 div()
@@ -254,7 +261,7 @@ impl Sidebar {
                     .text_xs()
                     .font_weight(FontWeight::NORMAL)
                     .text_color(theme.info_foreground)
-                    .child(icon("clock", px(12.), theme.info_foreground))
+                    .child(icon("clock", dp(12.), theme.info_foreground))
                     .child(snooze::wake_label(wake, time::now_ms()))
             }))
             .when(pull_requests > 0, |row| {
@@ -263,11 +270,11 @@ impl Sidebar {
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(px(2.))
+                        .gap(dp(2.))
                         .text_xs()
                         .font_weight(FontWeight::NORMAL)
                         .text_color(theme.secondary_label)
-                        .child(icon("git-pull-request", px(12.), theme.secondary_label))
+                        .child(icon("git-pull-request", dp(12.), theme.secondary_label))
                         .child(pull_requests.to_string()),
                 )
             })
@@ -294,14 +301,14 @@ impl Sidebar {
                 div()
                     .id("group-actions")
                     .flex()
-                    .size(px(24.))
+                    .size(dp(24.))
                     .items_center()
                     .justify_center()
-                    .rounded(ROW_RADIUS)
+                    .rounded(dp(6.))
                     .cursor_pointer()
                     .when(menu_open, |button| button.bg(accent))
                     .hover(move |style| style.bg(accent))
-                    .child(icon("ellipsis", px(14.), theme.muted_foreground))
+                    .child(icon("ellipsis", dp(14.), theme.muted_foreground))
                     .child(
                         canvas(
                             {
@@ -320,7 +327,7 @@ impl Sidebar {
                         // `side="bottom" align="end"`, 4px under the button.
                         let button = this.group_buttons.borrow().get(&pressed.id).copied();
                         if let Some(button) = button {
-                            let at = point(button.right(), button.bottom() + px(4.));
+                            let at = point(button.right(), button.bottom() + dp(4.));
                             this.open_group_menu(&pressed, at, Anchor::TopRight, window, cx);
                         }
                     })),
@@ -333,7 +340,7 @@ impl Sidebar {
             .flex()
             .flex_none()
             .items_center()
-            .h(px(36.))
+            .h(dp(36.))
             .pt_1()
             .mb(px(1.))
             .child(button)
@@ -381,21 +388,24 @@ impl Sidebar {
                 .filter(|_| outline.wake.is_none())
                 .map(|until| snooze_label(until, theme))
         } else {
-            indicator_style(ThreadIndicator::of(thread), theme)
-                .map(|(_, glyph, color)| icon(glyph, px(12.), color).into_any_element())
+            status::of(session, thread, time::now_ms(), theme)
+                .map(|status| icon(status.icon, dp(12.), status.color).into_any_element())
         };
         let title = match self.rename_input(thread, theme, cx) {
-            Some(input) => input.mx(px(-4.)),
+            Some(input) => input.mx(dp(-4.)),
             None => div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(look.weight)
                 .text_color(look.color)
-                .child(look.title),
+                .child(look.title.clone()),
         };
+        let mut items = self.row_items(session, thread, &look, theme);
+        let (beside, under) =
+            super::row_layout::under_heading(&mut items, &self.layout, true, theme);
         // The rail and its elbow share pixels, so they are drawn in one opaque mix.
         let line = theme
             .sidebar
@@ -406,10 +416,10 @@ impl Sidebar {
             );
         let rail = div()
             .absolute()
-            .left(px(12.))
+            .left(dp(12.))
             .top(px(-1.))
             .bottom_0()
-            .w(px(8.))
+            .w(dp(8.))
             .when(!last, |rail| {
                 rail.child(
                     div()
@@ -426,9 +436,9 @@ impl Sidebar {
                     .absolute()
                     .left_0()
                     .top_0()
-                    .h(px(19.))
+                    .h(dp(19.))
                     .w_full()
-                    .rounded_bl(px(4.))
+                    .rounded_bl(dp(4.))
                     .border_l_1()
                     .border_b_1()
                     .border_color(line),
@@ -436,29 +446,41 @@ impl Sidebar {
         self.row_shell(thread, cx)
             .relative()
             .mb(px(1.))
-            .when(in_group, |row| row.pl(px(20.)).child(rail))
+            .when(in_group, |row| row.pl(dp(20.)).child(rail))
             .child(
                 self.surface(look.active, look.draft, menu_open, lifted, theme)
+                    .when(look.faded, |card| card.opacity(0.7))
                     .flex()
                     .flex_col()
-                    .pl(px(12.))
-                    .pr(px(10.))
-                    .py(px(6.))
+                    .pl(dp(12.))
+                    .pr(dp(10.))
+                    .py(dp(6.))
                     .child(
                         div()
                             .flex()
-                            .h(px(24.))
+                            .h(dp(24.))
                             .items_center()
-                            .gap(px(10.))
+                            .gap(dp(10.))
                             .child(project_icon_with(
                                 look.project,
                                 look.project_title,
-                                ICON_SIZE,
+                                icon_size(),
                                 theme,
                                 settled && !hovered,
                             ))
                             .children(look.draft.then(|| draft_mark(theme)))
                             .child(title)
+                            .when(!beside.is_empty(), |line| {
+                                line.child(
+                                    div()
+                                        .flex()
+                                        .min_w_0()
+                                        .max_w(relative(0.4))
+                                        .items_center()
+                                        .gap(dp(6.))
+                                        .children(beside),
+                                )
+                            })
                             .when(
                                 is_pinned(thread) && lifted.is_none_or(|row| row.shows_pin),
                                 |line| {
@@ -475,7 +497,7 @@ impl Sidebar {
                                     .children(trailing),
                             ),
                     )
-                    .child(self.meta_line(session, thread, true, theme)),
+                    .children(under),
             )
             .into_any_element()
     }
@@ -540,9 +562,9 @@ impl Sidebar {
             match projects.as_slice() {
                 [(project, _)] => Item::new(
                     act("new-thread".into(), new_thread(project)),
-                    "New thread in group",
+                    t("New thread in group"),
                 ),
-                projects => Item::new("new-thread", "New thread in group")
+                projects => Item::new("new-thread", t("New thread in group"))
                     .disabled(projects.is_empty())
                     .submenu(
                         projects
@@ -574,7 +596,7 @@ impl Sidebar {
                                 });
                             }),
                         ),
-                        "Unpin group",
+                        t("Unpin group"),
                     )
                     .icon("pin-off"),
                 );
@@ -594,7 +616,7 @@ impl Sidebar {
                                 });
                             }),
                         ),
-                        "Pin group",
+                        t("Pin group"),
                     )
                     .icon("pin"),
                 );
@@ -620,9 +642,9 @@ impl Sidebar {
                     }),
                 ),
                 if settled {
-                    "Reopen group"
+                    t("Reopen group")
                 } else {
-                    "Settle group"
+                    t("Settle group")
                 },
             )
             .icon(if settled { "undo-2" } else { "circle-check" }),
@@ -640,7 +662,7 @@ impl Sidebar {
                             });
                         }),
                     ),
-                    "Wake group",
+                    t("Wake group"),
                 )
                 .icon("alarm-clock-off"),
             );
@@ -660,7 +682,7 @@ impl Sidebar {
                 );
             });
             items.push(
-                Item::new("snooze", "Snooze group")
+                Item::new("snooze", t("Snooze group"))
                     .icon("clock")
                     .disabled(!members.iter().all(|thread| snooze::can_snooze(thread)))
                     .submenu(presets),
@@ -680,7 +702,7 @@ impl Sidebar {
         items.push(
             Item::new(
                 edit("rename", Request::Rename(outline.group.clone())),
-                "Rename group",
+                t("Rename group"),
             )
             .icon("pencil")
             .separated(),
@@ -688,7 +710,7 @@ impl Sidebar {
         items.push(
             Item::new(
                 edit("dissolve", Request::Dissolve(outline.group.clone())),
-                "Ungroup threads",
+                t("Ungroup threads"),
             )
             .icon("ungroup"),
         );

@@ -2,11 +2,13 @@
 //! composer included, without its header.
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px,
+    AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div,
 };
 use t3_client::t3_protocol::common::ThreadId;
 
 use crate::composer::Composer;
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::thread_view::ThreadView;
 use crate::ui::theme;
@@ -58,12 +60,12 @@ impl Render for ThreadPane {
                 div()
                     .p_3()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme(cx).muted_foreground)
                     .child(if !session.is_loading() {
-                        "This thread is no longer there."
+                        t("This thread is no longer there.")
                     } else {
-                        "Loading the thread…"
+                        t("Loading the thread…")
                     }),
             );
         }

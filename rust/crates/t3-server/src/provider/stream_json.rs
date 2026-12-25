@@ -145,7 +145,7 @@ impl StreamJsonClient {
         };
         let started =
             claude_process::spawn(&launch.command, &launch.args, cwd, launch.unit, |command| {
-                prepare(command, env)
+                prepare(command, env);
             });
         let (child, tree) = started.await.map_err(StreamError::Spawn)?;
         Self::read(child, tree)

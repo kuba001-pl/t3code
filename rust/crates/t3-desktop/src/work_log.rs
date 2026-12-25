@@ -5,6 +5,7 @@ mod ansi;
 mod body;
 pub mod command;
 pub mod detail;
+mod glyph;
 mod panel;
 pub mod replies;
 pub mod row;
@@ -20,9 +21,12 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::{Map, Value};
+use t3_client::store::ThreadDetail;
+use t3_client::t3_protocol::common::{RunId, RunStatus, ThreadId};
 use t3_client::t3_protocol::thread::{ItemStatus, TurnItem, TurnItemBody};
 use tables::Tool;
 
+use crate::i18n::t;
 use crate::timeline::display_path;
 
 /// `WorkLogToolLifecycleStatus`.
@@ -80,7 +84,7 @@ impl Action {
                 "Used device controls {n} times",
             ),
             Self::Search => ("Searched the web 1 time", "Searched the web {n} times"),
-            Self::FileSearch => ("Searched files", "Searched files"),
+            Self::FileSearch => (t("Searched files"), t("Searched files")),
             Self::CodeSearch => ("Searched code 1 time", "Searched code {n} times"),
             Self::Other => ("Used 1 tool", "Used {n} tools"),
             Self::Update => ("Received 1 update", "Received {n} updates"),
@@ -90,11 +94,7 @@ impl Action {
 }
 
 fn counted(count: usize, one: &str, many: &str) -> String {
-    if count == 1 {
-        one.to_owned()
-    } else {
-        many.replace("{n}", &count.to_string())
-    }
+    crate::i18n::counted_as(count, &count.to_string(), one, many)
 }
 
 pub fn kind(item: &TurnItem) -> &str {
@@ -338,13 +338,6 @@ fn t3_label(tool: &Tool, item: &TurnItem, phase: Phase) -> String {
     } else {
         phase
     };
-    let verb = match phase {
-        Phase::Completed => tool.completed.to_owned(),
-        Phase::Failed => format!("Failed to {}", tool.action.to_lowercase()),
-        Phase::Declined => format!("Declined to {}", tool.action.to_lowercase()),
-        Phase::Stopped => format!("Stopped {}", tool.running.to_lowercase()),
-        Phase::Running | Phase::Idle => tool.running.to_owned(),
-    };
     let number = matches!(
         tool.summary,
         "link-pr" | "unlink-pr" | "watch-pr" | "unwatch-pr"
@@ -352,14 +345,45 @@ fn t3_label(tool: &Tool, item: &TurnItem, phase: Phase) -> String {
     .then(|| dynamic(item))
     .flatten()
     .and_then(|(_, input)| change_request(input));
+    t3_sentence(tool, phase, number)
+}
+
+/// One message per tool with a branch per state (`t3ToolSentences.ts`); the web words the tools
+/// that have none in English.
+fn t3_sentence(tool: &Tool, phase: Phase, number: Option<(&str, u64)>) -> String {
+    let status = match phase {
+        Phase::Completed => "completed",
+        Phase::Failed => "failed",
+        Phase::Declined => "declined",
+        Phase::Stopped => "stopped",
+        Phase::Running | Phase::Idle => "inProgress",
+    };
+    let mut values = vec![("status", status.to_owned())];
+    let mut english = format!("{} {}", tool.running, tool.detail);
+    if let Some((change_request, number)) = number {
+        english = format!("{} {{changeRequest}} #{{number}}", tool.running);
+        values.push(("changeRequest", change_request.to_owned()));
+        values.push(("number", number.to_string()));
+    }
+    crate::i18n::chosen(&english, &values).unwrap_or_else(|| t3_english(tool, phase, number))
+}
+
+fn t3_english(tool: &Tool, phase: Phase, number: Option<(&str, u64)>) -> String {
+    let verb = match phase {
+        Phase::Completed => tool.completed.to_owned(),
+        Phase::Failed => format!("Failed to {}", tool.action.to_lowercase()),
+        Phase::Declined => format!("Declined to {}", tool.action.to_lowercase()),
+        Phase::Stopped => format!("Stopped {}", tool.running.to_lowercase()),
+        Phase::Running | Phase::Idle => tool.running.to_owned(),
+    };
     match number {
-        Some(number) => format!("{verb} {number}"),
+        Some((change_request, number)) => format!("{verb} {change_request} #{number}"),
         None => format!("{verb} {}", tool.detail),
     }
 }
 
 /// "PR #12" or "MR #12" from a call's `url` or `number`.
-fn change_request(input: &Value) -> Option<String> {
+fn change_request(input: &Value) -> Option<(&'static str, u64)> {
     let url = input.get("url").and_then(Value::as_str);
     let of = |url: &str, part: &str| -> Option<u64> {
         let (_, rest) = url.split_once(part)?;
@@ -369,12 +393,12 @@ fn change_request(input: &Value) -> Option<String> {
         rest[..end].parse().ok()
     };
     if let Some(number) = url.and_then(|url| of(url, "/merge_requests/")) {
-        return Some(format!("MR #{number}"));
+        return Some(("MR", number));
     }
     url.and_then(|url| of(url, "/pull/"))
         .or_else(|| input.get("number").and_then(Value::as_u64))
         .filter(|number| *number > 0)
-        .map(|number| format!("PR #{number}"))
+        .map(|number| ("PR", number))
 }
 
 /// `toolNameToken` of a plain tool name, for `classifyToolActivity`.
@@ -494,6 +518,169 @@ pub fn read_paths(item: &TurnItem) -> Vec<String> {
     paths
 }
 
+/// The picture a call opened (`viewedImagePathOf`): what the client could draw, by its name.
+pub fn viewed_image(item: &TurnItem) -> Option<String> {
+    let drawable = |path: &str| {
+        let path = path.trim();
+        let scheme = path.split_once("://").map(|(scheme, _)| scheme);
+        let lower = path.to_lowercase();
+        let known = [
+            ".avif", ".bmp", ".gif", ".ico", ".heic", ".heif", ".jfif", ".jpeg", ".jpg", ".png",
+            ".svg", ".tif", ".tiff", ".webp",
+        ];
+        (path.len() <= 4096
+            && !path.contains(['\r', '\n'])
+            && scheme
+                .is_none_or(|scheme| scheme.eq_ignore_ascii_case("file") || scheme.contains('/'))
+            && known.iter().any(|ending| lower.ends_with(ending)))
+        .then(|| path.to_owned())
+    };
+    if let Some(path) = text(item, "viewedImagePath") {
+        return drawable(path);
+    }
+    match read_paths(item).as_slice() {
+        [path] if action(item) == Action::Read => drawable(path),
+        _ => None,
+    }
+}
+
+/// Where the path a call was given leads (`resolveViewedImageAsset`), and the file's name.
+pub fn image_file(path: &str, root: &str) -> Option<(String, String)> {
+    let full = if path
+        .get(..5)
+        .is_some_and(|start| start.eq_ignore_ascii_case("file:"))
+    {
+        let file = url::Url::parse(path).ok()?.to_file_path().ok()?;
+        file.to_string_lossy().into_owned()
+    } else if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
+        path.to_owned()
+    } else if path.starts_with("~/") {
+        return None;
+    } else {
+        let relative = path.strip_prefix("./").unwrap_or(path);
+        format!("{}/{relative}", root.trim_end_matches('/'))
+    };
+    let name = full.rsplit(['/', '\\']).next().unwrap_or(&full).to_owned();
+    Some((full, name))
+}
+
+/// `threadReadTarget`: the thread a `t3_thread_read` call reads, and the title it returned.
+pub fn thread_read(item: &TurnItem) -> Option<(ThreadId, Option<String>)> {
+    let name = text(item, "toolName")?;
+    if kind(item) != "dynamic_tool" || !name.ends_with("t3_thread_read") {
+        return None;
+    }
+    let fields = fields(item);
+    let input = fields.get("input").unwrap_or(&Value::Null);
+    let args = if input["args"].is_object() {
+        &input["args"]
+    } else {
+        input
+    };
+    let returned = fields.get("output").and_then(returned_thread);
+    let of = |value: &Value| trimmed(value).map(str::to_owned);
+    let asked = of(&args["threadId"]);
+    let returned_id = returned.as_ref().and_then(|thread| of(&thread["threadId"]));
+    let id = asked.or_else(|| returned_id.clone())?;
+    let title = returned
+        .filter(|_| returned_id.as_ref() == Some(&id))
+        .and_then(|thread| of(&thread["title"]));
+    Some((ThreadId::from(id), title))
+}
+
+/// The `thread` record of a tool's result, however the provider wrapped it.
+fn returned_thread(output: &Value) -> Option<Value> {
+    fn find(value: &Value, depth: usize) -> Option<Value> {
+        if depth > 5 {
+            return None;
+        }
+        match value {
+            Value::Object(record) => {
+                if let Some(thread) = record.get("thread").filter(|thread| thread.is_object()) {
+                    return Some(thread.clone());
+                }
+                ["structuredContent", "result", "content", "output", "text"]
+                    .iter()
+                    .find_map(|name| find(record.get(*name)?, depth + 1))
+            }
+            Value::Array(values) => values.iter().take(8).find_map(|of| find(of, depth + 1)),
+            Value::String(text)
+                if text.len() < 128 * 1024 && text.trim_start().starts_with('{') =>
+            {
+                find(&serde_json::from_str(text).ok()?, depth + 1)
+            }
+            _ => None,
+        }
+    }
+    find(output, 0)
+}
+
+/// `threadReadLabel`: what stands before the title, the title and what follows it.
+pub fn thread_read_label(item: &TurnItem, title: &str) -> [String; 3] {
+    let pieces = match phase(item) {
+        _ if failed(item) => crate::tr!("Failed to read thread “{}”", _ = title),
+        Phase::Completed => crate::tr!("Read thread “{}”", _ = title),
+        Phase::Declined => crate::tr!("Declined to read thread “{}”", _ = title),
+        Phase::Stopped => crate::tr!("Stopped reading thread “{}”", _ = title),
+        _ => crate::tr!("Reading thread “{}”", _ = title),
+    };
+    let (before, after) = pieces.split_once(title).unwrap_or((pieces.as_str(), ""));
+    [before.to_owned(), title.to_owned(), after.to_owned()]
+}
+
+/// `workspacePreparationRetryRunIds`: the run of `item`, when its worktree could not be prepared
+/// and may be tried again.
+pub fn retryable(item: &TurnItem, detail: &ThreadDetail) -> Option<RunId> {
+    let id = item.base.run_id.as_ref()?;
+    let run = detail.runs.iter().find(|run| run.id == *id)?;
+    let preparation = run.extra.get("workspacePreparation")?;
+    let mut own = detail
+        .rows
+        .iter()
+        .map(|row| &row.item)
+        .filter(|item| item.base.run_id.as_ref() == Some(id));
+    let may = match run.status {
+        RunStatus::Failed => own.any(prepares_no_workspace),
+        RunStatus::Interrupted => {
+            run.started_at.is_none()
+                && preparation["type"] == "worktree"
+                && own.any(|item| {
+                    matches!(&item.body, TurnItemBody::CommandExecution { input, .. }
+                        if input == "Preparing workspace")
+                        && item.base.status == ItemStatus::Interrupted
+                })
+        }
+        _ => false,
+    };
+    may.then(|| id.clone())
+}
+
+/// An error row about the workspace of its run.
+pub fn prepares_no_workspace(item: &TurnItem) -> bool {
+    kind(item) == "error"
+        && item.base.status == ItemStatus::Failed
+        && fields(item)
+            .get("failure")
+            .is_some_and(|failure| failure["code"] == "workspace_preparation_failed")
+}
+
+/// `mcpAppFromToolItem`: the server whose app came with a tool's result.
+pub fn app_server(item: &TurnItem) -> Option<String> {
+    let name = text(item, "toolName")?;
+    let output = fields(item).get("output")?;
+    let app = &output["t3McpApp"];
+    let (server, tool) = (app["server"].as_str()?, app["tool"].as_str()?);
+    let plain = |name: &str| -> String {
+        let fits = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+        name.chars()
+            .map(|c| if fits(c) { c } else { '_' })
+            .collect()
+    };
+    let own = name == format!("{server}.{tool}")
+        || name == format!("mcp__{}__{}", plain(server), plain(tool));
+    (own && app["attachmentId"].is_string()).then(|| server.to_owned())
+}
+
 /// The files an edit touched.
 pub fn changed_files(item: &TurnItem) -> Vec<String> {
     let changes = fields(item).get("changes").and_then(Value::as_array);
@@ -534,11 +721,11 @@ fn search_label(record: &Value) -> Option<String> {
             .find(|part| !part.is_empty() && *part != ".")
     });
     Some(match (query, glob, target) {
-        (Some(query), _, Some(target)) => format!("Searched {query} in {target}"),
-        (_, Some(glob), Some(target)) => format!("Searched files {glob} in {target}"),
-        (_, Some(glob), None) => format!("Searched files {glob}"),
-        (Some(query), None, None) => format!("Searched {query}"),
-        (None, None, Some(target)) => format!("Searched in {target}"),
+        (Some(query), _, Some(target)) => tr!("Searched {query} in {target}", query, target),
+        (_, Some(glob), Some(target)) => tr!("Searched files {glob} in {target}", glob, target),
+        (_, Some(glob), None) => tr!("Searched files {glob}", glob),
+        (Some(query), None, None) => tr!("Searched {query}", query),
+        (None, None, Some(target)) => tr!("Searched in {target}", target),
         (None, None, None) => return None,
     })
 }
@@ -565,11 +752,11 @@ fn dynamic_title(item: &TurnItem) -> Option<String> {
             .filter(|title| !title.eq_ignore_ascii_case("js") && !title.eq_ignore_ascii_case(name));
         return Some(match input.get("title").and_then(trimmed).or(own) {
             Some(title) => title.to_owned(),
-            None if drives_computer(item) => "Computer use".into(),
-            None => "Run JavaScript".into(),
+            None if drives_computer(item) => t("Computer use").into(),
+            None => t("Run JavaScript").into(),
         });
     }
-    skill(item).map(|(name, _)| format!("Skill: {name}"))
+    skill(item).map(|(name, _)| tr!("Skill: {name}", name))
 }
 
 /// `claudeSkillInvocation`: a skill's name and arguments.
@@ -650,9 +837,9 @@ fn error_label(item: &TurnItem) -> String {
     let limit = failure.is_some_and(|failure| failure["class"] == "usage_limit");
     let Some(retry) = fields(item).get("retry").filter(|retry| retry.is_object()) else {
         return if limit {
-            "Usage limit reached".into()
+            t("Usage limit reached").into()
         } else {
-            title(item).unwrap_or("Provider error").to_owned()
+            title(item).unwrap_or(t("Provider error")).to_owned()
         };
     };
     let attempt = retry["attempt"].as_u64().unwrap_or(0);
@@ -661,11 +848,19 @@ fn error_label(item: &TurnItem) -> String {
         None => attempt.to_string(),
     };
     match (item.base.status, limit) {
-        (ItemStatus::Running, _) => format!("Retrying provider ({progress})"),
-        (ItemStatus::Completed, _) => format!("Provider recovered ({progress} retries)"),
-        (ItemStatus::Failed, true) => format!("Usage limit reached after {progress} retries"),
-        (ItemStatus::Failed, false) => format!("Provider error after {progress} retries"),
-        _ => format!("Provider retry stopped ({progress})"),
+        (ItemStatus::Running, _) => tr!("Retrying provider ({progress})", progress),
+        (ItemStatus::Completed, _) => {
+            tr!("Provider recovered ({progress} retries)", attempt, progress)
+        }
+        (ItemStatus::Failed, true) => tr!(
+            "Usage limit reached after {progress} retries",
+            attempt,
+            progress
+        ),
+        (ItemStatus::Failed, false) => {
+            tr!("Provider error after {progress} retries", attempt, progress)
+        }
+        _ => tr!("Provider retry stopped ({progress})", progress),
     }
 }
 
@@ -680,8 +875,8 @@ fn tasks_label(item: &TurnItem) -> String {
         .and_then(|step| step["text"].as_str());
     let (done, total) = (with("completed").count(), steps.len());
     match current {
-        Some(current) => format!("Tasks {done}/{total} · {current}"),
-        None => format!("Tasks {done}/{total}"),
+        Some(current) => tr!("Tasks {done}/{total} · {current}", done, total, current),
+        None => tr!("Tasks {done}/{total}", done, total),
     }
 }
 
@@ -698,7 +893,7 @@ fn heading(text: &str) -> String {
                 .then(|| trimmed[..at].trim_end())
         })
         .unwrap_or(trimmed);
-    let mut chars = bare.chars();
+    let mut chars = crate::i18n::known(bare).unwrap_or(bare).chars();
     chars
         .next()
         .map(|first| first.to_uppercase().chain(chars).collect())
@@ -706,15 +901,24 @@ fn heading(text: &str) -> String {
 }
 
 /// `genericCommandStatusLabel` and the live row's "Running {program}".
-fn command_status(phase: Phase, what: &str) -> String {
-    let verb = match phase {
-        Phase::Running => "Running",
-        Phase::Failed => "Failed",
-        Phase::Declined => "Declined",
-        Phase::Stopped => "Stopped",
-        Phase::Completed | Phase::Idle => "Ran",
+fn command_status(phase: Phase, program: Option<&str>) -> String {
+    let Some(program) = program else {
+        return match phase {
+            Phase::Running => t("Running command"),
+            Phase::Failed => t("Failed command"),
+            Phase::Declined => t("Declined command"),
+            Phase::Stopped => t("Stopped command"),
+            Phase::Completed | Phase::Idle => t("Ran command"),
+        }
+        .to_owned();
     };
-    format!("{verb} {what}")
+    match phase {
+        Phase::Running => tr!("Running {program}", program),
+        Phase::Failed => tr!("Failed {program}", program),
+        Phase::Declined => tr!("Declined {program}", program),
+        Phase::Stopped => tr!("Stopped {program}", program),
+        Phase::Completed | Phase::Idle => tr!("Ran {program}", program),
+    }
 }
 
 /// `workEntryDisplayLabel`: what an entry says inside an opened group, and alone unless
@@ -728,7 +932,7 @@ pub fn label(item: &TurnItem, root: &str) -> String {
         TurnItemBody::Reasoning { text, .. } => {
             let line = thought_preview(text);
             if line.is_empty() {
-                title(item).unwrap_or("Thinking").to_owned()
+                title(item).unwrap_or(t("Thinking")).to_owned()
             } else {
                 line
             }
@@ -741,7 +945,7 @@ pub fn label(item: &TurnItem, root: &str) -> String {
                     {
                         title
                     }
-                    _ => command_status(phase(item), "command"),
+                    _ => command_status(phase(item), None),
                 }
             } else {
                 command::display(input)
@@ -752,8 +956,8 @@ pub fn label(item: &TurnItem, root: &str) -> String {
         }
         TurnItemBody::UserInputRequest { .. } => match answered_heading(item) {
             Some(heading) => heading,
-            None if fields(item).contains_key("questionAnswer") => titled("Answered questions"),
-            None => titled("Input requested"),
+            None if fields(item).contains_key("questionAnswer") => titled(t("Answered questions")),
+            None => titled(t("Input requested")),
         },
         TurnItemBody::Other(extra) => match kind(item) {
             "file_change" => {
@@ -761,22 +965,26 @@ pub fn label(item: &TurnItem, root: &str) -> String {
                 match files.split_first() {
                     Some((first, [])) => display_path(first, root),
                     Some((first, more)) => {
-                        format!("{} +{} more", display_path(first, root), more.len())
+                        tr!(
+                            "{path} +{count} more",
+                            path = display_path(first, root),
+                            count = more.len()
+                        )
                     }
-                    None => titled("File change"),
+                    None => titled(t("File change")),
                 }
             }
             "file_search" => title(item)
                 .map(str::to_owned)
                 .or_else(|| search_label(&Value::Object(extra.clone())))
-                .unwrap_or_else(|| "Searched files".into()),
+                .unwrap_or_else(|| t("Searched files").into()),
             "web_search" => match extra.get("patterns").and_then(Value::as_array) {
                 Some(patterns) if !patterns.is_empty() => patterns
                     .iter()
                     .filter_map(Value::as_str)
                     .collect::<Vec<_>>()
                     .join(", "),
-                _ => titled("Web search"),
+                _ => titled(t("Web search")),
             },
             "dynamic_tool" => {
                 let input = extra.get("input").unwrap_or(&Value::Null);
@@ -785,23 +993,29 @@ pub fn label(item: &TurnItem, root: &str) -> String {
                     Action::Read => {
                         let paths = read_paths(item);
                         Some(match paths.split_first() {
-                            Some((first, [])) => format!("Read {}", display_path(first, root)),
-                            Some((first, more)) => {
-                                format!("Read {} +{} more", display_path(first, root), more.len())
+                            Some((first, [])) => {
+                                tr!("Read {path}", path = display_path(first, root))
                             }
-                            None => "Read file".into(),
+                            Some((first, more)) => {
+                                tr!(
+                                    "Read {path} +{count} more",
+                                    path = display_path(first, root),
+                                    count = more.len()
+                                )
+                            }
+                            None => t("Read file").into(),
                         })
                     }
                     _ => None,
                 };
                 named
                     .or_else(|| dynamic_title(item))
-                    .unwrap_or_else(|| titled(text(item, "toolName").unwrap_or("Tool")))
+                    .unwrap_or_else(|| titled(text(item, "toolName").unwrap_or(t("Tool"))))
             }
             "system_notice" => text(item, "message").unwrap_or("").to_owned(),
             "error" => error_label(item),
             "todo_list" => tasks_label(item),
-            "thread_created" => "Created thread".into(),
+            "thread_created" => t("Created thread").into(),
             other => titled(&other.replace('_', " ")),
         },
         _ => titled(&kind(item).replace('_', " ")),
@@ -812,7 +1026,7 @@ pub fn label(item: &TurnItem, root: &str) -> String {
 pub fn lone_label(item: &TurnItem, root: &str) -> String {
     if is_reasoning(item) || t3_tool(item).is_some() {
         return match (label(item, root), is_reasoning(item)) {
-            (line, true) if line == "Thinking" => "Thought".into(),
+            (line, true) if line == t("Thinking") => t("Thought").into(),
             (line, _) => line,
         };
     }
@@ -823,7 +1037,7 @@ pub fn lone_label(item: &TurnItem, root: &str) -> String {
         return title;
     }
     if kind(item) == "web_search" {
-        return title(item).unwrap_or("Web search").to_owned();
+        return title(item).unwrap_or(t("Web search")).to_owned();
     }
     label(item, root)
 }
@@ -842,13 +1056,13 @@ pub fn live_label(item: &TurnItem, root: &str, active: bool) -> String {
             let line = thought_preview(text);
             match (line.is_empty(), phase) {
                 (false, _) => line,
-                (true, Phase::Running) => "Thinking".into(),
-                (true, _) => "Thought".into(),
+                (true, Phase::Running) => t("Thinking").into(),
+                (true, _) => t("Thought").into(),
             }
         }
         TurnItemBody::CommandExecution { input, .. } => {
             let program = command::program(input);
-            command_status(phase, program.as_deref().unwrap_or("command"))
+            command_status(phase, program.as_deref())
         }
         _ => label(item, root),
     }
@@ -1032,8 +1246,8 @@ pub fn summarize(items: &[&TurnItem]) -> String {
     let steps = steps(items);
     if steps.is_empty() {
         return match items.len() {
-            0 | 1 => "Thought".into(),
-            count => format!("Thought (×{count})"),
+            0 | 1 => t("Thought").into(),
+            count => tr!("Thought (×{count})", count),
         };
     }
     let mut groups: Vec<(Counted, Vec<&TurnItem>)> = Vec::new();
@@ -1071,10 +1285,9 @@ pub fn summarize(items: &[&TurnItem]) -> String {
         let count = names.len();
         let names = join(&names);
         clauses.push(if sources.iter().all(|(.., integration)| *integration) {
-            let s = if count == 1 { "" } else { "s" };
-            format!("Used {names} integration{s}")
+            tr!("Used {names} integrations", count, names)
         } else {
-            format!("Used {names}")
+            tr!("Used {names}", names)
         });
     }
     let mut shown = sourced;
@@ -1092,6 +1305,10 @@ pub fn summarize(items: &[&TurnItem]) -> String {
         ));
     }
     for clause in clauses.iter_mut().skip(1) {
+        // German writes nouns with a capital inside a sentence too.
+        if crate::i18n::language() == "de" && !starts_without_noun(clause) {
+            continue;
+        }
         let mut chars = clause.chars();
         if let Some(first) = chars.next() {
             *clause = first.to_lowercase().chain(chars).collect();
@@ -1100,12 +1317,30 @@ pub fn summarize(items: &[&TurnItem]) -> String {
     join(&clauses)
 }
 
+/// `lowercaseGermanLead`: the first words of German clauses that are no nouns.
+fn starts_without_noun(clause: &str) -> bool {
+    const LEADS: &[&str] = &[
+        "An",
+        "Auf",
+        "Nach",
+        "Beobachtet",
+        "Eingereihte",
+        "Geplante",
+        "Offene",
+        "Verknüpft",
+        "Verknüpfte",
+        "Versucht",
+        "Set",
+    ];
+    LEADS.contains(&clause.split_whitespace().next().unwrap_or_default())
+}
+
 fn join(items: &[String]) -> String {
     match items {
         [] => String::new(),
         [one] => one.clone(),
-        [one, two] => format!("{one} and {two}"),
-        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+        [one, two] => tr!("{first} and {second}", first = one, second = two),
+        [rest @ .., last] => tr!("{first}, and {last}", first = rest.join(", "), last),
     }
 }
 
@@ -1163,7 +1398,7 @@ fn answered_heading(item: &TurnItem) -> Option<String> {
 }
 
 /// `(question, answer)` pairs of an answered request (`getQuestionAnswerHistory`).
-pub fn answers(item: &TurnItem) -> Vec<(String, String)> {
+pub fn answers(item: &TurnItem) -> Vec<(String, String, String)> {
     let TurnItemBody::UserInputRequest {
         questions, extra, ..
     } = &item.body
@@ -1179,7 +1414,7 @@ pub fn answers(item: &TurnItem) -> Vec<(String, String)> {
                 .and_then(|answers| answers.get(&question.id))
                 .map(answer_text)
                 .unwrap_or_default();
-            (question.question.clone(), text)
+            (question.id.clone(), question.question.clone(), text)
         })
         .collect()
 }
@@ -1202,7 +1437,7 @@ fn answer_text(value: &Value) -> String {
 pub fn answer_preview(item: &TurnItem) -> Option<String> {
     let line = answers(item)
         .into_iter()
-        .map(|(_, answer)| one_line(&answer))
+        .map(|(_, _, answer)| one_line(&answer))
         .filter(|answer| !answer.is_empty())
         .collect::<Vec<_>>()
         .join(" · ");
@@ -1270,6 +1505,25 @@ mod tests {
         assert_eq!(summarize(&[&thought, &thought]), "Thought (×2)");
         assert_eq!(summary_icon(&[&ls, &thought]), "terminal");
         assert_eq!(summary_icon(&[&ls, &read]), "hammer");
+    }
+
+    /// The translated messages are found by one state's English, so the others must agree too.
+    #[test]
+    fn each_tool_finds_its_own_sentence() {
+        for tool in tables::TOOLS {
+            for phase in [
+                Phase::Running,
+                Phase::Completed,
+                Phase::Failed,
+                Phase::Declined,
+                Phase::Stopped,
+            ] {
+                assert_eq!(
+                    t3_sentence(tool, phase, None),
+                    t3_english(tool, phase, None)
+                );
+            }
+        }
     }
 
     #[test]

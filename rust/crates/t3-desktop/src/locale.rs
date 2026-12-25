@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 
 type Date = (Option<i64>, i64, i64);
 
+#[derive(Clone, Copy)]
 struct Locale {
     date: &'static str,
     /// A day without its year.
@@ -106,11 +107,14 @@ fn times() -> &'static Locale {
     TIMES.get_or_init(|| of(&name()))
 }
 
-/// The locale of the app's own words (`resolveWebLocaleSelection`): English, as its region
-/// writes it where the system is an English one.
-fn words() -> &'static Locale {
-    static WORDS: OnceLock<Locale> = OnceLock::new();
-    WORDS.get_or_init(|| of(&english(system())))
+/// The locale of the app's own words (`resolveWebLocaleSelection`): the language on screen, and
+/// English as its region writes it where the system is an English one.
+fn words() -> Locale {
+    static ENGLISH: OnceLock<Locale> = OnceLock::new();
+    match crate::i18n::language() {
+        "en" => *ENGLISH.get_or_init(|| of(&english(system()))),
+        language => of(language),
+    }
 }
 
 fn english(system: String) -> String {

@@ -6,10 +6,12 @@ use std::rc::Rc;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, ElementId, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, deferred, div, px,
+    StatefulInteractiveElement, Styled, deferred, div,
 };
 use serde_json::Value;
 
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon};
 
@@ -28,14 +30,14 @@ pub const ORDER: [&str; 8] = [
 /// `pullRequestReactionName`.
 fn name(content: &str) -> &'static str {
     match content {
-        "thumbs-up" => "Thumbs up",
-        "thumbs-down" => "Thumbs down",
-        "laugh" => "Laugh",
-        "hooray" => "Hooray",
-        "confused" => "Confused",
-        "heart" => "Heart",
-        "rocket" => "Rocket",
-        _ => "Eyes",
+        "thumbs-up" => t("thumbs up"),
+        "thumbs-down" => t("thumbs down"),
+        "laugh" => t("laugh"),
+        "hooray" => t("hooray"),
+        "confused" => t("confused"),
+        "heart" => t("heart"),
+        "rocket" => t("rocket"),
+        _ => t("eyes"),
     }
 }
 
@@ -73,12 +75,12 @@ pub fn bar<T: 'static>(
             .flex_none()
             .items_center()
             .gap_1()
-            .h(px(24.))
+            .h(dp(24.))
             .px_2()
             .rounded_full()
             .border_1()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
     };
     let hover_border = theme.primary.opacity(0.6);
     let mut row = div().flex().flex_wrap().items_center().gap_1();
@@ -131,8 +133,8 @@ pub fn bar<T: 'static>(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(28.))
-                    .rounded(px(6.))
+                    .size(dp(28.))
+                    .rounded(dp(6.))
                     .text_base()
                     .cursor_pointer()
                     .when(reacted, |b| b.bg(theme.primary.opacity(0.1)))
@@ -146,7 +148,7 @@ pub fn bar<T: 'static>(
                 crate::settings::widgets::tabbed(button, theme)
             });
             deferred(
-                div().absolute().bottom(px(28.)).left_0().child(
+                div().absolute().bottom(dp(28.)).left_0().child(
                     // `padding="compact"`: py-2 and a 12px inline inset.
                     crate::menu::popover(theme)
                         .id(ElementId::Name(format!("{id}-picker").into()))
@@ -155,7 +157,7 @@ pub fn bar<T: 'static>(
                         .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                             set_open(this, None, cx);
                         }))
-                        .child(div().flex().items_center().gap(px(2.)).children(buttons)),
+                        .child(div().flex().items_center().gap(dp(2.)).children(buttons)),
                 ),
             )
             .with_priority(1)
@@ -166,16 +168,16 @@ pub fn bar<T: 'static>(
                 .relative()
                 .child(
                     pill(format!("{id}-add"))
-                        .px(px(6.))
+                        .px(dp(6.))
                         .border_color(theme.border.opacity(0.7))
                         .text_color(muted)
                         .cursor_pointer()
                         .hover(move |style| style.border_color(hover_border))
-                        .tip("Add a reaction")
+                        .tip(t("Add a reaction"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             set_open(this, (!open).then(|| key.clone()), cx);
                         }))
-                        .child(icon("smile-plus", px(14.), muted)),
+                        .child(icon("smile-plus", dp(14.), muted)),
                 )
                 .children(picker),
         );

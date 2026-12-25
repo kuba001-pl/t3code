@@ -10,17 +10,20 @@ use std::time::Duration;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext, Bounds, ClipboardItem, Context, CursorStyle, Entity, EventEmitter,
-    FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent,
-    ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div,
-    fill, img, point, px, rgba, size,
+    AnyElement, AppContext, Bounds, Context, CursorStyle, Entity, EventEmitter, FocusHandle,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent, ScrollHandle,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div, fill, img, point,
+    px, rgba, size,
 };
 use t3_preview::find::match_runs;
 use t3_preview::protocol::{Failure, LinkTarget, PageText, Reply, Request};
 
+use super::text_layer::{Spot, TextLayer};
 use super::worker::{OPEN_TIME, REQUEST_TIME, Worker};
-use super::{border, scroll_key, texture, tool};
+use super::{border, explained, scroll_key, texture, tool};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::ghost_button;
 use crate::theme::Theme;
 use crate::ui::{css_shadow, theme};
@@ -58,14 +61,6 @@ struct Page {
     image: Arc<RenderImage>,
 }
 
-/// A character of a page: its run and its place in the run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Caret {
-    page: usize,
-    run: usize,
-    at: usize,
-}
-
 struct Find {
     input: Entity<InputState>,
     query: String,
@@ -86,7 +81,7 @@ pub struct PdfView {
     ratios: Vec<f32>,
     zoom: Option<f32>,
     pages: HashMap<usize, Page>,
-    texts: HashMap<usize, Rc<PageText>>,
+    layer: TextLayer,
     /// What each page is being drawn at.
     drawing: HashMap<usize, (u32, Task<()>)>,
     reading: HashMap<usize, Task<()>>,
@@ -96,9 +91,6 @@ pub struct PdfView {
     viewport: Rc<Cell<Bounds<Pixels>>>,
     scroll: ScrollHandle,
     find: Option<Find>,
-    selection: Option<(Caret, Caret)>,
-    selecting: bool,
-    over_text: bool,
     focus: FocusHandle,
 }
 
@@ -164,7 +156,7 @@ impl PdfView {
             ratios,
             zoom: place.and_then(|place| place.zoom),
             pages: HashMap::new(),
-            texts: HashMap::new(),
+            layer: TextLayer::default(),
             drawing: HashMap::new(),
             reading: HashMap::new(),
             laid: 0.,
@@ -172,9 +164,6 @@ impl PdfView {
             viewport: Rc::default(),
             scroll: ScrollHandle::new(),
             find: None,
-            selection: None,
-            selecting: false,
-            over_text: false,
             focus: cx.focus_handle(),
         }
     }
@@ -296,10 +285,7 @@ impl PdfView {
         }
         self.drawing.retain(|page, _| near(*page));
         self.reading.retain(|page, _| near(*page));
-        let selected = |page: &usize| {
-            (self.selection).is_some_and(|(a, b)| (a.min(b).page..=a.max(b).page).contains(page))
-        };
-        self.texts.retain(|page, _| near(*page) || selected(page));
+        self.layer.keep(near);
         let mut pages: Vec<usize> = (0..self.ratios.len()).filter(|page| near(*page)).collect();
         // What shows comes first.
         pages.sort_by_key(|page| offsets[page + 1] < top || offsets[*page] > top + height);
@@ -314,7 +300,7 @@ impl PdfView {
                 let task = self.draw(page, wanted, drawn.is_some(), cx);
                 self.drawing.insert(page, (wanted, task));
             }
-            if !self.texts.contains_key(&page) && !self.reading.contains_key(&page) {
+            if !self.layer.texts.contains_key(&page) && !self.reading.contains_key(&page) {
                 let task = self.read(page, cx);
                 self.reading.insert(page, task);
             }
@@ -335,13 +321,13 @@ impl PdfView {
                         texture(width, height, bytes)
                     }
                     Ok((Reply::Error { failure }, _)) => {
-                        cx.emit(Failed(failure.text()));
+                        cx.emit(Failed(explained(&failure)));
                         return;
                     }
                     _ => None,
                 };
                 let Some(image) = image else {
-                    cx.emit(Failed(Failure::PdfPage.text()));
+                    cx.emit(Failed(explained(&Failure::PdfPage)));
                     return;
                 };
                 if let Some(old) = this.pages.insert(index, Page { width, image }) {
@@ -362,7 +348,7 @@ impl PdfView {
                 _ => PageText::default(),
             };
             let _ = this.update(cx, |this, cx| {
-                this.texts.insert(index, Rc::new(text));
+                this.layer.texts.insert(index, Rc::new(text));
                 cx.notify();
             });
         })
@@ -376,7 +362,7 @@ impl PdfView {
             });
             return;
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in PDF"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Find in PDF")));
         input.update(cx, |input, cx| input.focus(window, cx));
         let typed = cx.subscribe(&input, |this, input, event: &InputEvent, cx| match event {
             InputEvent::Change => {
@@ -437,8 +423,8 @@ impl PdfView {
                 find.searching = false;
                 match answer {
                     Ok((Reply::Found { pages }, _)) => find.pages = pages,
-                    Ok((Reply::Error { failure }, _)) => find.error = Some(failure.text()),
-                    _ => find.error = Some("Could not search this PDF.".into()),
+                    Ok((Reply::Error { failure }, _)) => find.error = Some(explained(&failure)),
+                    _ => find.error = Some(t("Could not search this PDF.").into()),
                 }
                 if let Some(first) = find.pages.first().copied() {
                     this.show_page(first, cx);
@@ -457,8 +443,7 @@ impl PdfView {
         self.show_page(page, cx);
     }
 
-    /// The character at a place in the window. Without `near`, only one the pointer is over.
-    fn caret(&self, at: Point<Pixels>, near: bool) -> Option<Caret> {
+    fn spot(&self, at: Point<Pixels>) -> Option<Spot> {
         let bounds = self.viewport.get();
         let (_, width) = self.sizes();
         let offsets = offsets(&self.ratios, width);
@@ -467,143 +452,30 @@ impl PdfView {
         let page = offsets.partition_point(|top| *top <= y).saturating_sub(1);
         let page = page.min(self.ratios.len().saturating_sub(1));
         let height = width * self.ratios.get(page)?;
-        let (x, y) = ((x - self.left(width)) / width, (y - offsets[page]) / height);
-        let text = self.texts.get(&page)?;
-        let outside =
-            |at: f32, start: f32, length: f32| (start - at).max(at - start - length).max(0.);
-        let far = |[left, top, wide, tall]: [f32; 4]| {
-            // Lines count more than the distance along one.
-            outside(y, top, tall) * height * 8. + outside(x, left, wide) * width
-        };
-        let runs = text.runs.iter().enumerate();
-        let (run, distance) = runs
-            .map(|(index, run)| (index, far(run.bounds)))
-            .min_by(|a, b| a.1.total_cmp(&b.1))?;
-        if !near && distance > 0. {
-            return None;
-        }
-        let [left, _, wide, _] = text.runs[run].bounds;
-        let within = (x - left) / wide.max(f32::EPSILON);
-        let edges = &text.runs[run].edges;
-        let mut start = 0.;
-        let at = edges.iter().position(|edge| {
-            let middle = f32::midpoint(start, *edge);
-            start = *edge;
-            within < middle
-        });
-        Some(Caret {
+        Some(Spot {
             page,
-            run,
-            at: at.unwrap_or(edges.len()),
+            x: (x - self.left(width)) / width,
+            y: (y - offsets[page]) / height,
+            width,
+            height,
         })
-    }
-
-    /// The selected part of a run, as character places.
-    fn selected(&self, page: usize, run: usize, length: usize) -> Option<(usize, usize)> {
-        let (a, b) = self.selection?;
-        let (start, end) = (a.min(b), a.max(b));
-        let here = (page, run);
-        if here < (start.page, start.run) || here > (end.page, end.run) {
-            return None;
-        }
-        let from = if here == (start.page, start.run) {
-            start.at
-        } else {
-            0
-        };
-        let to = if here == (end.page, end.run) {
-            end.at
-        } else {
-            length
-        };
-        (from < to).then_some((from, to))
-    }
-
-    fn select_all(&mut self, cx: &mut Context<Self>) {
-        let first = self.texts.iter().filter(|(_, text)| !text.runs.is_empty());
-        let pages: Vec<usize> = first.map(|(page, _)| *page).collect();
-        let (Some(first), Some(last)) = (pages.iter().min(), pages.iter().max()) else {
-            return;
-        };
-        let runs = &self.texts[last].runs;
-        let start = Caret {
-            page: *first,
-            run: 0,
-            at: 0,
-        };
-        let end = Caret {
-            page: *last,
-            run: runs.len() - 1,
-            at: runs[runs.len() - 1].edges.len(),
-        };
-        self.selection = Some((start, end));
-        cx.notify();
-    }
-
-    fn copy(&self, cx: &mut Context<Self>) {
-        let mut pages: Vec<_> = self.texts.iter().collect();
-        pages.sort_by_key(|(page, _)| **page);
-        let mut copied = String::new();
-        for (page, text) in pages {
-            for (index, run) in text.runs.iter().enumerate() {
-                let Some((from, to)) = self.selected(*page, index, run.edges.len()) else {
-                    continue;
-                };
-                copied.extend(run.text.chars().skip(from).take(to - from));
-                if run.ends_line && to == run.edges.len() {
-                    copied.push('\n');
-                }
-            }
-        }
-        if !copied.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(copied.trim_end().to_owned()));
-        }
     }
 
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        let caret = self.caret(event.position, false);
-        self.selecting = caret.is_some();
-        self.selection = caret.map(|caret| (caret, caret));
-        if event.click_count > 1
-            && let Some(caret) = caret
-            && let Some(text) = self.texts.get(&caret.page)
-        {
-            // A double click takes the word.
-            let chars: Vec<char> = text.runs[caret.run].text.chars().collect();
-            let word = |c: &char| c.is_alphanumeric() || *c == '_';
-            let at = caret.at.min(chars.len());
-            let before = chars[..at].iter().rev().take_while(|c| word(c)).count();
-            let after = chars[at..].iter().take_while(|c| word(c)).count();
-            let whole = |at| Caret { at, ..caret };
-            self.selection = Some((whole(at - before), whole(at + after)));
-            self.selecting = false;
-        }
+        self.layer
+            .press(self.spot(event.position), event.click_count);
         cx.notify();
     }
 
     fn drag(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.selecting {
-            let caret = self.caret(event.position, true);
-            if let (Some(caret), Some((_, end))) = (caret, &mut self.selection)
-                && *end != caret
-            {
-                *end = caret;
-                cx.notify();
-            }
-            return;
-        }
-        let over = self.caret(event.position, false).is_some();
-        if over != self.over_text {
-            self.over_text = over;
+        if self.layer.drag(self.spot(event.position)) {
             cx.notify();
         }
     }
 
     fn release(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.selecting = false;
-        if self.selection.is_some_and(|(a, b)| a == b) {
-            self.selection = None;
+        if self.layer.release() {
             cx.notify();
         }
     }
@@ -622,11 +494,11 @@ impl PdfView {
             }
             _ if !self.focus.is_focused(window) => false,
             "a" if command => {
-                self.select_all(cx);
+                self.layer.select_all();
                 true
             }
-            "c" if command && self.selection.is_some() => {
-                self.copy(cx);
+            "c" if command && self.layer.has_selection() => {
+                self.layer.copy(cx);
                 true
             }
             _ => scroll_key(event, &self.scroll),
@@ -642,7 +514,7 @@ impl PdfView {
             return;
         }
         cx.stop_propagation();
-        let delta = f32::from(event.delta.pixel_delta(px(16.)).y).clamp(-25., 25.);
+        let delta = f32::from(event.delta.pixel_delta(dp(16.)).y).clamp(-25., 25.);
         let (scale, _) = self.sizes();
         let next = (scale * (delta / 100.).exp()).clamp(ZOOM.0, ZOOM.1);
         if (next - scale).abs() > f32::EPSILON {
@@ -653,9 +525,14 @@ impl PdfView {
     fn toolbar(&self, page: usize, theme: &Theme, cx: &Context<Self>) -> AnyElement {
         let count = self.ratios.len();
         let (scale, _) = self.sizes();
-        let noun = if count == 1 { "page" } else { "pages" };
+        let current = page + 1;
+        let place = if count == 1 && crate::i18n::language() == "en" {
+            format!("{current} / 1 page")
+        } else {
+            tr!("{current} / {count} pages", current, count)
+        };
         let label = match self.zoom {
-            None => "Fit width".to_owned(),
+            None => t("Fit width").to_owned(),
             Some(_) => format!("{}%", (scale * 100.).round()),
         };
         let (back, next) = (page > 0, page + 1 < count);
@@ -666,31 +543,25 @@ impl PdfView {
             .flex_wrap()
             .items_center()
             .gap_y_1()
-            .min_h(px(40.))
+            .min_h(dp(40.))
             .px_1()
             .py_1()
             .border_b_1()
             .border_color(border(theme))
             .text_xs()
+            .child(div().mr_auto().px_1().whitespace_nowrap().child(place))
             .child(
-                div()
-                    .mr_auto()
-                    .px_1()
-                    .whitespace_nowrap()
-                    .child(format!("{} / {count} {noun}", page + 1)),
-            )
-            .child(
-                tool("pdf-back", "chevron-up", "Previous page", back, theme).when(back, |b| {
+                tool("pdf-back", "chevron-up", t("Previous page"), back, theme).when(back, |b| {
                     b.on_click(cx.listener(|this, _, window, cx| this.step_page(-1, window, cx)))
                 }),
             )
             .child(
-                tool("pdf-next", "chevron-down", "Next page", next, theme).when(next, |b| {
+                tool("pdf-next", "chevron-down", t("Next page"), next, theme).when(next, |b| {
                     b.on_click(cx.listener(|this, _, window, cx| this.step_page(1, window, cx)))
                 }),
             )
             .child(
-                tool("pdf-smaller", "minus", "Zoom out", smaller, theme).when(smaller, |b| {
+                tool("pdf-smaller", "minus", t("Zoom out"), smaller, theme).when(smaller, |b| {
                     b.on_click(cx.listener(|this, _, window, cx| this.step_zoom(-1., window, cx)))
                 }),
             )
@@ -699,12 +570,12 @@ impl PdfView {
                     .on_click(cx.listener(|this, _, _, cx| this.set_zoom(None, None, cx))),
             )
             .child(
-                tool("pdf-larger", "plus", "Zoom in", larger, theme).when(larger, |b| {
+                tool("pdf-larger", "plus", t("Zoom in"), larger, theme).when(larger, |b| {
                     b.on_click(cx.listener(|this, _, window, cx| this.step_zoom(1., window, cx)))
                 }),
             )
             .children(self.save.clone().map(|save| {
-                tool("pdf-save", "download", "Save file", true, theme)
+                tool("pdf-save", "download", t("Save file"), true, theme)
                     .on_click(move |_, _, cx| save(cx))
             }))
             .into_any_element()
@@ -712,7 +583,7 @@ impl PdfView {
 
     fn find_box(&self, find: &Find, theme: &Theme, cx: &Context<Self>) -> AnyElement {
         let count = if find.searching {
-            "Searching…".to_owned()
+            t("Searching…").to_owned()
         } else {
             let at = if find.pages.is_empty() {
                 0
@@ -727,7 +598,7 @@ impl PdfView {
             .absolute()
             .top_2()
             .right_3()
-            .w(px(288.))
+            .w(dp(288.))
             .max_w_full()
             .child(
                 super::find_field(&find.input, theme)
@@ -757,7 +628,7 @@ impl PdfView {
                 div()
                     .mt_1()
                     .p_2()
-                    .rounded(px(8.))
+                    .rounded(dp(8.))
                     .bg(theme.popover)
                     .text_xs()
                     .text_color(theme.destructive)
@@ -776,7 +647,7 @@ impl PdfView {
         cx: &Context<Self>,
     ) -> AnyElement {
         let height = width * self.ratios[index];
-        let text = self.texts.get(&index).cloned();
+        let text = self.layer.texts.get(&index).cloned();
         let query = self.find.as_ref().map_or("", |find| find.query.as_str());
         let hits = match &text {
             Some(text) if !query.trim().is_empty() => match_runs(&text.runs, query),
@@ -786,16 +657,12 @@ impl PdfView {
         let mut marks: Vec<([f32; 4], u32)> = Vec::new();
         let runs = text.iter().flat_map(|text| text.runs.iter().enumerate());
         for (at, run) in runs {
-            let [x, y, w, h] = run.bounds;
             if hits.get(at) == Some(&true) {
                 marks.push((run.bounds, 0xff_c8_00_66));
             }
-            if let Some((from, to)) = self.selected(index, at, run.edges.len()) {
-                let start = if from == 0 { 0. } else { run.edges[from - 1] };
-                let end = run.edges[to - 1];
-                marks.push(([x + w * start, y, w * (end - start), h], 0x4a_90_e2_66));
-            }
         }
+        let selected = self.layer.marks(index).into_iter();
+        marks.extend(selected.map(|mark| (mark, 0x4a_90_e2_66)));
         let links = text.iter().flat_map(|text| text.links.iter().enumerate());
         let links = links.map(|(at, link)| {
             let [x, y, w, h] = link.bounds;
@@ -812,6 +679,7 @@ impl PdfView {
                 .on_click(cx.listener(move |this, _, _, cx| match &target {
                     LinkTarget::Url(url) => cx.open_url(url),
                     LinkTarget::Page(page) => this.show_page(*page, cx),
+                    LinkTarget::Bookmark(_) => {}
                 }))
         });
         div()
@@ -932,7 +800,7 @@ impl Render for PdfView {
                             .min_h_0()
                             .overflow_scroll()
                             .track_scroll(&self.scroll)
-                            .when(self.over_text, |area| area.cursor(CursorStyle::IBeam))
+                            .when(self.layer.over_text, |area| area.cursor(CursorStyle::IBeam))
                             .on_scroll(cx.listener(Self::wheel))
                             .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
                             .on_mouse_move(cx.listener(Self::drag))

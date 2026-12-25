@@ -2,19 +2,26 @@
 
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::Value;
 
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Page, SettingsView, page_section, title};
 use crate::theme::Theme;
 use crate::ui::Tipped as _;
 
-const CLEANUP_UNSUPPORTED: &str = "Update the selected environments to use storage cleanup, or choose a machine that supports it.";
+pub const CLEANUP_UNSUPPORTED: &str = "Update the selected environments to use storage cleanup, or choose a machine that supports it.";
 
 /// `StorageCleanupUnavailable`: the notice above an empty group.
-pub fn cleanup_unavailable(id: &str, heading: &str, theme: &Theme) -> AnyElement {
+pub fn cleanup_unavailable(
+    id: &str,
+    heading: &str,
+    reason: &'static str,
+    theme: &Theme,
+) -> AnyElement {
     widgets::section(
         id.to_owned(),
         heading.to_owned(),
@@ -27,66 +34,33 @@ pub fn cleanup_unavailable(id: &str, heading: &str, theme: &Theme) -> AnyElement
             .child(
                 div()
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .text_color(theme.muted_foreground)
-                    .child(CLEANUP_UNSUPPORTED),
+                    .child(t(reason)),
             )
-            .child(widgets::group(Vec::new(), theme).h(px(2.))),
+            .child(widgets::group(Vec::new(), theme).h(dp(2.))),
         theme,
     )
     .into_any_element()
 }
 
-/// Worktree cleanup rows where the server supports storage cleanup.
-pub fn worktree_cleanup_rows(
-    view: &mut SettingsView,
-    theme: &Theme,
-    cx: &mut Context<SettingsView>,
-) -> AnyElement {
-    let cleanup = view.value("storageCleanup", cx);
-    let on = |key: &str| cleanup[key].as_bool() == Some(true);
-    let toggle = |key: &'static str, current: bool| {
-        move |this: &mut SettingsView, cx: &mut Context<SettingsView>| {
-            this.update_server(
-                serde_json::json!({ "storageCleanup": { key: !current } }),
-                cx,
-            );
-        }
-    };
-    let rows = [
-        ("worktreeOnDelete", "Delete worktrees with deleted threads"),
-        ("worktreeOnMerge", "Delete merged worktrees"),
-        ("worktreeUnchanged", "Delete unchanged worktrees"),
-    ];
-    div()
-        .flex()
-        .flex_col()
-        .children(rows.into_iter().map(|(key, label)| {
-            let current = on(key);
-            Row::new(label)
-                .control(view.switch(key, current, toggle(key, current), theme, cx))
-                .render(theme)
-        }))
-        .into_any_element()
-}
-
 pub fn render(
     view: &mut SettingsView,
     theme: &Theme,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     let updates = vec![
         view.switch_row(
             "provider-update-checks",
-            "Check installed provider CLIs for newer available versions and fetch model catalog updates. When off, new models may not appear.",
+            t("Check installed provider CLIs for newer available versions and fetch model catalog updates. When off, new models may not appear."),
             "enableProviderUpdateChecks",
             theme,
             cx,
         ),
         view.switch_row(
             "continue-threads-after-server-update",
-            "Automatically resume interrupted threads after an update, crash, or machine restart on the selected environments.",
+            t("Automatically resume interrupted threads after an update, crash, or machine restart on the selected environments."),
             "continueThreadsAfterServerUpdate",
             theme,
             cx,
@@ -95,33 +69,38 @@ pub fn render(
     let profile = view.str("backgroundActivityProfile", cx);
     let description = match profile.as_str() {
         "performance" => {
-            "Allows scoped background probes while any subscribed client remains connected."
+            t("Allows scoped background probes while any subscribed client remains connected.")
         }
-        "battery-saver" => "Also pauses background probes when the host or client is on battery.",
-        _ => "Pauses probes for idle clients, locked hosts, or low power mode.",
+        "battery-saver" => {
+            t("Also pauses background probes when the host or client is on battery.")
+        }
+        _ => t("Pauses probes for idle clients, locked hosts, or low power mode."),
     };
     let info = div()
         .id("background-policy-info")
         .flex()
         .items_center()
         .justify_center()
-        .size(px(20.))
-        .rounded(px(4.))
-        .child(crate::ui::icon("info", px(14.), theme.muted_foreground))
+        .size(dp(20.))
+        .rounded(dp(4.))
+        .child(crate::ui::icon("info", dp(14.), theme.muted_foreground))
         .tip(
-            "This shared policy gates background work such as Git refreshes and provider health probes after their individual intervals elapse.",
+            t("This shared policy gates background work such as Git refreshes and provider health probes after their individual intervals elapse."),
         );
     let background = vec![
         Row::new(title("background-activity"))
-            .reset(Some(info.into_any_element()))
+            .reset(crate::settings::lock::Saved {
+                marks: Some(info.into_any_element()),
+                locked: view.lock("backgroundActivityProfile", cx),
+            })
             .description(description)
             .control(view.select(
                 "background-activity",
                 &Value::from(profile.clone()),
                 super::choices(&[
-                    ("balanced", "Balanced"),
-                    ("performance", "Performance"),
-                    ("battery-saver", "Battery saver"),
+                    ("balanced", t("Balanced")),
+                    ("performance", t("Performance")),
+                    ("battery-saver", t("Battery saver")),
                 ]),
                 160.,
                 theme,
@@ -131,35 +110,45 @@ pub fn render(
             .render(theme),
         view.switch_row(
             "keep-awake-while-agents-work",
-            "Stop the computer from going to sleep while agents are working, and let it sleep once they finish. Closing a laptop lid still puts it to sleep.",
+            t("Stop the computer from going to sleep while agents are working, and let it sleep once they finish. Closing a laptop lid still puts it to sleep."),
             "keepAwakeWhileAgentsWork",
             theme,
             cx,
         ),
     ];
-    let artifacts = if view.capability("storageCleanup", cx) {
-        page_section(
-            "storage-artifacts",
-            "Artifacts and logs",
-            vec![worktree_cleanup_rows(view, theme, cx)],
-            theme,
-        )
+    // What a machine cleans up is not a project's to say.
+    let storage = if view.in_project() {
+        Vec::new()
     } else {
-        cleanup_unavailable("storage-artifacts", "Artifacts and logs", theme)
+        super::storage::sections(view, theme, window, cx)
     };
     let diagnostics = vec![
         Row::new(title("diagnostics"))
-            .description("Inspect processes, resource use, and logs on this environment.")
+            .description(t(
+                "Inspect processes, resource use, and logs on this environment.",
+            ))
             .control(
-                widgets::outline_button("view-diagnostics", None, "View diagnostics", false, theme)
-                    .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Diagnostics, cx))),
+                widgets::outline_button(
+                    "view-diagnostics",
+                    None,
+                    t("View diagnostics"),
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Diagnostics, cx))),
             )
             .render(theme),
     ];
-    vec![
-        page_section("updates", "Updates", updates, theme),
-        page_section("background", "Background activity", background, theme),
-        artifacts,
-        page_section("diagnostics-section", "Diagnostics", diagnostics, theme),
-    ]
+    let mut sections = vec![
+        page_section("updates", t("Updates"), updates, theme),
+        page_section("background", t("Background activity"), background, theme),
+    ];
+    sections.extend(storage);
+    sections.push(page_section(
+        "diagnostics-section",
+        t("Diagnostics"),
+        diagnostics,
+        theme,
+    ));
+    sections
 }

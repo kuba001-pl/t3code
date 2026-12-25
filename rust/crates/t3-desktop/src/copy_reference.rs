@@ -4,6 +4,7 @@
 use gpui_kit::{App, ClipboardItem};
 use t3_client::t3_protocol::shell::ThreadShell;
 
+use crate::i18n::{choice, t};
 use crate::session::{Selection, Session};
 use crate::toast::{Kind, Toast};
 
@@ -35,9 +36,9 @@ impl CopyTarget {
 
     pub fn pull_request(url: String) -> Self {
         let (title, copied) = if url.contains("/-/merge_requests/") {
-            ("Copy MR link", "MR link copied")
+            (choice("Copy PR link", "mr"), choice("PR link copied", "mr"))
         } else {
-            ("Copy PR link", "PR link copied")
+            (t("Copy PR link"), t("PR link copied"))
         };
         let terms = &[
             "copy",
@@ -53,22 +54,22 @@ impl CopyTarget {
 
     pub fn issue(url: String) -> Self {
         let terms = &["copy", "issue", "link", "url", "reference"];
-        Self::new("Copy issue link", "Issue link copied", terms, url)
+        Self::new(t("Copy issue link"), t("Issue link copied"), terms, url)
     }
 
     pub fn file(path: String) -> Self {
         let terms = &["copy", "file", "path", "link", "reference"];
-        Self::new("Copy file path", "File path copied", terms, path)
+        Self::new(t("Copy file path"), t("File path copied"), terms, path)
     }
 
     pub fn folder(path: String) -> Self {
         let terms = &["copy", "folder", "directory", "path", "files", "reference"];
-        Self::new("Copy folder path", "Folder path copied", terms, path)
+        Self::new(t("Copy folder path"), t("Folder path copied"), terms, path)
     }
 
     pub fn commit(sha: String) -> Self {
         let terms = &["copy", "commit", "sha", "hash", "diff", "reference"];
-        Self::new("Copy commit SHA", "Commit SHA copied", terms, sha)
+        Self::new(t("Copy commit SHA"), t("Commit SHA copied"), terms, sha)
     }
 
     /// `threadChipCopyTarget`.
@@ -80,7 +81,7 @@ impl CopyTarget {
         let terms = &["copy", "thread", "thread id", "link", "reference"];
         Self {
             description: title.to_owned(),
-            ..Self::new("Copy thread", "Thread copied", terms, link)
+            ..Self::new(t("Copy thread"), t("Thread copied"), terms, link)
         }
     }
 

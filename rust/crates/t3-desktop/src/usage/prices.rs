@@ -22,7 +22,9 @@ use super::price_table::{
 };
 use super::tabular;
 use crate::dialog::{self, Dismissed};
+use crate::i18n::t;
 use crate::menu;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::settings::widgets;
 use crate::theme::Theme;
@@ -112,15 +114,15 @@ fn targets(session: &Session) -> Vec<Target> {
                 aliases: held("usageModelAliases")
                     .filter(|_| machine.supports("usageModelAliases")),
                 unavailable: if !machine.is_connected() {
-                    Some("Offline")
+                    Some(t("Offline"))
                 } else if settings.is_null() {
-                    Some("Prices not loaded")
+                    Some(t("Prices not loaded"))
                 } else if machine.may("settings:write") {
                     None
                 } else if machine.grants.deny("settings:write") {
-                    Some("Read-only access")
+                    Some(t("Read-only access"))
                 } else {
-                    Some("Checking permissions…")
+                    Some(t("Checking permissions…"))
                 },
             }
         })
@@ -226,9 +228,9 @@ impl PriceDialog {
                         .any(|other| other.id != draft.id && other.model.trim() == model)
             };
             if model.is_empty() {
-                errors.insert(draft.id.clone(), Some("Enter a model ID.".into()));
+                errors.insert(draft.id.clone(), Some(t("Enter a model ID.").into()));
             } else if self.attempt.is_none() && again() {
-                let error = "This model already has a row. Edit its prices there.";
+                let error = t("This model already has a row. Edit its prices there.");
                 errors.insert(draft.id.clone(), Some(error.into()));
             } else if draft.only_model()
                 && let Some(error) = errors.get_mut(&draft.id)
@@ -319,7 +321,7 @@ impl PriceDialog {
             ..Default::default()
         };
         self.update(draft, cx);
-        let state = self.field((id, MODEL), "", "Model ID", window, cx);
+        let state = self.field((id, MODEL), "", t("Model ID"), window, cx);
         state.update(cx, |state, cx| state.focus(window, cx));
     }
 
@@ -341,7 +343,7 @@ impl PriceDialog {
                 continue;
             }
             let Some(target) = sheet.all.iter().find(|target| target.key == *key) else {
-                *outcome = Outcome::Failed("Environment removed".into());
+                *outcome = Outcome::Failed(t("Environment removed").into());
                 continue;
             };
             let changes = changes(target, &attempt.drafts);
@@ -349,7 +351,7 @@ impl PriceDialog {
                 .or_else(|| changes.errors.first().map(|(_, error)| error.clone()))
                 .or_else(|| {
                     (!changes.aliases.is_empty() && target.aliases.is_none())
-                        .then(|| "Update server to map models".into())
+                        .then(|| t("Update server to map models").into())
                 });
             *outcome = match refused {
                 Some(error) => Outcome::Failed(error),
@@ -381,7 +383,7 @@ impl PriceDialog {
                             let _ = view.update(cx, |view, cx| {
                                 let outcome = match result {
                                     Ok(_) => Outcome::Saved,
-                                    Err(_) => Outcome::Failed(FAILED.into()),
+                                    Err(_) => Outcome::Failed(t(FAILED).into()),
                                 };
                                 if let Some(attempt) = &mut view.attempt {
                                     attempt.set(key, outcome);
@@ -505,11 +507,11 @@ impl PriceDialog {
         let invalid = place.1 == MODEL && matches!(sheet.errors.get(&place.0), Some(Some(_)));
         let mono = place.1 >= PRICE;
         let field = widgets::field(&theme, None)
-            .h(px(30.))
+            .h(dp(30.))
             .w_full()
             .min_w_0()
             .px(px(1.))
-            .rounded(px(6.))
+            .rounded(dp(6.))
             .when(invalid, |field| {
                 field.border_color(theme.destructive.opacity(0.36))
             })
@@ -572,9 +574,9 @@ impl PriceDialog {
                 .id(("usage-price-offer", index))
                 .px_2()
                 .py_1()
-                .rounded(px(4.))
+                .rounded(dp(4.))
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .cursor_pointer()
                 .when(on == Some(index), |row| row.bg(accent).text_color(ink))
                 .hover(move |style| style.bg(accent).text_color(ink))
@@ -590,11 +592,11 @@ impl PriceDialog {
         });
         Some(
             deferred(
-                div().absolute().top(px(32.)).left_0().child(
+                div().absolute().top(dp(32.)).left_0().child(
                     crate::ui::popup(&theme)
                         .id("usage-price-offers")
-                        .min_w(px(180.))
-                        .max_h(px(208.))
+                        .min_w(dp(180.))
+                        .max_h(dp(208.))
                         .p_1()
                         .overflow_y_scroll()
                         .children(rows),
@@ -646,18 +648,18 @@ impl PriceDialog {
         let muted = theme.muted_foreground;
         let locked = self.pending() || sheet.staged.iter().any(|draft| !draft.only_model());
         let label = match &self.picked {
-            None => "All environments".to_owned(),
+            None => t("All environments").to_owned(),
             Some(_) => destination(&sheet.selected),
         };
         let ring = dialog::focus_ring(theme);
         let open = self.list_open && !locked;
         let trigger = widgets::outline_button("usage-prices-apply", None, label, false, theme)
-            .h(px(28.))
-            .px(px(9.))
-            .gap(px(6.))
+            .h(dp(28.))
+            .px(dp(9.))
+            .gap(dp(6.))
             .track_focus(&self.list)
             .focus_visible(move |style| style.shadow(vec![ring]))
-            .child(icon("chevron-down", px(14.), muted))
+            .child(icon("chevron-down", dp(14.), muted).mx(dp(widgets::ICON_INSET)))
             .map(|trigger| {
                 if locked {
                     return trigger.opacity(0.64).cursor_default();
@@ -701,7 +703,7 @@ impl PriceDialog {
             });
             let rows: Vec<AnyElement> = rows.collect();
             deferred(
-                div().absolute().top(px(32.)).left_0().child(
+                div().absolute().top(dp(32.)).left_0().child(
                     menu::surface(theme)
                         .id("usage-prices-machines")
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -709,7 +711,7 @@ impl PriceDialog {
                             cx.notify();
                         }))
                         .child(
-                            menu::checkbox("usage-prices-all", all, "All environments", theme)
+                            menu::checkbox("usage-prices-all", all, t("All environments"), theme)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.select(all.then(HashSet::new), cx);
                                 })),
@@ -735,18 +737,18 @@ impl PriceDialog {
                         div()
                             .flex_none()
                             .text_sm()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .font_weight(FontWeight::MEDIUM)
-                            .child("Apply to"),
+                            .child(t("Apply to")),
                     )
                     .child(div().relative().min_w_0().child(trigger).children(popup)),
             )
             .child(
                 div()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(muted)
-                    .child("USD / million tokens"),
+                    .child(t("USD / million tokens")),
             )
     }
 
@@ -763,15 +765,15 @@ impl PriceDialog {
         let (first, second) = (whole * 0.22, whole * 0.18);
         let price = (whole - first - second - 40.) / 4.;
         let widths = [first, second, price, price, price, price, 40.];
-        let labels = ["Model ID", "Map to"]
+        let labels = [t("Model ID"), t("Map to")]
             .into_iter()
-            .chain(FIELDS.iter().map(|(_, label, _)| *label));
+            .chain(FIELDS.iter().map(|(_, label, _)| t(label)));
         let add = small_button("usage-price-add", "plus", locked, &theme).when(!locked, |button| {
             button.on_click(cx.listener(|this, _, window, cx| this.add_row(window, cx)))
         });
         let head = div()
             .flex()
-            .h(px(40.))
+            .h(dp(40.))
             .items_center()
             .border_b_1()
             .border_color(theme.border)
@@ -780,7 +782,7 @@ impl PriceDialog {
                 (labels.zip(widths))
                     .map(|(label, width)| div().flex_none().w(px(width)).px_2().child(label)),
             )
-            .child(div().flex_none().w(px(40.)).px_2().child(add));
+            .child(div().flex_none().w(dp(40.)).px_2().child(add));
         let last = sheet.rows.len().saturating_sub(1);
         let rows: Vec<Div> = (sheet.rows.iter().enumerate())
             .map(|(index, row)| {
@@ -800,13 +802,13 @@ impl PriceDialog {
                 .py_8()
                 .text_color(theme.muted_foreground)
                 .child(if missing {
-                    "Some environment prices are unavailable."
+                    t("Some environment prices are unavailable.")
                 } else {
-                    "No custom prices or mappings. Add a row to set one."
+                    t("No custom prices or mappings. Add a row to set one.")
                 })
         });
         div()
-            .rounded(crate::theme::RADIUS)
+            .rounded(crate::theme::radius())
             .border_1()
             .border_color(theme.border)
             .child(
@@ -814,7 +816,7 @@ impl PriceDialog {
                     .id("usage-price-table")
                     .overflow_x_scroll()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .child(
                         div()
                             .w(px(whole))
@@ -840,7 +842,7 @@ impl PriceDialog {
         let cell = |at: usize| div().flex_none().w(px(widths[at])).p_2();
         let error = sheet.errors.get(&row.id).cloned().flatten();
         let model = if row.is_new {
-            self.cell(place(MODEL), &row.model, "Model ID", sheet, window, cx)
+            self.cell(place(MODEL), &row.model, t("Model ID"), sheet, window, cx)
         } else {
             div()
                 .when(row.removed, |model| model.text_color(muted).line_through())
@@ -862,11 +864,11 @@ impl PriceDialog {
                     .w(px(widths[1] + rest))
                     .p_2()
                     .text_color(muted)
-                    .child("Automatic pricing after saving"),
+                    .child(t("Automatic pricing after saving")),
             );
         } else {
             let hint = if row.is_new {
-                "Optional"
+                t("Optional")
             } else {
                 known.placeholder
             };
@@ -877,7 +879,7 @@ impl PriceDialog {
                     let known = price_cell(&sheet.selected, &row.model, field);
                     let (saved, hint) = match (row.is_new, optional) {
                         (false, _) => (known.value, known.placeholder),
-                        (true, true) => (String::new(), "Input rate"),
+                        (true, true) => (String::new(), t("Input rate")),
                         (true, false) => (String::new(), "0.00"),
                     };
                     let value = row.values[field].clone().unwrap_or(saved);
@@ -892,17 +894,17 @@ impl PriceDialog {
                         .w(px(rest))
                         .p_2()
                         .text_color(muted)
-                        .child(format!("Counted as {counted}")),
+                        .child(tr!("Counted as {}", _ = counted)),
                 );
             }
         }
         let locked = self.locked();
         let (glyph, tip) = if row.removed {
-            ("rotate-ccw", "Undo reset")
+            ("rotate-ccw", t("Undo reset"))
         } else if row.is_new {
-            ("x", "Remove row")
+            ("x", t("Remove row"))
         } else {
-            ("rotate-ccw", "Reset to automatic")
+            ("rotate-ccw", t("Reset to automatic"))
         };
         let id = SharedString::from(format!("usage-price-drop-{}", row.id));
         let edited = row.clone();
@@ -928,18 +930,23 @@ impl PriceDialog {
         let pending = self.pending();
         let failed = !pending && self.attempt.as_ref().is_some_and(Attempt::failed);
         let changed = !sheet.staged.is_empty();
-        let note = changed.then(|| format!("Changes apply to {}", destination(&sheet.selected)));
+        let note = changed.then(|| {
+            tr!(
+                "Changes apply to {destination}",
+                destination = destination(&sheet.selected)
+            )
+        });
         let discard = changed.then(|| {
             let label = if failed {
-                "Discard pending changes"
+                t("Discard pending changes")
             } else {
-                "Discard changes"
+                t("Discard changes")
             };
             let button = widgets::ghost_button("usage-prices-discard", None, None, 32., theme)
                 .w_auto()
-                .px(px(11.))
+                .px(dp(11.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .child(label);
             let button = dialog::focusable(button, &self.stops[0], theme);
             if pending {
@@ -952,11 +959,11 @@ impl PriceDialog {
             }))
         });
         let label = if pending {
-            "Saving…"
+            t("Saving…")
         } else if failed {
-            "Retry failed saves"
+            t("Retry failed saves")
         } else {
-            "Save changes"
+            t("Save changes")
         };
         let blocked =
             !failed && (!changed || !sheet.errors.is_empty() || sheet.selected.is_empty());
@@ -970,7 +977,7 @@ impl PriceDialog {
                 div()
                     .flex_1()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .children(note),
             )
@@ -983,7 +990,7 @@ impl PriceDialog {
 fn destination(selected: &[Target]) -> String {
     match selected {
         [only] => only.label.clone(),
-        several => format!("{} environments", several.len()),
+        several => tr!("{count} environments", count = several.len()),
     }
 }
 
@@ -1001,8 +1008,8 @@ fn small_button(
         .items_center()
         .justify_center()
         .size_6()
-        .rounded(crate::theme::RADIUS)
-        .child(icon(glyph, px(14.), theme.foreground.opacity(0.8)));
+        .rounded(crate::theme::radius())
+        .child(icon(glyph, dp(14.), theme.foreground.opacity(0.8)));
     if disabled {
         return button.opacity(0.64);
     }
@@ -1018,30 +1025,33 @@ impl Render for PriceDialog {
         let theme = theme(cx).clone();
         let muted = theme.muted_foreground;
         let sheet = self.sheet(cx);
-        let width = f32::from(window.viewport_size().width - px(32.)).min(WIDTH) - 50.;
+        let width = f32::from(window.viewport_size().width - dp(32.)).min(WIDTH) - 50.;
         let note = |text: String| {
             div()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(muted)
                 .child(text)
         };
         let table = if sheet.selected.is_empty() {
             let text = if sheet.all.is_empty() {
-                "Connect an environment to set model prices."
+                t("Connect an environment to set model prices.")
             } else {
-                "Select an environment to see and change its model prices."
+                t("Select an environment to see and change its model prices.")
             };
             vec![
                 note(text.into())
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .into_any_element(),
             ]
         } else {
-            let mut help = "Blank cache rates use the input price. Enter 0 for free tokens. A mapped model’s usage counts as the model it maps to.".to_owned();
+            let mut help = t("Blank cache rates use the input price. Enter 0 for free tokens. A mapped model’s usage counts as the model it maps to.").to_owned();
             if sheet.selected.len() > 1 {
-                help.push_str(" Mixed cells keep each environment’s rate until you edit them.");
+                help.push(' ');
+                help.push_str(t(
+                    "Mixed cells keep each environment’s rate until you edit them.",
+                ));
             }
             vec![
                 self.table(&sheet, width, window, cx),
@@ -1051,16 +1061,18 @@ impl Render for PriceDialog {
         let attempt = self.attempt.as_ref().map(|attempt| {
             let lines = attempt.machines.iter().map(|(_, label, outcome)| {
                 let (text, ink) = match outcome {
-                    Outcome::Failed(error) => (format!("Not saved · {error}"), theme.destructive),
-                    Outcome::Saved => ("Saved".to_owned(), muted),
-                    Outcome::Saving => ("Saving…".to_owned(), muted),
+                    Outcome::Failed(error) => {
+                        (tr!("Not saved · {error}", error), theme.destructive)
+                    }
+                    Outcome::Saved => (t("Saved").to_owned(), muted),
+                    Outcome::Saving => (t("Saving…").to_owned(), muted),
                 };
                 div()
                     .flex()
                     .justify_between()
                     .gap_3()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .child(
                         div()
                             .min_w_0()
@@ -1087,8 +1099,8 @@ impl Render for PriceDialog {
         dialog::Frame {
             id: "usage-price-dialog",
             width: WIDTH,
-            title: "Custom model prices".into(),
-            description: Some("Prices and mappings apply to all past and future usage on the environments you select.".into()),
+            title: t("Custom model prices").into(),
+            description: Some(t("Prices and mappings apply to all past and future usage on the environments you select.").into()),
             bare_footer: true,
             stops: self.tab_order(&sheet, cx),
             ..Default::default()

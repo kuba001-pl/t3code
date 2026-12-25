@@ -9,6 +9,7 @@ use gpui_kit::{
     px, rgb,
 };
 
+use crate::prefs::dp;
 use crate::prefs::{mono_font, ui_font};
 use crate::terminal::emulator::{Emulator, GridSize};
 use crate::terminal::paint;
@@ -65,7 +66,7 @@ pub fn prompt(theme: &Theme, family: &str, size: f32) -> AnyElement {
         .mb_2()
         .px_3()
         .py_2()
-        .rounded(px(8.))
+        .rounded(dp(8.))
         .border_1()
         .border_color(theme.border)
         .bg(theme.background)
@@ -190,7 +191,7 @@ pub fn code(theme: &Theme, family: &str, size: f32) -> AnyElement {
             ),
             Change::Added(n) => (n, Some(added), Some(added_word), added_ink, Some(added_ink)),
         };
-        let mut code = div().flex().flex_1().min_w_0().pl(px(8.));
+        let mut code = div().flex().flex_1().min_w_0().pl(dp(8.));
         let mut marked = div().flex();
         let mut in_mark = false;
         for (scope, text) in tokens {
@@ -214,18 +215,18 @@ pub fn code(theme: &Theme, family: &str, size: f32) -> AnyElement {
             }
         }
         if in_mark {
-            code = code.child(marked.when_some(word_bg, |span, bg| span.bg(bg).rounded(px(2.))));
+            code = code.child(marked.when_some(word_bg, |span, bg| span.bg(bg).rounded(dp(2.))));
         }
         div()
             .flex()
             .h(line_height)
             .items_center()
             .when_some(bg, Styled::bg)
-            .child(div().w(px(4.)).h_full().when_some(bar, Styled::bg))
+            .child(div().w(dp(4.)).h_full().when_some(bar, Styled::bg))
             .child(
                 div()
-                    .w(px(28.))
-                    .pr(px(4.))
+                    .w(dp(28.))
+                    .pr(dp(4.))
                     .flex()
                     .justify_end()
                     .text_color(ink)
@@ -244,28 +245,28 @@ pub fn code(theme: &Theme, family: &str, size: f32) -> AnyElement {
                 .flex()
                 .items_center()
                 .justify_between()
-                .h(px(42.))
-                .px(px(16.))
+                .h(dp(42.))
+                .px(dp(16.))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(dp(8.))
                         .font_family(ui_font())
                         .text_color(theme.foreground)
-                        .child(crate::ui::icon("diff-change", px(16.), hex(0x00_9f_ff)))
+                        .child(crate::ui::icon("diff-change", dp(16.), hex(0x00_9f_ff)))
                         .child("src/formatUser.ts"),
                 )
                 .child(
                     div()
                         .flex()
-                        .gap(px(8.))
+                        .gap(dp(8.))
                         .child(div().text_color(removed_ink).child("-1"))
                         .child(div().text_color(added_ink).child("+1")),
                 ),
         )
         .child(
-            div().pb(px(4.)).children(
+            div().pb(dp(4.)).children(
                 LINES
                     .iter()
                     .map(|(change, tokens)| row(*change, tokens).into_any_element()),
@@ -291,7 +292,7 @@ pub fn terminal(theme: &Theme) -> AnyElement {
     div()
         .mt_1()
         .mb_2()
-        .rounded(px(8.))
+        .rounded(dp(8.))
         .border_1()
         .border_color(theme.border)
         .overflow_hidden()
@@ -309,7 +310,7 @@ pub fn terminal(theme: &Theme) -> AnyElement {
                 },
             )
             .w_full()
-            .h(px(18. * TERMINAL_ROWS as f32 + 8.)),
+            .h(dp(18. * TERMINAL_ROWS as f32 + 8.)),
         )
         .into_any_element()
 }

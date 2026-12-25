@@ -4,12 +4,14 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Div, Entity, FontWeight, IntoElement, ParentElement, Render, SharedString,
-    Styled, Task, Window, div, px,
+    Styled, Task, Window, div,
 };
 use t3_client::t3_protocol::common::CreationSource;
 use t3_client::t3_protocol::shell::ThreadShell;
 
 use super::logic::is_active;
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::theme::Theme;
 use crate::time::{format_duration, now_ms, parse_iso_ms, until_next};
@@ -69,26 +71,25 @@ impl Render for BarStatus {
 /// `formatProviderSubagentStatus`.
 fn status_text(status: Option<&str>, seconds: Option<i64>) -> String {
     let Some(status) = status else {
-        return "Starting".into();
+        return t("Starting").into();
     };
     let label = match status {
-        "idle" => "Idle",
-        "waiting" => "Waiting",
-        "completed" => "Completed",
-        "interrupted" => "Interrupted",
-        "failed" => "Failed",
-        "cancelled" | "rolled_back" => "Cancelled",
-        _ => "Working",
-    };
-    let joint = match status {
-        "completed" => " in ",
-        _ if is_active(status) => " ",
-        _ => return label.into(),
+        "idle" => t("Idle"),
+        "waiting" => t("Waiting"),
+        "completed" => t("Completed"),
+        "interrupted" => t("Interrupted"),
+        "failed" => t("Failed"),
+        "cancelled" | "rolled_back" => t("Cancelled"),
+        _ => t("Working"),
     };
     #[allow(clippy::cast_precision_loss)]
-    match seconds {
-        Some(seconds) => format!("{label}{joint}{}", format_duration(seconds.max(1) as f64)),
-        None => label.into(),
+    let elapsed = seconds.map(|seconds| format_duration(seconds.max(1) as f64));
+    match elapsed {
+        Some(elapsed) if status == "completed" => {
+            tr!("{label} in {elapsed}", label, elapsed)
+        }
+        Some(elapsed) if is_active(status) => tr!("{label} {elapsed}", label, elapsed),
+        _ => label.into(),
     }
 }
 
@@ -129,12 +130,12 @@ pub fn bar(
         .flex()
         .items_center()
         .gap_3()
-        .min_h(px(48.))
+        .min_h(dp(48.))
         .py_2()
-        .pl(px(20.))
+        .pl(dp(20.))
         .pr_2()
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .child(
             div()
                 .flex()
@@ -142,7 +143,7 @@ pub fn bar(
                 .min_w_0()
                 .map(|line| {
                     if narrow {
-                        line.flex_col().gap(px(2.))
+                        line.flex_col().gap(dp(2.))
                     } else {
                         line.items_center().gap_3()
                     }
@@ -151,7 +152,7 @@ pub fn bar(
                 .child(
                     div()
                         .min_w_0()
-                        .when(narrow, |status| status.text_xs().line_height(px(16.)))
+                        .when(narrow, |status| status.text_xs().line_height(dp(16.)))
                         .child(status),
                 ),
         )
@@ -160,7 +161,7 @@ pub fn bar(
                 div()
                     .flex_none()
                     .text_color(theme.muted_foreground)
-                    .child("Runs on its own"),
+                    .child(t("Runs on its own")),
             )
         })
         .children(open_parent)

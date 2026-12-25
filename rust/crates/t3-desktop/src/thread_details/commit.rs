@@ -19,10 +19,12 @@ use crate::branch_toolbar::VcsStatus;
 use crate::bridge::{self, Pump};
 use crate::dialog::{self, Dismissed};
 use crate::diff::view::compact_count;
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::settings::pages::pairing_link::checkbox;
 use crate::settings::widgets;
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::{Tipped, icon, theme};
 
 pub struct CommitDialog {
@@ -230,7 +232,7 @@ impl CommitDialog {
                 .gap_2()
                 .px_2()
                 .py_1()
-                .rounded(px(6.))
+                .rounded(dp(6.))
                 .hover(move |style| style.bg(hover))
                 .when(self.editing, |row| {
                     row.child(
@@ -273,7 +275,7 @@ impl CommitDialog {
                                 .child(path),
                         )
                         .child(if out {
-                            div().flex_none().text_color(muted).child("Excluded")
+                            div().flex_none().text_color(muted).child(t("Excluded"))
                         } else {
                             div()
                                 .flex()
@@ -302,8 +304,8 @@ impl CommitDialog {
             .child(
                 div()
                     .relative()
-                    .h(px(176.))
-                    .rounded(RADIUS)
+                    .h(dp(176.))
+                    .rounded(radius())
                     .border_1()
                     .border_color(ring)
                     .bg(fill)
@@ -315,7 +317,7 @@ impl CommitDialog {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .p(px(3.))
+                            .p(dp(3.))
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
                             .children(rows),
@@ -385,9 +387,13 @@ impl Render for CommitDialog {
                                 })),
                         )
                     })
-                    .child(div().text_color(muted).child("Files"))
+                    .child(div().text_color(muted).child(t("Files")))
                     .when(!all && !self.editing, |heading| {
-                        let of = format!("({picked} of {})", files.len());
+                        let of = tr!(
+                            "({selected} of {total})",
+                            selected = picked,
+                            total = files.len()
+                        );
                         heading.child(div().text_color(muted).child(of))
                     }),
             )
@@ -396,7 +402,14 @@ impl Render for CommitDialog {
                     widgets::ghost_button(
                         "commit-edit",
                         None,
-                        Some(if self.editing { "Done" } else { "Edit" }.into()),
+                        Some(
+                            if self.editing {
+                                t("Done")
+                            } else {
+                                crate::i18n::meaning(0xb0d6_a54d_a63a_a886, "Edit")
+                            }
+                            .into(),
+                        ),
                         24.,
                         &theme,
                     )
@@ -409,7 +422,7 @@ impl Render for CommitDialog {
         let list = if loading {
             div()
                 .py_2()
-                .child(icon("loader-circle", px(16.), muted))
+                .child(icon("loader-circle", dp(16.), muted))
                 .into_any_element()
         } else if let Some(error) = &self.error {
             let red = theme.destructive;
@@ -420,7 +433,7 @@ impl Render for CommitDialog {
                 .gap_2()
                 .px_3()
                 .py_2()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_color(red.opacity(0.2))
                 .bg(red.opacity(0.05))
@@ -428,12 +441,11 @@ impl Render for CommitDialog {
                 .text_color(red)
                 .child(div().min_w_0().child(error.clone()))
                 .child(
-                    widgets::outline_button("commit-retry", None, "Retry", true, &theme).on_click(
-                        cx.listener(|this, _, _, cx| {
+                    widgets::outline_button("commit-retry", None, t("Retry"), true, &theme)
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.follow(cx);
                             cx.notify();
-                        }),
-                    ),
+                        })),
                 )
                 .into_any_element()
         } else if files.is_empty() {
@@ -449,12 +461,12 @@ impl Render for CommitDialog {
             .flex_col()
             .gap_3()
             .p_3()
-            .rounded(px(12.))
+            .rounded(dp(12.))
             .border_1()
             .border_color(ring)
             .bg(fill)
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .text_color(theme.foreground)
             .child(
                 div()
@@ -462,7 +474,7 @@ impl Render for CommitDialog {
                     .flex_col()
                     .gap_1()
                     .child(
-                        div().flex().gap_2().child(label("Folder")).child(
+                        div().flex().gap_2().child(label(t("Folder"))).child(
                             div()
                                 .min_w_0()
                                 .truncate()
@@ -474,21 +486,21 @@ impl Render for CommitDialog {
                         div()
                             .flex()
                             .gap_2()
-                            .child(label("Branch"))
+                            .child(label(t("Branch")))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child(branch.unwrap_or("(detached HEAD)").to_owned()),
+                                    .child(branch.unwrap_or(t("(detached HEAD)")).to_owned()),
                             )
                             .when(default_ref, |row| {
                                 row.child(
                                     div()
                                         .flex_none()
                                         .text_color(theme.warning)
-                                        .child("Default branch"),
+                                        .child(t("Default branch")),
                                 )
                             }),
                     ),
@@ -501,7 +513,7 @@ impl Render for CommitDialog {
         let field = textarea_box(focused, &theme)
             .when(empty, |field| {
                 field.child(crate::ui::textarea_hint(
-                    "Leave empty to auto-generate",
+                    t("Leave empty to auto-generate"),
                     9.,
                     3.,
                     &theme,
@@ -516,7 +528,7 @@ impl Render for CommitDialog {
                         .small()
                         .px(px(1.))
                         .py(px(1.))
-                        .min_h(px(64.))
+                        .min_h(dp(64.))
                         .when_some(height, Textarea::h)
                         .into_any_element()
                 },
@@ -529,10 +541,10 @@ impl Render for CommitDialog {
                 .child(
                     div()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child("Commit message (optional)"),
+                        .child(t("Commit message (optional)")),
                 )
                 .child(field),
         );
@@ -545,7 +557,7 @@ impl Render for CommitDialog {
                 dialog::outline_button(
                     true,
                     "commit-new-branch",
-                    "Commit on new branch",
+                    t("Commit on new branch"),
                     &self.stops[1],
                     &theme,
                 )
@@ -555,18 +567,24 @@ impl Render for CommitDialog {
                 }),
             )
             .child(
-                dialog::submit_button(true, "Commit", none, &self.stops[2], &theme)
-                    .when(!none, |button| {
-                        button.on_click(cx.listener(|this, _, _, cx| this.submit(false, cx)))
-                    }),
+                dialog::submit_button(
+                    true,
+                    crate::i18n::meaning(0xe970_81b5_4486_4b59, "Commit"),
+                    none,
+                    &self.stops[2],
+                    &theme,
+                )
+                .when(!none, |button| {
+                    button.on_click(cx.listener(|this, _, _, cx| this.submit(false, cx)))
+                }),
             );
         let close = cx.entity().downgrade();
         dialog::Frame {
             id: "commit-dialog",
             width: 512.,
-            title: "Commit changes".into(),
+            title: t("Commit changes").into(),
             description: Some(
-                "Review and confirm your commit. Leave the message blank to auto-generate one."
+                t("Review and confirm your commit. Leave the message blank to auto-generate one.")
                     .into(),
             ),
             bare_footer: true,
@@ -588,13 +606,13 @@ impl Render for CommitDialog {
 pub fn textarea_box(focused: bool, theme: &Theme) -> gpui_kit::Div {
     let field = div()
         .relative()
-        .rounded(RADIUS)
+        .rounded(radius())
         .border_1()
         .border_color(theme.input)
         .bg(widgets::field_bg(theme))
         .shadow(widgets::shadow_xs(theme))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(theme.foreground);
     if focused {
         widgets::focus_ring(field, theme)
@@ -609,9 +627,9 @@ fn mixed_checkbox(theme: &Theme) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
-        .size(px(16.))
-        .rounded(px(4.))
+        .size(dp(16.))
+        .rounded(dp(4.))
         .bg(theme.primary)
-        .child(icon("minus", px(12.), theme.primary_foreground))
+        .child(icon("minus", dp(12.), theme.primary_foreground))
         .into_any_element()
 }

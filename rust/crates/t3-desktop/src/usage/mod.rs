@@ -3,6 +3,7 @@
 
 pub mod access;
 mod chart;
+pub mod compact;
 mod format;
 mod header;
 mod limits;
@@ -15,14 +16,13 @@ mod prices;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    FontFeatures, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Window, div, px, rgb,
+    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    rgb,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::shell::ServerKey;
@@ -31,6 +31,9 @@ pub use self::format::tokens as format_tokens;
 use self::limits_view::Limits;
 use self::merge::{CONTRACT_VERSIONS, Reading, Usage, is_compatible, merge};
 use self::prices::PriceDialog;
+use crate::i18n::t;
+use crate::prefs::dp;
+use crate::prefs::tabular;
 use crate::session::{Machine, Session};
 use crate::settings::store::{client_value, set_client};
 use crate::theme::Theme;
@@ -324,7 +327,7 @@ fn provider(kind: &str) -> (&'static str, Option<u32>) {
         "antigravity" => ("Antigravity", Some(0x8c7bd1)),
         "pi" => ("Pi", Some(0x4d9f8a)),
         "muse" => ("Muse Code", Some(0x0866ff)),
-        _ => ("Other", None),
+        _ => (t("Other"), None),
     }
 }
 
@@ -355,7 +358,7 @@ fn provider_mark(kind: &str, size: f32, theme: &Theme) -> AnyElement {
             .items_center()
             .justify_center()
             .size(px(size))
-            .text_size(px(10.))
+            .text_size(dp(10.))
             .font_weight(FontWeight::SEMIBOLD)
             .child(crate::settings::pages::providers::initials(
                 provider(kind).0,
@@ -365,16 +368,11 @@ fn provider_mark(kind: &str, size: f32, theme: &Theme) -> AnyElement {
     crate::ui::driver_icon(driver_of(kind), px(size), theme)
 }
 
-/// `tabular-nums`.
-fn tabular<E: Styled>(element: E) -> E {
-    element.font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
-}
-
 /// `font-medium` at the base size.
 fn heading(text: impl Into<SharedString>) -> gpui_kit::Div {
     div()
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .font_weight(FontWeight::MEDIUM)
         .child(text.into())
 }
@@ -831,13 +829,15 @@ impl UsageView {
         let summary = reply.and_then(|reply| reply.summary.as_deref());
         let denied = machine.grants.deny("diagnostics:read");
         let error = if denied {
-            Some("This connection does not have access to diagnostics and usage.")
+            Some(t(
+                "This connection does not have access to diagnostics and usage.",
+            ))
         } else if reply.is_some_and(|reply| reply.failed) {
-            Some("This environment could not report usage.")
+            Some(t("This environment could not report usage."))
         } else if machine.is_connected() || machine.is_connecting() {
             None
         } else {
-            Some("This environment is not connected.")
+            Some(t("This environment is not connected."))
         };
         let phase = match summary {
             _ if !machine.is_connected() || error.is_some() => Phase::Inactive,
@@ -881,16 +881,18 @@ impl UsageView {
 impl Report {
     fn status(&self) -> String {
         match &self.phase {
-            _ if self.error.is_some() => "Unavailable".into(),
-            _ if self.newer.is_some() => "Update required".into(),
-            _ if !self.connected => "Connecting…".into(),
-            Phase::Loading => "Scanning…".into(),
-            Phase::Stale => "Refreshing…".into(),
+            _ if self.error.is_some() => t("Unavailable").into(),
+            _ if self.newer.is_some() => t("Update required").into(),
+            _ if !self.connected => t("Connecting…").into(),
+            Phase::Loading => t("Scanning…").into(),
+            Phase::Stale => t("Refreshing…").into(),
             Phase::Partway(kinds) => match &kinds[..] {
-                [only] => format!("Updating {}…", provider(only).0),
-                several => format!("Updating {} providers…", several.len()),
+                [only] => tr!("Updating {provider}…", provider = provider(only).0),
+                several => tr!("Updating {count} providers…", count = several.len()),
             },
-            Phase::Inactive | Phase::Ready => "Ready".into(),
+            Phase::Inactive | Phase::Ready => {
+                crate::i18n::meaning(0x9e0c_de6b_a449_c59f, "Ready").into()
+            }
         }
     }
 }
@@ -971,7 +973,7 @@ impl UsageView {
         let note = |text: String| {
             div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(text)
         };
@@ -982,13 +984,18 @@ impl UsageView {
             return self.access.clone().into_any_element();
         }
         if counted().next().is_none() {
-            let verb = if reports.is_empty() {
-                "Connect"
-            } else {
-                "Select"
-            };
-            let what = if limits { "limits" } else { "usage" };
-            return note(format!("{verb} an environment to see {what}.")).into_any_element();
+            let selecting = !reports.is_empty();
+
+            return note(
+                match (selecting, limits) {
+                    (false, true) => t("Connect an environment to see limits."),
+                    (false, false) => t("Connect an environment to see usage."),
+                    (true, true) => t("Select an environment to see limits."),
+                    (true, false) => t("Select an environment to see usage."),
+                }
+                .to_owned(),
+            )
+            .into_any_element();
         }
         if limits {
             return self.limits_section(width, theme, window, cx);
@@ -1011,7 +1018,7 @@ impl UsageView {
                 .flex_col()
                 .items_center()
                 .gap_2()
-                .py(px(48.))
+                .py(dp(48.))
                 .children(lines.map(note))
                 .into_any_element();
         }
@@ -1024,9 +1031,9 @@ impl Render for UsageView {
         let theme = theme(cx).clone();
         let viewport = window.viewport_size();
         let inset = if viewport.width >= px(1024.) {
-            px(40.)
+            dp(40.)
         } else if viewport.width >= px(640.) {
-            px(24.)
+            dp(24.)
         } else {
             px(0.)
         };
@@ -1063,10 +1070,10 @@ impl Render for UsageView {
                     .flex()
                     .flex_col()
                     .size_full()
-                    .max_w(px(1280.))
-                    .max_h(px(960.))
+                    .max_w(dp(1280.))
+                    .max_h(dp(960.))
                     .overflow_hidden()
-                    .rounded(if inset > px(0.) { px(16.) } else { px(0.) })
+                    .rounded(if inset > px(0.) { dp(16.) } else { px(0.) })
                     .when(inset > px(0.), |popup| {
                         popup
                             .border_1()
@@ -1097,7 +1104,7 @@ impl Render for UsageView {
                                     .flex_none()
                                     .w(px(width))
                                     .pt_6()
-                                    .pb(px(48.))
+                                    .pb(dp(48.))
                                     .child(body),
                             ),
                     ),

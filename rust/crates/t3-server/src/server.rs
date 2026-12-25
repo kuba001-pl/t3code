@@ -67,7 +67,9 @@ fn assemble(
     let machine_descriptor =
         environment::descriptor(&environment_id, &environment::machine_label(&config.cwd));
     let named = environment::named(&machine_descriptor, &settings);
+    let host = crate::host::HostState::new(&config, &named);
     Arc::new(AppState {
+        speech: crate::speech::Speech::new(&config, host.settings.clone()),
         port: address.port(),
         connect: Arc::new(crate::cloud::Connect::new(&config, address)),
         discovery: Arc::new(crate::discovery::Discovery::new(
@@ -84,7 +86,7 @@ fn assemble(
             crate::host::settings::SettingsStore::new(config.settings_path(), config.secrets_dir()),
         ),
         orchestrator,
-        host: crate::host::HostState::new(&config, &named),
+        host,
         mcp: Default::default(),
         mcp_oauth,
         workflows: Default::default(),
@@ -216,6 +218,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     crate::host::telemetry::start(&state);
     crate::workspace::folder_sync::sync_all(&state).await;
     state.event_loop.start();
+    state.speech.start();
     crate::dpop::start_marker_sweep(config.secrets_dir());
     crate::host::cleanup::start(&state);
     crate::host::storage::start(&state);
@@ -304,6 +307,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     serving.workflows.shutdown().await;
     crate::forge::review_guide::shutdown().await;
     orchestrator.shutdown().await;
+    serving.speech.close().await;
     serving.host.browser.stop().await;
     if let Some(scopes) = crate::agent_scope::current() {
         scopes.drain().await;

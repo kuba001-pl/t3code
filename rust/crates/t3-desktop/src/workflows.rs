@@ -23,11 +23,13 @@ use t3_client::t3_protocol::shell::ServerKey;
 use t3_client::{ConnectionStatus, StreamEvent};
 
 use crate::bridge::{self, Pump};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::prefs::{mono_font, ui_font};
 use crate::session::Session;
 use crate::session::machine::Machine;
 use crate::settings::widgets::{self, fade, field, focus_ring, ghost_button, outline_button};
-use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
+use crate::theme::{TOPBAR_HEIGHT, Theme, radius};
 use crate::ui::{ButtonKind, button, icon, text_width, theme};
 
 const GUIDE_URL: &str = "https://github.com/pingdotgg/t3code/blob/main/docs/user/workflows.md";
@@ -135,7 +137,6 @@ pub struct WorkflowsView {
     naming: Option<Entity<InputState>>,
     refusal: Option<Refusal>,
     /// The threads sidebar shows, so the header needs no button for it.
-    pub sidebar_open: bool,
     feed: Option<Pump>,
     feed_task: Option<Task<()>>,
 }
@@ -187,7 +188,6 @@ impl WorkflowsView {
             draft: None,
             naming: None,
             refusal: None,
-            sidebar_open: true,
             feed: None,
             feed_task: None,
         };
@@ -396,9 +396,12 @@ impl WorkflowsView {
     /// Goes to `place`; an unsaved draft asks first.
     pub fn go(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         if self.dirty(cx) {
+            let (title, description) = crate::i18n::question(t(
+                "Leave without saving? Your changes to this file are lost.",
+            ));
             cx.emit(WorkflowsEvent::Confirm {
-                title: "Leave without saving?".into(),
-                description: "Your changes to this file are lost.".into(),
+                title: title.into(),
+                description: description.into(),
                 action: Pending::Leave(place),
             });
             return;
@@ -526,7 +529,7 @@ impl WorkflowsView {
             _ => return None,
         };
         let open = self.picking;
-        let width = f32::from(text_width(&label, px(14.), window)) + 36.;
+        let width = f32::from(text_width(&label, dp(14.), window)) + 36.;
         let trigger =
             widgets::select_trigger("workflows-machine", None, label, width.min(288.), theme)
                 // On press, as the press also closes the open list from outside it.
@@ -561,7 +564,7 @@ impl WorkflowsView {
                         .on_click(cx.listener(move |this, _, _, cx| this.pick_machine(key, cx)))
                 });
             deferred(
-                div().absolute().top(px(32.)).right_0().child(
+                div().absolute().top(dp(32.)).right_0().child(
                     crate::ui::popup(theme)
                         .id("workflows-machines")
                         .min_w(px(width.min(288.)))
@@ -594,7 +597,12 @@ impl WorkflowsView {
         match action {
             Pending::Leave(place) => self.enter(place, window, cx),
             Pending::Cancel(run_id) => {
-                self.act_on_run("workflows.cancel", run_id, "Could not cancel the run", cx);
+                self.act_on_run(
+                    "workflows.cancel",
+                    run_id,
+                    t("Could not cancel the run"),
+                    cx,
+                );
             }
             Pending::Delete(name) => {
                 let target = name.clone();
@@ -674,7 +682,7 @@ impl WorkflowsView {
             div()
                 .id(id)
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if current {
                     theme.foreground
@@ -697,7 +705,7 @@ impl WorkflowsView {
             .items_center()
             .gap_3()
             .child(
-                crumb("Workflows".into(), !editing, "workflows-crumb").when(editing, |crumb| {
+                crumb(t("Workflows").into(), !editing, "workflows-crumb").when(editing, |crumb| {
                     crumb.on_click(
                         cx.listener(|this, _, window, cx| this.go(Place::Runs, window, cx)),
                     )
@@ -706,7 +714,7 @@ impl WorkflowsView {
         if editing {
             let list = self.place == Place::Definitions;
             crumbs = crumbs.child(slash()).child(
-                crumb("Definitions".into(), list, "definitions-crumb").when(!list, |crumb| {
+                crumb(t("Definitions").into(), list, "definitions-crumb").when(!list, |crumb| {
                     crumb.on_click(
                         cx.listener(|this, _, window, cx| this.go(Place::Definitions, window, cx)),
                     )
@@ -727,28 +735,10 @@ impl WorkflowsView {
             .items_center()
             .gap_3()
             .h(TOPBAR_HEIGHT)
-            .px(px(20.))
+            .pl(crate::theme::gutter_start())
+            .pr(dp(20.))
             .border_b_1()
             .border_color(theme.border)
-            .when(!self.sidebar_open, |header| {
-                let hover = theme.accent;
-                header.pl(px(10.)).child(
-                    div()
-                        .id("workflows-show-sidebar")
-                        .mr(px(-2.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(28.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(hover))
-                        .child(icon("panel-left", px(16.), theme.muted_foreground))
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(crate::ToggleSidebar), cx);
-                        }),
-                )
-            })
             .child(crumbs)
             .children(self.machine_select(theme, window, cx));
         if let Some(draft) = self.draft.as_ref().filter(|_| editing) {
@@ -757,15 +747,15 @@ impl WorkflowsView {
                 .file(&draft.name)
                 .is_some_and(|file| !strings(&file["problems"]).is_empty());
             let status = if draft.saving {
-                Some("Checking…")
+                Some(t("Checking…"))
             } else if dirty {
-                Some("Unsaved changes")
+                Some(t("Unsaved changes"))
             } else if draft.saved_once
                 && draft.problems.is_empty()
                 && !on_disk
                 && draft.failure.is_none()
             {
-                Some("Saved and running")
+                Some(t("Saved and running"))
             } else {
                 None
             };
@@ -786,7 +776,7 @@ impl WorkflowsView {
                     .children(status.map(|status| {
                         div()
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .text_color(theme.muted_foreground)
                             .child(status)
                     }))
@@ -795,20 +785,22 @@ impl WorkflowsView {
                             ghost_button(
                                 "workflow-delete",
                                 None,
-                                Some("Delete".into()),
+                                Some(t("Delete").into()),
                                 28.,
                                 theme,
                             )
                             .text_sm()
-                            .line_height(px(20.))
-                            .px(px(10.))
+                            .line_height(dp(20.))
+                            .px(dp(10.))
                             .on_click(cx.listener(
                                 move |_, _, _, cx| {
-                                    cx.emit(WorkflowsEvent::Confirm {
-                                        title: format!("Delete {name}?").into(),
-                                        description:
-                                            "The workflows it defines can no longer be started."
-                                                .into(),
+                                        let (title, description) = crate::i18n::question(&tr!(
+                                            "Delete {file}? The workflows it defines can no longer be started.",
+                                            file = name
+                                        ));
+                                        cx.emit(WorkflowsEvent::Confirm {
+                                            title: title.into(),
+                                            description: description.into(),
                                         action: Pending::Delete(name.clone()),
                                     });
                                 },
@@ -816,9 +808,10 @@ impl WorkflowsView {
                         )
                     })
                     .child(
-                        button("workflow-save", "Save", save_kind, theme).when(can_save, |save| {
-                            save.on_click(cx.listener(|this, _, _, cx| this.save(cx)))
-                        }),
+                        button("workflow-save", t("Save"), save_kind, theme)
+                            .when(can_save, |save| {
+                                save.on_click(cx.listener(|this, _, _, cx| this.save(cx)))
+                            }),
                     ),
             );
         }
@@ -836,12 +829,12 @@ impl WorkflowsView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .h(px(28.))
-                    .min_w(px(28.))
-                    .px(px(6.))
-                    .rounded(RADIUS)
+                    .h(dp(28.))
+                    .min_w(dp(28.))
+                    .px(dp(6.))
+                    .rounded(radius())
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
                     .when(on, |toggle| {
@@ -867,26 +860,30 @@ impl WorkflowsView {
                 .child(
                     div()
                         .flex()
-                        .gap(px(2.))
-                        .p(px(2.))
-                        .rounded(RADIUS)
+                        .gap(dp(2.))
+                        .p(dp(2.))
+                        .rounded(radius())
                         .bg(fade(theme.input, 0.4))
-                        .child(toggle("workflows-queue", "Needs you", self.queue).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.show_queue(true, cx);
-                            }),
-                        ))
-                        .child(toggle("workflows-all", "All runs", !self.queue).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.show_queue(false, cx);
-                            }),
-                        )),
+                        .child(
+                            toggle("workflows-queue", t("Needs you"), self.queue).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_queue(true, cx);
+                                }),
+                            ),
+                        )
+                        .child(
+                            toggle("workflows-all", t("All runs"), !self.queue).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_queue(false, cx);
+                                }),
+                            ),
+                        ),
                 )
                 .child(
                     outline_button(
                         "workflows-definitions",
                         Some("file-code-2"),
-                        "Definitions",
+                        t("Definitions"),
                         false,
                         theme,
                     )
@@ -924,17 +921,20 @@ impl WorkflowsView {
     ) -> AnyElement {
         if let Some(error) = &self.list_error {
             return empty(
-                "Could not load workflow runs",
+                t("Could not load workflow runs"),
                 div().child(error.clone()).into_any_element(),
                 theme,
             );
         }
         let Some(list) = &self.runs.snapshot else {
-            return loading("Loading workflow runs…", theme);
+            return loading(t("Loading workflow runs…"), theme);
         };
         let nothing = list.runs.is_empty() && list.workflows.is_empty();
         let problem = !list.definition["problem"].is_null();
         let notice = problem.then(|| {
+            let [_, problem, keeps] = crate::i18n::around(tr_pieces!(
+                "A workflow file has a problem. The last version that did keeps running."
+            ));
             div()
                 .flex()
                 .flex_none()
@@ -946,7 +946,7 @@ impl WorkflowsView {
                 .px_4()
                 .py_2()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .child(
                     div()
                         .flex()
@@ -958,12 +958,12 @@ impl WorkflowsView {
                             div()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.error_foreground)
-                                .child("A workflow file has a problem."),
+                                .child(problem),
                         )
-                        .child("The last version that did keeps running."),
+                        .child(keeps.trim_start().to_owned()),
                 )
                 .child(
-                    outline_button("workflows-open-file", None, "Open the file", true, theme)
+                    outline_button("workflows-open-file", None, t("Open the file"), true, theme)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.go(Place::Definitions, window, cx);
                         })),
@@ -983,25 +983,37 @@ impl WorkflowsView {
                 .child(label)
         };
         // Laid out as words so the two links sit in the running text.
-        let words = |text: &'static str| {
+        let words = |text: &str| {
             text.split_inclusive(' ')
-                .map(|word| div().whitespace_nowrap().child(word).into_any_element())
+                .map(|word| {
+                    div()
+                        .whitespace_nowrap()
+                        .child(word.to_owned())
+                        .into_any_element()
+                })
                 .collect::<Vec<_>>()
         };
+        let intro = tr_pieces!(
+            "A workflow ties agents, code, schedules and questions to you into one run that survives restarts. Write one under Definitions, or ask an agent to. Read the guide"
+        );
+        let part = |mark: Option<u8>, nth: usize| {
+            let mut parts = intro.iter().filter(|piece| piece.mark == mark);
+            parts
+                .nth(nth)
+                .map_or(String::new(), |piece| piece.text.clone())
+        };
+        let (before, between) = (part(None, 0), part(None, 1));
+        let guide = crate::i18n::once(part(Some(2), 0));
         let description = div()
             .flex()
             .flex_wrap()
             .justify_center()
-            .children(words(
-                "A workflow ties agents, code, schedules and questions to you into one run that survives restarts. Write one under ",
+            .children(words(&before))
+            .child(link("workflows-write", t("Definitions")).on_click(
+                cx.listener(|this, _, window, cx| this.go(Place::Definitions, window, cx)),
             ))
-            .child(link("workflows-write", "Definitions").on_click(cx.listener(
-                |this, _, window, cx| this.go(Place::Definitions, window, cx),
-            )))
-            .children(words(", or ask an agent to. "))
-            .child(
-                link("workflows-guide", "Read the guide").on_click(|_, _, cx| cx.open_url(GUIDE_URL)),
-            )
+            .children(words(&between))
+            .child(link("workflows-guide", guide).on_click(|_, _, cx| cx.open_url(GUIDE_URL)))
             .into_any_element();
         div()
             .flex()
@@ -1009,7 +1021,7 @@ impl WorkflowsView {
             .flex_1()
             .min_h_0()
             .children(notice)
-            .child(empty("No workflow runs yet", description, theme))
+            .child(empty(t("No workflow runs yet"), description, theme))
             .into_any_element()
     }
 
@@ -1018,7 +1030,7 @@ impl WorkflowsView {
         let mut notices = Vec::new();
         if let Some(error) = &self.definitions_error {
             notices.push(problem_list(
-                "Could not read the workflow files",
+                t("Could not read the workflow files"),
                 &[json!({"message": error})],
                 theme,
             ));
@@ -1036,16 +1048,16 @@ impl WorkflowsView {
         if let Some(refusal) = refused {
             notices.push(problem_list(
                 if refusal.deleted {
-                    "Deleted, but what runs has not caught up yet."
+                    t("Deleted, but what runs has not caught up yet.")
                 } else {
-                    "Not deleted. Nothing changed on the server."
+                    t("Not deleted. Nothing changed on the server.")
                 },
                 &refusal.problems,
                 theme,
             ));
         } else if !problems.is_empty() {
             notices.push(problem_list(
-                "These files do not fit together. What ran before keeps running.",
+                t("These files do not fit together. What ran before keeps running."),
                 &problems,
                 theme,
             ));
@@ -1061,10 +1073,11 @@ impl WorkflowsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let directory = definitions["directory"].as_str().unwrap_or_default();
-        let before = "Every file in ";
-        let about = format!(
-            "{before}{directory} defines workflows. A change to one is picked up without a restart."
-        );
+        let [before, directory, after] = crate::i18n::around(tr_pieces!(
+            "Every file in {} defines workflows. A change to one is picked up without a restart.",
+            _ = directory
+        ));
+        let about = format!("{before}{directory}{after}");
         let path = before.len()..before.len() + directory.len();
         let about =
             StyledText::new(about).with_font_family_overrides(vec![(path.clone(), mono_font())]);
@@ -1100,20 +1113,20 @@ impl WorkflowsView {
                                     Input::new(naming)
                                         .appearance(false)
                                         .px_0()
-                                        .h(px(26.))
+                                        .h(dp(26.))
                                         .text_sm(),
                                 ),
                             ),
                     )
                     .child(
-                        outline_button("workflow-create", None, "Create", false, theme)
+                        outline_button("workflow-create", None, t("Create"), false, theme)
                             .on_click(cx.listener(|this, _, window, cx| this.begin(window, cx))),
                     )
                     .into_any_element(),
             )
         } else {
             Some(
-                outline_button("workflow-new", Some("plus"), "New file", false, theme)
+                outline_button("workflow-new", Some("plus"), t("New file"), false, theme)
                     .on_click(cx.listener(|this, _, window, cx| {
                         let naming =
                             cx.new(|cx| InputState::new(window, cx).placeholder("release.ts"));
@@ -1139,20 +1152,20 @@ impl WorkflowsView {
         let last = files.len().saturating_sub(1);
         let list = if files.is_empty() {
             div()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_dashed()
                 .border_color(theme.border)
                 .p_6()
                 .text_center()
                 .text_sm()
-.line_height(px(20.))
+.line_height(dp(20.))
                 .text_color(theme.muted_foreground)
-                .child("No workflows yet. Make the first file here, or ask an agent to write one in that folder.")
+                .child(t("No workflows yet. Make the first file here, or ask an agent to write one in that folder."))
                 .into_any_element()
         } else {
             div()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_color(theme.border)
                 .overflow_hidden()
@@ -1181,7 +1194,7 @@ impl WorkflowsView {
                         .items_center()
                         .gap_3()
                         .px_3()
-                        .py(px(10.))
+                        .py(dp(10.))
                         .cursor_pointer()
                         .when(index != last, |row| {
                             row.border_b_1().border_color(theme.border)
@@ -1190,7 +1203,7 @@ impl WorkflowsView {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.go(Place::File(open.clone()), window, cx);
                         }))
-                        .child(icon("file-code-2", px(16.), theme.muted_foreground))
+                        .child(icon("file-code-2", dp(16.), theme.muted_foreground))
                         .child(
                             div()
                                 .flex_1()
@@ -1200,17 +1213,17 @@ impl WorkflowsView {
                                         .truncate()
                                         .font_family(mono_font())
                                         .text_sm()
-                                        .line_height(px(20.))
+                                        .line_height(dp(20.))
                                         .child(name),
                                 )
                                 .child(
                                     div()
                                         .truncate()
                                         .text_xs()
-                                        .line_height(px(16.))
+                                        .line_height(dp(16.))
                                         .text_color(theme.muted_foreground)
                                         .child(if workflows.is_empty() {
-                                            "Defines no workflows".to_owned()
+                                            t("Defines no workflows").to_owned()
                                         } else {
                                             workflows.join(", ")
                                         }),
@@ -1221,10 +1234,10 @@ impl WorkflowsView {
                                 div()
                                     .flex_none()
                                     .text_xs()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.error_foreground)
-                                    .child("Does not load"),
+                                    .child(t("Does not load")),
                             )
                         })
                 }))
@@ -1248,7 +1261,7 @@ impl WorkflowsView {
                             .flex_col()
                             .gap_3()
                             .w_full()
-                            .max_w(px(768.))
+                            .max_w(dp(768.))
                             .mx_auto()
                             .p_6()
                             .child(
@@ -1261,7 +1274,7 @@ impl WorkflowsView {
                                             .flex_1()
                                             .min_w_0()
                                             .text_xs()
-                                            .line_height(px(16.))
+                                            .line_height(dp(16.))
                                             .text_color(theme.muted_foreground)
                                             .child(about),
                                     )
@@ -1309,7 +1322,7 @@ impl WorkflowsView {
             .children(self.between(theme))
             .when(!on_disk.is_empty() && draft.problems.is_empty(), |page| {
                 page.child(problem_list(
-                    "The file on disk does not load. The last version that did keeps running.",
+                    t("The file on disk does not load. The last version that did keeps running."),
                     &on_disk,
                     theme,
                 ))
@@ -1317,16 +1330,16 @@ impl WorkflowsView {
             .when(!draft.problems.is_empty(), |page| {
                 page.child(problem_list(
                     if draft.written {
-                        "Saved, but it does not run yet."
+                        t("Saved, but it does not run yet.")
                     } else {
-                        "Not saved. Nothing changed on the server."
+                        t("Not saved. Nothing changed on the server.")
                     },
                     &draft.problems,
                     theme,
                 ))
             })
             .children(draft.failure.as_ref().map(|failure| {
-                problem_list("Could not save", &[json!({"message": failure})], theme)
+                problem_list(t("Could not save"), &[json!({"message": failure})], theme)
             }))
             .child(
                 div()
@@ -1342,7 +1355,7 @@ impl WorkflowsView {
 
 /// Pierre's editor: as tall as its lines until they fill the page, numbers on the left.
 fn code_editor(editor: &Entity<EditorState>, theme: &Theme, cx: &App) -> AnyElement {
-    use crate::files::{CODE_SIZE, CodeGutter, LINE_HEIGHT};
+    use crate::files::{CodeGutter, LINE_HEIGHT};
     use gpui_kit::component::RopeExt as _;
 
     // The library's own left padding of a code editor.
@@ -1386,7 +1399,7 @@ fn code_editor(editor: &Entity<EditorState>, theme: &Theme, cx: &App) -> AnyElem
             0xff_ff_ff
         }))
         .font_family(mono_font())
-        .text_size(px(CODE_SIZE))
+        .text_size(crate::prefs::code_size())
         .line_height(px(LINE_HEIGHT))
         .pl(px(gutter.text_start() - EDITOR_PAD))
         .child(
@@ -1402,7 +1415,7 @@ fn loading(text: &'static str, theme: &Theme) -> AnyElement {
     div()
         .p_6()
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(theme.muted_foreground)
         .child(text)
         .into_any_element()
@@ -1418,7 +1431,7 @@ fn problem_list(title: &'static str, problems: &[Value], theme: &Theme) -> AnyEl
         .px_4()
         .py_2()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .child(
             div()
                 .font_weight(FontWeight::MEDIUM)
@@ -1432,7 +1445,7 @@ fn problem_list(title: &'static str, problems: &[Value], theme: &Theme) -> AnyEl
                 .flex()
                 .flex_col()
                 .gap_1()
-                .max_h(px(128.))
+                .max_h(dp(128.))
                 .overflow_y_scroll()
                 .text_color(theme.muted_foreground)
                 .children(problems.iter().map(|problem| {
@@ -1445,7 +1458,7 @@ fn problem_list(title: &'static str, problems: &[Value], theme: &Theme) -> AnyEl
                                 .flex_none()
                                 .font_family(mono_font())
                                 .text_color(theme.foreground)
-                                .child(format!("Line {line}:"))
+                                .child(tr!("Line {}:", _ = line))
                         }))
                         .child(div().min_w_0().child(message))
                 })),
@@ -1467,13 +1480,13 @@ fn empty(title: impl Into<SharedString>, description: AnyElement, theme: &Theme)
                 .flex()
                 .flex_col()
                 .items_center()
-                .max_w(px(384.))
+                .max_w(dp(384.))
                 .text_center()
-                .child(crate::ui::empty_media("workflow", theme))
+                .child(crate::ui::empty_media("workflow", theme).mb_6())
                 .child(
                     div()
                         .text_xl()
-                        .line_height(px(28.))
+                        .line_height(dp(28.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(title.into()),
                 )
@@ -1481,7 +1494,7 @@ fn empty(title: impl Into<SharedString>, description: AnyElement, theme: &Theme)
                     div()
                         .mt_1()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .text_color(theme.muted_foreground)
                         .child(description),
                 ),
@@ -1496,37 +1509,40 @@ impl Render for WorkflowsView {
         let body = if self.place == Place::Runs {
             match &self.standing {
                 Standing::On(_) => self.runs_view(&theme, window, cx),
-                Standing::Starting => loading("Loading workflow runs…", &theme),
+                Standing::Starting => loading(t("Loading workflow runs…"), &theme),
                 Standing::Away(name) => empty(
-                    format!("{name} is not connected"),
-                    text(
+                    tr!("{name} is not connected", name),
+                    text(t(
                         "Its workflows show again when it reconnects. Pick another environment to see its runs.",
-                    ),
+                    )),
                     &theme,
                 ),
                 Standing::Off => {
+                    let [before, place, after] = crate::i18n::around(tr_pieces!(
+                        "Turn them on for this server in Settings → Labs."
+                    ));
                     let settings = div()
                         .flex()
                         .flex_wrap()
                         .justify_center()
-                        .child("Turn them on for this server in\u{a0}")
+                        .child(before.replace(' ', "\u{a0}"))
                         .child(
                             div()
                                 .id("workflows-labs")
                                 .underline()
                                 .cursor_pointer()
-                                .child("Settings → Labs")
+                                .child(place)
                                 .on_click(cx.listener(|_, _, _, cx| {
                                     cx.emit(WorkflowsEvent::OpenSettings("/settings/labs"));
                                 })),
                         )
-                        .child(".")
+                        .child(after)
                         .into_any_element();
-                    empty("Workflows are off", settings, &theme)
+                    empty(t("Workflows are off"), settings, &theme)
                 }
                 Standing::None => empty(
-                    "No environment connected",
-                    text("Connect an environment to see its workflow runs."),
+                    t("No environment connected"),
+                    text(t("Connect an environment to see its workflow runs.")),
                     &theme,
                 ),
             }
@@ -1537,12 +1553,12 @@ impl Render for WorkflowsView {
             }
         } else if let Some(error) = &self.definitions_error {
             empty(
-                "Could not read the workflow files",
+                t("Could not read the workflow files"),
                 div().child(error.clone()).into_any_element(),
                 &theme,
             )
         } else {
-            loading("Loading the workflow files…", &theme)
+            loading(t("Loading the workflow files…"), &theme)
         };
         div()
             .flex()

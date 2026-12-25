@@ -1,5 +1,6 @@
 //! Relative timestamps for sidebar rows ("5m", "2h", "3d"), from the server's ISO-8601 UTC times.
 
+use crate::i18n::t;
 use crate::locale;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -113,39 +114,46 @@ pub fn until_next(every: i64) -> std::time::Duration {
 /// `formatDuration` (`packages/shared/src/orchestrationTimingCopy.ts`).
 pub fn format_duration(seconds: f64) -> String {
     if seconds < 1. {
-        return format!("{}ms", ((seconds * 1000.).round() as i64).max(1));
+        return tr!("{ms}ms", ms = ((seconds * 1000.).round() as i64).max(1));
     }
     if seconds < 10. {
         let tenths = (seconds * 10.).round() / 10.;
-        return if tenths.fract() == 0. {
-            format!("{}s", tenths as i64)
-        } else {
-            format!("{tenths:.1}s")
-        };
+        return meant!(0x714f_c585_94f9_60e9, "{seconds}s", seconds = tenths);
     }
     if seconds < 59.5 {
-        return format!("{}s", seconds.round() as i64);
+        return meant!(
+            0x714f_c585_94f9_60e9,
+            "{seconds}s",
+            seconds = seconds.round()
+        );
     }
     let total = seconds.round() as i64;
     let (hours, minutes, secs) = (total / 3600, (total % 3600) / 60, total % 60);
     if hours == 0 {
-        return format!("{minutes}m {secs}s");
+        return meant!(
+            0xe52d_745d_b2bf_c09c,
+            "{minutes}m {seconds}s",
+            minutes,
+            seconds = secs
+        );
     }
-    let mut parts = vec![format!("{hours}h")];
-    if minutes > 0 {
-        parts.push(format!("{minutes}m"));
+    match (minutes, secs) {
+        (0, 0) => meant!(0x410d_2daf_a1c2_4692, "{hours}h", hours),
+        (0, _) => tr!("{hours}h {seconds}s", hours, seconds = secs),
+        _ => tr!(
+            "{hours}h {minutes}m {seconds}s",
+            hours,
+            minutes,
+            seconds = secs
+        ),
     }
-    if secs > 0 || minutes > 0 {
-        parts.push(format!("{secs}s"));
-    }
-    parts.join(" ")
 }
 
 /// The live "Working for" timer: whole seconds, then `format_duration` from a minute.
 pub fn format_timer(elapsed_ms: i64) -> String {
     let seconds = elapsed_ms.max(0) / 1000;
     if seconds < 60 {
-        format!("{seconds}s")
+        meant!(0x714f_c585_94f9_60e9, "{seconds}s", seconds)
     } else {
         format_duration(seconds as f64)
     }
@@ -224,7 +232,7 @@ fn locale_uses_12_hour(locale: &str) -> bool {
     }
 }
 
-pub const MONTHS: [&str; 12] = [
+const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
@@ -235,8 +243,11 @@ pub fn date_time(iso: &str) -> String {
         return String::new();
     };
     let (year, month, day) = civil_from_days((at + local_offset()).div_euclid(86_400));
-    let month = MONTHS[(month - 1) as usize];
     let time = clock(iso);
+    if let Some(date) = crate::i18n::system_medium_date(&locale::system(), (year, month, day)) {
+        return date + &time;
+    }
+    let month = MONTHS[(month - 1) as usize];
     if locale_hour12() {
         format!("{month} {day}, {year}, {time}")
     } else {
@@ -273,9 +284,32 @@ pub fn day_clock(iso: &str) -> String {
     let today = (now() + local_offset()).div_euclid(86_400);
     match today - day {
         ..=0 => clock,
-        1 => format!("yesterday at {clock}"),
+        1 => tr!("yesterday at {time}", time = clock),
         _ => dated([day, today], &clock),
     }
+}
+
+/// `formatChatTimestampTooltip`: "16:49, 3rd January 2026" in English, and the language's own long
+/// date in the others.
+pub fn full(iso: &str) -> String {
+    let Some(at) = parse_iso(iso) else {
+        return String::new();
+    };
+    let date = civil_from_days((at + local_offset()).div_euclid(86_400));
+    let time = clock(iso);
+    if crate::i18n::language() != "en" {
+        return tr!("{time}, {date}", time, date = crate::i18n::long_date(date));
+    }
+    let (year, month, day) = date;
+    let suffix = match (day % 10, day % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    let month = crate::i18n::month_name(month);
+    format!("{time}, {day}{suffix} {month} {year}")
 }
 
 /// `formatUpcomingTimestamp`: the time alone today, "tomorrow at 16:49", then "12/25 16:49".
@@ -285,7 +319,7 @@ pub fn upcoming(iso: &str) -> String {
     };
     let days = [at, now()].map(|at| (at + local_offset()).div_euclid(86_400));
     match days[0] - days[1] {
-        1 => format!("tomorrow at {}", clock(iso)),
+        1 => tr!("tomorrow at {time}", time = clock(iso)),
         2.. => dated(days, &clock(iso)),
         _ => day_clock(iso),
     }
@@ -311,18 +345,17 @@ pub fn now() -> i64 {
         .map_or(0, |elapsed| elapsed.as_secs() as i64)
 }
 
-/// The web sidebar's compact age: "now", "5m", "2h", "3d", "6w".
+/// The web sidebar's compact age: "now", "5m", "2h", "30d".
 pub fn relative(iso: &str, now: i64) -> String {
     let Some(at) = parse_iso(iso) else {
         return String::new();
     };
     let seconds = (now - at).max(0);
     match seconds {
-        0..60 => "now".into(),
-        60..3_600 => format!("{}m", seconds / 60),
-        3_600..86_400 => format!("{}h", seconds / 3_600),
-        86_400..604_800 => format!("{}d", seconds / 86_400),
-        _ => format!("{}w", seconds / 604_800),
+        0..60 => crate::i18n::meaning(0xe919_52ce_5869_d80c, "now").into(),
+        60..3_600 => meant!(0xa97d_902d_2ae1_5d65, "{count}m", count = seconds / 60),
+        3_600..86_400 => meant!(0x0cb3_ef0a_31d3_78bd, "{count}h", count = seconds / 3_600),
+        _ => meant!(0x1c5b_bc27_975d_e5fd, "{count}d", count = seconds / 86_400),
     }
 }
 
@@ -333,10 +366,10 @@ pub fn relative_ago(iso: &str, now: i64) -> String {
     };
     let seconds = (now - at).max(0);
     match seconds {
-        0..60 => "just now".into(),
-        60..3_600 => format!("{}m ago", seconds / 60),
-        3_600..86_400 => format!("{}h ago", seconds / 3_600),
-        _ => format!("{}d ago", seconds / 86_400),
+        0..60 => t("just now").into(),
+        60..3_600 => tr!("{count}m ago", count = seconds / 60),
+        3_600..86_400 => tr!("{count}h ago", count = seconds / 3_600),
+        _ => tr!("{count}d ago", count = seconds / 86_400),
     }
 }
 
@@ -379,5 +412,6 @@ mod tests {
         assert_eq!(relative("2026-12-12T12:00:00Z", at + 300), "5m");
         assert_eq!(relative("2026-12-12T12:00:00Z", at + 7_200), "2h");
         assert_eq!(relative("2026-12-12T12:00:00Z", at + 3 * 86_400), "3d");
+        assert_eq!(relative("2026-12-12T12:00:00Z", at + 45 * 86_400), "45d");
     }
 }

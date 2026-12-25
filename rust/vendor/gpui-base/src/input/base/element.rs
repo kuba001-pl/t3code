@@ -260,6 +260,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.document_revision,
             self.extras.decorations_revision(),
             self.masked,
+            self.font_families_revision,
         );
         if self.font_spans_key == Some(key) {
             return;
@@ -301,9 +302,13 @@ impl<M: InputModeKind> InputBaseState<M> {
                         range,
                         weight,
                         style: font_style,
+                        family: None,
                     }),
                 }
             }
+        }
+        if !self.masked && !self.font_families.is_empty() {
+            spans = with_families(spans, &self.font_families);
         }
         let rows = self.display_map.wrap_row_count();
         self.display_map.set_font_spans(spans.into(), cx);
@@ -2897,7 +2902,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 window,
                 cx,
             );
-            measured.push((token.token().clone(), size.width.min(width).max(px(1.))));
+            // T3 patch: a token drawn as nothing takes no visible room (was 1px).
+            measured.push((token.token().clone(), size.width.min(width).max(px(0.01))));
             elements.insert(token.range().start, (element, size));
         }
         self.state.update(cx, |state, cx| {
@@ -4143,12 +4149,21 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     run.color = run.color.opacity(0.5);
                 }
 
-                runs.extend(split_run_for_ime_underline(
-                    run,
-                    range.clone(),
-                    ime_marked_range.clone(),
-                    marked_run.underline,
-                ));
+                for (range, family) in split_by_families(range, &state.font_families) {
+                    let mut run = TextRun {
+                        len: range.len(),
+                        ..run.clone()
+                    };
+                    if let Some(family) = family {
+                        run.font.family = family.clone();
+                    }
+                    runs.extend(split_run_for_ime_underline(
+                        run,
+                        range,
+                        ime_marked_range.clone(),
+                        marked_run.underline,
+                    ));
+                }
             }
             runs
         } else {
@@ -5203,6 +5218,66 @@ pub(super) fn align_runs_to_char_boundaries(text: &str, runs: &[TextRun]) -> Opt
     }
 
     Some(result)
+}
+
+/// The parts of `range`, with the family each is drawn in.
+fn split_by_families<'a>(
+    range: &Range<usize>,
+    families: &'a [(Range<usize>, SharedString)],
+) -> Vec<(Range<usize>, Option<&'a SharedString>)> {
+    let mut parts = Vec::with_capacity(1);
+    let mut at = range.start;
+    for (covered, family) in families {
+        let from = covered.start.max(at);
+        let to = covered.end.min(range.end);
+        if from >= to {
+            continue;
+        }
+        if at < from {
+            parts.push((at..from, None));
+        }
+        parts.push((from..to, Some(family)));
+        at = to;
+    }
+    if at < range.end {
+        parts.push((at..range.end, None));
+    }
+    parts
+}
+
+/// Adds the font families to the weights and styles that wrapping measures.
+fn with_families(
+    spans: Vec<FontSpan>,
+    families: &[(Range<usize>, SharedString)],
+) -> Vec<FontSpan> {
+    let mut all = Vec::with_capacity(spans.len() + families.len());
+    let plain = |range: Range<usize>, family: Option<&SharedString>| {
+        family.map(|family| FontSpan {
+            range,
+            weight: None,
+            style: None,
+            family: Some(family.clone()),
+        })
+    };
+    let end = families.last().map_or(0, |(range, _)| range.end);
+    let mut at = 0;
+    for span in spans {
+        for (range, family) in split_by_families(&(at..span.range.start.max(at)), families) {
+            all.extend(plain(range, family));
+        }
+        at = span.range.end;
+        for (range, family) in split_by_families(&span.range, families) {
+            all.push(FontSpan {
+                range,
+                family: family.cloned(),
+                ..span.clone()
+            });
+        }
+    }
+    for (range, family) in split_by_families(&(at..end.max(at)), families) {
+        all.extend(plain(range, family));
+    }
+    all
 }
 
 fn split_run_for_ime_underline(

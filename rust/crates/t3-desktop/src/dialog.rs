@@ -12,7 +12,9 @@ use gpui_kit::{
 
 use gpui_kit::prelude::FluentBuilder as _;
 
-use crate::theme::{RADIUS, RADIUS_2XL, Theme};
+use crate::i18n::t;
+use crate::prefs::dp;
+use crate::theme::{Theme, radius, radius_2xl};
 
 #[derive(Default)]
 pub struct Confirm {
@@ -153,7 +155,7 @@ fn last_inside(root: &FocusHandle, window: &mut Window, cx: &mut App) -> Option<
 pub fn card(theme: &Theme) -> Div {
     div()
         .w_full()
-        .rounded(RADIUS_2XL)
+        .rounded(radius_2xl())
         .border_1()
         .border_color(if theme.is_dark() {
             gpui_kit::white().opacity(0.08)
@@ -242,7 +244,7 @@ impl Frame {
                 .flex_col()
                 .max_w(px(self.width))
                 .map(|card| match self.max_height {
-                    Some(height) => card.max_h(px(height)),
+                    Some(height) => card.max_h(dp(height)),
                     None => card.max_h_full(),
                 })
                 .child(
@@ -261,12 +263,12 @@ impl Frame {
                                 .items_center()
                                 .gap_2()
                                 .text_xl()
-                                .line_height(px(28.))
+                                .line_height(dp(28.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
                                 .children(
                                     self.icon.map(|name| {
-                                        crate::ui::icon(name, px(16.), theme.foreground)
+                                        crate::ui::icon(name, dp(16.), theme.foreground)
                                     }),
                                 )
                                 .children(self.mark)
@@ -275,7 +277,7 @@ impl Frame {
                         .children(self.description.map(|description| {
                             div()
                                 .text_sm()
-                                .line_height(px(20.))
+                                .line_height(dp(20.))
                                 .text_color(theme.muted_foreground)
                                 .child(description)
                         }))
@@ -292,7 +294,7 @@ impl Frame {
                             .overflow_y_scroll()
                             .px_6()
                             .pt_1()
-                            .pb(px(if self.bare_footer { 4. } else { 24. }))
+                            .pb(dp(if self.bare_footer { 4. } else { 24. }))
                             .child(body),
                     )
                 })
@@ -306,11 +308,11 @@ impl Frame {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(32.))
-                        .rounded(RADIUS)
+                        .size(dp(32.))
+                        .rounded(radius())
                         .cursor_pointer()
                         .hover(move |style| style.bg(accent))
-                        .child(crate::ui::icon("x", px(16.), theme.muted_foreground))
+                        .child(crate::ui::icon("x", dp(16.), theme.muted_foreground))
                         .on_click(move |_, window, cx| on_close(window, cx)),
                 ),
         )
@@ -335,7 +337,7 @@ pub fn footer(theme: &Theme) -> Div {
         .border_t_1()
         .border_color(theme.border)
         .bg(theme.muted.opacity(0.72))
-        .rounded_b(RADIUS_2XL - px(1.))
+        .rounded_b(radius_2xl() - px(1.))
 }
 
 /// A `Button` with its focus ring.
@@ -348,7 +350,7 @@ pub fn focusable(button: Stateful<Div>, focus: &FocusHandle, theme: &Theme) -> S
 
 /// The footer's `Button variant="outline"` that cancels.
 pub fn cancel_button(small: bool, focus: &FocusHandle, theme: &Theme) -> Stateful<Div> {
-    outline_button(small, "dialog-cancel", "Cancel", focus, theme)
+    outline_button(small, "dialog-cancel", t("Cancel"), focus, theme)
 }
 
 /// Another `Button variant="outline"` in a footer.
@@ -419,7 +421,7 @@ pub fn focus_ring(theme: &Theme) -> BoxShadow {
         color: theme.primary,
         offset: point(px(0.), px(0.)),
         blur_radius: px(0.),
-        spread_radius: px(3.),
+        spread_radius: dp(3.),
         inset: true,
     }
 }
@@ -439,9 +441,9 @@ fn footer_button(
         .flex()
         .items_center()
         .justify_center()
-        .h(px(if small { 28. } else { 32. }))
-        .px(px(if small { 9. } else { 11. }))
-        .rounded(RADIUS)
+        .h(dp(if small { 28. } else { 32. }))
+        .px(dp(if small { 9. } else { 11. }))
+        .rounded(radius())
         .border_1()
         .border_color(border)
         .bg(background)
@@ -464,7 +466,7 @@ pub fn render(
     let backdrop = crate::ui::backdrop(theme);
     let action = confirm.action.as_ref();
     let small = action.is_some_and(|action| action.small);
-    let label = action.map_or("Confirm", |action| action.label);
+    let label = action.map_or(t("Confirm"), |action| action.label);
     let (fill, hover, ink) = if action.is_none_or(|action| action.destructive) {
         let red = theme.destructive;
         (red, red.opacity(0.9), gpui_kit::white())
@@ -529,7 +531,7 @@ pub fn render(
             card(theme)
                 .flex()
                 .flex_col()
-                .max_w(px(512.))
+                .max_w(dp(512.))
                 .child(
                     div()
                         .flex()
@@ -539,7 +541,7 @@ pub fn render(
                         .child(
                             div()
                                 .text_xl()
-                                .line_height(px(27.5))
+                                .line_height(dp(27.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
                                 .child(confirm.title.clone()),
@@ -547,6 +549,7 @@ pub fn render(
                         .children(confirm.description.clone().map(|description| {
                             div()
                                 .text_sm()
+                                .line_height(dp(20.))
                                 .text_color(theme.muted_foreground)
                                 .child(description)
                         })),

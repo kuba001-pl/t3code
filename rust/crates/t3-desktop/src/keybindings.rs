@@ -7,13 +7,14 @@
 //! context and `isMac` is known here; a rule that needs any other condition is left unbound
 //! rather than bound too widely.
 
-use gpui_kit::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, Unbind};
+use gpui_kit::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, Keystroke, Unbind};
 use serde_json::Value;
 
 use crate::terminal::drawer::{
     CloseTerminal, NewTerminal, NextTerminal, PreviousTerminal, SplitTerminal,
     SplitTerminalVertical, ToggleTerminal,
 };
+use crate::workspace::navigation::{COMMANDS as GOES, Go};
 use crate::{
     CycleAppearance, NewLocalThread, NewScratchThread, PinThread, SettleThread, TogglePalette,
     ToggleRightPanel, ToggleSidebar, UndoThreadAction,
@@ -36,6 +37,8 @@ struct ServerBindings {
     labels: Vec<(String, String)>,
     /// The same with the rules whose condition is not known here.
     listed: Vec<(String, String)>,
+    /// Every rule: its keys, command and condition, for [`composer_command`].
+    rules: Vec<(Keystroke, String, Value)>,
 }
 
 impl Global for ServerBindings {}
@@ -73,6 +76,7 @@ fn action_name(command: &str) -> Option<&'static str> {
         "terminal.previous" => "terminal::PreviousTerminal",
         "terminal.next" => "terminal::NextTerminal",
         _ if is_composer(command) => "composer::Run",
+        _ if GOES.contains(&command) => "t3::Go",
         _ => script_id(command).map(|_| "t3::RunScript")?,
     })
 }
@@ -111,6 +115,7 @@ fn action(command: &str) -> Option<Box<dyn Action>> {
         "usage.open" => Box::new(crate::OpenUsage),
         _ if is_usage(command) => Box::new(crate::usage::Show(command.to_owned())),
         _ if is_composer(command) => Box::new(crate::composer::keys::Run(command.to_owned())),
+        _ if GOES.contains(&command) => Box::new(Go(command.to_owned())),
         "thread.settle" => Box::new(SettleThread),
         "thread.pin" => Box::new(PinThread),
         "thread.copyReference" => Box::new(crate::CopyReference),
@@ -164,6 +169,16 @@ fn shifted(key: &str) -> Option<&'static str> {
     }
     let at = PAIRS.find(key).filter(|at| at % 2 == 0)?;
     PAIRS.get(at + 1..at + 2)
+}
+
+/// Keys written the GPUI way, in this platform's modifiers already.
+fn parsed(keys: &str) -> Option<Keystroke> {
+    let system = if cfg!(target_os = "macos") {
+        gpui_kit::OperatingSystem::Mac
+    } else {
+        gpui_kit::OperatingSystem::Linux
+    };
+    Keystroke::parse_with_os(keys, system).ok()
 }
 
 /// A compiled shortcut (`{key, metaKey, ctrlKey, shiftKey, altKey, modKey}`) as GPUI keystrokes
@@ -231,6 +246,10 @@ fn when(node: &Value) -> Result<When, ()> {
             Some("terminalFocus") => When::Context("Terminal".to_owned()),
             // Text fields (gpui-kit's inputs and the composer) carry the `Input` context.
             Some("editableFocus") => When::Context("Input".to_owned()),
+            Some("modelPickerOpen") => {
+                When::Context(crate::composer::model_picker::CONTEXT.to_owned())
+            }
+            Some("isDesktop") => When::Always,
             Some("usagePageOpen") => When::Context(crate::usage::CONTEXT.to_owned()),
             // There is no browser panel to focus here.
             Some("previewFocus") => When::Never,
@@ -261,6 +280,83 @@ fn when(node: &Value) -> Result<When, ()> {
     })
 }
 
+/// A `whenAst` under conditions that are all known.
+fn applies(node: &Value, holds: &impl Fn(&str) -> bool) -> bool {
+    match node["type"].as_str() {
+        Some("identifier") => node["name"].as_str().is_some_and(holds),
+        Some("not") => !applies(&node["node"], holds),
+        Some("and") => applies(&node["left"], holds) && applies(&node["right"], holds),
+        Some("or") => applies(&node["left"], holds) || applies(&node["right"], holds),
+        _ => true,
+    }
+}
+
+/// What a key pressed in the composer runs (`composerSubmissionIntentForKey`): the last rule
+/// that applies. `holds` says which of the web's conditions are met.
+pub fn composer_command(
+    pressed: &Keystroke,
+    holds: impl Fn(&str) -> bool,
+    cx: &App,
+) -> Option<String> {
+    let shifts = |command: &str, keys: &Keystroke| {
+        let own = [
+            "composer.sendAlternate",
+            "composer.sendBackground",
+            "composer.sendAndNextThread",
+        ];
+        let modifiers = keys.modifiers;
+        holds("composerRequiresModifier")
+            && own.contains(&command)
+            && keys.key == "enter"
+            && modifiers.number_of_modifiers() == 1
+            && modifiers.secondary(cx)
+    };
+    let matches = |keys: &Keystroke, command: &str| {
+        let mut wanted = keys.modifiers;
+        // Enter alone may only start a line, so what Ctrl+Enter did moves up by Shift.
+        wanted.shift |= shifts(command, keys);
+        pressed.key == keys.key && pressed.modifiers == wanted
+    };
+    let state = cx.try_global::<ServerBindings>();
+    if let Some(rules) = state.map(|state| &state.rules).filter(|r| !r.is_empty()) {
+        let mut rules = rules.iter().rev();
+        let found =
+            rules.find(|(keys, command, when)| matches(keys, command) && applies(when, &holds))?;
+        return Some(found.1.clone());
+    }
+    let modifier = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    let draft = holds("draftThreadRoute");
+    let running = holds("turnRunning");
+    let defaults = [
+        (
+            "ctrl-enter",
+            "thread.steerQueuedMessage",
+            holds("isMac") || holds("composerEmpty"),
+        ),
+        (
+            "mod-enter",
+            "composer.sendAndNextThread",
+            !draft && !running,
+        ),
+        ("mod-alt-enter", "composer.sendAndNewThread", !draft),
+        ("mod-alt-enter", "composer.sendBackground", draft),
+        ("mod-enter", "composer.sendBackground", draft),
+        ("mod-enter", "composer.sendAlternate", running),
+        ("alt-up", "thread.editQueuedMessage", true),
+        ("mod-shift-enter", "thread.steerQueuedMessage", true),
+    ];
+    let mut defaults = defaults.into_iter().filter(|(_, _, met)| *met);
+    let found = defaults.find(|(keys, command, _)| {
+        let keys = parsed(&keys.replace("mod", modifier));
+        keys.is_some_and(|keys| matches(&keys, command))
+    })?;
+    Some(found.1.to_owned())
+}
+
 /// Replaces this client's bindings with the server's resolved rules for its commands.
 pub fn apply(resolved: &[Value], cx: &mut App) {
     cx.default_global::<ServerBindings>().listed = resolved
@@ -268,6 +364,15 @@ pub fn apply(resolved: &[Value], cx: &mut App) {
         .filter_map(|rule| {
             let (_, spec) = keystroke(&rule["shortcut"])?;
             Some((rule["command"].as_str()?.to_owned(), spec))
+        })
+        .collect();
+    cx.default_global::<ServerBindings>().rules = resolved
+        .iter()
+        .filter_map(|rule| {
+            let (keys, _) = keystroke(&rule["shortcut"])?;
+            let keys = parsed(&keys)?;
+            let command = rule["command"].as_str()?.to_owned();
+            Some((keys, command, rule["whenAst"].clone()))
         })
         .collect();
     cx.default_global::<ServerBindings>().labels = resolved
@@ -344,7 +449,7 @@ pub fn key_parts(spec: &str) -> Vec<String> {
     spec.split('+')
         .map(|part| {
             match (part, mac) {
-                ("mod", true) => "⌘",
+                ("mod" | "meta", true) => "⌘",
                 ("mod" | "ctrl", false) => "Ctrl",
                 ("ctrl", true) => "⌃",
                 ("shift", true) => "⇧",
@@ -389,6 +494,25 @@ pub fn shortcut(command: &str, default: &'static str, cx: &App) -> Option<String
         Some(state) if !state.labels.is_empty() => shortcut_of(command, cx),
         _ => Some(default.to_owned()),
     }
+}
+
+/// Whether exactly the modifiers of `spec` are held.
+pub fn holds_modifiers(spec: &str, held: gpui_kit::Modifiers) -> bool {
+    let mac = cfg!(target_os = "macos");
+    let mut wanted = gpui_kit::Modifiers::default();
+    let mut parts: Vec<&str> = spec.split('+').collect();
+    parts.pop();
+    for part in &parts {
+        match *part {
+            "mod" if mac => wanted.platform = true,
+            "mod" | "ctrl" => wanted.control = true,
+            "meta" => wanted.platform = true,
+            "alt" => wanted.alt = true,
+            "shift" => wanted.shift = true,
+            _ => {}
+        }
+    }
+    !parts.is_empty() && wanted == held
 }
 
 /// Whether `spec` runs `command`, as it does until the server's list says otherwise.

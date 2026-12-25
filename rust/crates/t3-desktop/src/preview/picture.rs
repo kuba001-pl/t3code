@@ -17,7 +17,9 @@ use super::worker::{REQUEST_TIME, Worker};
 use super::{border, device_pixels, texture, tool};
 use crate::attachment_view::{Item, OpenAttachments};
 use crate::files::view::action;
+use crate::i18n::t;
 use crate::locale;
+use crate::prefs::dp;
 use crate::ui::theme;
 
 /// The widest a drawing is drawn; more is stretched.
@@ -201,25 +203,25 @@ impl Render for PictureView {
             .items_center()
             .gap_1()
             .child(
-                tool("zoom-out", "minus", "Zoom out", scale > 0.05, &theme)
+                tool("zoom-out", "minus", t("Zoom out"), scale > 0.05, &theme)
                     .on_click(set(Some((scale / 1.25).max(0.05)))),
             )
             .child(
                 div()
-                    .min_w(px(40.))
+                    .min_w(dp(40.))
                     .flex()
                     .justify_center()
                     .child(format!("{}%", (scale * 100.).round())),
             )
             .child(
-                tool("zoom-in", "plus", "Zoom in", scale < 8., &theme)
+                tool("zoom-in", "plus", t("Zoom in"), scale < 8., &theme)
                     .on_click(set(Some((scale * 1.25).min(8.)))),
             )
             .child(
                 action(
                     "zoom-fit",
                     "scan",
-                    "Fit image",
+                    t("Fit image"),
                     Some(self.zoom.is_none()),
                     &theme,
                 )
@@ -229,7 +231,7 @@ impl Render for PictureView {
                 action(
                     "zoom-actual",
                     "maximize",
-                    "Actual image size",
+                    t("Actual image size"),
                     Some(self.zoom == Some(1.)),
                     &theme,
                 )
@@ -247,7 +249,7 @@ impl Render for PictureView {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .min_h(px(40.))
+                    .min_h(dp(40.))
                     .px_3()
                     .py_1()
                     .border_b_1()

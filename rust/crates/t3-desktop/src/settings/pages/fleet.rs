@@ -45,6 +45,26 @@ pub enum Linking {
     Forbidden,
 }
 
+/// Why a machine with no links is folded away: what this app knows of it, never a probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FoldGroup {
+    Offline,
+    Off,
+    Update,
+}
+
+impl FoldGroup {
+    const ALL: [Self; 3] = [Self::Offline, Self::Off, Self::Update];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Offline => "fold:offline",
+            Self::Off => "fold:off",
+            Self::Update => "fold:update",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MachineInput {
     pub environment_id: String,
@@ -54,6 +74,8 @@ pub struct MachineInput {
     pub linking: Linking,
     pub manages_access: bool,
     pub mintable: bool,
+    /// The group it joins when the map folds machines away; `None` keeps its card.
+    pub fold: Option<FoldGroup>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,6 +88,7 @@ pub enum NodeKind {
         manages_access: bool,
         /// And another machine can reach it, so linking to it asks for no code.
         mintable: bool,
+        fold: Option<FoldGroup>,
     },
     /// Seen only as another machine's link target; `address` is where the first one reaches it.
     Target {
@@ -120,10 +143,79 @@ pub enum LinkAction {
     Single(Option<usize>),
 }
 
+/// What a stack holds.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StackKind {
+    /// Machines known only through links, all linked from these machines at these levels.
+    Targets(Vec<(usize, Access)>),
+    /// Machines this app is not connected to and that take part in no link.
+    Machines(FoldGroup),
+}
+
+/// Machines drawn as one card, each still listed in the details (`FleetStack`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stack {
+    pub id: String,
+    pub kind: StackKind,
+    /// In name order, so the first and last name the range.
+    pub members: Vec<usize>,
+    /// The links or routes the stack's own lines stand for.
+    pub edges: Vec<usize>,
+    /// Members every one of whose links answers.
+    pub reachable: usize,
+    pub expanded: bool,
+}
+
+/// Below this many machines a group of link targets is clearer drawn one by one.
+const STACK_MIN: usize = 5;
+/// Machines fold only once the app knows more than this many.
+const FOLD_OVER: usize = 12;
+const FOLD_MIN: usize = 3;
+/// An open stack draws this many machines at most, then one card for the rest.
+const SHOWN_MAX: usize = 24;
+
+impl Stack {
+    /// The members an open stack draws; the rest are in the details only.
+    pub fn shown(&self) -> &[usize] {
+        &self.members[..self.members.len().min(SHOWN_MAX)]
+    }
+
+    pub fn hidden(&self) -> usize {
+        self.members.len() - self.shown().len()
+    }
+
+    /// Some linked machines do not answer: the card grows a line to say how many do.
+    pub fn is_partial(&self) -> bool {
+        matches!(self.kind, StackKind::Targets(_)) && self.reachable < self.members.len()
+    }
+
+    pub fn is_of_machines(&self) -> bool {
+        matches!(self.kind, StackKind::Machines(_))
+    }
+
+    /// The id the arrow keys know the card for the undrawn machines by.
+    pub fn more_id(&self) -> String {
+        format!("more:{}", self.id)
+    }
+
+    /// What the tray draws: its machines, and one more card when some are left out.
+    fn cells(&self) -> usize {
+        self.shown().len() + usize::from(self.hidden() > 0)
+    }
+}
+
+/// Something drawn in a column: a machine, or a stack, by index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spot {
+    Node(usize),
+    Stack(usize),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Graph {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
+    pub stacks: Vec<Stack>,
     /// For a link whose reverse exists at the same access, that other edge: the map draws the two
     /// as one line, the first of them.
     pub reverse: HashMap<usize, usize>,
@@ -159,6 +251,7 @@ impl Graph {
                     linking: machine.linking,
                     manages_access: machine.manages_access,
                     mintable: machine.mintable,
+                    fold: machine.fold,
                 },
             });
         }
@@ -210,7 +303,142 @@ impl Graph {
         Self {
             nodes,
             edges,
+            stacks: Vec::new(),
             reverse,
+        }
+    }
+
+    /// `fleetStacks`: folds machines into stacks, those named in `expanded` open. A thousand
+    /// machines under two hosts cost one card and two lines.
+    pub fn fold(mut self, expanded: &HashSet<String>) -> Self {
+        let by_label = |a: &usize, b: &usize| {
+            let (a, b) = (&self.nodes[*a], &self.nodes[*b]);
+            natural_cmp(&a.label, &b.label).then_with(|| a.id.cmp(&b.id))
+        };
+        // Keyed by the exact set of links in, so the same lines stand for every member.
+        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut incoming: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (index, edge) in self.links() {
+            incoming.entry(edge.to).or_default().push(index);
+        }
+        for links in incoming.values_mut() {
+            links.sort_by_key(|link| self.edges[*link].from);
+        }
+        let empty = Vec::new();
+        let into = |node: usize| incoming.get(&node).unwrap_or(&empty);
+        for (node, item) in self.nodes.iter().enumerate() {
+            if !matches!(item.kind, NodeKind::Target { .. }) {
+                continue;
+            }
+            let links = into(node).iter().map(|link| {
+                let edge = &self.edges[*link];
+                let access = edge.access().map(|access| format!("{access:?}"));
+                format!(
+                    "{}:{}",
+                    self.nodes[edge.from].id,
+                    access.unwrap_or_default()
+                )
+            });
+            let key = format!("stack:{}", links.collect::<Vec<_>>().join("|"));
+            match groups.iter_mut().find(|(id, _)| *id == key) {
+                Some((_, members)) => members.push(node),
+                None => groups.push((key, vec![node])),
+            }
+        }
+        let mut stacks: Vec<Stack> = Vec::new();
+        for (id, mut members) in groups {
+            if members.len() < STACK_MIN {
+                continue;
+            }
+            members.sort_by(by_label);
+            let source = |link: &usize| {
+                let edge = &self.edges[*link];
+                Some((edge.from, edge.access()?))
+            };
+            let answers = |link: &usize| {
+                let edge = &self.edges[*link].kind;
+                matches!(
+                    edge,
+                    EdgeKind::Link {
+                        health: Health::Reachable { .. },
+                        ..
+                    }
+                )
+            };
+            stacks.push(Stack {
+                kind: StackKind::Targets(into(members[0]).iter().filter_map(source).collect()),
+                edges: members
+                    .iter()
+                    .flat_map(|node| into(*node))
+                    .copied()
+                    .collect(),
+                reachable: (members.iter())
+                    .filter(|node| into(**node).iter().all(answers))
+                    .count(),
+                expanded: expanded.contains(&id),
+                id,
+                members,
+            });
+        }
+        let machines = |node: &&Node| matches!(node.kind, NodeKind::Machine { .. });
+        if self.nodes.iter().filter(machines).count() > FOLD_OVER {
+            let linked: HashSet<usize> = (self.links())
+                .flat_map(|(_, edge)| [edge.from, edge.to])
+                .collect();
+            for group in FoldGroup::ALL {
+                let mut members: Vec<usize> = (self.nodes.iter().enumerate())
+                    .filter(|(node, item)| {
+                        let own = matches!(&item.kind, NodeKind::Machine { fold, .. } if *fold == Some(group));
+                        own && !linked.contains(node)
+                    })
+                    .map(|(node, _)| node)
+                    .collect();
+                if members.len() < FOLD_MIN {
+                    continue;
+                }
+                members.sort_by(by_label);
+                let route = |edge: &Edge| edge.access().is_none() && members.contains(&edge.to);
+                stacks.push(Stack {
+                    id: group.id().into(),
+                    kind: StackKind::Machines(group),
+                    edges: (self.edges.iter().enumerate())
+                        .filter(|(_, edge)| route(edge))
+                        .map(|(index, _)| index)
+                        .collect(),
+                    reachable: 0,
+                    expanded: expanded.contains(group.id()),
+                    members,
+                });
+            }
+        }
+        self.stacks = stacks;
+        self
+    }
+
+    pub fn stack(&self, id: &str) -> Option<usize> {
+        self.stacks.iter().position(|stack| stack.id == id)
+    }
+
+    pub fn id(&self, spot: Spot) -> &str {
+        match spot {
+            Spot::Node(node) => &self.nodes[node].id,
+            Spot::Stack(stack) => &self.stacks[stack].id,
+        }
+    }
+
+    pub fn spot(&self, id: &str) -> Option<Spot> {
+        (self.node(id).map(Spot::Node)).or_else(|| self.stack(id).map(Spot::Stack))
+    }
+
+    /// `First … last`, the range a stack's card names.
+    pub fn range(&self, stack: usize) -> String {
+        let members = &self.stacks[stack].members;
+        let label = |node: Option<&usize>| node.map_or("", |node| self.nodes[*node].label.as_str());
+        let (first, last) = (label(members.first()), label(members.last()));
+        if first == last {
+            first.to_owned()
+        } else {
+            format!("{first} … {last}")
         }
     }
 
@@ -273,13 +501,13 @@ impl Graph {
         Some(Offer { path, renews })
     }
 
-    /// `fleetLinkAction`: a drop on a ticked machine, or a press of the handle while others are
-    /// ticked, links to all of them. Anything else is one link.
+    /// `fleetLinkAction`: a drop on a stack links to its machines; one on a ticked machine, or a
+    /// press of the handle while others are ticked, to those. Anything else is one link.
     pub fn link_action(
         &self,
         ticked: &BTreeSet<String>,
         source: usize,
-        target: Option<usize>,
+        target: Option<Spot>,
     ) -> Option<LinkAction> {
         let NodeKind::Machine {
             linking: Linking::Ready,
@@ -288,21 +516,31 @@ impl Graph {
         else {
             return None;
         };
-        if target.is_none_or(|target| ticked.contains(&self.nodes[target].id)) {
-            let picked: Vec<usize> = (1..self.nodes.len())
-                .filter(|node| *node != source && ticked.contains(&self.nodes[*node].id))
-                .collect();
+        let batch = |picked: Vec<usize>| {
             let known = |node: &usize| matches!(self.nodes[*node].kind, NodeKind::Machine { .. });
             match picked.as_slice() {
-                [] => {}
-                _ if picked.iter().any(known) => return Some(LinkAction::Batch(picked)),
-                [only] => return Some(LinkAction::Single(Some(*only))),
-                _ => return Some(LinkAction::CodeOnly(picked)),
+                [] => None,
+                _ if picked.iter().any(known) => Some(LinkAction::Batch(picked)),
+                [only] => Some(LinkAction::Single(Some(*only))),
+                _ => Some(LinkAction::CodeOnly(picked)),
+            }
+        };
+        if let Some(Spot::Stack(stack)) = target {
+            let members = self.stacks[stack].members.iter().copied();
+            return batch(members.filter(|node| *node != source).collect());
+        }
+        if target.is_none_or(|target| ticked.contains(self.id(target))) {
+            let picked = (1..self.nodes.len())
+                .filter(|node| *node != source && ticked.contains(&self.nodes[*node].id));
+            if let Some(action) = batch(picked.collect()) {
+                return Some(action);
             }
         }
         match target {
-            None => Some(LinkAction::Single(None)),
-            Some(target) => (self.offer(source, target)).map(|_| LinkAction::Single(Some(target))),
+            Some(Spot::Node(target)) => {
+                (self.offer(source, target)).map(|_| LinkAction::Single(Some(target)))
+            }
+            _ => Some(LinkAction::Single(None)),
         }
     }
 
@@ -351,12 +589,14 @@ impl Graph {
         let (mut nodes, mut edges, mut sources) = (HashSet::new(), HashSet::new(), HashSet::new());
         let node = self.node(focus);
         let edge = self.edges.iter().position(|edge| edge.id == focus);
+        let stack = self.stack(focus).map(|stack| &self.stacks[stack].edges);
         for (index, item) in self.edges.iter().enumerate() {
-            let touches = match (node, edge) {
-                (Some(node), _) => item.from == node || item.to == node,
-                (_, Some(edge)) => {
+            let touches = match (node, edge, stack) {
+                (Some(node), ..) => item.from == node || item.to == node,
+                (_, Some(edge), _) => {
                     index == edge || self.reverse.get(&edge).is_some_and(|back| *back == index)
                 }
+                (.., Some(edges)) => edges.contains(&index),
                 _ => false,
             };
             if !touches {
@@ -506,6 +746,26 @@ impl Path {
     }
 }
 
+/// A line a stack draws for all its machines: one host's links, or this app's routes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StackLine {
+    pub source: Option<(usize, Access)>,
+    pub path: Path,
+}
+
+/// Where a stack is drawn (`FleetStackGeometry`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StackPlace {
+    /// The whole footprint: the sheets of a closed stack, or an open one's card and its tray.
+    pub rect: Rect,
+    /// The card. Opening the stack leaves it where it is, and the tray grows out below.
+    pub face: Rect,
+    pub lines: Vec<StackLine>,
+    pub tray: Option<Rect>,
+    /// In an open stack, the card standing for the machines it does not draw.
+    pub more: Option<Rect>,
+}
+
 /// Where a link names its access. `right` is the way it grows from its lane; `on_demand` names one
 /// with no clear place, shown only while its link is in focus.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -532,9 +792,12 @@ pub enum Wire {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
-    /// Beside [`Graph::nodes`].
-    pub nodes: Vec<Rect>,
-    /// Beside [`Graph::edges`]; `None` for the half of a two-way link its other half draws.
+    /// Beside [`Graph::nodes`]; `None` for one only its stack stands for.
+    pub nodes: Vec<Option<Rect>>,
+    /// Beside [`Graph::stacks`].
+    pub stacks: Vec<StackPlace>,
+    /// Beside [`Graph::edges`]; `None` for the half of a two-way link its other half draws, and
+    /// for what a stack draws.
     pub wires: Vec<Option<Wire>>,
     /// The columns' left edges: the machines, and those known only through links.
     pub machines_x: Option<f32>,
@@ -559,6 +822,18 @@ const PORT_FIRST: f32 = 10.;
 const PORT_PITCH: f32 = 12.;
 const PORT_MARGIN: f32 = 4.;
 const CORNER: f32 = 8.;
+const STACK_HEIGHT: f32 = 50.;
+/// What the card adds below its name when some machines do not answer.
+pub const STACK_PARTIAL: f32 = 20.;
+/// How far the sheets behind a stack's card stick out.
+const STACK_LIFT: f32 = 8.;
+const CHIP_WIDTH: f32 = 124.;
+const CHIP_HEIGHT: f32 = 26.;
+const CHIP_MIN_WIDTH: f32 = 60.;
+const CHIP_GAP: f32 = 6.;
+const FRAME_PAD: f32 = 8.;
+const TRAY_GAP: f32 = 4.;
+const LINK_RUN_MIN: f32 = 20.;
 
 /// Every horizontal measure the map can give up or take.
 #[derive(Clone, Copy)]
@@ -670,10 +945,64 @@ fn s_curve(start: Point, end: Point, fan: f32) -> Path {
     Path { start, steps }
 }
 
-/// A machine known only through links, and the links into it, upper host first.
-struct Item {
-    node: usize,
-    links: Vec<usize>,
+/// A machine known only through links, or a stack of them, and the lines into it, upper host
+/// first. A line's key is its link's index, or one past them all for a stack's.
+struct Item<'a> {
+    spot: Spot,
+    label: &'a str,
+    access: Option<Access>,
+    entries: Vec<(usize, usize)>,
+}
+
+/// What an open stack of link targets has to stay within, both read off the map with every stack
+/// closed, so opening one neither rescales the map nor moves a column.
+#[derive(Clone, Copy)]
+struct Room {
+    width: f32,
+    bay_x: Option<f32>,
+}
+
+/// A wire from this app: one route, or all those of a folded group.
+#[derive(Clone, Copy)]
+enum Way {
+    Route(usize),
+    Fold(usize),
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn count(count: usize) -> f32 {
+    count as f32
+}
+
+fn tray_width(columns: usize) -> f32 {
+    FRAME_PAD * 2. + count(columns) * (CHIP_WIDTH + CHIP_GAP) - CHIP_GAP
+}
+
+/// What an open stack adds below its card.
+fn tray_height(stack: &Stack, columns: usize) -> f32 {
+    let rows = count(stack.cells().div_ceil(columns));
+    TRAY_GAP + FRAME_PAD * 2. + rows * (CHIP_HEIGHT + CHIP_GAP) - CHIP_GAP
+}
+
+/// `trayShape`: the columns and width of an open stack's tray. Machines open one wide, under their
+/// card. Link targets take the columns there is room for, and with none to spare two narrow ones.
+fn tray_shape(stack: &Stack, metrics: Metrics, room: f32) -> (usize, f32) {
+    if stack.is_of_machines() {
+        return (1, metrics.card);
+    }
+    let closed = metrics.target + STACK_LIFT;
+    let cells = count(stack.cells());
+    let wanted = [2_usize, 3]
+        .into_iter()
+        .find(|columns| (cells / 2.2).sqrt() <= count(*columns));
+    let wanted = wanted.unwrap_or(4);
+    let fits = |columns: &usize| tray_width(*columns) <= room;
+    if let Some(columns) = (2..=wanted).rev().find(fits) {
+        return (columns, closed.max(tray_width(columns)));
+    }
+    let width = closed.max(room.min(tray_width(2)));
+    let narrow = (width - FRAME_PAD * 2. - CHIP_GAP) / 2. < CHIP_MIN_WIDTH;
+    (if narrow { 1 } else { 2 }, width)
 }
 
 /// One host's vertical run to a row of shared machines, kept to itself for its whole span.
@@ -681,7 +1010,7 @@ struct Lane {
     from: f32,
     to: f32,
     branches: Vec<f32>,
-    links: Vec<usize>,
+    keys: Vec<usize>,
     index: usize,
 }
 
@@ -699,7 +1028,7 @@ fn first_free<T>(lanes: &mut Vec<Vec<T>>, item: T, clash: impl Fn(&T, &T) -> boo
 pub const FIT_MAX_SCALE: f32 = 1.15;
 
 /// The margin the fit leaves around the map.
-fn padding(canvas_width: f32) -> f32 {
+pub fn fit_padding(canvas_width: f32) -> f32 {
     if canvas_width < 720. { 16. } else { 28. }
 }
 
@@ -709,36 +1038,50 @@ impl Layout {
     pub fn new(graph: &Graph, canvas_width: f32) -> Self {
         // Steps, so dragging a window edge relays it rarely.
         let canvas_width = (canvas_width / 16.).floor() * 16.;
-        let regular = Self::at(graph, REGULAR);
-        let room = canvas_width - padding(canvas_width) * 2.;
+        let room = canvas_width - fit_padding(canvas_width) * 2.;
+        let (metrics, closed) = Self::fitted(graph, room);
+        if !graph.stacks.iter().any(|stack| stack.expanded) {
+            return closed;
+        }
+        // How much of the map the closed fit shows across: the room a tray has at that scale.
+        let shown = room / (room / closed.width).min(FIT_MAX_SCALE);
+        let bay_x = closed.targets_x;
+        let width = shown - bay_x.unwrap_or(0.);
+        Self::at(graph, metrics, Some(Room { width, bay_x }))
+    }
+
+    /// The measures the room calls for and the map with every stack closed at them.
+    fn fitted(graph: &Graph, room: f32) -> (Metrics, Self) {
+        let regular = Self::at(graph, REGULAR, None);
         let narrow = room < regular.width;
         let wanted = if narrow { room } else { room / FIT_MAX_SCALE };
         if !narrow && wanted <= regular.width {
-            return regular;
+            return (REGULAR, regular);
         }
         let limit = if narrow { COMPACT } else { ROOMY };
-        let end = Self::at(graph, limit);
+        let end = Self::at(graph, limit, None);
         if (narrow && end.width >= wanted) || (!narrow && end.width <= wanted) {
-            return end;
+            return (limit, end);
         }
         let t = (wanted - regular.width) / (end.width - regular.width);
-        Self::at(graph, mix(REGULAR, limit, t))
+        let metrics = mix(REGULAR, limit, t);
+        (metrics, Self::at(graph, metrics, None))
     }
 
     fn scale(&self, width: f32) -> f32 {
-        let across = (width - padding(width) * 2.) / self.width.max(1.);
+        let across = (width - fit_padding(width) * 2.) / self.width.max(1.);
         across.clamp(0.01, FIT_MAX_SCALE)
     }
 
     /// `fleetCanvasHeight`.
     pub fn canvas_height(&self, width: f32) -> f32 {
-        let wanted = (self.height * self.scale(width) + padding(width) * 2.).ceil();
+        let wanted = (self.height * self.scale(width) + fit_padding(width) * 2.).ceil();
         wanted.clamp(180., 840.)
     }
 
     /// `fitFleetLayout`: the scale and offset that center the whole map in the canvas.
     pub fn fit(&self, width: f32, height: f32) -> (f32, Point) {
-        let down = (height - padding(width) * 2.) / self.height.max(1.);
+        let down = (height - fit_padding(width) * 2.) / self.height.max(1.);
         let scale = self.scale(width).min(down.max(0.01));
         let offset = (
             (width - self.width * scale) / 2.,
@@ -748,14 +1091,29 @@ impl Layout {
     }
 
     /// `layoutFleetGraphAt`: links to machines seen only through a link run right of the machines,
-    /// links between two machines left of them, each on its own lane.
+    /// links between two machines left of them, each on its own lane. Without `room` every stack
+    /// is laid out closed.
     #[allow(clippy::too_many_lines)]
-    fn at(graph: &Graph, metrics: Metrics) -> Self {
-        let mut nodes = vec![Rect::default(); graph.nodes.len()];
+    fn at(graph: &Graph, metrics: Metrics, room: Option<Room>) -> Self {
+        let mut nodes: Vec<Option<Rect>> = vec![None; graph.nodes.len()];
+        let mut stacks = vec![StackPlace::default(); graph.stacks.len()];
         let mut wires: Vec<Option<Wire>> = vec![None; graph.edges.len()];
+        let folds: Vec<usize> = (0..graph.stacks.len())
+            .filter(|stack| graph.stacks[*stack].is_of_machines())
+            .collect();
+        let folded: HashSet<usize> = (folds.iter())
+            .flat_map(|stack| &graph.stacks[*stack].members)
+            .copied()
+            .collect();
         let hosts: Vec<usize> = (graph.nodes.iter().enumerate())
-            .filter(|(_, node)| matches!(node.kind, NodeKind::Machine { .. }))
+            .filter(|(node, item)| {
+                matches!(item.kind, NodeKind::Machine { .. }) && !folded.contains(node)
+            })
             .map(|(index, _)| index)
+            .collect();
+        // Hosts are drawn in the graph's order.
+        let position: HashMap<usize, usize> = (hosts.iter().enumerate())
+            .map(|(position, host)| (*host, position))
             .collect();
         let routes_of = |host: usize| {
             (graph.edges.iter().enumerate())
@@ -763,59 +1121,92 @@ impl Layout {
                 .map(|(index, _)| index)
                 .collect::<Vec<_>>()
         };
-        let access = |edge: usize| graph.edges[edge].access();
         let label = |node: usize| graph.nodes[node].label.as_str();
-        // Hosts come first in the graph, in the order they are drawn.
-        let is_host = |node: usize| node >= 1 && node <= hosts.len();
 
-        let mut items: Vec<Item> = (hosts.len() + 1..graph.nodes.len())
-            .map(|node| {
-                let into = graph.links().filter(|(_, edge)| edge.to == node);
-                let mut links: Vec<usize> = into.map(|(index, _)| index).collect();
-                links.sort_by_key(|link| graph.edges[*link].from);
-                Item { node, links }
-            })
+        let mut keys = graph.edges.len()..;
+        let mut items: Vec<Item> = Vec::new();
+        for (index, stack) in graph.stacks.iter().enumerate() {
+            let StackKind::Targets(sources) = &stack.kind else {
+                continue;
+            };
+            items.push(Item {
+                spot: Spot::Stack(index),
+                label: label(stack.members[0]),
+                access: sources.first().map(|(_, access)| *access),
+                entries: (sources.iter())
+                    .filter_map(|(from, _)| Some((keys.next()?, *from)))
+                    .collect(),
+            });
+        }
+        let stacked: HashSet<usize> = (graph.stacks.iter())
+            .flat_map(|stack| &stack.members)
+            .copied()
             .collect();
-        // One host's own machines sit beside it, widest access first; those several hosts link to
-        // sit below the middle one of them.
-        #[allow(clippy::cast_precision_loss)]
+        for (node, item) in graph.nodes.iter().enumerate() {
+            if !matches!(item.kind, NodeKind::Target { .. }) || stacked.contains(&node) {
+                continue;
+            }
+            let into = graph.links().filter(|(_, edge)| edge.to == node);
+            let mut entries: Vec<(usize, usize)> =
+                into.map(|(index, edge)| (index, edge.from)).collect();
+            entries.sort_by_key(|(_, from)| *from);
+            items.push(Item {
+                spot: Spot::Node(node),
+                label: &item.label,
+                access: entries
+                    .first()
+                    .and_then(|(link, _)| graph.edges[*link].access()),
+                entries,
+            });
+        }
+        // One host's own machines sit beside it, stacks first, then widest access; those several
+        // hosts link to sit below the middle one of them.
         let mean = |item: &Item| {
-            let sum: usize = item.links.iter().map(|link| graph.edges[*link].from).sum();
-            sum as f32 / item.links.len() as f32
+            let sum: usize = item.entries.iter().map(|(_, from)| position[from]).sum();
+            count(sum) / count(item.entries.len())
         };
         items.sort_by(|a, b| {
-            let by_access = || access(b.links[0]).cmp(&access(a.links[0]));
-            let shared = (a.links.len() > 1, b.links.len() > 1);
+            let own = || {
+                let single = |item: &Item| matches!(item.spot, Spot::Node(_));
+                (single(a).cmp(&single(b))).then_with(|| b.access.cmp(&a.access))
+            };
+            let shared = (a.entries.len() > 1, b.entries.len() > 1);
             (shared.0.cmp(&shared.1))
                 .then_with(|| {
                     if shared.0 {
                         mean(a).total_cmp(&mean(b))
                     } else {
-                        by_access()
+                        own()
                     }
                 })
-                .then_with(|| natural_cmp(label(a.node), label(b.node)))
+                .then_with(|| natural_cmp(a.label, b.label))
+                .then_with(|| graph.id(a.spot).cmp(graph.id(b.spot)))
         });
-        let mut rows: Vec<(Vec<usize>, Vec<&Item>)> = Vec::new();
+        let mut rows: Vec<(Vec<Spot>, Vec<&Item>)> = Vec::new();
         let mut shared_row = false;
         for host in &hosts {
             let linked = (graph.links()).any(|(_, edge)| edge.from == *host || edge.to == *host);
             if shared_row && !linked {
                 if let Some(row) = rows.last_mut() {
-                    row.0.push(*host);
+                    row.0.push(Spot::Node(*host));
                 }
                 continue;
             }
-            let from = |link: usize| graph.edges[link].from;
-            let own = |item: &&Item| item.links.len() == 1 && from(item.links[0]) == *host;
+            let own = |item: &&Item| item.entries.len() == 1 && item.entries[0].1 == *host;
             let below = |item: &&Item| {
-                item.links.len() > 1 && from(item.links[(item.links.len() - 1) / 2]) == *host
+                item.entries.len() > 1 && item.entries[(item.entries.len() - 1) / 2].1 == *host
             };
-            rows.push((vec![*host], items.iter().filter(own).collect()));
+            rows.push((vec![Spot::Node(*host)], items.iter().filter(own).collect()));
             let band: Vec<&Item> = items.iter().filter(below).collect();
             shared_row = !band.is_empty();
             if shared_row {
                 rows.push((Vec::new(), band));
+            }
+        }
+        for stack in folds {
+            match rows.last_mut().filter(|_| shared_row) {
+                Some(row) => row.0.push(Spot::Stack(stack)),
+                None => rows.push((vec![Spot::Stack(stack)], Vec::new())),
             }
         }
 
@@ -823,10 +1214,13 @@ impl Layout {
         // lane when no host lies between both pairs, so a chain of links reads as one line.
         let span = |link: usize| {
             let edge = &graph.edges[link];
-            (edge.from.min(edge.to), edge.from.max(edge.to))
+            let (from, to) = (position[&edge.from], position[&edge.to]);
+            (from.min(to), from.max(to))
         };
         let mut between: Vec<usize> = (graph.links())
-            .filter(|(index, edge)| is_host(edge.to) && !graph.is_drawn_by_reverse(*index))
+            .filter(|(index, edge)| {
+                position.contains_key(&edge.to) && !graph.is_drawn_by_reverse(*index)
+            })
             .map(|(index, _)| index)
             .collect();
         between.sort_by(|a, b| {
@@ -848,7 +1242,7 @@ impl Layout {
         let mut arrivals: HashMap<(usize, bool), Vec<usize>> = HashMap::new();
         for link in &between {
             let edge = &graph.edges[*link];
-            let down = edge.to > edge.from;
+            let down = position[&edge.to] > position[&edge.from];
             if two_way(*link) {
                 arrivals.entry((edge.from, down)).or_default().push(*link);
             } else {
@@ -866,8 +1260,6 @@ impl Layout {
                 56.
             }
         };
-        #[allow(clippy::cast_precision_loss)]
-        let count = |count: usize| count as f32;
         let entry_pitch = |routes: usize| {
             if routes < 2 {
                 0.
@@ -876,12 +1268,77 @@ impl Layout {
             }
         };
         let extent = |routes: usize| (count(routes.max(1)) - 1.) * entry_pitch(routes) * 0.5;
-        let place = |host: usize| {
-            let pills = (count(routes_of(host).len().max(1)) - 1.) * ROUTE_PITCH + PILL_HEIGHT;
-            f32::max(card_height(host), pills - PILL_OVERHANG * 2.)
+        let tray = |stack: &Stack| tray_shape(stack, metrics, room.map_or(0., |room| room.width));
+        // What an open stack adds to the place it takes closed.
+        let opened = |spot: Spot| match (spot, room) {
+            (Spot::Stack(stack), Some(_)) if graph.stacks[stack].expanded => {
+                tray_height(&graph.stacks[stack], tray(&graph.stacks[stack]).0)
+            }
+            _ => 0.,
         };
-        let item_height =
-            |item: &Item| TARGET_HEIGHT.max(20. + (count(item.links.len()) - 1.) * ENTRY_PITCH);
+        let place = |spot: Spot| match spot {
+            Spot::Node(host) => {
+                let pills = (count(routes_of(host).len().max(1)) - 1.) * ROUTE_PITCH + PILL_HEIGHT;
+                f32::max(card_height(host), pills - PILL_OVERHANG * 2.)
+            }
+            Spot::Stack(_) => STACK_HEIGHT + STACK_LIFT,
+        };
+        // Tall enough that each line in keeps its own entry.
+        let item_height = |item: &Item| {
+            let lines = 20. + (count(item.entries.len()) - 1.) * ENTRY_PITCH;
+            match item.spot {
+                Spot::Node(_) => TARGET_HEIGHT.max(lines),
+                Spot::Stack(stack) => {
+                    let partial = graph.stacks[stack].is_partial();
+                    let least = STACK_HEIGHT + if partial { STACK_PARTIAL } else { 0. };
+                    lines.max(least) + STACK_LIFT
+                }
+            }
+        };
+        // An open stack's card and tray, with its machines placed in the tray.
+        let mut set_stack = |stack: usize, closed: Rect, face: Rect, open: bool| {
+            let item = &graph.stacks[stack];
+            if !open {
+                stacks[stack] = StackPlace {
+                    rect: closed,
+                    face,
+                    ..StackPlace::default()
+                };
+                return;
+            }
+            let (columns, width) = tray(item);
+            let height = tray_height(item, columns);
+            let gaps = count(columns - 1) * CHIP_GAP;
+            let chip = (width - FRAME_PAD * 2. - gaps) / count(columns);
+            let cell = |index: usize| Rect {
+                x: face.x + FRAME_PAD + count(index % columns) * (chip + CHIP_GAP),
+                y: face.bottom()
+                    + TRAY_GAP
+                    + FRAME_PAD
+                    + count(index / columns) * (CHIP_HEIGHT + CHIP_GAP),
+                width: chip,
+                height: CHIP_HEIGHT,
+            };
+            for (index, member) in item.shown().iter().enumerate() {
+                nodes[*member] = Some(cell(index));
+            }
+            stacks[stack] = StackPlace {
+                rect: Rect {
+                    width,
+                    height: face.height + height,
+                    ..face
+                },
+                face,
+                lines: Vec::new(),
+                tray: Some(Rect {
+                    y: face.bottom() + TRAY_GAP,
+                    width,
+                    height: height - TRAY_GAP,
+                    ..face
+                }),
+                more: (item.hidden() > 0).then(|| cell(item.shown().len())),
+            };
+        };
 
         let pill_x = metrics.app + metrics.wire;
         let lanes_width = if between_lanes.is_empty() {
@@ -894,71 +1351,113 @@ impl Layout {
         let card_x = pill_x + metrics.pill + metrics.pill_gap + lanes_width;
         let card_right = card_x + metrics.card;
 
+        // Rows are spaced as if every stack were closed, so an open one grows down from where its
+        // card was and moves only what its tray would otherwise cover.
         let mut centers: HashMap<usize, f32> = HashMap::new();
+        let mut cards: HashMap<usize, Rect> = HashMap::new();
         let mut entry_y: HashMap<usize, f32> = HashMap::new();
+        let mut placed: Vec<(&Item, f32)> = Vec::new();
+        let mut column: Vec<(Spot, f32)> = Vec::new();
+        // Each entry's middle with every stack closed: this app's card is set by these.
+        let mut rest_centers: Vec<f32> = Vec::new();
         let mut y = HEADER;
-        for (row_hosts, row_items) in &rows {
+        let (mut card_floor, mut bay_floor) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (row_spots, row_items) in &rows {
             let total = |heights: Vec<f32>, gap: f32| {
                 heights.iter().map(|height| height + gap).sum::<f32>() - gap
             };
-            let cards = total(
-                row_hosts.iter().map(|host| place(*host)).collect(),
+            let column_height = total(
+                row_spots.iter().map(|spot| place(*spot)).collect(),
                 GROUP_GAP,
             );
             let bay = total(
                 row_items.iter().map(|item| item_height(item)).collect(),
                 BAY_GAP,
             );
-            let height = cards.max(bay);
-            let mut card_y = y + (height - cards) / 2.;
-            for host in row_hosts {
-                let center = card_y + place(*host) / 2.;
-                let own = card_height(*host);
-                nodes[*host] = Rect {
-                    x: card_x,
-                    y: center - own / 2.,
-                    width: metrics.card,
-                    height: own,
-                };
-                centers.insert(*host, center);
-                card_y += place(*host) + GROUP_GAP;
-            }
-            let mut item_y = y + (height - bay) / 2.;
-            for item in row_items {
-                let own = item_height(item);
-                nodes[item.node] = Rect {
-                    x: 0.,
-                    y: item_y,
-                    width: metrics.target,
-                    height: own,
-                };
-                for (index, link) in item.links.iter().enumerate() {
-                    let offset = count(index) - (count(item.links.len()) - 1.) / 2.;
-                    entry_y.insert(*link, item_y + own / 2. + offset * ENTRY_PITCH);
+            let height = column_height.max(bay);
+            let mut rest_y = y + (height - column_height) / 2.;
+            for spot in row_spots {
+                let rest = place(*spot);
+                let card_y = rest_y.max(card_floor);
+                match *spot {
+                    Spot::Node(host) => {
+                        let center = card_y + rest / 2.;
+                        let own = card_height(host);
+                        cards.insert(
+                            host,
+                            Rect {
+                                x: card_x,
+                                y: center - own / 2.,
+                                width: metrics.card,
+                                height: own,
+                            },
+                        );
+                        centers.insert(host, center);
+                        column.push((*spot, center));
+                        rest_centers.push(rest_y + rest / 2.);
+                    }
+                    Spot::Stack(stack) => {
+                        let face = Rect {
+                            x: card_x,
+                            y: card_y + STACK_LIFT,
+                            width: metrics.card - STACK_LIFT,
+                            height: STACK_HEIGHT,
+                        };
+                        let closed = Rect {
+                            x: card_x,
+                            y: card_y,
+                            width: metrics.card,
+                            height: rest,
+                        };
+                        set_stack(stack, closed, face, opened(*spot) > 0.);
+                        column.push((*spot, face.y + face.height / 2.));
+                        rest_centers.push(rest_y + STACK_LIFT + face.height / 2.);
+                    }
                 }
-                item_y += own + BAY_GAP;
+                card_floor = card_y + rest + opened(*spot) + GROUP_GAP;
+                rest_y += rest + GROUP_GAP;
+            }
+            let mut rest_y = y + (height - bay) / 2.;
+            for item in row_items {
+                let item_y = rest_y.max(bay_floor);
+                let own = item_height(item);
+                let lift = if matches!(item.spot, Spot::Stack(_)) {
+                    STACK_LIFT
+                } else {
+                    0.
+                };
+                let middle = item_y + f32::midpoint(lift, own);
+                for (index, (key, _)) in item.entries.iter().enumerate() {
+                    let offset = count(index) - (count(item.entries.len()) - 1.) / 2.;
+                    entry_y.insert(*key, middle + offset * ENTRY_PITCH);
+                }
+                placed.push((item, item_y));
+                bay_floor = item_y + own + opened(item.spot) + BAY_GAP;
+                rest_y += own + BAY_GAP;
             }
             y += height + GROUP_GAP;
         }
-        let mut height = (HEADER + CLIENT_HEIGHT).max(y - GROUP_GAP);
+        let mut height = (HEADER + CLIENT_HEIGHT)
+            .max(y - GROUP_GAP)
+            .max(card_floor - GROUP_GAP)
+            .max(bay_floor - BAY_GAP);
 
         // One lane per host for each shared row it reaches.
         let mut lanes: Vec<Lane> = Vec::new();
         for (_, row_items) in &rows {
-            if row_items.first().is_none_or(|item| item.links.len() < 2) {
+            if row_items.first().is_none_or(|item| item.entries.len() < 2) {
                 continue;
             }
             let mut by_host: Vec<(usize, Vec<usize>)> = Vec::new();
-            for link in row_items.iter().flat_map(|item| &item.links) {
-                let from = graph.edges[*link].from;
-                match by_host.iter_mut().find(|(host, _)| *host == from) {
-                    Some((_, mine)) => mine.push(*link),
-                    None => by_host.push((from, vec![*link])),
+            for (key, from) in row_items.iter().flat_map(|item| &item.entries) {
+                match by_host.iter_mut().find(|(host, _)| host == from) {
+                    Some((_, mine)) => mine.push(*key),
+                    None => by_host.push((*from, vec![*key])),
                 }
             }
-            for (host, links) in by_host {
+            for (host, keys) in by_host {
                 let from = centers[&host];
-                let branches: Vec<f32> = links.iter().map(|link| entry_y[link]).collect();
+                let branches: Vec<f32> = keys.iter().map(|key| entry_y[key]).collect();
                 let to = (branches.iter()).fold(from, |far, at| {
                     if (at - from).abs() > (far - from).abs() {
                         *at
@@ -970,7 +1469,7 @@ impl Layout {
                     from,
                     to,
                     branches,
-                    links,
+                    keys,
                     index: 0,
                 });
             }
@@ -1009,65 +1508,115 @@ impl Layout {
         } else {
             card_right + metrics.lane_first + count(taken.len()) * LANE_STEP
         };
-        let bay_x = fan_x + metrics.link_run;
-        for item in &items {
-            nodes[item.node].x = bay_x;
-            for link in &item.links {
-                let end = (bay_x - ARROW, entry_y[link]);
-                let start = (card_right, centers[&graph.edges[*link].from]);
-                let path = match lanes.iter().find(|lane| lane.links.contains(link)) {
-                    Some(lane) => {
-                        let via = card_right + metrics.lane_first + count(lane.index) * LANE_STEP;
-                        elbow(start, via, end)
+        // Machines an open stack pushed down can need a lane more. It comes out of the run to
+        // their column while that has any to give, so the column stays where it stood.
+        let bay_x = match room.and_then(|room| room.bay_x) {
+            Some(bay_x) => bay_x.max(fan_x + metrics.link_run.min(LINK_RUN_MIN)),
+            None => fan_x + metrics.link_run,
+        };
+        let mut lines_of: Vec<(usize, Vec<StackLine>)> = Vec::new();
+        let line_into = |key: usize, from: usize| {
+            let end = (bay_x - ARROW, entry_y[&key]);
+            let start = (card_right, centers[&from]);
+            match lanes.iter().find(|lane| lane.keys.contains(&key)) {
+                Some(lane) => {
+                    let via = card_right + metrics.lane_first + count(lane.index) * LANE_STEP;
+                    elbow(start, via, end)
+                }
+                None => s_curve(start, end, fan_x),
+            }
+        };
+        let mut width = fan_x;
+        for (item, item_y) in &placed {
+            let own = item_height(item);
+            match item.spot {
+                Spot::Node(node) => {
+                    width = width.max(bay_x + metrics.target);
+                    let card = Rect {
+                        x: bay_x,
+                        y: *item_y,
+                        width: metrics.target,
+                        height: own,
+                    };
+                    cards.insert(node, card);
+                    for (link, from) in &item.entries {
+                        wires[*link] = Some(Wire::Link {
+                            path: line_into(*link, *from),
+                            tip: (bay_x, entry_y[link]),
+                            back_tip: None,
+                            badge: None,
+                        });
                     }
-                    None => s_curve(start, end, fan_x),
-                };
-                wires[*link] = Some(Wire::Link {
-                    path,
-                    tip: (bay_x, entry_y[link]),
-                    back_tip: None,
-                    badge: None,
-                });
+                }
+                Spot::Stack(stack) => {
+                    let face = Rect {
+                        x: bay_x,
+                        y: item_y + STACK_LIFT,
+                        width: metrics.target,
+                        height: own - STACK_LIFT,
+                    };
+                    let closed = Rect {
+                        x: bay_x,
+                        y: *item_y,
+                        width: metrics.target + STACK_LIFT,
+                        height: own,
+                    };
+                    set_stack(stack, closed, face, opened(item.spot) > 0.);
+                    let StackKind::Targets(sources) = &graph.stacks[stack].kind else {
+                        continue;
+                    };
+                    let lines = item
+                        .entries
+                        .iter()
+                        .zip(sources)
+                        .map(|((key, from), source)| StackLine {
+                            source: Some(*source),
+                            path: line_into(*key, *from),
+                        });
+                    lines_of.push((stack, lines.collect()));
+                    width = width.max(
+                        bay_x
+                            + if opened(item.spot) > 0. {
+                                tray(&graph.stacks[stack]).1
+                            } else {
+                                closed.width
+                            },
+                    );
+                }
             }
         }
-        let width = if items.is_empty() {
-            fan_x
-        } else {
-            bay_x + metrics.target
-        };
 
-        let client_center = match (hosts.first(), hosts.last()) {
-            (Some(first), Some(last)) => f32::midpoint(centers[first], centers[last]),
+        let client_center = match (rest_centers.first(), rest_centers.last()) {
+            (Some(first), Some(last)) => f32::midpoint(*first, *last),
             _ => HEADER + CLIENT_HEIGHT / 2.,
         };
-        nodes[0] = Rect {
-            x: 0.,
-            y: client_center - CLIENT_HEIGHT / 2.,
-            width: metrics.app,
-            height: CLIENT_HEIGHT,
-        };
-        // Wires leave the client a little apart, in the order they arrive, so they never cross.
-        // Each route is named in a column beside its card, then closes up into the card's edge.
-        let mut routes: Vec<(usize, f32, f32)> = Vec::new();
-        for host in &hosts {
-            let own = routes_of(*host);
-            for (index, edge) in own.iter().enumerate() {
-                let offset = count(index) - (count(own.len()) - 1.) / 2.;
-                let center = centers[host];
-                routes.push((
-                    *edge,
-                    center + offset * ROUTE_PITCH,
-                    center + offset * entry_pitch(own.len()),
-                ));
+        // Wires leave the client a little apart, in the order they arrive, so they never cross. A
+        // folded group gets one, whatever its machines' routes are. Each route is named in a
+        // column beside its card, then closes up into the card's edge.
+        let mut ways: Vec<(Way, f32, f32)> = Vec::new();
+        for (spot, center) in &column {
+            match *spot {
+                Spot::Stack(stack) => ways.push((Way::Fold(stack), *center, *center)),
+                Spot::Node(host) => {
+                    let own = routes_of(host);
+                    for (index, edge) in own.iter().enumerate() {
+                        let offset = count(index) - (count(own.len()) - 1.) / 2.;
+                        ways.push((
+                            Way::Route(*edge),
+                            center + offset * ROUTE_PITCH,
+                            center + offset * entry_pitch(own.len()),
+                        ));
+                    }
+                }
             }
         }
         let pill_right = pill_x + metrics.pill;
         let close_x = pill_right + metrics.pill_gap;
-        let last = count(routes.len()) - 1.;
+        let last = count(ways.len()) - 1.;
         let fan = (last * 4.).min(CLIENT_HEIGHT - 20.);
-        let mut pills = Vec::with_capacity(routes.len());
-        for (index, (edge, port, entry)) in routes.iter().enumerate() {
-            let start_y = if routes.len() < 2 {
+        let mut pills = Vec::with_capacity(ways.len());
+        for (index, (way, port, entry)) in ways.iter().enumerate() {
+            let start_y = if ways.len() < 2 {
                 client_center
             } else {
                 client_center + (count(index) / last - 0.5) * fan
@@ -1083,6 +1632,13 @@ impl Layout {
                 ));
             }
             path.steps.push(Step::Line((card_x, *entry)));
+            let edge = match *way {
+                Way::Route(edge) => edge,
+                Way::Fold(stack) => {
+                    lines_of.push((stack, vec![StackLine { source: None, path }]));
+                    continue;
+                }
+            };
             let pill = Rect {
                 x: pill_x,
                 y: port - PILL_HEIGHT / 2.,
@@ -1091,7 +1647,19 @@ impl Layout {
             };
             pills.push(pill);
             height = height.max(pill.bottom());
-            wires[*edge] = Some(Wire::Route { path, pill });
+            wires[edge] = Some(Wire::Route { path, pill });
+        }
+        for (stack, lines) in lines_of {
+            stacks[stack].lines = lines;
+        }
+        nodes[0] = Some(Rect {
+            x: 0.,
+            y: client_center - CLIENT_HEIGHT / 2.,
+            width: metrics.app,
+            height: CLIENT_HEIGHT,
+        });
+        for (node, card) in &cards {
+            nodes[*node] = Some(*card);
         }
 
         let port_y = |link: usize, host: usize| {
@@ -1101,7 +1669,7 @@ impl Layout {
             } else {
                 edge.from
             };
-            let down = other > host;
+            let down = position[&other] > position[&host];
             let into = arrivals.get(&(host, down)).map_or(&[][..], Vec::as_slice);
             let out = usize::from(leaves.contains(&(host, down)));
             let port = if edge.from == host && !two_way(link) {
@@ -1134,10 +1702,8 @@ impl Layout {
             let (low, high) = span(*link);
             let mut gaps: Vec<f32> = (low..high)
                 .flat_map(|host| {
-                    [
-                        nodes[host].bottom() + GROUP_GAP / 2.,
-                        nodes[host + 1].y - GROUP_GAP / 2.,
-                    ]
+                    let (above, below) = (cards[&hosts[host]], cards[&hosts[host + 1]]);
+                    [above.bottom() + GROUP_GAP / 2., below.y - GROUP_GAP / 2.]
                 })
                 .collect();
             if graph.edges[*link].to < graph.edges[*link].from {
@@ -1188,18 +1754,47 @@ impl Layout {
         }
         Self {
             nodes,
+            stacks,
             wires,
-            machines_x: (!hosts.is_empty()).then_some(card_x),
+            machines_x: rows
+                .iter()
+                .any(|(column, _)| !column.is_empty())
+                .then_some(card_x),
             targets_x: (!items.is_empty()).then_some(bay_x),
             width,
             height,
         }
     }
 
-    /// `nextFleetNode`: the nearest node in a direction. Sideways distance counts double.
-    pub fn next(&self, from: usize, horizontal: bool, forward: bool) -> Option<usize> {
+    /// `fleetFocusRects`: what the arrow keys move between, by id: every machine drawn, and each
+    /// stack with the card for the machines it leaves out.
+    fn focusable(&self, graph: &Graph) -> Vec<(String, Rect)> {
+        let nodes = self.nodes.iter().zip(&graph.nodes);
+        let nodes = nodes.filter_map(|(rect, node)| Some((node.id.clone(), (*rect)?)));
+        let stacks = self.stacks.iter().zip(&graph.stacks);
+        let stacks = stacks.flat_map(|(place, stack)| {
+            let more = place.more.map(|more| (stack.more_id(), more));
+            [Some((stack.id.clone(), place.face)), more]
+        });
+        nodes.chain(stacks.flatten()).collect()
+    }
+
+    /// Where the item the keys are on is, if it is drawn.
+    pub fn rect_of(&self, graph: &Graph, id: &str) -> Option<Rect> {
+        let mut items = self.focusable(graph).into_iter();
+        items.find(|(item, _)| item == id).map(|(_, rect)| rect)
+    }
+
+    /// `nextFleetNode`: the nearest item in a direction. Sideways distance counts double.
+    pub fn next(
+        &self,
+        graph: &Graph,
+        from: &str,
+        horizontal: bool,
+        forward: bool,
+    ) -> Option<(String, Rect)> {
         let center = |rect: &Rect| (rect.x + rect.width / 2., rect.y + rect.height / 2.);
-        let origin = center(self.nodes.get(from)?);
+        let origin = center(&self.rect_of(graph, from)?);
         let sign = if forward { 1. } else { -1. };
         let score = |rect: &Rect| {
             let at = center(rect);
@@ -1207,10 +1802,96 @@ impl Layout {
             let (along, across) = if horizontal { (dx, dy) } else { (dy, dx) };
             (sign * along >= 1.).then(|| sign * along + across.abs() * 2.)
         };
-        (self.nodes.iter().enumerate())
-            .filter(|(index, _)| *index != from)
-            .filter_map(|(index, rect)| Some((index, score(rect)?)))
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(index, _)| index)
+        (self.focusable(graph).into_iter())
+            .filter(|(id, _)| id != from)
+            .filter_map(|(id, rect)| Some((score(&rect)?, id, rect)))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, id, rect)| (id, rect))
+    }
+
+    /// The machine or stack drawn at the point.
+    pub fn spot_at(&self, at: Point) -> Option<Spot> {
+        let node = (self.nodes.iter()).rposition(|rect| rect.is_some_and(|rect| rect.contains(at)));
+        let stack = || (self.stacks.iter()).position(|place| place.face.contains(at));
+        (node.map(Spot::Node)).or_else(|| stack().map(Spot::Stack))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn machine(name: &str, links: usize, fold: Option<FoldGroup>) -> MachineInput {
+        let link = |index: usize| PeerLink {
+            environment_id: format!("vm-{index}"),
+            label: format!("vm-{index}"),
+            urls: Vec::new(),
+            access: Access::Full,
+            linked_at: String::new(),
+            expires_at: "2999-01-01T00:00:00.000Z".into(),
+            last_reached_at: None,
+            last_error: None,
+            status: crate::peer_links::Status::Reachable,
+        };
+        MachineInput {
+            environment_id: name.into(),
+            label: name.into(),
+            routes: vec![(format!("http://{name}"), RouteState::Standby)],
+            outgoing: Outgoing::Loaded((0..links).map(link).collect()),
+            linking: Linking::Ready,
+            manages_access: true,
+            mintable: true,
+            fold,
+        }
+    }
+
+    #[test]
+    fn stacks_open_in_place() {
+        let mut machines = vec![machine("host", 30, None)];
+        machines
+            .extend((0..13).map(|index| machine(&format!("off-{index}"), 0, Some(FoldGroup::Off))));
+        let graph = |open: &[&str]| {
+            let open = open.iter().map(ToString::to_string).collect();
+            Graph::new("This device", machines.clone(), 0).fold(&open)
+        };
+        let closed = graph(&[]);
+        let ids: Vec<&str> = closed
+            .stacks
+            .iter()
+            .map(|stack| stack.id.as_str())
+            .collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert_eq!(
+            (
+                closed.stacks[0].members.len(),
+                closed.stacks[1].members.len()
+            ),
+            (30, 13)
+        );
+        assert_eq!(closed.range(0), "vm-0 … vm-29");
+        let shut = Layout::new(&closed, 816.);
+        assert_eq!(shut.nodes.iter().flatten().count(), 2);
+
+        let open = graph(&ids);
+        let wide = Layout::new(&open, 816.);
+        assert_eq!(shut.stacks[0].face, wide.stacks[0].face);
+        assert_eq!(
+            (shut.machines_x, shut.targets_x),
+            (wide.machines_x, wide.targets_x)
+        );
+        assert_eq!(wide.nodes.iter().flatten().count(), 2 + 24 + 13);
+        assert!(wide.stacks[0].more.is_some() && wide.stacks[1].more.is_none());
+        // Nothing drawn covers anything else.
+        let cards: Vec<Rect> = (wide.nodes.iter().flatten().copied())
+            .chain(wide.stacks.iter().map(|place| place.face))
+            .chain(wide.stacks.iter().filter_map(|place| place.more))
+            .collect();
+        for (index, card) in cards.iter().enumerate() {
+            assert!(
+                cards[index + 1..]
+                    .iter()
+                    .all(|other| !card.meets(other, 0.))
+            );
+        }
     }
 }

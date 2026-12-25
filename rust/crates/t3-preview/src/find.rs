@@ -103,6 +103,7 @@ mod tests {
             text: text.into(),
             bounds: [0.; 4],
             edges: Vec::new(),
+            rtl: false,
             ends_line,
         }
     }

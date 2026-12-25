@@ -10,9 +10,11 @@ use gpui_kit::{
 use serde_json::{Map, Value, json};
 
 use super::ThreadDetails;
+use crate::i18n::t;
 use crate::menu;
+use crate::prefs::dp;
 use crate::settings::store;
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::{icon, theme};
 
 /// `THREAD_DETAILS_ITEMS` this client has: the id settings keep, and its label.
@@ -92,19 +94,19 @@ impl Block {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Environment => "Environment and worktree",
-            Self::OpenIn => "Open in editor",
-            Self::Scripts => "Project scripts",
-            Self::Branch => "Branch and pull request",
-            Self::Git => "Git actions",
-            Self::Repositories => "Repositories",
-            Self::Servers => "Servers",
-            Self::Automations => "Automations",
-            Self::Relationships => "Lineage and side chats",
-            Self::Tasks => "Agent tasks",
-            Self::Usage => "Usage limits",
-            Self::Context => "Context window",
-            Self::MachineLoad => "Machine load",
+            Self::Environment => t("Environment and worktree"),
+            Self::OpenIn => t("Open in editor"),
+            Self::Scripts => t("Project scripts"),
+            Self::Branch => t("Branch and pull request"),
+            Self::Git => t("Git actions"),
+            Self::Repositories => t("Repositories"),
+            Self::Servers => crate::i18n::meaning(0x89b4_7ad6_c148_43e3, "Servers"),
+            Self::Automations => t("Automations"),
+            Self::Relationships => t("Lineage and side chats"),
+            Self::Tasks => t("Agent tasks"),
+            Self::Usage => t("Usage limits"),
+            Self::Context => t("Context window"),
+            Self::MachineLoad => t("Machine load"),
         }
     }
 
@@ -257,18 +259,20 @@ pub fn menu_rows<T: 'static>(
     let checks = ITEMS.map(|(id, label)| {
         let shown = visible.has(id);
         let changed = changed.clone();
-        menu::checkbox(id, shown, label, theme).on_click(cx.listener(move |this, _, _, cx| {
+        menu::checkbox(id, shown, t(label), theme).on_click(cx.listener(move |this, _, _, cx| {
             set_item(id, !shown, cx);
             changed(this, false, cx);
         }))
     });
     div()
-        .child(menu::group_label("Show in thread details", theme))
+        .child(menu::group_label(t("Show in thread details"), theme))
         .children(checks)
         .child(menu::separator(theme))
         .child(
             menu::row("details-items-reset", theme)
-                .child(menu::Name("Reset to default".into()))
+                .child(menu::Name(
+                    crate::i18n::meaning(0xe373_8ef0_423d_dfe7, "Reset to default").into(),
+                ))
                 .when(!customized, |row| row.opacity(0.64).cursor_default())
                 .when(customized, |row| {
                     row.on_click(cx.listener(move |this, _, _, cx| {
@@ -285,14 +289,14 @@ struct Dragged(Block);
 impl Render for Dragged {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
-        div()
+        crate::assets::base_text(div())
             .font_family(crate::prefs::ui_font())
             .flex()
             .items_center()
-            .h(px(32.))
-            .gap(px(10.))
-            .px(px(10.))
-            .rounded(RADIUS)
+            .h(dp(32.))
+            .gap(dp(10.))
+            .px(dp(10.))
+            .rounded(radius())
             .border_1()
             .border_color(theme.border.opacity(0.65))
             .bg(theme.popover)
@@ -301,7 +305,7 @@ impl Render for Dragged {
             .text_size(px(13.))
             .font_weight(gpui_kit::FontWeight::MEDIUM)
             .text_color(theme.foreground.opacity(0.8))
-            .child(icon("grip-vertical", px(12.), theme.muted_foreground))
+            .child(icon("grip-vertical", dp(12.), theme.muted_foreground))
             .child(self.0.label())
     }
 }
@@ -336,17 +340,17 @@ impl ThreadDetails {
                 div()
                     .id("grip")
                     .absolute()
-                    .left(px(-8.))
+                    .left(dp(-8.))
                     .top_0()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(10.))
+                    .w(dp(10.))
                     .h(px(block.grip_height()))
                     .cursor_grab()
                     .opacity(0.)
                     .group_hover(group, |style| style.opacity(1.))
-                    .child(icon("grip-vertical", px(12.), ink))
+                    .child(icon("grip-vertical", dp(12.), ink))
                     .on_drag(DragBlock(block), move |dragged, _, _, cx| {
                         let block = dragged.0;
                         let _ = this.update(cx, |this, cx| {
@@ -363,7 +367,7 @@ impl ThreadDetails {
                     .absolute()
                     .left_2()
                     .right_2()
-                    .h(px(2.))
+                    .h(dp(2.))
                     .rounded_full()
                     .map(|rule| {
                         if below {
@@ -413,7 +417,7 @@ impl ThreadDetails {
     ) -> AnyElement {
         let row = menu::row("details-copy-path", theme)
             .child(menu::glyph("copy", theme.muted_foreground))
-            .child(menu::Name("Copy full path".into()))
+            .child(menu::Name(t("Copy full path").into()))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.close_menu(cx);
                 if let Some(path) = this.session.read(cx).workspace_folder() {
@@ -434,11 +438,11 @@ impl ThreadDetails {
         deferred(
             gpui_kit::anchored()
                 .position(at)
-                .offset(gpui_kit::point(px(0.), px(4.)))
+                .offset(gpui_kit::point(px(0.), dp(4.)))
                 .child(
                     menu::surface(theme)
                         .id("details-pointer-menu")
-                        .min_w(px(128.))
+                        .min_w(dp(128.))
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_menu(cx)))
                         .child(rows),
                 ),

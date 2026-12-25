@@ -158,6 +158,14 @@ fn is_other_account(known: &Value, next: Option<&str>) -> bool {
     matches!((known["email"].as_str(), next), (Some(known), Some(next)) if known != next)
 }
 
+/// The account a session started with.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Account<'a> {
+    /// What [`Card::account`] said before anything was read.
+    pub count: u64,
+    pub email: Option<&'a str>,
+}
+
 impl State {
     fn observe(&mut self, options: &[Value], seen: Seen) {
         let Some(model) = model_option(options)
@@ -455,16 +463,14 @@ impl Card {
         next
     }
 
-    /// `onSessionStarted`: whether the account's limits are to be read. `account` is what
-    /// [`Self::account`] said before anything was read.
+    /// `onSessionStarted`: whether the account's limits are to be read.
     pub(super) fn session_started(
         &self,
         version: Option<&str>,
         setup: &ConfigState,
         cwd: Option<&str>,
         seen: Seen,
-        account: u64,
-        email: Option<&str>,
+        account: Account<'_>,
         generates_text: bool,
     ) -> bool {
         let mut held = lock(&self.state);
@@ -485,9 +491,9 @@ impl Card {
         let usage = &held.draft["usageLimits"];
         let no_usage = usage.is_null() || !usage["unavailable"].is_null();
         let usage_denied = usage["needsUsageAccess"] == true;
-        let other_account = is_other_account(&held.draft["auth"], email);
+        let other_account = is_other_account(&held.draft["auth"], account.email);
         let reads_usage = other_account || no_usage;
-        if held.account != account && held.draft["auth"]["status"] == "unauthenticated" {
+        if held.account != account.count && held.draft["auth"]["status"] == "unauthenticated" {
             return reads_usage;
         }
         let now = now_iso();
@@ -511,7 +517,7 @@ impl Card {
         let auth = json!({"status": "authenticated", "type": self.auth_type,
             "label": self.auth_label});
         held.set("auth", Some(auth));
-        held.set_email(email.filter(|_| !usage_denied));
+        held.set_email(account.email.filter(|_| !usage_denied));
         held.set("checkedAt", Some(json!(now)));
         held.set("models", Some(json!(models)));
         held.set("supportedRuntimeModes", Some(modes.clone()));
@@ -694,7 +700,14 @@ mod tests {
         let auth = Auth::of(&json!({}));
         let card = Card::new(true, &auth, folder.path().join("modes.json"), &Value::Null);
         let flash = setup("gemini-3.8-flash", "low");
-        card.session_started(Some("1.5.2"), &flash, None, Seen::Fresh, 0, None, true);
+        card.session_started(
+            Some("1.5.2"),
+            &flash,
+            None,
+            Seen::Fresh,
+            Account::default(),
+            true,
+        );
         let chosen = setup("gemini-4-argon", "high");
         card.options_changed(&chosen.config_options, Seen::Chosen);
         let models = card.draft()["models"].clone();

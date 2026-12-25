@@ -334,6 +334,7 @@ impl Line {
                 .iter()
                 .map(|edge| (edge / length).clamp(0., 1.) as f32)
                 .collect(),
+            rtl: false,
             ends_line: self.ends_line,
         }
     }

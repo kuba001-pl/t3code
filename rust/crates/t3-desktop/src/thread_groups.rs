@@ -9,12 +9,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement,
     IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, px,
+    div,
 };
 use serde_json::json;
 use t3_client::t3_protocol::common::ThreadId;
 
 use crate::dialog::{self, Dismissed};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::settings::widgets::{field, focus_ring};
 use crate::thread_list::{Group, group, groups};
@@ -81,7 +83,7 @@ impl GroupDialog {
         };
         let name = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Group name")
+                .placeholder(t("Group name"))
                 .default_value(initial)
                 .validate(|text, _| text.chars().count() <= MAX_NAME)
         });
@@ -156,9 +158,9 @@ impl Render for GroupDialog {
         let theme = theme(cx).clone();
         let typed = self.typed(cx);
         let title = match self.request {
-            Request::Add(_) => "Add to group",
-            Request::Rename(_) => "Rename group",
-            Request::Dissolve(_) => "Ungroup threads",
+            Request::Add(_) => t("Add to group"),
+            Request::Rename(_) => t("Rename group"),
+            Request::Dissolve(_) => t("Ungroup threads"),
         };
         let dissolve = matches!(self.request, Request::Dissolve(_));
         let listed = match &self.request {
@@ -179,8 +181,8 @@ impl Render for GroupDialog {
         let name_focus = gpui_kit::Focusable::focus_handle(self.name.read(cx), cx);
         let input = (!dissolve).then(|| {
             field(&theme, None)
-                .h(px(32.))
-                .px(px(11.))
+                .h(dp(32.))
+                .px(dp(11.))
                 .w_full()
                 .when(name_focus.is_focused(window), |frame| {
                     focus_ring(frame, &theme)
@@ -189,7 +191,7 @@ impl Render for GroupDialog {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&self.name).appearance(false).px_0().h(px(30.))),
+                        .child(Input::new(&self.name).appearance(false).px_0().h(dp(30.))),
                 )
         });
         let hover = theme.accent;
@@ -197,16 +199,16 @@ impl Render for GroupDialog {
             div()
                 .id(("group-row", index))
                 .flex()
-                .h(px(36.))
+                .h(dp(36.))
                 .items_center()
                 .gap_2()
                 .px_2()
-                .rounded(px(6.))
+                .rounded(dp(6.))
                 .cursor_pointer()
                 .text_sm()
                 .text_color(theme.foreground)
                 .hover(move |style| style.bg(hover))
-                .child(icon("list-tree", px(16.), theme.muted_foreground))
+                .child(icon("list-tree", dp(16.), theme.muted_foreground))
                 .child(div().min_w_0().truncate().child(group.name.clone()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.apply(Some(group.clone()), cx);
@@ -218,9 +220,9 @@ impl Render for GroupDialog {
         });
         let submit = match &self.request {
             Request::Dissolve(_) => title,
-            Request::Rename(_) => "Save",
-            Request::Add(_) if self.named(cx).is_some() => "Add to group",
-            Request::Add(_) => "Create group",
+            Request::Rename(_) => t("Save"),
+            Request::Add(_) if self.named(cx).is_some() => t("Add to group"),
+            Request::Add(_) => t("Create group"),
         };
         let empty = !dissolve && typed.is_empty();
         let [cancel, confirm] = &self.stops;
@@ -247,7 +249,7 @@ impl Render for GroupDialog {
             width: 448.,
             icon: Some("list-tree"),
             title: title.into(),
-            description: dissolve.then(|| "Threads stay in their current lists.".into()),
+            description: dissolve.then(|| t("Threads stay in their current lists.").into()),
             stops,
             ..Default::default()
         }

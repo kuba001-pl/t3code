@@ -62,7 +62,7 @@ impl History {
                 break;
             }
             let hours = from..from + SLOTS_PER_DAY;
-            let answered = self.slots.iter().filter(|slot| hours.contains(slot));
+            let answered = self.slots.iter().filter(|slot| hours.contains(*slot));
             if answered.count() >= ALWAYS_ON_SLOTS_PER_DAY {
                 on += 1;
             } else {

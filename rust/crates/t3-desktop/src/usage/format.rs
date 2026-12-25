@@ -1,6 +1,6 @@
 //! Figures and dates of the Usage page (`usageFormat.ts`).
 
-use crate::time::{self, MONTHS};
+use crate::time;
 
 /// `Intl.NumberFormat("en-US")` for whole numbers.
 pub fn count(value: f64) -> String {
@@ -65,10 +65,10 @@ pub fn percent(share: f64) -> String {
 
 /// `formatDayShort`: "Dec 4".
 pub fn day(key: &str) -> String {
-    let mut parts = key.split('-').filter_map(|part| part.parse::<usize>().ok());
+    let mut parts = key.split('-').filter_map(|part| part.parse::<i64>().ok());
     let (_, month, day) = (parts.next(), parts.next(), parts.next());
     match (month, day) {
-        (Some(month @ 1..=12), Some(day)) => format!("{} {day}", MONTHS[month - 1]),
+        (Some(month @ 1..=12), Some(day)) => crate::i18n::month_day(month, day),
         _ => key.to_owned(),
     }
 }
@@ -123,7 +123,7 @@ pub fn date_hour(iso: &str) -> String {
         return iso.to_owned();
     };
     let (_, month, day) = time::civil_from_days(days);
-    format!("{} {day}, {}", MONTHS[month as usize - 1], hour_of(hour))
+    format!("{}, {}", crate::i18n::month_day(month, day), hour_of(hour))
 }
 
 /// `formatRelativeHourShort`: "3 PM today", "3 PM yesterday".
@@ -132,8 +132,8 @@ pub fn relative_hour(iso: &str, to: &str) -> String {
         return date_hour(iso);
     };
     match today - day {
-        0 => format!("{} today", hour_of(hour)),
-        1 => format!("{} yesterday", hour_of(hour)),
+        0 => tr!("{hour} today", hour = hour_of(hour)),
+        1 => tr!("{hour} yesterday", hour = hour_of(hour)),
         _ => date_hour(iso),
     }
 }

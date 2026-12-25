@@ -12,8 +12,12 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::config::{ProviderStatus, ServerProvider};
+use t3_client::t3_protocol::shell::ServerKey;
 
+use crate::i18n::{shown, t};
+use crate::prefs::dp;
 use crate::settings::lock::area;
+use crate::settings::value_source::layer;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
@@ -72,6 +76,9 @@ pub fn driver_label(driver: &str) -> String {
         .unwrap_or(driver)
         .to_owned()
 }
+
+const INSTANCES: &str = "providerInstances";
+const PROJECT_PROVIDERS: &str = "projectProviderInstanceOverrides";
 
 /// `resolveProviderInstanceEnabled`.
 pub fn instance_enabled(instance: &Value) -> bool {
@@ -242,7 +249,7 @@ fn status_key(provider: Option<&ServerProvider>, enabled: bool) -> StatusKey {
 fn auth_label(provider: &ServerProvider) -> Option<String> {
     let auth_type = auth_extra(provider, "type").as_str();
     if auth_type == Some("customEndpoint") {
-        return Some("Custom API endpoint".into());
+        return Some(t("Custom API endpoint").into());
     }
     auth_extra(provider, "label")
         .as_str()
@@ -253,62 +260,69 @@ fn auth_label(provider: &ServerProvider) -> Option<String> {
 /// `getProviderSummary`: headline and detail.
 fn summary(provider: Option<&ServerProvider>, enabled: bool) -> (String, Option<String>) {
     if !enabled {
-        return ("Disabled".into(), None);
+        return (
+            crate::i18n::meaning(0x9c87_9fc1_e772_51e8, "Disabled").into(),
+            None,
+        );
     }
     let Some(provider) = provider else {
         return (
-            "Checking provider status".into(),
+            t("Checking provider status").into(),
             Some(
-                "Waiting for the server to report installation and authentication details.".into(),
+                t("Waiting for the server to report installation and authentication details.")
+                    .into(),
             ),
         );
     };
     let message = provider.message.clone();
     if !provider.enabled || provider.status == ProviderStatus::Disabled {
         return (
-            "Disabled".into(),
+            crate::i18n::meaning(0x9c87_9fc1_e772_51e8, "Disabled").into(),
             Some(message.unwrap_or_else(|| {
-                "This provider is installed but disabled for new sessions in T3 Code.".into()
+                t("This provider is installed but disabled for new sessions in T3 Code.").into()
             })),
         );
     }
     if !provider.installed {
         return (
-            "Not found".into(),
-            Some(message.unwrap_or_else(|| "CLI not detected on PATH.".into())),
+            t("Not found").into(),
+            Some(message.unwrap_or_else(|| t("CLI not detected on PATH.").into())),
         );
     }
     if provider.auth.status == "unauthenticated" {
         return (
             auth_label(provider).map_or_else(
-                || "Not authenticated".into(),
-                |label| format!("Not authenticated · {label}"),
+                || t("Not authenticated").into(),
+                |label| tr!("Not authenticated · {method}", method = label),
             ),
             message,
         );
     }
     if antigravity_sign_in_unchecked(provider) {
-        return ("Installed · Sign-in not checked".into(), message);
+        return (t("Installed · Sign-in not checked").into(), message);
     }
     match provider.status {
         ProviderStatus::Warning => (
-            "Needs attention".into(),
+            t("Needs attention").into(),
             Some(message.unwrap_or_else(|| {
-                "The provider is installed, but the server could not fully verify it.".into()
+                t("The provider is installed, but the server could not fully verify it.").into()
             })),
         ),
         ProviderStatus::Error => (
-            "Unavailable".into(),
-            Some(message.unwrap_or_else(|| "The provider failed its startup checks.".into())),
+            crate::i18n::meaning(0x9319_5db6_f630_12c0, "Unavailable").into(),
+            Some(message.unwrap_or_else(|| t("The provider failed its startup checks.").into())),
         ),
         _ if provider.auth.status == "authenticated" => (
             auth_label(provider).map_or_else(
-                || "Authenticated".into(),
-                |label| format!("Authenticated · {label}"),
+                || t("Authenticated").into(),
+                |label| tr!("Authenticated · {detail}", detail = label),
             ),
             message,
         ),
-        _ => ("Available".into(), message),
+        _ => (
+            crate::i18n::meaning(0xc3d8_eeb0_eb52_e4da, "Available").into(),
+            message,
+        ),
     }
 }
 
@@ -344,7 +358,7 @@ fn status_dot(key: StatusKey, theme: &Theme) -> Option<AnyElement> {
     Some(
         div()
             .flex_none()
-            .size(px(6.))
+            .size(dp(6.))
             .rounded_full()
             .bg(color)
             .into_any_element(),
@@ -365,7 +379,7 @@ fn persist_instance(
     mutate_instance(
         view,
         json!({ "operation": "upsert", "instanceId": id, "instance": instance }),
-        "Could not update provider instance",
+        t("Could not update provider instance"),
         cx,
     );
 }
@@ -491,21 +505,27 @@ pub fn render(
         .px_4()
         .py_3()
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(muted)
         .cursor_pointer()
         .hover(move |style| style.bg(hover).text_color(foreground))
         .on_click(cx.listener(|this, _, _, cx| super::add_provider::open(this, cx)))
-        .child(icon("plus", px(16.), muted))
-        .child("Add provider")
+        .child(icon("plus", dp(16.), muted))
+        .child(t("Add provider"))
         .into_any_element();
     list.extend((!read_only).then_some(add_row));
+    // `@min-[48rem]/providers`: with less room the chosen provider stands under the list.
+    let beside = widgets::place() + 2. >= 768.;
     let detail = selected.map(|row| {
         let live = providers
             .iter()
             .find(|provider| *provider.instance_id == *row.id)
             .cloned();
-        editor(view, &row, live.as_ref(), &environment, theme, window, cx)
+        let around = widgets::set_place(0.);
+        widgets::set_place(if beside { around - 272. } else { around });
+        let editor = editor(view, &row, live.as_ref(), &environment, theme, window, cx);
+        widgets::set_place(around);
+        editor
     });
 
     let checked = providers
@@ -514,7 +534,7 @@ pub fn render(
         .max();
     let refreshing = view.scratch.contains_key("providers-refreshing");
     let refresh_label: AnyElement = if refreshing {
-        div().child("Refreshing providers").into_any_element()
+        div().child(t("Refreshing providers")).into_any_element()
     } else {
         match checked {
             Some(checked) => {
@@ -530,8 +550,12 @@ pub fn render(
                         )
                         .child("\u{a0}ago")
                         .into_any_element(),
-                    None if ago.is_empty() => div().child("Checked unavailable").into_any_element(),
-                    None => div().child(format!("Checked {ago}")).into_any_element(),
+                    None if ago.is_empty() => {
+                        div().child(t("Checked unavailable")).into_any_element()
+                    }
+                    None => div()
+                        .child(tr!("Checked {time}", time = ago))
+                        .into_any_element(),
                 }
             }
             None => div().into_any_element(),
@@ -543,11 +567,11 @@ pub fn render(
         .flex_none()
         .items_center()
         .gap_1()
-        .h(px(24.))
+        .h(dp(24.))
         .px_2()
-        .rounded(crate::theme::RADIUS)
+        .rounded(crate::theme::radius())
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.muted_foreground)
         .cursor_pointer()
@@ -556,8 +580,8 @@ pub fn render(
             let foreground = theme.foreground;
             move |style| style.bg(hover).text_color(foreground)
         })
-        .tip("Refresh provider status")
-        .child(icon("refresh-cw", px(14.), theme.muted_foreground))
+        .tip(t("Refresh provider status"))
+        .child(icon("refresh-cw", dp(14.), theme.muted_foreground))
         .child(refresh_label)
         .on_click(cx.listener(|this, _, _, cx| {
             if this.scratch.contains_key("providers-refreshing") {
@@ -584,13 +608,13 @@ pub fn render(
 
     let add = widgets::ghost_button("providers-add", Some("plus"), None, 24., theme)
         .text_color(theme.muted_foreground)
-        .tip("Add provider")
+        .tip(t("Add provider"))
         .on_click(cx.listener(|this, _, _, cx| super::add_provider::open(this, cx)));
     let header = div()
         .flex()
         .items_center()
         .justify_between()
-        .min_h(px(28.))
+        .min_h(dp(28.))
         .px_4()
         .child(
             div()
@@ -600,19 +624,20 @@ pub fn render(
                 .child(
                     div()
                         .text_base()
-                        .line_height(px(24.))
+                        .line_height(dp(24.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child("Providers"),
+                        .child(t("Providers")),
                 )
                 .when(!read_only, |title| title.child(add)),
         )
-        .child(div().mr(px(-8.)).child(refresh));
+        .child(div().mr(dp(-8.)).child(refresh));
     let limited = read_only.then(|| {
-        let text = format!(
-            "This session can view {environment}'s providers but can't change their settings."
+        let text = tr!(
+            "This session can view {environment}'s providers but can't change their settings.",
+            environment
         );
-        let row = Row::new("Limited permissions").description(text);
+        let row = Row::new(t("Limited permissions")).description(text);
         widgets::group(vec![row.render(theme)], theme)
     });
     let list_scroll = view
@@ -625,10 +650,46 @@ pub fn render(
         .entry("provider-detail")
         .or_default()
         .clone();
+    let list = div()
+        .id("providers-list")
+        .flex()
+        .flex_col()
+        .flex_none()
+        .border_color(widgets::fade(theme.border, 0.6))
+        .bg(widgets::fade(theme.muted, 0.1))
+        .children(list);
+    let list = if beside {
+        widgets::nested_scroll(list.w(dp(272.)).h_full().border_r_1(), &list_scroll)
+    } else {
+        list.border_b_1()
+    };
+    let detail = detail.unwrap_or_else(|| {
+        div()
+            .p_6()
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .child(t("No providers configured."))
+            .into_any_element()
+    });
+    let detail = div().flex().flex_col().flex_none().child(detail);
+    let detail = if beside {
+        let pane = div().id("provider-detail").flex().flex_col();
+        widgets::nested_scroll(pane.flex_1().min_w_0().h_full(), &detail_scroll)
+            .child(detail)
+            .into_any_element()
+    } else {
+        detail.into_any_element()
+    };
     let group = div()
         .flex()
-        .h(px(card_height(window)))
-        .rounded(px(12.))
+        .map(|group| {
+            if beside {
+                group.h(px(card_height(window)))
+            } else {
+                group.flex_col()
+            }
+        })
+        .rounded(dp(12.))
         .border_1()
         .border_color(widgets::fade(theme.border, 0.6))
         .bg(if theme.is_dark() {
@@ -638,53 +699,15 @@ pub fn render(
         })
         .shadow(widgets::shadow_xs(theme))
         .overflow_hidden()
-        .child(
-            widgets::nested_scroll(
-                div()
-                    .id("providers-list")
-                    .flex()
-                    .flex_col()
-                    .w(px(272.))
-                    .h_full()
-                    .flex_none()
-                    .border_r_1()
-                    .border_color(widgets::fade(theme.border, 0.6))
-                    .bg(widgets::fade(theme.muted, 0.1)),
-                &list_scroll,
-            )
-            .children(list),
-        )
-        .child(
-            widgets::nested_scroll(
-                div()
-                    .id("provider-detail")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full(),
-                &detail_scroll,
-            )
-            .child(div().flex().flex_col().flex_none().children(detail.or_else(
-                || {
-                    Some(
-                        div()
-                            .p_6()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child("No providers configured.")
-                            .into_any_element(),
-                    )
-                },
-            ))),
-        );
+        .child(list)
+        .child(detail);
     let mut sections = vec![
         div()
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(dp(10.))
             .child(header)
-            .children(limited.map(|note| note.mb(px(-5.))))
+            .children(limited.map(|note| note.mb(dp(-5.))))
             .child(group)
             .into_any_element(),
     ];
@@ -704,7 +727,19 @@ fn list_row(
     theme: &Theme,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
-    let enabled = instance_enabled(&row.instance);
+    let on_machine = instance_enabled(&row.instance);
+    // Per project, the switch says whether its threads may use the provider.
+    let project = (view.project_scope(cx).into_iter().next()).filter(|(server, _)| {
+        view.host
+            .read(cx)
+            .machine(*server)
+            .supports(PROJECT_PROVIDERS)
+    });
+    let own = (project.as_ref()).and_then(|(server, _)| {
+        let own = view.projects_own(*server, INSTANCES, cx)?;
+        own[&row.id]["enabled"].as_bool()
+    });
+    let enabled = own.unwrap_or(on_machine) && row.driver != "grok";
     let key = status_key(live, enabled);
     let (headline, detail) = summary(live, enabled);
     let needs_attention = matches!(key, StatusKey::Warning | StatusKey::Error);
@@ -715,9 +750,9 @@ fn list_row(
     let inline_detail = if has_compat_warning {
         Some(
             match compat_status {
-                Some("broken") => "Incompatible",
-                Some("unsupported") => "Unsupported",
-                _ => "Limited support",
+                Some("broken") => t("Incompatible"),
+                Some("unsupported") => t("Unsupported"),
+                _ => t("Limited support"),
             }
             .to_owned(),
         )
@@ -733,15 +768,30 @@ fn list_row(
     let switch = view.switch(
         &format!("provider-enable-{}", row.id),
         enabled,
-        move |this, cx| {
-            let next = with_field(&instance, "enabled", Some(Value::Bool(!enabled)));
-            persist_instance(this, &id, next, cx);
+        {
+            let project = project.is_some();
+            move |this, cx| {
+                if project {
+                    allow_in_project(this, &id, Some(!enabled), cx);
+                    return;
+                }
+                let next = with_field(&instance, "enabled", Some(Value::Bool(!enabled)));
+                persist_instance(this, &id, next, cx);
+            }
         },
         theme,
         cx,
     );
-    let read_only = view.session.read(cx).grants.deny("providers:manage");
-    let switch = area(switch, read_only, true);
+    let source = own.map(|own| project_source(view, &row.id, own, on_machine, theme, cx));
+    let grants = &view.session.read(cx).grants;
+    let read_only =
+        grants.deny("providers:manage") || project.is_some() && grants.deny("settings:write");
+    let switch = area(
+        SharedString::from(format!("provider-switch-{}", row.id)),
+        switch,
+        read_only,
+        true,
+    );
     let grok = row.driver == "grok";
     let select_id = row.id.clone();
     div()
@@ -755,7 +805,7 @@ fn list_row(
         .flex_none()
         .items_center()
         .gap_3()
-        .min_h(px(72.))
+        .min_h(dp(72.))
         .px_4()
         .py_3()
         .cursor_pointer()
@@ -802,7 +852,7 @@ fn list_row(
                                         .whitespace_nowrap()
                                         .text_ellipsis()
                                         .text_sm()
-                                        .line_height(px(20.))
+                                        .line_height(dp(20.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.foreground)
                                         .child(name),
@@ -810,7 +860,7 @@ fn list_row(
                                 .children(version.map(|version| {
                                     div()
                                         .flex_none()
-                                        .max_w(px(96.))
+                                        .max_w(dp(96.))
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
@@ -822,16 +872,16 @@ fn list_row(
                         )
                         .child(
                             div()
-                                .mt(px(2.))
+                                .mt(dp(2.))
                                 .flex()
                                 .items_start()
-                                .gap(px(6.))
+                                .gap(dp(6.))
                                 .text_xs()
-                                .line_height(px(18.))
+                                .line_height(dp(18.))
                                 .text_color(widgets::fade(theme.muted_foreground, 0.8))
                                 .children(
                                     status_dot(key, theme).map(|dot| {
-                                        div().flex().h(px(17.4)).items_center().child(dot)
+                                        div().flex().h(dp(17.4)).items_center().child(dot)
                                     }),
                                 )
                                 .child(div().min_w_0().child(match inline_detail {
@@ -848,9 +898,112 @@ fn list_row(
                 .flex()
                 .flex_none()
                 .items_center()
-                .h(px(20.))
-                .when(grok, |cell| cell.opacity(0.64))
-                .child(switch),
+                .h(dp(20.))
+                .gap_1()
+                .children(source)
+                .child(div().when(grok, |cell| cell.opacity(0.64)).child(switch)),
+        )
+        .into_any_element()
+}
+
+/// `buildProviderInstanceOverridePatch`: lets the project use a provider or not, or, with `None`,
+/// leaves it to the machine.
+fn allow_in_project(
+    view: &mut SettingsView,
+    id: &str,
+    allowed: Option<bool>,
+    cx: &mut Context<SettingsView>,
+) {
+    let change = |_: &SettingsView, _: ServerKey, own: &mut serde_json::Map<String, Value>| {
+        let held = own.remove(INSTANCES);
+        let mut instances = match held {
+            Some(Value::Object(held)) => held,
+            _ => serde_json::Map::new(),
+        };
+        match allowed {
+            Some(allowed) => {
+                instances.insert(id.to_owned(), json!({ "enabled": allowed }));
+            }
+            None => {
+                instances.remove(id);
+            }
+        }
+        if !instances.is_empty() {
+            own.insert(INSTANCES.into(), instances.into());
+        }
+    };
+    view.change_project(change, cx);
+}
+
+/// `ProjectOverrideInheritance` and the button that takes the project's own choice away.
+fn project_source(
+    view: &SettingsView,
+    id: &str,
+    own: bool,
+    on_machine: bool,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let word = |on: bool| {
+        let word = if on {
+            crate::i18n::meaning(0x6354_a335_c8a4_32c8, "On")
+        } else {
+            crate::i18n::meaning(0x90fc_5f40_ed8b_2f39, "Off")
+        };
+        word.to_owned()
+    };
+    let menu = SharedString::from(format!("provider-{id}-source"));
+    let open = view.open_menu.as_ref() == Some(&menu);
+    let hover = theme.accent;
+    let mark = div()
+        .id(menu.clone())
+        .map(|mark| widgets::tabbed(mark, theme))
+        .flex()
+        .size(dp(20.))
+        .items_center()
+        .justify_center()
+        .rounded(dp(6.))
+        .cursor_pointer()
+        .when(open, |mark| mark.bg(hover))
+        .hover(move |style| style.bg(hover))
+        .child(icon("layers", dp(12.), theme.primary))
+        .when(!open, |mark| {
+            let summary =
+                crate::i18n::meaning(0xe141_c498_16ed_7a1f, "Overridden for this project");
+            mark.tip(summary)
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.toggle_menu(menu.clone(), cx);
+        }));
+    let project = crate::i18n::meaning(0x4bdc_6635_3acf_e160, "Project");
+    let device = crate::i18n::meaning(0x7362_e558_5220_163d, "Device");
+    let layers = open.then(|| {
+        let popup = crate::menu::popover(theme)
+            .id("provider-source-popup")
+            .w(dp(320.))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
+            .child(
+                div()
+                    .px_3()
+                    .py(dp(10.))
+                    .child(layer(project, word(own), true, true, theme))
+                    .child(layer(device, word(on_machine), false, true, theme)),
+            );
+        deferred(div().absolute().top(dp(24.)).right_0().child(popup)).with_priority(1)
+    });
+    let instance = id.to_owned();
+    div()
+        .flex()
+        .items_center()
+        .child(div().relative().child(mark).children(layers))
+        .child(
+            widgets::reset_button(SharedString::from(format!("provider-{id}-inherit")), theme)
+                .tip(t("Reset to the device setting"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    allow_in_project(this, &instance, None, cx);
+                })),
         )
         .into_any_element()
 }
@@ -872,23 +1025,28 @@ fn instance_icon(
         .items_center()
         .justify_center()
         .size(px(box_size))
-        .child(crate::ui::driver_icon(driver, px(size), theme))
+        .child(crate::ui::driver_icon_in(
+            driver,
+            px(size),
+            theme,
+            theme.foreground.opacity(0.8),
+        ))
         .children(accent.map(|accent| {
             div()
                 .absolute()
-                .right(px(-2.))
-                .bottom(px(-2.))
+                .right(dp(-2.))
+                .bottom(dp(-2.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .h(px(12.))
-                .min_w(px(12.))
-                .px(px(2.))
+                .h(dp(12.))
+                .min_w(dp(12.))
+                .px(dp(2.))
                 .rounded_full()
                 .border_1()
                 .border_color(theme.card)
                 .bg(accent)
-                .text_size(px(7.))
+                .text_size(dp(7.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(accent_foreground(accent))
                 .child(initials(&name))
@@ -896,18 +1054,46 @@ fn instance_icon(
         .into_any_element()
 }
 
-/// `providerInstanceInitials`: the first letters of the first two words.
+/// `providerInstanceInitials`: punctuation parts words, an apostrophe inside one does not, and a
+/// single camel-case word parts at its humps.
 pub fn initials(name: &str) -> String {
-    let words: Vec<&str> = name.split_whitespace().collect();
-    match words.as_slice() {
-        [] => String::new(),
-        [one] => one.chars().take(2).collect::<String>().to_uppercase(),
-        [first, second, ..] => format!(
-            "{}{}",
-            first.chars().next().unwrap_or_default(),
-            second.chars().next().unwrap_or_default()
-        )
-        .to_uppercase(),
+    use unicode_segmentation::UnicodeSegmentation as _;
+    let words = |text: &str| -> Vec<String> {
+        text.split_whitespace()
+            .map(|word| word.trim_matches(['\'', '’']).to_owned())
+            .filter(|word| !word.is_empty())
+            .collect()
+    };
+    let parted: String = name
+        .chars()
+        .map(|c| {
+            let symbol = matches!(c, '$' | '+' | '<' | '=' | '>' | '^' | '`' | '|' | '~');
+            let mark = c.is_ascii_punctuation() && !symbol && c != '\''
+                || matches!(c, '–' | '—' | '·' | '•' | '…' | '“' | '”' | '‘' | '«' | '»');
+            if mark { ' ' } else { c }
+        })
+        .collect();
+    let mut parts = words(&parted);
+    if let [one] = parts.as_slice() {
+        let mut humps = String::new();
+        for c in one.chars() {
+            if c.is_uppercase() && humps.ends_with(char::is_lowercase) {
+                humps.push(' ');
+            }
+            humps.push(c);
+        }
+        parts = words(&humps);
+    }
+    match parts.as_slice() {
+        [one] => one
+            .graphemes(true)
+            .take(2)
+            .collect::<String>()
+            .to_uppercase(),
+        parts => (parts.iter().take(2))
+            .filter_map(|word| word.graphemes(true).next())
+            .map(str::to_uppercase)
+            .collect(),
     }
 }
 
@@ -921,14 +1107,32 @@ pub fn parse_hex(text: &str) -> Option<Hsla> {
         .map(|rgb| gpui_kit::rgb(rgb).into())
 }
 
-/// Black or white text on an accent (`providerAccentForegroundColor`).
+/// Black or white text on an accent, whichever stands out more
+/// (`providerAccentForegroundColor`).
 pub fn accent_foreground(accent: Hsla) -> Hsla {
     let rgb = accent.to_rgb();
-    let luminance = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
-    if luminance > 0.55 {
+    let linear = |value: f32| {
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let luminance = 0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b);
+    if (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) {
         gpui_kit::black()
     } else {
         gpui_kit::white()
+    }
+}
+
+/// A control of its own width beside the words, or as wide as the row under them.
+fn fitted(width: f32, content: AnyElement) -> gpui_kit::Div {
+    let place = div().flex().items_center();
+    if widgets::is_narrow() {
+        place.flex_1().min_w_0().child(content)
+    } else {
+        place.w(dp(width)).child(content)
     }
 }
 
@@ -940,13 +1144,13 @@ fn flat_section(heading: AnyElement, rows: Vec<AnyElement>, theme: &Theme) -> An
     div()
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(dp(10.))
         .child(heading)
         .child(
             div()
                 .flex()
                 .flex_col()
-                .py(px(1.))
+                .p(px(1.))
                 .children(rows.into_iter().enumerate().map(move |(index, row)| {
                     div()
                         .when(index > 0, |row| row.border_t_1().border_color(divider))
@@ -963,11 +1167,11 @@ fn heading(title: impl Into<SharedString>, theme: &Theme) -> gpui_kit::Div {
         .justify_between()
         .gap_2()
         .px_4()
-        .min_h(px(28.))
+        .min_h(dp(28.))
         .child(
             div()
                 .text_base()
-                .line_height(px(24.))
+                .line_height(dp(24.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
                 .child(title.into()),
@@ -997,12 +1201,12 @@ fn editor(
     let badge = meta(&driver).and_then(|meta| meta["badgeLabel"].as_str());
 
     // Header: icon, name; badge, version, reset / delete on the right.
-    let mut actions = div().flex().flex_none().items_center().gap(px(6.));
+    let mut actions = div().flex().flex_none().items_center().gap(dp(6.));
     if let Some(badge) = badge {
         actions = actions.child(widgets::badge(
             badge,
             theme.warning_foreground,
-            widgets::fade(theme.warning, 0.08),
+            widgets::fade(theme.warning, if theme.is_dark() { 0.16 } else { 0.08 }),
         ));
     }
     if let Some(version) = version {
@@ -1019,25 +1223,25 @@ fn editor(
         let instance = instance.clone();
         actions = actions.child(
             widgets::reset_button(SharedString::from(format!("provider-{id}-reset")), theme)
-                .tip("Reset to default")
+                .tip(t("Reset to default"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let turns_off =
                         instance_enabled(&instance) && !instance_enabled(&json!({ "driver": driver }));
                     let id = driver.clone();
                     this.confirm(
-                        format!(
-                            "Reset the {} provider to its defaults?",
-                            instance_name(&instance)
-                        ),
-                        format!(
-                            "Its saved settings, including any custom binary path, will be removed.{}",
-                            if turns_off { " It will also be turned off." } else { "" }
-                        ),
+                        tr!("Reset the {provider} provider to its defaults?", provider = instance_name(&instance)),
+                        [
+                    t("Its saved settings, including any custom binary path, will be removed."),
+                    if turns_off { t("It will also be turned off.") } else { "" },
+                ]
+                .join(" ")
+                .trim_end()
+                .to_owned(),
                         move |this, cx| {
                             mutate_instance(
                                 this,
                                 json!({ "operation": "remove", "instanceId": id }),
-                                "Could not reset provider instance",
+                                t("Could not reset provider instance"),
                                 cx,
                             );
                         },
@@ -1056,22 +1260,25 @@ fn editor(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(24.))
-                .rounded(crate::theme::RADIUS)
+                .size(dp(24.))
+                .rounded(crate::theme::radius())
                 .cursor_pointer()
                 .hover(move |style| style.bg(widgets::fade(destructive, 0.1)))
-                .child(icon("trash-2", px(14.), theme.destructive))
+                .child(icon("trash-2", dp(14.), theme.destructive))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let id = id.clone();
                     let instance = instance.clone();
                     this.confirm(
-                        format!("Remove the {} provider instance?", instance_name(&instance)),
-                        "Its saved settings, including any custom binary path, will be removed.",
+                        tr!(
+                            "Remove the {provider} provider instance?",
+                            provider = instance_name(&instance)
+                        ),
+                        t("Its saved settings, including any custom binary path, will be removed."),
                         move |this, cx| {
                             mutate_instance(
                                 this,
                                 json!({ "operation": "remove", "instanceId": id }),
-                                "Could not delete provider instance",
+                                t("Could not delete provider instance"),
                                 cx,
                             );
                             if instance["driver"].as_str() == Some("acpRegistry")
@@ -1100,7 +1307,7 @@ fn editor(
         .justify_between()
         .gap_2()
         .px_4()
-        .min_h(px(28.))
+        .min_h(dp(28.))
         .child(
             div()
                 .flex()
@@ -1108,7 +1315,7 @@ fn editor(
                 .gap_2()
                 .min_w_0()
                 .text_base()
-                .line_height(px(24.))
+                .line_height(dp(24.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
                 .child(instance_icon(&driver, &instance, 20., 16., theme))
@@ -1124,12 +1331,22 @@ fn editor(
         .filter(|email| !email.is_empty())
         .map(str::to_owned);
     let authenticated = enabled && live.is_some_and(|live| live.auth.status == "authenticated");
-    let mut status = div().flex().flex_wrap().items_baseline().gap_x(px(6.));
+    let mut status = div().flex().flex_wrap().items_baseline().gap_x(dp(6.));
     if let (true, Some(email)) = (authenticated, email) {
         if needs_attention {
             status = status.children(status_dot(key, theme));
         }
-        status = status.child(format!("Authenticated as {email}"));
+        status = status.child(super::provider_setup::account_sentence(
+            view,
+            &format!("{id}-status"),
+            &tr!(
+                "Authenticated as {account}",
+                account = super::provider_setup::ACCOUNT
+            ),
+            &email,
+            theme,
+            cx,
+        ));
         if let Some(label) = live.and_then(auth_label) {
             status = status.child(format!("· {label}"));
         }
@@ -1141,7 +1358,7 @@ fn editor(
     if let Some(detail) = detail.filter(|_| enabled) {
         status = status.child(div().min_w_0().child(format!("· {detail}")));
     }
-    let status_row = Row::new("Status").stacked().status(status).render(theme);
+    let status_row = Row::new(t("Status")).status(status).render(theme);
 
     // Display name with the accent colour picker.
     let accent = instance["accentColor"]
@@ -1191,35 +1408,34 @@ fn editor(
             }
         },
     );
-    let display_row = Row::new("Display name")
-        .stacked()
+    let display_row = Row::new(t("Display name"))
         .control(
             div()
                 .flex()
-                .w_full()
                 .items_center()
                 .gap_2()
                 .child(picker)
-                .child(name_field),
+                .child(fitted(224., name_field))
+                .when(widgets::is_narrow(), Styled::w_full),
         )
         .render(theme);
     let mut basics = vec![status_row, display_row];
     if READS_USAGE.contains(&driver.as_str()) {
         let allowed = instance["usageAccess"].as_str() == Some("allowed");
         let description = match driver.as_str() {
-            "claudeAgent" => {
-                "Reads its session history, and its sign-in to match limits to your account and ask Anthropic for your reset credits."
-            }
+            "claudeAgent" => t(
+                "Reads its session history, and its sign-in to match limits to your account and ask Anthropic for your reset credits.",
+            ),
             "opencode" => {
-                "Reads its usage database, and its Go key to ask OpenCode for your Go limits."
+                t("Reads its usage database, and its Go key to ask OpenCode for your Go limits.")
             }
             "antigravity" => {
-                "Reads its conversation history, and its sign-in to ask Google for your limits."
+                t("Reads its conversation history, and its sign-in to ask Google for your limits.")
             }
             "cursor" => {
-                "Asks Grok Build for your account's usage, using the API key you gave T3 Code."
+                t("Asks Grok Build for your account's usage, using the API key you gave T3 Code.")
             }
-            _ => "Reads its session history.",
+            _ => t("Reads its session history."),
         };
         let switch = view.switch(
             &format!("provider-{id}-usage"),
@@ -1240,8 +1456,7 @@ fn editor(
             cx,
         );
         basics.push(
-            Row::new("Usage access")
-                .stacked()
+            Row::new(t("Usage access"))
                 .description(description)
                 .control(switch)
                 .render(theme),
@@ -1272,7 +1487,7 @@ fn editor(
     let read_only = view.session.read(cx).grants.deny("providers:manage");
     if !setup_rows.is_empty() && !read_only {
         sections.push(flat_section(
-            heading("Setup", theme).into_any_element(),
+            heading(t("Setup"), theme).into_any_element(),
             setup_rows,
             theme,
         ));
@@ -1289,13 +1504,14 @@ fn editor(
         })
         .unwrap_or_default();
     if !known {
-        let description = format!(
-            "This instance uses {driver}, which is not available in this build. Its configuration is preserved."
+        let description = tr!(
+            "This instance uses {}, which is not available in this build. Its configuration is preserved.",
+            _ = driver
         );
         sections.push(flat_section(
-            heading("Runtime", theme).into_any_element(),
+            heading(t("Runtime"), theme).into_any_element(),
             vec![
-                Row::new("Driver")
+                Row::new(t("Driver"))
                     .description(
                         live.filter(|_| driver == "grok")
                             .and_then(|live| extra(live, "unavailableReason").as_str())
@@ -1312,7 +1528,7 @@ fn editor(
             .map(|field| runtime_field_row(view, &id, &instance, field, theme, window, cx))
             .collect();
         sections.push(flat_section(
-            heading("Runtime", theme).into_any_element(),
+            heading(t("Runtime"), theme).into_any_element(),
             rows,
             theme,
         ));
@@ -1329,7 +1545,7 @@ fn editor(
         })
         .unwrap_or_default();
     sections.push(flat_section(
-        heading("Environment", theme).into_any_element(),
+        heading(t("Environment"), theme).into_any_element(),
         vec![super::provider_models::environment_row(
             view,
             &id,
@@ -1345,7 +1561,7 @@ fn editor(
     // Models.
     if known {
         sections.push(flat_section(
-            heading("Models", theme).into_any_element(),
+            heading(t("Models"), theme).into_any_element(),
             vec![super::provider_models::models(
                 view, &id, &driver, &instance, live, theme, window, cx,
             )],
@@ -1354,7 +1570,8 @@ fn editor(
     }
 
     let sections = sections.into_iter().enumerate();
-    let sections = sections.map(|(index, section)| area(section, read_only, index > 0));
+    let sections = sections
+        .map(|(index, section)| area(("provider-block", index), section, read_only, index > 0));
     div()
         .flex()
         .flex_col()
@@ -1410,14 +1627,14 @@ pub fn field_row(
     prefix: &str,
     config: &Value,
     field: &Value,
-    stacked: bool,
+    provider: bool,
     on_change: impl Fn(&mut SettingsView, Value, &mut Context<SettingsView>) + Clone + 'static,
     theme: &Theme,
     window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
     let key = field["key"].as_str().unwrap_or_default().to_owned();
-    let label = field["label"].as_str().unwrap_or_default().to_owned();
+    let label = shown(field["label"].as_str().unwrap_or_default());
     let config = config.clone();
     let save = {
         let config = config.clone();
@@ -1460,7 +1677,7 @@ pub fn field_row(
                         .map(|option| {
                             super::Choice::new(
                                 option["value"].clone(),
-                                option["label"].as_str().unwrap_or_default().to_owned(),
+                                shown(option["label"].as_str().unwrap_or_default()),
                             )
                         })
                         .collect()
@@ -1473,7 +1690,7 @@ pub fn field_row(
                 .or_else(|| options.first().map(|choice| choice.value.clone()))
                 .unwrap_or(Value::Null);
             div()
-                .when(stacked, Styled::w_full)
+                .when(widgets::is_narrow(), Styled::w_full)
                 .child(view.select(
                     &format!("{prefix}-{key}"),
                     &current,
@@ -1489,13 +1706,13 @@ pub fn field_row(
             let secret = field["secret"].as_bool() == Some(true) || control == "password";
             let value = config[&key].as_str().unwrap_or_default().to_owned();
             let configured = secret && !value.is_empty();
-            let placeholder = match (secret, stacked) {
-                (true, false) if configured => "Stored secret, enter a new value to replace",
-                (true, false) => "Not set",
-                _ if configured => "Saved",
+            let placeholder = match (secret, provider) {
+                (true, false) if configured => t("Stored secret, enter a new value to replace"),
+                (true, false) => t("Not set"),
+                _ if configured => t("Saved"),
                 _ => field["placeholder"].as_str().unwrap_or_default(),
             };
-            let clear = (configured && !stacked).then(|| {
+            let clear = (configured && !provider).then(|| {
                 let save = save.clone();
                 clear_button(format!("{prefix}-{key}-clear"), theme)
                     .on_click(cx.listener(move |this, _, _, cx| save(this, Value::from(""), cx)))
@@ -1515,26 +1732,18 @@ pub fn field_row(
                     save(this, Value::from(text.trim()), cx);
                 },
             );
-            if stacked {
-                input
+            let place = div().flex().items_center().gap_2();
+            let place = if widgets::is_narrow() {
+                place.w_full()
             } else {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .w(px(if secret { 320. } else { 224. }))
-                    .child(input)
-                    .children(clear)
-                    .into_any_element()
-            }
+                place.w(dp(if secret && !provider { 320. } else { 224. }))
+            };
+            place.child(input).children(clear).into_any_element()
         }
     };
     let mut row = Row::new(label).control(control);
-    if stacked {
-        row = row.stacked();
-    }
     if let Some(description) = field["description"].as_str() {
-        row = row.description(description.to_owned());
+        row = row.description(shown(description));
     }
     row.render(theme)
 }
@@ -1548,11 +1757,11 @@ fn clear_button(id: String, theme: &Theme) -> gpui_kit::Stateful<gpui_kit::Div> 
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(28.))
-        .rounded(crate::theme::RADIUS)
+        .size(dp(28.))
+        .rounded(crate::theme::radius())
         .cursor_pointer()
         .hover(move |style| style.bg(widgets::fade(destructive, 0.1)))
-        .child(icon("x", px(14.), destructive))
+        .child(icon("x", dp(14.), destructive))
 }
 
 /// `ProviderEnvironmentFieldRow`: a dedicated environment variable (an API key).
@@ -1577,7 +1786,7 @@ fn environment_field_row(
     let sensitive = field["sensitive"].as_bool() == Some(true);
     let configured = current.is_some();
     let placeholder = if configured && sensitive {
-        "Saved".to_owned()
+        t("Saved").to_owned()
     } else {
         field["placeholder"].as_str().unwrap_or_default().to_owned()
     };
@@ -1634,19 +1843,16 @@ fn environment_field_row(
         clear_button(format!("provider-{id}-env-{name}-clear"), theme)
             .on_click(cx.listener(move |this, _, _, cx| save(this, None, cx)))
     });
-    let mut row = Row::new(field["label"].as_str().unwrap_or_default().to_owned())
-        .stacked()
-        .control(
-            div()
-                .flex()
-                .w_full()
-                .items_center()
-                .gap_2()
-                .child(input)
-                .children(clear),
-        );
+    let control = div().flex().items_center().gap_2();
+    let control = if widgets::is_narrow() {
+        control.w_full()
+    } else {
+        control.w(dp(224.))
+    };
+    let mut row = Row::new(shown(field["label"].as_str().unwrap_or_default()))
+        .control(control.child(input).children(clear));
     if let Some(description) = field["description"].as_str() {
-        row = row.description(description.replace('`', ""));
+        row = row.description(shown(description).replace('`', ""));
     }
     row.render(theme)
 }

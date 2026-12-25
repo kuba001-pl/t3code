@@ -16,7 +16,9 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 
-use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
+use crate::i18n::t;
+use crate::prefs::dp;
+use crate::theme::{TOPBAR_HEIGHT, Theme, radius};
 use crate::ui::Tipped as _;
 use crate::ui::{icon, theme};
 
@@ -53,6 +55,9 @@ pub struct Action {
     run: std::rc::Rc<dyn Fn(&mut App)>,
 }
 
+/// A colour of the theme.
+pub type Ink = fn(&Theme) -> Hsla;
+
 #[derive(Clone)]
 pub struct Toast {
     /// A toast with the id of one on screen replaces it (`toastManager.add({ id })`).
@@ -67,6 +72,8 @@ pub struct Toast {
     pub second_action: Option<Action>,
     /// The buttons leave the toast up: what follows is shown in it.
     pub stays: bool,
+    /// Drawn instead of the kind's own icon (`leadingIcon`).
+    pub icon: Option<(&'static str, Ink)>,
 }
 
 impl Toast {
@@ -80,7 +87,13 @@ impl Toast {
             action: None,
             second_action: None,
             stays: false,
+            icon: None,
         }
+    }
+
+    pub fn icon(mut self, name: &'static str, color: fn(&Theme) -> Hsla) -> Self {
+        self.icon = Some((name, color));
+        self
     }
 
     pub fn second_action(
@@ -337,15 +350,20 @@ fn kind_icon(kind: Kind, theme: &Theme) -> Option<(&'static str, Hsla)> {
     })
 }
 
+fn leading_icon(toast: &Toast, theme: &Theme) -> Option<(&'static str, Hsla)> {
+    let own = toast.icon.map(|(name, color)| (name, color(theme)));
+    own.or_else(|| kind_icon(toast.kind, theme))
+}
+
 impl Render for Toasts {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         let stack = div()
             .id("toasts")
             .absolute()
-            .top(TOPBAR_HEIGHT + px(INSET))
-            .right(px(INSET))
-            .w(px(WIDTH))
+            .top(TOPBAR_HEIGHT + dp(INSET))
+            .right(dp(INSET))
+            .w(dp(WIDTH))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_hovered(*hovered, cx)));
         if self.live.is_empty() {
             return stack;
@@ -379,7 +397,7 @@ impl Render for Toasts {
             let card = card(live, front || fanned, copied, &theme, cx)
                 .absolute()
                 .top(px(top))
-                .left(px((WIDTH - width) / 2.))
+                .left(dp((WIDTH - width) / 2.))
                 .w(px(width))
                 .when_some(height, |card, height| card.h(px(height)).overflow_hidden());
             // Enter and leave: slide in from the right edge, out the same way.
@@ -459,15 +477,19 @@ fn card(
             .flex_none()
             .items_center()
             .justify_center()
-            .size(px(20.))
-            .rounded(px(4.))
+            .size(dp(20.))
+            .rounded(dp(4.))
             .cursor_pointer()
-            .tip(if copied { "Copied error" } else { "Copy error" })
+            .tip(if copied {
+                t("Copied error")
+            } else {
+                t("Copy error")
+            })
             .on_click(cx.listener(move |this, _, _, cx| this.copy(key, text.clone(), cx)))
             .child(if copied {
-                icon("check", px(12.), theme.success_foreground)
+                icon("check", dp(12.), theme.success_foreground)
             } else {
-                icon("copy", px(12.), theme.muted_foreground.opacity(0.8))
+                icon("copy", dp(12.), theme.muted_foreground.opacity(0.8))
             })
     });
     let (copy, inline_copy) = if buttons.is_empty() {
@@ -478,11 +500,10 @@ fn card(
     let trailing = copy.is_some();
     div()
         .id(("toast", key))
-        .rounded(RADIUS)
+        .rounded(radius())
         .border_1()
         .border_color(theme.foreground.opacity(0.1))
-        // `dropdown-glass`: the popover at ~84% over a blurred backdrop.
-        .bg(crate::theme::mix(theme.popover, theme.background, 0.84))
+        .bg(theme.glass)
         .shadow_xl()
         .map(crate::ui::css_blur)
         .text_sm()
@@ -491,12 +512,12 @@ fn card(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .pl(px(14.))
-                .pr(px(if trailing { 24. } else { 14. }))
+                .gap(dp(6.))
+                .pl(dp(14.))
+                .pr(dp(if trailing { 24. } else { 14. }))
                 .map(|body| {
                     if action.is_some() {
-                        body.flex_col().items_stretch().gap_2().py(px(10.))
+                        body.flex_col().items_stretch().gap_2().py(dp(10.))
                     } else {
                         body.py_3()
                     }
@@ -508,16 +529,16 @@ fn card(
                         .flex_1()
                         .min_w_0()
                         .flex_col()
-                        .gap(px(2.))
+                        .gap(dp(2.))
                         .child(
                             div()
                                 .flex()
                                 .gap_2()
                                 .when(!trailing, Styled::pr_6)
-                                .children(kind_icon(toast.kind, theme).map(|(name, color)| {
-                                    div().flex().items_center().h(px(20.)).child(icon(
+                                .children(leading_icon(toast, theme).map(|(name, color)| {
+                                    div().flex().items_center().h(dp(20.)).child(icon(
                                         name,
-                                        px(16.),
+                                        dp(16.),
                                         color,
                                     ))
                                 }))
@@ -525,14 +546,14 @@ fn card(
                                     div()
                                         .min_w_0()
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .line_height(px(20.))
+                                        .line_height(dp(20.))
                                         .child(toast.title.clone()),
                                 ),
                         )
                         .children(toast.description.clone().map(|description| {
                             div()
                                 .min_w_0()
-                                .line_height(px(20.))
+                                .line_height(dp(20.))
                                 .text_color(theme.muted_foreground)
                                 .child(description)
                         })),
@@ -547,9 +568,9 @@ fn card(
                             .children(inline_copy)
                             .children(buttons.into_iter().map(|(id, kind, action)| {
                                 crate::ui::button((id, key), action.label, kind, theme)
-                                    .h(px(24.))
+                                    .h(dp(24.))
                                     // The outline's border is outside its padding.
-                                    .px(px(if kind == crate::ui::ButtonKind::Outline {
+                                    .px(dp(if kind == crate::ui::ButtonKind::Outline {
                                         7.
                                     } else {
                                         8.
@@ -575,12 +596,12 @@ fn card(
             div()
                 .id(("toast-close", key))
                 .absolute()
-                .top(px(-6.))
-                .right(px(-6.))
+                .top(dp(-6.))
+                .right(dp(-6.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(24.))
+                .size(dp(24.))
                 .rounded_full()
                 .border_1()
                 .border_color(theme.border.opacity(0.6))
@@ -594,7 +615,7 @@ fn card(
                 .child(
                     gpui_kit::svg()
                         .path("icons/x.svg")
-                        .size(px(12.))
+                        .size(dp(12.))
                         .text_color(theme.muted_foreground),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.close(key, cx))),

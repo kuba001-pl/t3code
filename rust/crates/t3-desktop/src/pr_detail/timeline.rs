@@ -12,7 +12,9 @@ use serde_json::Value;
 use super::PrDetail;
 use super::logic::{self, Event, Outcome, Row};
 use super::render::{Kind, emerald, meta_line, outcome_glyph, xs_button};
+use crate::i18n::t;
 use crate::issues::{avatar, markdown};
+use crate::prefs::dp;
 use crate::prefs::mono_font;
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon};
@@ -34,7 +36,7 @@ fn marker(content: AnyElement, at: At, theme: &Theme) -> gpui_kit::Div {
         .flex()
         .items_center()
         .justify_center()
-        .size(px(32.))
+        .size(dp(32.))
         .bg(theme.background)
         .child(content);
     match at {
@@ -60,10 +62,10 @@ fn actor_marker(
 ) -> gpui_kit::Div {
     let content = match actor.filter(|a| a.is_object()) {
         Some(actor) => avatar(&login(actor), 28., theme)
-            .text_size(px(10.))
+            .text_size(dp(10.))
             .when(muted, |a| a.opacity(0.45))
             .into_any_element(),
-        None => icon(fallback, px(14.), theme.muted_foreground).into_any_element(),
+        None => icon(fallback, dp(14.), theme.muted_foreground).into_any_element(),
     };
     marker(content, at, theme)
 }
@@ -78,14 +80,14 @@ fn open_on_host(id: String, url: Option<String>, theme: &Theme) -> Option<AnyEle
             .flex_none()
             .items_center()
             .justify_center()
-            .size(px(24.))
-            .mr(px(-4.))
-            .rounded(px(8.))
+            .size(dp(24.))
+            .mr(dp(-4.))
+            .rounded(dp(8.))
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
-            .tip("Open activity on host")
+            .tip(t("Open activity on host"))
             .on_click(move |_, _, cx| cx.open_url(&url))
-            .child(icon("external-link", px(12.), theme.muted_foreground))
+            .child(icon("external-link", dp(12.), theme.muted_foreground))
             .into_any_element(),
     )
 }
@@ -122,7 +124,7 @@ impl PrDetail {
                 .flex()
                 .items_center()
                 .gap_1()
-                .child(icon(glyph, px(12.), theme.muted_foreground))
+                .child(icon(glyph, dp(12.), theme.muted_foreground))
                 .child(text)
                 .into_any_element()
         };
@@ -141,7 +143,7 @@ impl PrDetail {
                     .items_center()
                     .gap_1()
                     .text_color(tone)
-                    .child(icon("circle-check", px(12.), tone))
+                    .child(icon("circle-check", dp(12.), tone))
                     .child(approvals.to_string())
                     .into_any_element(),
             );
@@ -157,8 +159,8 @@ impl PrDetail {
             .child(
                 meta_line(segments, theme)
                     .whitespace_nowrap()
-                    .text_size(px(11.))
-                    .line_height(px(16.))
+                    .text_size(dp(11.))
+                    .line_height(dp(16.))
                     .when(pending || failed, |line| line.opacity(0.35)),
             )
             .child(
@@ -167,9 +169,9 @@ impl PrDetail {
                     Some("arrow-down-up"),
                     Some(
                         if self.timeline_newest {
-                            "Newest first"
+                            t("Newest first")
                         } else {
-                            "Oldest first"
+                            t("Oldest first")
                         }
                         .into(),
                     ),
@@ -235,18 +237,18 @@ impl PrDetail {
                 Row::Event(Event::Opened { at, actor }) => lifecycle(
                     Some(actor),
                     "git-pull-request-arrow",
-                    "Pull request opened",
+                    t("Pull request opened"),
                     at,
                     theme,
                     now,
                 ),
                 Row::Event(Event::Merged { at }) => {
-                    lifecycle(None, "git-merge", "Pull request merged", at, theme, now)
+                    lifecycle(None, "git-merge", t("Pull request merged"), at, theme, now)
                 }
                 Row::Event(Event::Closed { at }) => lifecycle(
                     None,
                     "git-pull-request-closed",
-                    "Pull request closed",
+                    t("Pull request closed"),
                     at,
                     theme,
                     now,
@@ -264,15 +266,15 @@ impl PrDetail {
                     .relative()
                     .mx_auto()
                     .w_full()
-                    .max_w(px(768.))
+                    .max_w(dp(768.))
                     .pt_5()
-                    .pb(px(84.))
+                    .pb(dp(84.))
                     .child(
                         div()
                             .absolute()
-                            .left(px(15.))
-                            .top(px(24. + 20.))
-                            .bottom(px(40. + 64.))
+                            .left(dp(15.))
+                            .top(dp(24. + 20.))
+                            .bottom(dp(40. + 64.))
                             .w(px(1.))
                             .bg(theme.border.opacity(0.45)),
                     )
@@ -337,7 +339,7 @@ impl PrDetail {
                     .min_w_0()
                     .items_center()
                     .gap_2()
-                    .py(px(6.))
+                    .py(dp(6.))
                     .child(
                         div()
                             .flex_1()
@@ -347,9 +349,9 @@ impl PrDetail {
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap(px(6.))
+                                    .gap(dp(6.))
                                     .text_xs()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .child(actor_name(&comment["author"], theme))
                                     .child(
                                         div()
@@ -364,9 +366,9 @@ impl PrDetail {
                             )
                             .child(
                                 meta_line(meta, theme)
-                                    .mt(px(2.))
-                                    .text_size(px(11.))
-                                    .line_height(px(16.))
+                                    .mt(dp(2.))
+                                    .text_size(dp(11.))
+                                    .line_height(dp(16.))
                                     .text_color(theme.muted_foreground),
                             ),
                     )
@@ -451,7 +453,7 @@ impl PrDetail {
                             .child(
                                 div()
                                     .text_xs()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if open {
                                         theme.foreground
@@ -463,8 +465,8 @@ impl PrDetail {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(10.))
-                                    .line_height(px(14.))
+                                    .text_size(dp(10.))
+                                    .line_height(dp(14.))
                                     .text_color(theme.muted_foreground)
                                     .child(format!(
                                         "{} · {}",
@@ -475,7 +477,7 @@ impl PrDetail {
                     )
                     .child(icon(
                         if open { "chevron-up" } else { "chevron-down" },
-                        px(14.),
+                        dp(14.),
                         theme.muted_foreground,
                     )),
             )
@@ -552,14 +554,14 @@ impl PrDetail {
                                         .flex()
                                         .flex_wrap()
                                         .items_center()
-                                        .gap(px(6.))
+                                        .gap(dp(6.))
                                         .text_xs()
-                                        .line_height(px(16.))
+                                        .line_height(dp(16.))
                                         .child(actor_name(&comment["author"], theme))
                                         .child(div().text_color(theme.muted_foreground).child(verb))
                                         .children(state.map(|state| {
                                             div()
-                                                .text_size(px(10.))
+                                                .text_size(dp(10.))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme.muted_foreground)
                                                 .child(state)
@@ -568,8 +570,8 @@ impl PrDetail {
                                 .child(
                                     meta_line(meta, theme)
                                         .mt_1()
-                                        .text_size(px(11.))
-                                        .line_height(px(16.))
+                                        .text_size(dp(11.))
+                                        .line_height(dp(16.))
                                         .text_color(theme.muted_foreground),
                                 ),
                         )
@@ -615,14 +617,14 @@ impl PrDetail {
             None => div()
                 .min_w_0()
                 .truncate()
-                .child("Overview")
+                .child(t("Overview"))
                 .into_any_element(),
             Some(path) => div()
                 .flex()
                 .min_w_0()
                 .items_center()
                 .gap_2()
-                .child(icon("file-code-2", px(12.), theme.muted_foreground))
+                .child(icon("file-code-2", dp(12.), theme.muted_foreground))
                 .child(div().min_w_0().truncate().font_family(mono_font()).child(
                     match thread["line"].as_u64() {
                         Some(line) => format!("{path}:{line}"),
@@ -643,7 +645,14 @@ impl PrDetail {
                 xs_button(
                     ElementId::Name(format!("pr-tl-resolve-{id}").into()),
                     None,
-                    Some(if resolved { "Unresolve" } else { "Resolve" }.into()),
+                    Some(
+                        if resolved {
+                            t("Unresolve")
+                        } else {
+                            t("Resolve")
+                        }
+                        .into(),
+                    ),
                     Kind::Ghost,
                     theme,
                 )
@@ -672,8 +681,8 @@ impl PrDetail {
                     .px_2()
                     .py_2()
                     .cursor_pointer()
-                    .text_size(px(11.))
-                    .line_height(px(16.))
+                    .text_size(dp(11.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .hover(move |style| style.text_color(hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -692,8 +701,8 @@ impl PrDetail {
                                 .gap_1()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(success)
-                                .child(icon("circle-check", px(12.), success))
-                                .child("Resolved"),
+                                .child(icon("circle-check", dp(12.), success))
+                                .child(crate::i18n::meaning(0x3781_9cf9_b549_b56b, "Resolved")),
                         )
                     })
                     .when(dismissed, |row| {
@@ -701,7 +710,7 @@ impl PrDetail {
                             div()
                                 .flex_none()
                                 .font_weight(FontWeight::MEDIUM)
-                                .child("Review dismissed"),
+                                .child(t("Review dismissed")),
                         )
                     })
                     .when(thread["isOutdated"] == true, |row| {
@@ -709,15 +718,17 @@ impl PrDetail {
                             div()
                                 .flex_none()
                                 .font_weight(FontWeight::MEDIUM)
-                                .child("Outdated"),
+                                .child(t("Outdated")),
                         )
                     })
                     .when(!expanded, |row| {
                         let mut text = format!("· {}", login(&item.root["author"]));
                         if replies > 0 {
-                            text.push_str(&format!(
-                                " · {replies} {}",
-                                if replies == 1 { "reply" } else { "replies" }
+                            text.push_str(" · ");
+                            text.push_str(&crate::i18n::counted(
+                                replies,
+                                "{n} reply",
+                                "{n} replies",
                             ));
                         }
                         row.child(div().flex_none().child(text))
@@ -728,7 +739,7 @@ impl PrDetail {
                         } else {
                             "chevron-down"
                         },
-                        px(14.),
+                        dp(14.),
                         theme.muted_foreground,
                     ))),
             )
@@ -767,7 +778,7 @@ fn path_segment(path: &str, theme: &Theme) -> AnyElement {
         .min_w_0()
         .items_center()
         .gap_1()
-        .child(icon("file-code-2", px(12.), theme.muted_foreground))
+        .child(icon("file-code-2", dp(12.), theme.muted_foreground))
         .child(div().truncate().child(path.to_owned()))
         .into_any_element()
 }
@@ -778,7 +789,7 @@ fn commit_row(commit: &Value, theme: &Theme, now: i64) -> AnyElement {
     let headline = commit["messageHeadline"]
         .as_str()
         .filter(|h| !h.is_empty())
-        .unwrap_or("Untitled commit")
+        .unwrap_or(t("Untitled commit"))
         .to_owned();
     row()
         .child(actor_marker(
@@ -793,8 +804,8 @@ fn commit_row(commit: &Value, theme: &Theme, now: i64) -> AnyElement {
                 .flex()
                 .min_w_0()
                 .items_center()
-                .gap(px(10.))
-                .py(px(6.))
+                .gap(dp(10.))
+                .py(dp(6.))
                 .child(
                     div()
                         .flex_1()
@@ -803,7 +814,7 @@ fn commit_row(commit: &Value, theme: &Theme, now: i64) -> AnyElement {
                             div()
                                 .truncate()
                                 .text_xs()
-                                .line_height(px(16.))
+                                .line_height(dp(16.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
                                 .child(headline),
@@ -815,8 +826,8 @@ fn commit_row(commit: &Value, theme: &Theme, now: i64) -> AnyElement {
                                 .flex_wrap()
                                 .items_center()
                                 .gap_2()
-                                .text_size(px(10.))
-                                .line_height(px(14.))
+                                .text_size(dp(10.))
+                                .line_height(dp(14.))
                                 .text_color(theme.muted_foreground)
                                 .child(
                                     div()
@@ -841,7 +852,7 @@ fn commit_row(commit: &Value, theme: &Theme, now: i64) -> AnyElement {
                                 .flex_none()
                                 .gap_1()
                                 .font_family(mono_font())
-                                .text_size(px(10.))
+                                .text_size(dp(10.))
                                 .child(
                                     div()
                                         .text_color(crate::diff::view::addition_foreground(theme))
@@ -873,24 +884,24 @@ fn lifecycle(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(28.))
+                .size(dp(28.))
                 .bg(theme.background)
-                .child(icon(glyph, px(14.), theme.muted_foreground))
+                .child(icon(glyph, dp(14.), theme.muted_foreground))
                 .into_any_element(),
             At::Middle,
             theme,
         ))
         .child(
             div()
-                .py(px(6.))
+                .py(dp(6.))
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .children(
                             actor
                                 .filter(|a| a.is_object())
@@ -905,9 +916,9 @@ fn lifecycle(
                 )
                 .child(
                     div()
-                        .mt(px(2.))
-                        .text_size(px(11.))
-                        .line_height(px(16.))
+                        .mt(dp(2.))
+                        .text_size(dp(11.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
                         .child(crate::time::relative_ago(at, now)),
                 ),

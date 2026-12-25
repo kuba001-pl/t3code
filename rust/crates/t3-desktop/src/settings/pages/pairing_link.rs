@@ -4,16 +4,18 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::{Value, json};
 
 use super::connections::{SCOPES, held_scopes};
 use super::dialogs;
 use super::wizard;
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::SettingsView;
 use crate::settings::widgets;
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::icon;
 
 const LABEL: &str = "dialog-pairing-label";
@@ -122,7 +124,7 @@ fn create(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
                 Some(Err(error)) => crate::toast::show(
                     crate::toast::Toast::new(
                         crate::toast::Kind::Error,
-                        "Could not create pairing URL",
+                        t("Could not create pairing URL"),
                     )
                     .description(error),
                     cx,
@@ -143,14 +145,14 @@ pub fn checkbox(checked: bool, disabled: bool, theme: &Theme) -> AnyElement {
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(16.))
-        .rounded(px(4.))
+        .size(dp(16.))
+        .rounded(dp(4.))
         .border_1()
         .map(|mark| {
             if checked {
                 mark.bg(theme.primary)
                     .border_color(theme.primary)
-                    .child(icon("checkbox-check", px(12.), theme.primary_foreground))
+                    .child(icon("checkbox-check", dp(12.), theme.primary_foreground))
             } else {
                 mark.border_color(theme.input).bg(if dark {
                     widgets::fade(theme.input, 0.32)
@@ -166,7 +168,7 @@ pub fn checkbox(checked: bool, disabled: bool, theme: &Theme) -> AnyElement {
 fn xs_text(text: impl Into<SharedString>, color: gpui_kit::Hsla) -> gpui_kit::Div {
     div()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(color)
         .child(text.into())
 }
@@ -185,7 +187,7 @@ pub fn render(
     let label_field = dialogs::input(
         view,
         LABEL,
-        "e.g. Living room iPad",
+        t("e.g. Living room iPad"),
         false,
         busy,
         theme,
@@ -234,13 +236,14 @@ pub fn render(
         .filter(|(scope, _, _)| delegatable.iter().any(|held| held == scope))
         .enumerate()
         .map(|(index, (scope, title, description))| {
+            let (title, description) = (t(title), t(description));
             let checked = picks.iter().any(|pick| pick == scope);
             let warning = match *scope {
                 "terminal:operate" if terminal_selected => Some(
-                    "Terminal commands can read or change files within the server account’s permissions.",
+                    t("Terminal commands can read or change files within the server account’s permissions."),
                 ),
                 "relay:configure" if relay_admin_selected => {
-                    Some("This client can change who can issue pairing credentials.")
+                    Some(t("This client can change who can issue pairing credentials."))
                 }
                 _ => None,
             };
@@ -250,7 +253,7 @@ pub fn render(
                 .items_start()
                 .gap_3()
                 .px_3()
-                .py(px(10.))
+                .py(dp(10.))
                 .when(index > 0, |row| row.border_t_1().border_color(divider))
                 .when(!busy, |row| {
                     row.cursor_pointer()
@@ -261,33 +264,33 @@ pub fn render(
                             cx.notify();
                         }))
                 })
-                .child(div().mt(px(2.)).child(checkbox(checked, busy, theme)))
+                .child(div().mt(dp(2.)).child(checkbox(checked, busy, theme)))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .min_w_0()
                         .child(
-                            xs_text(*title, theme.foreground).font_weight(FontWeight::MEDIUM),
+                            xs_text(title, theme.foreground).font_weight(FontWeight::MEDIUM),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .line_height(px(16.5))
+                                .line_height(dp(16.5))
                                 .text_color(theme.muted_foreground)
-                                .child(*description),
+                                .child(description),
                         )
                         .children(warning.map(|text| xs_text(text, theme.warning_foreground))),
                 )
         });
     let note = if chosen.is_empty() {
         Some(xs_text(
-            "Select at least one permission.",
+            t("Select at least one permission."),
             theme.destructive,
         ))
     } else if chosen.iter().any(|scope| scope == "access:write") {
         Some(xs_text(
-            "This client can create or revoke access for other devices.",
+            t("This client can create or revoke access for other devices."),
             theme.warning_foreground,
         ))
     } else {
@@ -308,11 +311,11 @@ pub fn render(
                         .flex()
                         .flex_col()
                         .child(
-                            xs_text("Permissions", theme.foreground)
+                            xs_text(t("Permissions"), theme.foreground)
                                 .font_weight(FontWeight::MEDIUM),
                         )
                         .child(xs_text(
-                            "Limit what the paired client can do.",
+                            t("Limit what the paired client can do."),
                             theme.muted_foreground,
                         )),
                 )
@@ -320,15 +323,19 @@ pub fn render(
                     div()
                         .flex()
                         .gap_1()
-                        .child(preset("pairing-read-only", "Read only", &READ_ONLY))
-                        .child(preset("pairing-standard", "Standard", &STANDARD)),
+                        .child(preset("pairing-read-only", t("Read only"), &READ_ONLY))
+                        .child(preset(
+                            "pairing-standard",
+                            crate::i18n::meaning(0xd8b7_199e_db36_4a4e, "Standard"),
+                            &STANDARD,
+                        )),
                 ),
         )
         .child(
             div()
                 .flex()
                 .flex_col()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_color(theme.input)
                 .bg(widgets::fade(theme.muted, 0.25))
@@ -341,7 +348,7 @@ pub fn render(
         Some(
             div()
                 .child(
-                    "Generate a one-time link that another device can use to pair with this backend as an authorized client.",
+                    t("Generate a one-time link that another device can use to pair with this backend as an authorized client."),
                 )
                 .into_any_element(),
         ),
@@ -365,9 +372,9 @@ pub fn render(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .child(
-                            xs_text("Client label (optional)", theme.foreground)
+                            xs_text(t("Client label (optional)"), theme.foreground)
                                 .font_weight(FontWeight::MEDIUM),
                         )
                         .child(label_field),
@@ -377,14 +384,18 @@ pub fn render(
         .into_any_element();
     let can_create = !busy && !chosen.is_empty();
     let footer = wizard::footer(vec![
-        dialogs::button("pairing-cancel", "Cancel", false, busy, theme)
+        dialogs::button("pairing-cancel", t("Cancel"), false, busy, theme)
             .when(!busy, |button| {
                 button.on_click(cx.listener(|this, _, _, cx| wizard::close(this, cx)))
             })
             .into_any_element(),
         dialogs::button(
             "pairing-create",
-            if busy { "Creating…" } else { "Create link" },
+            if busy {
+                t("Creating…")
+            } else {
+                t("Create link")
+            },
             true,
             !can_create,
             theme,

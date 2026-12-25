@@ -5,10 +5,12 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::{Value, json};
 
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::SettingsView;
 use crate::settings::widgets::{self, Row};
 use crate::theme::Theme;
@@ -128,7 +130,7 @@ fn usage_providers(
         .flex()
         .gap_2()
         .child(
-            widgets::outline_button("usage-add-hub", Some("plus"), "Add hub", true, theme)
+            widgets::outline_button("usage-add-hub", Some("plus"), t("Add hub"), true, theme)
                 .on_click(cx.listener(|this, _, _, cx| {
                     super::wizard::open(this, "usage-source:cliproxy", cx);
                 })),
@@ -137,7 +139,7 @@ fn usage_providers(
             widgets::outline_button(
                 "usage-add-http",
                 Some("plus"),
-                "Add HTTP source",
+                t("Add HTTP source"),
                 true,
                 theme,
             )
@@ -146,7 +148,7 @@ fn usage_providers(
             ),
         );
     let rows: Vec<AnyElement> = if entries.is_empty() {
-        vec![Row::new("No usage sources configured.").render(theme)]
+        vec![Row::new(t("No usage sources configured.")).render(theme)]
     } else {
         entries
             .into_iter()
@@ -159,12 +161,12 @@ fn usage_providers(
                     .map(str::to_owned)
                     .unwrap_or_else(|| url.clone());
                 let kind = if source["kind"].as_str() == Some("http") {
-                    "HTTP quota source"
+                    t("HTTP quota source")
                 } else {
                     CLI_PROXY_NAME
                 };
                 let mut description = if source["enabled"].as_bool() == Some(false) {
-                    format!("{kind} · Disabled")
+                    tr!("{name} · Disabled", name = kind)
                 } else {
                     kind.to_owned()
                 };
@@ -178,17 +180,17 @@ fn usage_providers(
                         widgets::ghost_button(
                             SharedString::from(format!("usage-remove-{id}")),
                             None,
-                            Some("Remove".into()),
+                            Some(t("Remove").into()),
                             24.,
                             theme,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let id = id.clone();
                             this.confirm(
-                                format!("Remove {remove_label}?"),
-                                "The saved connection and its credentials are removed from this environment.",
+                                tr!("Remove {}?", _ = remove_label),
+                                t("The saved connection and its credentials are removed from this environment."),
                                 move |this, cx| {
-                                    this.update_server(
+                                    this.update_machines(
                                         json!({ "usageLimitSources": { id.clone(): null } }),
                                         cx,
                                     );
@@ -204,7 +206,7 @@ fn usage_providers(
     let _ = view;
     widgets::section(
         "usage-providers",
-        "Usage providers",
+        t("Usage providers"),
         Some(actions.into_any_element()),
         None,
         widgets::group(rows, theme),
@@ -228,29 +230,29 @@ fn generator_icon(config: &Value, name: &str, theme: &Theme) -> AnyElement {
             .flex_none()
             .items_center()
             .justify_center()
-            .size(px(20.))
-            .rounded(px(6.))
+            .size(dp(20.))
+            .rounded(dp(6.))
             .border_1()
             .border_color(theme.border)
             .bg(theme.card)
-            .text_size(px(8.))
+            .text_size(dp(8.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.foreground)
             .child(super::providers::initials(name))
             .child(
                 div()
                     .absolute()
-                    .right(px(-5.))
-                    .bottom(px(-5.))
+                    .right(dp(-5.))
+                    .bottom(dp(-5.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(12.))
+                    .size(dp(12.))
                     .rounded_full()
                     .border_1()
                     .border_color(theme.card)
                     .bg(theme.card)
-                    .child(crate::ui::driver_icon("openai", px(8.), theme)),
+                    .child(crate::ui::driver_icon("openai", dp(8.), theme)),
             )
             .into_any_element(),
     }
@@ -276,8 +278,8 @@ fn text_generators(
     let mut rows: Vec<AnyElement> = Vec::new();
     if generators.is_empty() {
         rows.push(
-            Row::new("No text generators yet")
-                .description("Add a model API to write thread titles, commit messages, and other short text without starting a coding agent.")
+            Row::new(t("No text generators yet"))
+                .description(t("Add a model API to write thread titles, commit messages, and other short text without starting a coding agent."))
                 .render(theme),
         );
     }
@@ -298,11 +300,11 @@ fn text_generators(
             .flex()
             .items_center()
             .justify_center()
-            .size(px(28.))
-            .rounded(crate::theme::RADIUS)
+            .size(dp(28.))
+            .rounded(crate::theme::radius())
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
-            .child(icon("ellipsis-vertical", px(16.), theme.muted_foreground))
+            .child(icon("ellipsis-vertical", dp(16.), theme.muted_foreground))
             .on_click(cx.listener({
                 let menu_id = menu_id.clone();
                 move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
@@ -318,9 +320,9 @@ fn text_generators(
                     .id(SharedString::from(format!("text-generator-{id}-{suffix}")))
                     .flex()
                     .items_center()
-                    .h(px(32.))
+                    .h(dp(32.))
                     .px_2()
-                    .rounded(px(6.))
+                    .rounded(dp(6.))
                     .text_sm()
                     .text_color(if destructive {
                         theme.error_foreground
@@ -345,8 +347,8 @@ fn text_generators(
             let content = div()
                 .flex()
                 .flex_col()
-                .min_w(px(128.))
-                .child(item("edit", "Edit", false, false).on_click(cx.listener(
+                .min_w(dp(128.))
+                .child(item("edit", crate::i18n::meaning(0xb0d6_a54d_a63a_a886, "Edit"), false, false).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.open_menu = None;
                         this.scratch
@@ -355,7 +357,7 @@ fn text_generators(
                     },
                 )))
                 .child(
-                    item("models", "Show models", false, !enabled).when(enabled, |item| {
+                    item("models", t("Show models"), false, !enabled).when(enabled, |item| {
                         item.on_click(cx.listener(move |this, _, _, cx| {
                             this.open_menu = None;
                             this.scratch
@@ -364,17 +366,15 @@ fn text_generators(
                         }))
                     }),
                 )
-                .child(item("remove", "Remove", true, false).on_click(cx.listener(
+                .child(item("remove", t("Remove"), true, false).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.open_menu = None;
                         let id = remove_id.clone();
                         this.confirm(
-                            format!("Remove {remove_name}?"),
-                            format!(
-                                "This deletes the API key stored on {environment}. Anything set to use this generator falls back to the text generation model."
-                            ),
+                            tr!("Remove {}?", _ = remove_name),
+                            tr!("This deletes the API key stored on {}. Anything set to use this generator falls back to the text generation model.", _ = environment),
                             move |this, cx| {
-                                this.update_server(
+                                this.update_machines(
                                     json!({ "textGenerators": { id.clone(): null } }),
                                     cx,
                                 );
@@ -406,7 +406,7 @@ fn text_generators(
                     } else {
                         next
                     };
-                    this.update_server(json!({ "textGenerators": { id.clone(): entry } }), cx);
+                    this.update_machines(json!({ "textGenerators": { id.clone(): entry } }), cx);
                 }
             },
             theme,
@@ -419,18 +419,18 @@ fn text_generators(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(10.))
-                        .pt(px(2.))
+                        .gap(dp(10.))
+                        .pt(dp(2.))
                         .child(generator_icon(&config, &name, theme))
                         .child(name.clone()),
                 )
                 .description_element(
                     div()
-                        .pl(px(30.))
+                        .pl(dp(30.))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .child(format!("{}{url}", if enabled { "" } else { "Off · " })),
+                        .child(format!("{}{url}", if enabled { "" } else { t("Off · ") })),
                 )
                 .control(
                     div()
@@ -445,12 +445,12 @@ fn text_generators(
     }
     widgets::section(
         "text-generators",
-        "Text generators",
+        t("Text generators"),
         Some(
             widgets::outline_button(
                 "text-generator-add",
                 Some("plus"),
-                "Add generator",
+                t("Add generator"),
                 true,
                 theme,
             )
@@ -483,7 +483,7 @@ fn advanced(
     let reset = (seconds != default).then(|| {
         let activity = activity.clone();
         widgets::reset_button("provider-health-reset", theme)
-            .tip("Reset to default")
+            .tip(t("Reset to default"))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.update_server(
                     override_patch(&activity, "providerHealthRefreshInterval", None),
@@ -492,6 +492,14 @@ fn advanced(
             }))
             .into_any_element()
     });
+    let locked = |view: &SettingsView, key: &str, marks: Option<AnyElement>, cx: &gpui_kit::App| {
+        let locked = view.lock(key, cx);
+        crate::settings::lock::Saved {
+            marks: marks.filter(|_| locked.is_none()),
+            locked,
+        }
+    };
+    let reset = locked(view, "backgroundActivity", reset, cx);
     let stepper = view.number_stepper("provider-health-interval", seconds, 0, 30, window, cx, {
         let activity = activity.clone();
         move |this, next, cx| {
@@ -510,30 +518,34 @@ fn advanced(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(16.))
-        .child(icon("info", px(14.), theme.muted_foreground))
+        .size(dp(16.))
+        .child(icon("info", dp(14.), theme.muted_foreground))
         .tip(
-            "This interval is configured here, then the shared Background activity policy decides whether provider probes may run when the timer fires. Custom intervals appear as Advanced in Maintenance settings.",
+            t("This interval is configured here, then the shared Background activity policy decides whether provider probes may run when the timer fires. Custom intervals appear as Advanced in Maintenance settings."),
         );
     let health = Row::new(crate::settings::title("provider-health-check-interval"))
         .title_element(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .child(crate::settings::title("provider-health-check-interval"))
                 .child(info),
         )
-        .description(
+        .description(t(
             "Refresh provider status, versions, and models in the background. Set to 0 to disable.",
-        )
+        ))
         .reset(reset)
         .control(
             div().flex().items_center().gap_2().child(stepper).child(
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(if seconds == 1 { "second" } else { "seconds" }),
+                    .child(crate::i18n::counted(
+                        usize::try_from(seconds).unwrap_or_default(),
+                        "second",
+                        "seconds",
+                    )),
             ),
         )
         .render(theme);
@@ -550,22 +562,23 @@ fn advanced(
         });
     let compact_reset = (mode != "onReturn").then(|| {
         widgets::reset_button("compact-idle-reset", theme)
-            .tip("Reset to default")
+            .tip(t("Reset to default"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.update_server(json!({ "idleCompaction": "onReturn" }), cx);
             }))
             .into_any_element()
     });
+    let compact_reset = locked(view, "idleCompaction", compact_reset, cx);
     let compact = Row::new(crate::settings::title("compact-idle-threads"))
-        .description("When to compact an idle Claude thread over 200,000 tokens: after you return, just before its prompt cache expires, or never. Each Claude provider can override this.")
+        .description(t("When to compact an idle Claude thread over 200,000 tokens: after you return, just before its prompt cache expires, or never. Each Claude provider can override this."))
         .reset(compact_reset)
         .control(view.select(
             "compact-idle-threads",
             &Value::from(mode),
             super::choices(&[
-                ("onReturn", "When you return"),
-                ("beforeCacheExpires", "Before the cache expires (beta)"),
-                ("off", "Never"),
+                ("onReturn", t("When you return")),
+                ("beforeCacheExpires", t("Before the cache expires (beta)")),
+                ("off", t("Never")),
             ]),
             224.,
             theme,
@@ -575,7 +588,7 @@ fn advanced(
         .render(theme);
     crate::settings::page_section(
         "providers-advanced",
-        "Advanced",
+        t("Advanced"),
         vec![health, compact],
         theme,
     )

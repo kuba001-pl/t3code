@@ -28,33 +28,48 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use crate::bridge;
+use crate::i18n::{Word, t};
 use crate::list_states;
 use crate::menu;
+use crate::palette::search::normalize;
+use crate::prefs::dp;
 use crate::prefs::mono_font;
 use crate::project_groups;
 use crate::saved_views::{self, SavedViewsHost as _};
 use crate::session::{CallFailure, Machine, Page, Selection, Session};
 use crate::settings::widgets::{fade, field_bg, ghost_muted_button, shadow_xs};
-use crate::theme::{RADIUS, RADIUS_2XL, TOPBAR_HEIGHT, Theme};
+use crate::theme::{TOPBAR_HEIGHT, Theme, radius, radius_2xl};
 use crate::ui::{Tipped, host_mark, icon, theme};
 use t3_client::t3_protocol::common::ThreadId;
-use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
+use t3_client::t3_protocol::shell::{ProjectShell, ServerKey, ThreadShell};
 
 const PAGE_SIZE: u64 = 50;
 const STATE_OPTIONS: [menu::Choice; 3] = [
-    ("open", "Open", "circle-dot"),
-    ("closed", "Closed", "circle-check"),
-    ("all", "All", "layers"),
+    (
+        "open",
+        Word::meaning(0x0b5f_d614_f5e2_d41c, "Open"),
+        "circle-dot",
+    ),
+    (
+        "closed",
+        Word::meaning(0xaafd_11c2_573b_140b, "Closed"),
+        "circle-check",
+    ),
+    ("all", Word::meaning(0x8093_4a4c_6acd_ae70, "All"), "layers"),
 ];
 const INVOLVEMENT_OPTIONS: [menu::Choice; 4] = [
-    ("all", "Everyone", "users"),
-    ("assigned", "Assigned to me", "user-check"),
-    ("authored", "Opened by me", "pen-line"),
-    ("mentioned", "Mentioning me", "at-sign"),
+    ("all", Word::plain("Everyone"), "users"),
+    ("assigned", Word::plain("Assigned to me"), "user-check"),
+    ("authored", Word::plain("Opened by me"), "pen-line"),
+    ("mentioned", Word::plain("Mentioning me"), "at-sign"),
 ];
 const SORT_OPTIONS: [menu::Choice; 2] = [
-    ("updated", "Recently updated", "clock"),
-    ("created", "Newest", "calendar-arrow-down"),
+    ("updated", Word::plain("Recently updated"), "clock"),
+    (
+        "created",
+        Word::meaning(0xb09a_d1ea_73a1_d76c, "Newest"),
+        "calendar-arrow-down",
+    ),
 ];
 /// `VISIBLE_CHOICES` of the label and assignee pickers.
 const VISIBLE_CHOICES: usize = 30;
@@ -184,6 +199,7 @@ pub struct IssuesView {
     over_trigger: bool,
     selected: Option<IssueRef>,
     panel_open: bool,
+    slide: crate::motion::Slide<()>,
     detail: Option<Value>,
     runs_about: Entity<crate::workflows::RunsAbout>,
     detail_loading: bool,
@@ -261,21 +277,21 @@ impl IssuesView {
     }
 
     fn unread(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search issues"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search issues")));
         let comment = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 9)
                 .submit_on_enter(true)
-                .placeholder("Leave a comment")
+                .placeholder(t("Leave a comment"))
         });
-        let facet_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let facet_query = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search")));
         let title_draft = cx.new(|cx| InputState::new(window, cx));
         let body_draft = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(6, 20)
-                .placeholder("Description")
+                .placeholder(t("Description"))
         });
-        let candidates_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let candidates_query = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search")));
         let subscriptions = vec![
             cx.subscribe_in(
                 &title_draft,
@@ -369,6 +385,7 @@ impl IssuesView {
             over_trigger: false,
             selected: None,
             panel_open: false,
+            slide: crate::motion::Slide::default(),
             detail: None,
             detail_loading: false,
             detail_error: None,
@@ -549,7 +566,7 @@ impl IssuesView {
                 match (result, this.answers.get_mut(&server)) {
                     (Ok(page), Some(answer)) => append_page(answer, page, &cursors),
                     (Err(error), _) => {
-                        let title = "The next page failed.";
+                        let title = t("The next page failed.");
                         failed(title, error.message, cx);
                     }
                     _ => {}
@@ -775,7 +792,7 @@ impl IssuesView {
                         this.older = older;
                         this.older_next = Some(page["nextCursor"].as_str().map(str::to_owned));
                     }
-                    _ => failed("Older comments could not be read", String::new(), cx),
+                    _ => failed(t("Older comments could not be read"), String::new(), cx),
                 }
                 cx.notify();
             });
@@ -833,7 +850,7 @@ impl IssuesView {
         }
         self.write(
             json!({ "title": next }),
-            "The issue could not be updated",
+            t("The issue could not be updated"),
             true,
             cx,
         );
@@ -843,7 +860,7 @@ impl IssuesView {
         let next = self.body_draft.read(cx).value().to_string();
         self.write(
             json!({ "body": next }),
-            "The issue could not be updated",
+            t("The issue could not be updated"),
             true,
             cx,
         );
@@ -881,7 +898,7 @@ impl IssuesView {
                         this.load(cx);
                     }
                     Some(Err(error)) => failed(failure, error.to_string(), cx),
-                    None => failed(failure, "The tracker refused it.".into(), cx),
+                    None => failed(failure, t("The tracker refused it.").into(), cx),
                 }
                 cx.notify();
             });
@@ -913,7 +930,7 @@ impl IssuesView {
             // `ReactionBar` reports a failure without the reason.
             let _ = this.update(cx, |this, cx| match result {
                 Some(Ok(_)) => this.load_detail(true, cx),
-                _ => failed("The reaction could not be saved", String::new(), cx),
+                _ => failed(t("The reaction could not be saved"), String::new(), cx),
             });
         }));
     }
@@ -936,9 +953,9 @@ impl IssuesView {
             input.set_value(String::new(), window, cx);
             input.set_placeholder(
                 if picker == Picker::Labels {
-                    "Search labels"
+                    t("Search labels")
                 } else {
-                    "Search people"
+                    t("Search people")
                 },
                 window,
                 cx,
@@ -1101,13 +1118,13 @@ impl IssuesView {
             match picker {
                 Picker::Labels => self.write(
                     json!({ "labels": next }),
-                    "Could not change labels",
+                    t("Could not change labels"),
                     false,
                     cx,
                 ),
                 Picker::Assignees => self.write(
                     json!({ "assignees": next }),
-                    "Could not change assignees",
+                    t("Could not change assignees"),
                     false,
                     cx,
                 ),
@@ -1177,11 +1194,13 @@ impl IssuesView {
                     .as_ref()
                     .map(|input| input.read(cx).value().to_string())
                     .unwrap_or_default();
-                if let Some(id) = thread_rows(self.session.read(cx), self.machine(cx).key, &query)
-                    .get(rest.parse().unwrap_or(0))
-                {
-                    let id = id.0.clone();
-                    self.link_thread(id, cx);
+                let session = self.session.read(cx);
+                let rows = link_rows(session, self.machine(cx).key, &query, |thread| {
+                    self.is_linked(thread)
+                });
+                let row = rows.unwrap_or_default().into_iter();
+                if let Some(row) = row.filter(|row| !row.linked).nth(rest.parse().unwrap_or(0)) {
+                    self.link_thread(row.id, cx);
                 }
             }
             "close" => {
@@ -1341,8 +1360,10 @@ impl IssuesView {
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         this.load_detail(true, cx);
                     }
-                    Some(Err(error)) => failed("Could not post the comment", error.to_string(), cx),
-                    None => failed("Could not post the comment", String::new(), cx),
+                    Some(Err(error)) => {
+                        failed(t("Could not post the comment"), error.to_string(), cx);
+                    }
+                    None => failed(t("Could not post the comment"), String::new(), cx),
                 }
                 cx.notify();
             });
@@ -1352,8 +1373,8 @@ impl IssuesView {
     }
 
     fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search threads or projects..."));
+        let input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(t("Search threads or projects...")));
         let handle = input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
         cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
@@ -1383,14 +1404,21 @@ impl IssuesView {
             return None;
         }
         let thread = session.shell.threads.get(id)?;
-        let reference = self.selected.as_ref()?;
-        let host = self.issue_host()?;
+        self.selected.as_ref()?;
+        Some((id.clone(), self.is_linked(thread)))
+    }
+
+    /// Whether the open issue is among the thread's (`threadIssueKeysEqual`).
+    fn is_linked(&self, thread: &ThreadShell) -> bool {
+        let (Some(reference), Some(host)) = (&self.selected, self.issue_host()) else {
+            return false;
+        };
         let same = |link: &Value, name: &str, value: &str| {
             link[name]
                 .as_str()
                 .is_some_and(|text| text.trim().eq_ignore_ascii_case(value.trim()))
         };
-        let linked = (thread.extra.get("issues").and_then(Value::as_array))
+        (thread.extra.get("issues").and_then(Value::as_array))
             .into_iter()
             .flatten()
             .any(|link| {
@@ -1398,8 +1426,7 @@ impl IssuesView {
                     && same(link, "host", host)
                     && same(link, "scope", &reference.scope)
                     && link["key"].as_str().map(str::trim) == Some(reference.key.trim())
-            });
-        Some((id.clone(), linked))
+            })
     }
 
     fn unlink_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
@@ -1423,7 +1450,7 @@ impl IssuesView {
                     cx.defer(move |cx| {
                         view.update(cx, |this, cx| match error {
                             None => this.load_detail(false, cx),
-                            Some(error) => failed("Could not unlink the issue", error, cx),
+                            Some(error) => failed(t("Could not unlink the issue"), error, cx),
                         });
                     });
                 },
@@ -1463,8 +1490,8 @@ impl IssuesView {
             let result = request.await;
             let _ = this.update(cx, |this, cx| match result {
                 Some(Ok(_)) => this.load_detail(false, cx),
-                Some(Err(error)) => failed("Could not link the issue", error.to_string(), cx),
-                None => failed("Could not link the issue", String::new(), cx),
+                Some(Err(error)) => failed(t("Could not link the issue"), error.to_string(), cx),
+                None => failed(t("Could not link the issue"), String::new(), cx),
             });
         })
         .detach();
@@ -1473,11 +1500,11 @@ impl IssuesView {
 
     fn panel_width(&self, window: &Window) -> gpui_kit::Pixels {
         let total = window.viewport_size().width;
-        let sidebar = crate::theme::sidebar_width(window);
+        let sidebar = crate::theme::sidebar_room(window);
         let available = total - sidebar;
         (total / 2.)
             .min(available - px(LIST_MIN_WIDTH))
-            .max(px(280.))
+            .max(dp(280.))
     }
 }
 
@@ -1532,8 +1559,8 @@ pub fn avatar(login: &str, size: f32, theme: &Theme) -> Div {
         .size(px(size))
         .rounded_full()
         .bg(theme.muted)
-        .text_size(px(10.))
-        .line_height(px(14.))
+        .text_size(dp(10.))
+        .line_height(dp(14.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.muted_foreground)
         .child(letter)
@@ -1549,19 +1576,19 @@ pub fn label_chip(label: &Value, large: bool, theme: &Theme) -> Option<Div> {
         .flex()
         .flex_none()
         .items_center()
-        .rounded(px(4.))
+        .rounded(dp(4.))
         .border_1()
         .border_color(gpui_kit::transparent_black())
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
         .when(large, |chip| {
-            chip.h(px(18.)).px(px(3.)).text_xs().line_height(px(16.))
+            chip.h(dp(18.)).px(dp(3.)).text_xs().line_height(dp(16.))
         })
         .when(!large, |chip| {
-            chip.h(px(16.))
-                .px(px(3.))
-                .text_size(px(10.))
-                .line_height(px(10.))
+            chip.h(dp(16.))
+                .px(dp(3.))
+                .text_size(dp(10.))
+                .line_height(dp(10.))
         });
     let Some(rgb) = color else {
         return Some(
@@ -1597,6 +1624,17 @@ pub fn page_button(
     label: Option<&str>,
     theme: &Theme,
 ) -> Stateful<Div> {
+    let lead = icon(icon_name, dp(16.), theme.muted_foreground).mx(dp(-2.));
+    marked_button(id, lead, label, theme)
+}
+
+/// [`page_button`] led by any mark.
+pub fn marked_button(
+    id: impl Into<ElementId>,
+    lead: impl IntoElement,
+    label: Option<&str>,
+    theme: &Theme,
+) -> Stateful<Div> {
     let hover = if theme.is_dark() {
         fade(theme.input, 0.64)
     } else {
@@ -1609,21 +1647,21 @@ pub fn page_button(
         .items_center()
         .justify_center()
         .gap_2()
-        .h(px(32.))
-        .when(label.is_some(), |button| button.px(px(11.)))
-        .when(label.is_none(), |button| button.w(px(32.)))
-        .rounded(RADIUS)
+        .h(dp(32.))
+        .when(label.is_some(), |button| button.px(dp(11.)))
+        .when(label.is_none(), |button| button.w(dp(32.)))
+        .rounded(radius())
         .border_1()
         .border_color(theme.input)
         .bg(field_bg(theme))
         .shadow(shadow_xs(theme))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .child(icon(icon_name, px(16.), theme.muted_foreground).mx(px(-2.)))
+        .child(lead)
         .children(label.map(|label| SharedString::from(label.to_owned())))
 }
 
@@ -1641,12 +1679,12 @@ pub(crate) fn icon_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(24.))
-        .rounded(px(6.))
+        .size(dp(24.))
+        .rounded(dp(6.))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .tip(label)
-        .child(icon(icon_name, px(14.), theme.muted_foreground))
+        .child(icon(icon_name, dp(14.), theme.muted_foreground))
 }
 
 pub(crate) fn dot(theme: &Theme) -> Div {
@@ -1662,7 +1700,7 @@ pub(crate) fn actor(login: &str, theme: &Theme) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(6.))
+        .gap(dp(6.))
         .child(avatar(login, 16., theme))
         .child(
             div()
@@ -1679,7 +1717,7 @@ pub(crate) fn markdown(id: impl Into<ElementId>, text: &str, theme: &Theme) -> A
         .w_full()
         .min_w_0()
         .text_sm()
-        .line_height(px(23.))
+        .line_height(dp(23.))
         .text_color(theme.foreground.opacity(0.9))
         .child(
             crate::thread_view::chat_markdown(id.into(), text.to_owned(), theme)
@@ -1716,7 +1754,8 @@ impl IssuesView {
             .flex_none()
             .items_center()
             .h(TOPBAR_HEIGHT)
-            .px(px(20.))
+            .pl(crate::theme::gutter_start())
+            .pr(dp(13.))
             .bg(theme.background)
             .child(
                 div()
@@ -1726,7 +1765,7 @@ impl IssuesView {
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
-                    .child("Issues"),
+                    .child(t("Issues")),
             )
             .when(list_only || open, |header| {
                 header.child(
@@ -1735,8 +1774,8 @@ impl IssuesView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(28.))
-                        .rounded(RADIUS)
+                        .size(dp(28.))
+                        .rounded(radius())
                         .when(open, |button| button.bg(theme.accent))
                         .when(available, |button| {
                             button
@@ -1748,17 +1787,17 @@ impl IssuesView {
                                 }))
                         })
                         .tip(if available {
-                            "Toggle right panel"
+                            t("Toggle right panel")
                         } else {
-                            "Select an issue first"
+                            t("Select an issue first")
                         })
                         .child(icon(
                             "panel-right",
-                            px(16.),
+                            dp(16.),
                             if available {
                                 theme.muted_foreground
                             } else {
-                                theme.muted_foreground.opacity(0.5)
+                                theme.muted_foreground.opacity(0.64)
                             },
                         )),
                 )
@@ -1800,11 +1839,11 @@ impl IssuesView {
                         .when(menu == Menu::Filters && filter_count > 0, |button| {
                             button.child(
                                 div()
-                                    .px(px(6.))
+                                    .px(dp(6.))
                                     .rounded_full()
                                     .bg(theme.muted)
                                     .text_xs()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .font_weight(FontWeight::NORMAL)
                                     .text_color(theme.muted_foreground)
                                     .child(filter_count.to_string()),
@@ -1812,7 +1851,7 @@ impl IssuesView {
                         })
                         .when(chevron, |button| {
                             button.child(
-                                icon("chevron-down", px(14.), theme.muted_foreground).mx(px(-2.)),
+                                icon("chevron-down", dp(14.), theme.muted_foreground).mx(dp(-2.)),
                             )
                         })
                         .on_hover(cx.listener(move |this, hovered, _, cx| track(this, hovered, cx)))
@@ -1824,7 +1863,7 @@ impl IssuesView {
                     deferred(
                         div()
                             .absolute()
-                            .top(px(36.))
+                            .top(dp(36.))
                             // `align="end"` for Filters; Host turns over at the window's edge.
                             .map(|popup| {
                                 let last = menu == Menu::Host && !narrow;
@@ -1839,18 +1878,21 @@ impl IssuesView {
                     .with_priority(1)
                 }))
         };
-        let host_label = self.host.clone().unwrap_or_else(|| "All".into());
+        let host_label = self
+            .host
+            .clone()
+            .unwrap_or_else(|| crate::i18n::meaning(0x8093_4a4c_6acd_ae70, "All").into());
         let has_hosts =
             self.host.is_some() || (!self.every_project_hidden(cx) && !self.trackers().is_empty());
         let refresh = page_button("issues-refresh", "refresh-cw", None, theme)
-            .tip("Refresh issues")
+            .tip(t("Refresh issues"))
             .on_click(cx.listener(|this, _, _, cx| this.load(cx)));
         let search = div()
             .flex()
             .items_center()
-            .h(px(34.))
-            .pl(px(12.))
-            .rounded(RADIUS)
+            .h(dp(34.))
+            .pl(dp(9.))
+            .rounded(radius())
             .border_1()
             .border_color(if search_focused {
                 theme.ring
@@ -1860,21 +1902,21 @@ impl IssuesView {
             .bg(field_bg(theme))
             .shadow(field_shadow(search_focused, theme))
             .text_sm()
-            .child(icon("search", px(16.), theme.muted_foreground))
+            .child(icon("search", dp(16.), theme.muted_foreground))
             .child(
                 div().flex_1().min_w_0().child(
                     Input::new(&self.search)
                         .appearance(false)
-                        .h(px(32.))
-                        .pl(px(4.))
-                        .pr(px(11.)),
+                        .h(dp(32.))
+                        .pl(dp(5.))
+                        .pr(dp(11.)),
                 ),
             )
             .map(|search| {
                 if narrow {
                     search.w_full()
                 } else {
-                    search.flex_1().min_w(px(192.))
+                    search.flex_1().min_w(dp(192.))
                 }
             });
         let mut row = div()
@@ -1888,7 +1930,7 @@ impl IssuesView {
                 Menu::Sort,
                 "issues-sort",
                 "arrow-down-up",
-                "Sort".into(),
+                crate::i18n::meaning(0x690e_dedd_fdb2_26e2, "Sort").into(),
                 false,
                 cx,
             ))
@@ -1896,7 +1938,7 @@ impl IssuesView {
                 Menu::Filters,
                 "issues-filters",
                 "list-filter",
-                "Filters".into(),
+                t("Filters").into(),
                 false,
                 cx,
             ))
@@ -1958,11 +2000,14 @@ impl IssuesView {
                     menu::PickRow {
                         value: Some(host),
                         label: label.into(),
-                        mark: Box::new(move |ink| host_mark(&kind, px(14.), ink)),
+                        mark: Box::new(move |ink| host_mark(&kind, dp(14.), ink)),
                         unavailable: None,
                     }
                 });
-                let all = menu::PickRow::all("All", "plug-2");
+                let all = menu::PickRow::all(
+                    crate::i18n::meaning(0x8093_4a4c_6acd_ae70, "All"),
+                    "plug-2",
+                );
                 let options = std::iter::once(all).chain(trackers).collect();
                 let pick = |this: &mut Self, host, cx: &mut Context<Self>| {
                     this.host = host;
@@ -1997,9 +2042,9 @@ impl IssuesView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .h(px(32.))
+                            .h(dp(32.))
                             .px_2()
-                            .rounded(px(4.))
+                            .rounded(dp(4.))
                             .cursor_pointer()
                             .text_sm()
                             .text_color(theme.foreground)
@@ -2007,7 +2052,7 @@ impl IssuesView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_state(pick.clone(), cx);
                             }))
-                            .child(icon(glyph, px(14.), ink))
+                            .child(icon(glyph, dp(14.), ink))
                             .child(name.clone());
                         menu::reachable(row, name, hover).into_any_element()
                     })
@@ -2031,29 +2076,31 @@ impl IssuesView {
     }
 
     fn list_body(&self, theme: &Theme, now: i64, cx: &mut Context<Self>) -> AnyElement {
-        let mark = crate::ui::empty_media("circle-dot", theme).into_any_element();
+        let mark = crate::ui::empty_media("circle-dot", theme)
+            .mb_6()
+            .into_any_element();
         if self.every_project_hidden(cx) {
             let show_all = div()
                 .id("issues-show-all-projects")
                 .flex()
                 .items_center()
-                .h(px(32.))
-                .px(px(11.))
-                .rounded(RADIUS)
+                .h(dp(32.))
+                .px(dp(11.))
+                .rounded(radius())
                 .border_1()
                 .border_color(theme.input)
                 .bg(field_bg(theme))
                 .shadow(shadow_xs(theme))
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
-                .child("Show all projects")
+                .child(t("Show all projects"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.hidden.clear();
                     this.load(cx);
                 }));
             return list_states::empty(
                 mark,
-                "Every project is hidden",
+                t("Every project is hidden"),
                 None,
                 vec![show_all],
                 theme,
@@ -2064,26 +2111,27 @@ impl IssuesView {
         if self.answers.is_empty() {
             let known = !session.connected_machines().is_empty();
             if known && self.machines(session).is_empty() {
-                let text = "Update this environment's T3 Code server to browse issues.";
-                return list_states::unavailable("Issues unavailable", text, None, theme);
+                let text = t("Update this environment's T3 Code server to browse issues.");
+                return list_states::unavailable(t("Issues unavailable"), text, None, theme);
             }
             let Some(error) = &self.error else {
                 return list_states::ghost(7, None, theme);
             };
-            let mut retry = list_states::action("issues-retry", "refresh-cw", "Retry", busy, theme);
+            let mut retry =
+                list_states::action("issues-retry", "refresh-cw", t("Retry"), busy, theme);
             if !busy {
                 retry = retry.on_click(cx.listener(|this, _, _, cx| this.load(cx)));
             }
-            let title = "Could not load pull requests";
+            let title = t("Could not load pull requests");
             return list_states::unavailable(title, error.clone(), Some(retry), theme);
         }
         let trackers = self.trackers();
         let entries = self.entries();
         if trackers.is_empty() {
-            let text = "Add a project whose remote is on a supported tracker.";
+            let text = t("Add a project whose remote is on a supported tracker.");
             return list_states::empty(
                 mark,
-                "No trackers to read",
+                t("No trackers to read"),
                 Some(text.into()),
                 vec![],
                 theme,
@@ -2112,14 +2160,14 @@ impl IssuesView {
                 .flex()
                 .min_w_0()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .px_3()
                 .whitespace_nowrap()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
-                .child(host_mark(kind, px(14.), theme.muted_foreground))
+                .child(host_mark(kind, dp(14.), theme.muted_foreground))
                 .child(div().flex_none().child(name.clone()))
                 .child(
                     div()
@@ -2133,11 +2181,7 @@ impl IssuesView {
                             } else {
                                 String::new()
                             },
-                            if count == 1 {
-                                "1 project".to_owned()
-                            } else {
-                                format!("{count} projects")
-                            }
+                            tr!("{count} projects", count)
                         )),
                 );
             let configured = tracker["configured"].as_bool() != Some(false);
@@ -2153,7 +2197,7 @@ impl IssuesView {
                 })
                 .collect();
             let errors = errors.into_iter().map(|error| {
-                let line = div().px_3().text_xs().line_height(px(16.));
+                let line = div().px_3().text_xs().line_height(dp(16.));
                 line.text_color(theme.error_foreground).child(error)
             });
             let more: Vec<_> = (self.answers.keys())
@@ -2161,7 +2205,11 @@ impl IssuesView {
                 .map(|&server| {
                     let host = host.to_owned();
                     let reading = self.loading_more == Some((server, host.clone()));
-                    let label = if reading { "Loading…" } else { "Load more" };
+                    let label = if reading {
+                        t("Loading…")
+                    } else {
+                        t("Load more")
+                    };
                     let id = SharedString::from(format!("issues-more-{server}-{host}"));
                     let button = ghost_muted_button(id, None, Some(label.into()), 28., theme);
                     let button = button.self_start();
@@ -2180,7 +2228,7 @@ impl IssuesView {
                 .child(header)
                 .when(!configured, |group| {
                     let detail = tracker["detail"].as_str();
-                    let detail = detail.unwrap_or("This tracker cannot be read right now.");
+                    let detail = detail.unwrap_or(t("This tracker cannot be read right now."));
                     group.child(
                         div()
                             .px_3()
@@ -2197,9 +2245,9 @@ impl IssuesView {
                             .text_sm()
                             .text_color(theme.muted_foreground)
                             .child(if self.query.is_empty() {
-                                "No issues under these filters."
+                                t("No issues under these filters.")
                             } else {
-                                "Nothing matches that."
+                                t("Nothing matches that.")
                             }),
                     )
                 })
@@ -2212,7 +2260,7 @@ impl IssuesView {
             .flex_col()
             .gap_6()
             .children(self.error.as_ref().map(|error| {
-                let text = format!("{error} Showing the issues that loaded.");
+                let text = tr!("{} Showing the issues that loaded.", _ = error);
                 let retry = |button: Stateful<Div>| {
                     button.on_click(cx.listener(|this, _, _, cx| this.load(cx)))
                 };
@@ -2267,9 +2315,9 @@ impl IssuesView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(6.))
-            .text_size(px(11.))
-            .line_height(px(16.))
+            .gap(dp(6.))
+            .text_size(dp(11.))
+            .line_height(dp(16.))
             .when(!assignees.is_empty(), |status| {
                 status.child(
                     div()
@@ -2282,8 +2330,8 @@ impl IssuesView {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(2.))
-                        .child(icon("message-square", px(12.), theme.foreground))
+                        .gap(dp(2.))
+                        .child(icon("message-square", dp(12.), theme.foreground))
                         .child(comments.to_string()),
                 )
             });
@@ -2291,10 +2339,10 @@ impl IssuesView {
             .flex()
             .min_w_0()
             .items_center()
-            .gap(px(6.))
+            .gap(dp(6.))
             .overflow_hidden()
-            .text_size(px(11.))
-            .line_height(px(16.))
+            .text_size(dp(11.))
+            .line_height(dp(16.))
             .text_color(theme.muted_foreground)
             .child(
                 div()
@@ -2308,7 +2356,7 @@ impl IssuesView {
             .when(show_tracker, |meta| {
                 meta.child(host_mark(
                     entry["tracker"].as_str().unwrap_or_default(),
-                    px(12.),
+                    dp(12.),
                     theme.muted_foreground,
                 ))
             })
@@ -2355,13 +2403,13 @@ impl IssuesView {
             .items_center()
             .gap_2()
             .px_3()
-            .py(px(10.))
-            .rounded(px(6.))
+            .py(dp(10.))
+            .rounded(dp(6.))
             .cursor_pointer()
             .when(selected, |row| row.bg(theme.accent))
             .when(!selected, |row| row.hover(move |style| style.bg(hover)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select(pick.clone(), cx)))
-            .child(icon(glyph, px(16.), ink))
+            .child(icon(glyph, dp(16.), ink))
             .child(
                 div()
                     .flex()
@@ -2373,8 +2421,8 @@ impl IssuesView {
                             .flex()
                             .min_w_0()
                             .items_center()
-                            .gap(px(6.))
-                            .h(px(20.))
+                            .gap(dp(6.))
+                            .h(dp(20.))
                             .child(
                                 div()
                                     .flex_none()
@@ -2414,14 +2462,14 @@ impl IssuesView {
             .flex()
             .items_center()
             .gap_1()
-            .h(px(24.))
-            .px(px(6.))
-            .rounded(px(6.))
+            .h(dp(24.))
+            .px(dp(6.))
+            .rounded(dp(6.))
             .bg(theme.accent)
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .text_color(theme.foreground)
-            .child(div().p(px(2.)).child(icon(glyph, px(12.), ink)))
+            .child(div().p(dp(2.)).child(icon(glyph, dp(12.), ink)))
             .child(key.clone());
         let tabs = div()
             .flex()
@@ -2463,7 +2511,7 @@ impl IssuesView {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.detail_scroll)
-                    .pb(px(128.))
+                    .pb(dp(128.))
                     .child(self.detail_body(detail, theme, now, cx)),
             )
             .child(self.comment_box(detail, theme, window, cx))
@@ -2482,13 +2530,13 @@ impl IssuesView {
             .id(id)
             .flex()
             .items_center()
-            .gap(px(6.))
-            .h(px(40.))
+            .gap(dp(6.))
+            .h(dp(40.))
             .px_4()
             .cursor_pointer()
             .bg(theme.background)
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.muted_foreground)
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2502,7 +2550,7 @@ impl IssuesView {
                 } else {
                     "chevron-right"
                 },
-                px(14.),
+                dp(14.),
                 theme.muted_foreground.opacity(0.6),
             ))
     }
@@ -2550,15 +2598,15 @@ impl IssuesView {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .h(px(24.))
-                    .px(px(7.))
-                    .rounded(RADIUS)
+                    .h(dp(24.))
+                    .px(dp(7.))
+                    .rounded(radius())
                     .border_1()
                     .border_color(theme.input)
                     .bg(field_bg(theme))
                     .shadow(shadow_xs(theme))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .when(state_open, |button| button.bg(theme.accent))
@@ -2574,11 +2622,11 @@ impl IssuesView {
                                 this.toggle_menu(Menu::State, cx);
                             }))
                     })
-                    .child(icon(glyph, px(14.), ink).mx(px(-2.)))
+                    .child(icon(glyph, dp(14.), ink).mx(dp(-2.)))
                     .child(state_name)
                     .when(can_set_state, |button| {
                         button.child(
-                            icon("chevron-down", px(12.), theme.muted_foreground).mx(px(-2.)),
+                            icon("chevron-down", dp(12.), theme.muted_foreground).mx(dp(-2.)),
                         )
                     }),
             )
@@ -2586,7 +2634,7 @@ impl IssuesView {
                 deferred(
                     div()
                         .absolute()
-                        .top(px(28.))
+                        .top(dp(28.))
                         .right_0()
                         .child(self.menu_popup(Menu::State, theme, false, cx)),
                 )
@@ -2602,9 +2650,9 @@ impl IssuesView {
                     .min_w_0()
                     .items_center()
                     .gap_1()
-                    .h(px(28.))
+                    .h(dp(28.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .child(
                         div()
                             .min_w_0()
@@ -2619,14 +2667,14 @@ impl IssuesView {
                             .flex()
                             .flex_none()
                             .items_center()
-                            .gap(px(2.))
+                            .gap(dp(2.))
                             .cursor_pointer()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ink)
                             .hover(Styled::underline)
                             .on_click(move |_, _, cx| cx.open_url(&open_url))
                             .child(key)
-                            .child(icon("external-link", px(10.), ink)),
+                            .child(icon("external-link", dp(10.), ink)),
                     )
                     .child(div().flex_1())
                     .child(state_button)
@@ -2636,20 +2684,23 @@ impl IssuesView {
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .h(px(24.))
+                                .h(dp(24.))
                                 .px_2()
                                 .text_xs()
                                 .text_color(theme.foreground)
-                                .child(icon("message-square", px(14.), theme.muted_foreground))
+                                .child(icon("message-square", dp(14.), theme.muted_foreground))
                                 .child(self.linked_threads.to_string()),
                         )
                     })
                     .child({
                         let thread = self.beside_thread(cx);
                         let (glyph, label) = match &thread {
-                            None => ("link-2", "Link to thread"),
-                            Some((_, false)) => ("link-2", "Link to this thread"),
-                            Some((_, true)) => ("link-2-off", "Unlink from this thread"),
+                            None => ("link-2", t("Link to thread")),
+                            Some((_, false)) => (
+                                "link-2",
+                                crate::i18n::meaning(0x882a_7614_e3ca_a566, "Link to this thread"),
+                            ),
+                            Some((_, true)) => ("link-2-off", t("Unlink from this thread")),
                         };
                         icon_button("issue-link-thread", glyph, label, theme).on_click(cx.listener(
                             move |this, _, window, cx| match thread.clone() {
@@ -2660,7 +2711,7 @@ impl IssuesView {
                         ))
                     })
                     .child(
-                        icon_button("issue-refresh", "refresh-cw", "Refresh", theme)
+                        icon_button("issue-refresh", "refresh-cw", t("Refresh"), theme)
                             .on_click(cx.listener(|this, _, _, cx| this.load_detail(true, cx))),
                     ),
             )
@@ -2670,14 +2721,14 @@ impl IssuesView {
                     .mt_2()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .h(px(20.))
+                    .gap(dp(6.))
+                    .h(dp(20.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .child(actor(&author, theme))
                     .child(dot(theme))
-                    .child(format!("opened {opened}")),
+                    .child(tr!("opened {}", _ = opened)),
             )
             .child(self.runs_about.clone());
         let description = self.description(detail, theme, cx);
@@ -2685,18 +2736,18 @@ impl IssuesView {
             div()
                 .flex()
                 .items_center()
-                .min_h(px(24.))
+                .min_h(dp(24.))
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .child(
                     div()
                         .flex()
                         .flex_none()
-                        .w(px(96.))
+                        .w(dp(96.))
                         .items_center()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .text_color(theme.muted_foreground)
-                        .child(icon(icon_name, px(14.), theme.muted_foreground))
+                        .child(icon(icon_name, dp(14.), theme.muted_foreground))
                         .child(label),
                 )
                 .child(
@@ -2723,14 +2774,18 @@ impl IssuesView {
             .gap_2()
             .child(field(
                 "tag",
-                "Labels",
+                t("Labels"),
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_1()
                     .when(labels.is_empty(), |row| {
-                        row.child(div().text_color(theme.muted_foreground).child("None"))
+                        row.child(
+                            div()
+                                .text_color(theme.muted_foreground)
+                                .child(crate::i18n::meaning(0xb6a2_9fff_7c7c_0808, "None")),
+                        )
                     })
                     .children(
                         labels
@@ -2744,14 +2799,18 @@ impl IssuesView {
             ))
             .child(field(
                 "users",
-                "Assignees",
+                t("Assignees"),
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .when(assignees.is_empty(), |row| {
-                        row.child(div().text_color(theme.muted_foreground).child("None"))
+                        row.child(
+                            div()
+                                .text_color(theme.muted_foreground)
+                                .child(crate::i18n::meaning(0xb6a2_9fff_7c7c_0808, "None")),
+                        )
                     })
                     .children(assignees.iter().map(|login| actor(login, theme)))
                     .when(detail["capabilities"]["assignees"] == true, |row| {
@@ -2767,7 +2826,7 @@ impl IssuesView {
             div()
                 .child(self.section(
                     "issue-linked",
-                    "Linked pull requests".into(),
+                    t("Linked pull requests").into(),
                     self.linked_open,
                     theme,
                     |this| this.linked_open = !this.linked_open,
@@ -2789,13 +2848,13 @@ impl IssuesView {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .h(px(32.))
+                                .h(dp(32.))
                                 .px_2()
-                                .rounded(px(6.))
+                                .rounded(dp(6.))
                                 .cursor_pointer()
                                 .hover(move |style| style.bg(hover))
                                 .on_click(move |_, _, cx| cx.open_url(&url))
-                                .child(icon(glyph, px(16.), ink))
+                                .child(icon(glyph, dp(16.), ink))
                                 .child(
                                     div()
                                         .flex_1()
@@ -2810,12 +2869,12 @@ impl IssuesView {
                                         .flex()
                                         .flex_none()
                                         .items_center()
-                                        .gap(px(6.))
+                                        .gap(dp(6.))
                                         .text_xs()
-                                        .line_height(px(16.))
+                                        .line_height(dp(16.))
                                         .text_color(theme.muted_foreground)
                                         .when(pr["closesIssue"].as_bool() == Some(true), |row| {
-                                            row.child("Closes this issue").child(dot(theme))
+                                            row.child(t("Closes this issue")).child(dot(theme))
                                         })
                                         .child(format!("#{}", pr["number"].as_u64().unwrap_or(0))),
                                 )
@@ -2849,10 +2908,10 @@ impl IssuesView {
                 .flex()
                 .min_w_0()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .px_1()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .child(actor(&login, theme))
                 .child(dot(theme))
@@ -2881,16 +2940,16 @@ impl IssuesView {
                 .flex_col()
                 .gap_2()
                 .p_3()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_color(theme.border.opacity(0.6))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
                         .child(actor(&login, theme))
                         .child(dot(theme))
@@ -2922,7 +2981,7 @@ impl IssuesView {
         let activity_section = div()
             .child(self.section(
                 "issue-activity",
-                format!("Activity ({count})"),
+                tr!("Activity ({count})", count),
                 self.activity_open,
                 theme,
                 |this| this.activity_open = !this.activity_open,
@@ -2943,9 +3002,9 @@ impl IssuesView {
                                         "issue-older",
                                         None,
                                         if self.loading_older {
-                                            "Loading…"
+                                            t("Loading…")
                                         } else {
-                                            "Load older comments"
+                                            t("Load older comments")
                                         },
                                         false,
                                         theme,
@@ -3000,7 +3059,7 @@ impl IssuesView {
             .flex()
             .items_center()
             .justify_center()
-            .size(px(32.))
+            .size(dp(32.))
             .rounded_full()
             .map(|send| {
                 if send_enabled {
@@ -3013,7 +3072,7 @@ impl IssuesView {
             })
             .child(icon(
                 "arrow-up",
-                px(16.),
+                dp(16.),
                 if send_enabled {
                     theme.primary_foreground
                 } else {
@@ -3031,26 +3090,26 @@ impl IssuesView {
                 div()
                     .flex()
                     .flex_col()
-                    .rounded(RADIUS_2XL)
+                    .rounded(radius_2xl())
                     .border_1()
                     .border_color(theme.composer_border)
                     .bg(theme.composer)
                     .shadow(shadow_xs(theme))
                     .child(
                         div()
-                            .px(px(10.))
+                            .px(dp(10.))
                             .pt_3()
                             .pb_1()
                             .text_sm()
-                            .line_height(px(24.))
+                            .line_height(dp(24.))
                             .child(Textarea::new(&self.comment).appearance(false)),
                     )
                     .child(
                         div()
                             .flex()
                             .justify_end()
-                            .px(px(10.))
-                            .pb(px(10.))
+                            .px(dp(10.))
+                            .pb(dp(10.))
                             .child(send),
                     ),
             )
@@ -3058,100 +3117,162 @@ impl IssuesView {
     }
 }
 
-/// `ThreadLinkPicker`'s rows: the active threads matching the search, newest first.
-pub(crate) fn thread_rows(
+/// A thread `ThreadLinkPicker` offers.
+pub(crate) struct LinkRow {
+    id: ThreadId,
+    title: String,
+    project: String,
+    linked: bool,
+}
+
+/// What an empty picker says.
+enum NoThreads {
+    /// Only another machine has a match, and a link cannot leave its own.
+    Elsewhere,
+    Nowhere,
+}
+
+/// `threadLinkCandidates`: the machine's active threads matching the search, newest first.
+fn link_rows(
     session: &Session,
     server: ServerKey,
     query: &str,
-) -> Vec<(String, String, String)> {
-    let query = query.trim().to_lowercase();
-    let mut threads: Vec<_> = session
-        .shell
-        .threads
-        .values()
-        .filter(|thread| thread.server == server)
-        .filter(|thread| thread.extra.get("archivedAt").is_none_or(Value::is_null))
-        .map(|thread| {
-            let project = session
-                .shell
-                .projects
-                .iter()
-                .find(|project| project.id == thread.project_id)
-                .map(|project| project.title.clone())
-                .unwrap_or_default();
-            (
-                thread.id.clone(),
-                thread.title.clone(),
-                project,
-                thread.updated_at.clone(),
-            )
-        })
-        .filter(|(_, title, project, _)| {
-            query.is_empty()
-                || title.to_lowercase().contains(&query)
-                || project.to_lowercase().contains(&query)
+    is_linked: impl Fn(&ThreadShell) -> bool,
+) -> Result<Vec<LinkRow>, NoThreads> {
+    let query = normalize(query);
+    let shell = &session.shell;
+    let project = |thread: &ThreadShell| {
+        let project = shell
+            .projects
+            .iter()
+            .find(|one| one.id == thread.project_id);
+        project.map_or("", |project| project.title.as_str())
+    };
+    let mut threads: Vec<&ThreadShell> = (shell.threads.values())
+        .filter(|thread| crate::palette::searchable(thread))
+        .filter(|thread| {
+            let text = format!("{} {}", thread.title, project(thread));
+            normalize(&text).contains(&query)
         })
         .collect();
-    threads.sort_by(|a, b| b.3.cmp(&a.3));
-    threads
-        .into_iter()
-        .map(|(id, title, project, _)| (id, title, project))
-        .collect()
+    let any = !threads.is_empty();
+    threads.retain(|thread| thread.server == server);
+    if threads.is_empty() {
+        return Err(if any {
+            NoThreads::Elsewhere
+        } else {
+            NoThreads::Nowhere
+        });
+    }
+    threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    let row = |thread: &ThreadShell| LinkRow {
+        id: thread.id.clone(),
+        title: match thread.title.as_str() {
+            "" => t("Untitled thread").into(),
+            title => title.to_owned(),
+        },
+        project: project(thread).to_owned(),
+        linked: is_linked(thread),
+    };
+    Ok(threads.into_iter().map(row).collect())
 }
 
 /// `ThreadLinkPicker` in a dialog: search, then the active threads.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn link_picker<T: 'static>(
     session: &Entity<Session>,
     server: ServerKey,
     input: &Entity<InputState>,
     window: &Window,
     cx: &mut Context<T>,
+    is_linked: impl Fn(&ThreadShell) -> bool,
     on_pick: fn(&mut T, String, &mut Context<T>),
     on_close: fn(&mut T, &mut Context<T>),
 ) -> AnyElement {
     let theme = &theme(cx).clone();
-    let threads = thread_rows(session.read(cx), server, &input.read(cx).value());
+    let query = input.read(cx).value();
+    let threads = link_rows(session.read(cx), server, &query, is_linked);
     let field = input.read(cx).focus_handle(cx);
+    let empty = threads.as_ref().err().map(|why| match why {
+        NoThreads::Nowhere => t("No active threads found.").to_owned(),
+        NoThreads::Elsewhere => {
+            let machine = session.read(cx).machine(server);
+            let label = machine.environment_label();
+            if query.trim().is_empty() {
+                tr!("No active threads on {}. Threads on other environments can't be linked here.", _ = label)
+            } else {
+                tr!("No matching active threads on {}. Threads on other environments can't be linked here.", _ = label)
+            }
+        }
+    });
+    let threads = threads.unwrap_or_default();
+    let first = threads.iter().position(|thread| !thread.linked);
     let rows: Vec<AnyElement> = threads
         .iter()
         .enumerate()
-        .map(|(index, (id, title, project))| {
-            let id = id.clone();
-            let hover = theme.accent;
-            let name = title.clone();
-            let row = div()
-                .id(("link-thread", index))
-                .flex()
-                .items_center()
-                .gap_2()
-                .h(px(32.))
-                .px_2()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .when(index == 0, |row| row.bg(hover))
-                .hover(move |style| style.bg(hover))
-                .on_click(cx.listener(move |this, _, _, cx| on_pick(this, id.clone(), cx)))
-                .child(icon("message-square", px(16.), theme.muted_foreground))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .text_color(theme.foreground)
-                        .child(title.clone()),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(project.clone()),
-                );
-            menu::reachable(row, name, hover).into_any_element()
-        })
+        .map(
+            |(
+                index,
+                LinkRow {
+                    id,
+                    title,
+                    project,
+                    linked,
+                },
+            )| {
+                let (id, linked) = (id.clone(), *linked);
+                let hover = theme.accent;
+                let name = title.clone();
+                let row = div()
+                    .id(("link-thread", index))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(dp(32.))
+                    .px_2()
+                    .rounded(dp(6.))
+                    .when(linked, |row| row.opacity(0.64))
+                    .when(first == Some(index), |row| row.bg(hover))
+                    .when(!linked, |row| {
+                        row.cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| on_pick(this, id.clone(), cx)),
+                            )
+                    })
+                    .child(icon("message-square", dp(16.), theme.muted_foreground))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(theme.foreground)
+                            .child(title.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(project.clone()),
+                    );
+                if linked {
+                    return row
+                        .child(icon("check", dp(14.), theme.foreground))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(crate::i18n::meaning(0x6095_e59d_af8a_c2d6, "Linked")),
+                        )
+                        .into_any_element();
+                }
+                menu::reachable(row, name, hover).into_any_element()
+            },
+        )
         .collect();
-    let empty = rows.is_empty();
     let viewport = window.viewport_size();
     // The dialog covers the window, sidebar included (`DialogPopup` renders at the root).
     let overlay = div()
@@ -3177,8 +3298,8 @@ pub(crate) fn link_picker<T: 'static>(
                     cx.notify();
                 }))
                 .id("issue-link-picker")
-                .w(px(448.))
-                .rounded(RADIUS_2XL)
+                .w(dp(448.))
+                .rounded(radius_2xl())
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
@@ -3187,10 +3308,10 @@ pub(crate) fn link_picker<T: 'static>(
                         .flex()
                         .items_center()
                         .gap_2()
-                        .px(px(18.))
-                        .h(px(48.))
+                        .px(dp(18.))
+                        .h(dp(48.))
                         .text_sm()
-                        .child(icon("search", px(16.), theme.muted_foreground))
+                        .child(icon("search", dp(16.), theme.muted_foreground))
                         .child(
                             div()
                                 .flex_1()
@@ -3201,19 +3322,18 @@ pub(crate) fn link_picker<T: 'static>(
                     menu::List::new("issue-link-list")
                         .px_2()
                         .pb_2()
-                        .max_h(px(320.))
+                        .max_h(dp(320.))
                         .flex()
                         .flex_col()
-                        .when(empty, |list| {
-                            list.child(
-                                div()
-                                    .py_6()
-                                    .text_center()
-                                    .text_sm()
-                                    .text_color(theme.foreground)
-                                    .child("No active threads found."),
-                            )
-                        })
+                        .children(empty.map(|empty| {
+                            div()
+                                .px_3()
+                                .py_6()
+                                .text_center()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(empty)
+                        }))
                         .children(rows),
                 ),
         );
@@ -3241,14 +3361,14 @@ fn edit_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(24.))
-        .rounded(px(6.))
+        .size(dp(24.))
+        .rounded(dp(6.))
         .cursor_pointer()
         .opacity(0.)
         .group_hover(group, |style| style.opacity(1.))
         .hover(move |style| style.bg(hover).opacity(1.))
         .tip(label)
-        .child(icon("pencil", px(12.), theme.muted_foreground))
+        .child(icon("pencil", dp(12.), theme.muted_foreground))
 }
 
 /// The title editor's field (`Input`), 32px with the focus ring of the web's.
@@ -3261,8 +3381,8 @@ fn text_field(
     div()
         .flex_1()
         .min_w_0()
-        .h(px(32.))
-        .rounded(RADIUS)
+        .h(dp(32.))
+        .rounded(radius())
         .border_1()
         .border_color(if focused { theme.ring } else { theme.input })
         .bg(field_bg(theme))
@@ -3270,7 +3390,7 @@ fn text_field(
         .text_sm()
         .text_color(theme.foreground)
         .when(disabled, |field| field.opacity(0.64))
-        .child(Input::new(input).appearance(false).h(px(30.)).px(px(11.)))
+        .child(Input::new(input).appearance(false).h(dp(30.)).px(dp(11.)))
         .into_any_element()
 }
 
@@ -3282,7 +3402,7 @@ pub(crate) fn field_shadow(focused: bool, theme: &Theme) -> Vec<gpui_kit::BoxSha
             color: theme.ring.opacity(0.24),
             offset: gpui_kit::point(px(0.), px(0.)),
             blur_radius: px(0.),
-            spread_radius: px(4.),
+            spread_radius: dp(4.),
             inset: true,
         }]
     } else {
@@ -3450,10 +3570,10 @@ impl menu::HasSubmenus for IssuesView {
 
     fn submenu_opened(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let placeholder = match key {
-            "labels" => "Search labels",
-            "assignee" => "Search people",
+            "labels" => t("Search labels"),
+            "assignee" => t("Search people"),
             "projects" if self.projects(self.session.read(cx)).len() > PROJECT_SEARCH_THRESHOLD => {
-                "Search projects"
+                t("Search projects")
             }
             _ => return,
         };
@@ -3689,12 +3809,12 @@ impl IssuesView {
                 .child(
                     crate::ui::button(
                         "issue-title-save",
-                        "Save",
+                        t("Save"),
                         crate::ui::ButtonKind::Primary,
                         theme,
                     )
                     // `size="sm"`: 9px padding inside the 1px border.
-                    .px(px(9.))
+                    .px(dp(9.))
                     .border_1()
                     .border_color(theme.primary)
                     .when(self.saving, |button| button.opacity(0.64))
@@ -3703,11 +3823,11 @@ impl IssuesView {
                 .child(
                     crate::ui::button(
                         "issue-title-cancel",
-                        "Cancel",
+                        t("Cancel"),
                         crate::ui::ButtonKind::Outline,
                         theme,
                     )
-                    .px(px(9.))
+                    .px(dp(9.))
                     .when(self.saving, |button| button.opacity(0.64))
                     .on_click(cx.listener(|this, _, window, cx| this.cancel_edit(window, cx))),
                 )
@@ -3719,22 +3839,23 @@ impl IssuesView {
             .flex()
             .items_start()
             .gap_1()
-            .min_h(px(24.))
+            .min_h(dp(24.))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .text_base()
-                    .line_height(px(22.))
+                    .line_height(dp(22.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.foreground)
                     .child(detail["title"].as_str().unwrap_or_default().to_owned()),
             )
             .when(self.may(detail, "edit"), |row| {
                 row.child(
-                    edit_button("issue-edit-title", "Edit title", "issue-title", theme).on_click(
-                        cx.listener(|this, _, window, cx| this.start_edit(Edit::Title, window, cx)),
-                    ),
+                    edit_button("issue-edit-title", t("Edit title"), "issue-title", theme)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_edit(Edit::Title, window, cx);
+                        })),
                 )
             })
             .into_any_element()
@@ -3746,7 +3867,7 @@ impl IssuesView {
         let head = self
             .section(
                 "issue-description",
-                "Description".into(),
+                t("Description").into(),
                 self.description_open,
                 theme,
                 |this| this.description_open = !this.description_open,
@@ -3757,7 +3878,7 @@ impl IssuesView {
                 head.child(div().flex_1()).child(
                     edit_button(
                         "issue-edit-body",
-                        "Edit description",
+                        t("Edit description"),
                         "issue-description-head",
                         theme,
                     )
@@ -3772,7 +3893,7 @@ impl IssuesView {
         let content = if editing {
             self.body_editor(theme, cx)
         } else if body.trim().is_empty() {
-            markdown("issue-body", "_No description provided._", theme)
+            markdown("issue-body", t("_No description provided._"), theme)
         } else {
             markdown("issue-body", &body, theme)
         };
@@ -3811,11 +3932,11 @@ impl IssuesView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .h(px(24.))
-                .px(px(11.))
-                .rounded(px(6.))
+                .h(dp(24.))
+                .px(dp(11.))
+                .rounded(dp(6.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
                 .when(active, |toggle| {
@@ -3842,7 +3963,7 @@ impl IssuesView {
         };
         let field = if self.body_preview {
             div()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_color(theme.border.opacity(0.6))
                 .px_3()
@@ -3851,7 +3972,7 @@ impl IssuesView {
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child("Nothing to preview.")
+                        .child(t("Nothing to preview."))
                         .into_any_element()
                 } else {
                     markdown("issue-body-preview", &draft, theme)
@@ -3859,7 +3980,7 @@ impl IssuesView {
                 .into_any_element()
         } else {
             div()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_color(if self.draft_focused {
                     theme.ring
@@ -3869,7 +3990,7 @@ impl IssuesView {
                 .bg(field_bg(theme))
                 .shadow(field_shadow(self.draft_focused, theme))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .child(crate::ui::resizable("issue-body-resize", (128., 254.), {
                     let field = self.body_draft.clone();
                     // Small sizing pads the editor 8px by 2px; with 3px more it is the web's
@@ -3878,8 +3999,8 @@ impl IssuesView {
                         Textarea::new(&field)
                             .appearance(false)
                             .small()
-                            .px(px(3.))
-                            .py(px(3.))
+                            .px(dp(3.))
+                            .py(dp(3.))
                             .when_some(height, Textarea::h)
                             .into_any_element()
                     }
@@ -3892,22 +4013,27 @@ impl IssuesView {
                 .id("issue-body-cancel")
                 .flex()
                 .items_center()
-                .h(px(24.))
-                .px(px(8.))
-                .rounded(RADIUS)
+                .h(dp(24.))
+                .px(dp(8.))
+                .rounded(radius())
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .when(self.saving, |button| button.opacity(0.64))
-                .child("Cancel")
+                .child(t("Cancel"))
         };
-        let save =
-            crate::settings::widgets::outline_button("issue-body-save", None, "Save", true, theme)
-                .px(px(7.))
-                .when(self.saving, |button| button.opacity(0.64));
+        let save = crate::settings::widgets::outline_button(
+            "issue-body-save",
+            None,
+            t("Save"),
+            true,
+            theme,
+        )
+        .px(dp(7.))
+        .when(self.saving, |button| button.opacity(0.64));
         div()
             .flex()
             .flex_col()
@@ -3929,12 +4055,12 @@ impl IssuesView {
                 div()
                     .flex()
                     .self_start()
-                    .gap(px(2.))
-                    .p(px(2.))
-                    .rounded(RADIUS)
+                    .gap(dp(2.))
+                    .p(dp(2.))
+                    .rounded(radius())
                     .bg(crate::diff::header::segmented_track(theme))
-                    .child(toggle(false, "Write", cx))
-                    .child(toggle(true, "Preview", cx)),
+                    .child(toggle(false, t("Write"), cx))
+                    .child(toggle(true, t("Preview"), cx)),
             )
             .child(field)
             .child(
@@ -3989,8 +4115,8 @@ impl IssuesView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (glyph, label, capability) = match picker {
-            Picker::Labels => ("tag", "Change labels", "labels"),
-            Picker::Assignees => ("user-plus", "Change assignees", "assignees"),
+            Picker::Labels => ("tag", t("Change labels"), "labels"),
+            Picker::Assignees => ("user-plus", t("Change assignees"), "assignees"),
         };
         let allowed = self.may(detail, capability);
         let open = self.candidates_open == Some(picker);
@@ -4009,13 +4135,13 @@ impl IssuesView {
                 }))
         } else {
             let reason: &'static str = if self.write_denied {
-                "Writing to this tracker needs the source-control write scope."
+                t("Writing to this tracker needs the source-control write scope.")
             } else if detail["writable"] == false {
-                "This issue is outside every project's own scope, so it is read-only here."
+                t("This issue is outside every project's own scope, so it is read-only here.")
             } else if picker == Picker::Labels {
-                "Changing labels needs triage access on this tracker."
+                t("Changing labels needs triage access on this tracker.")
             } else {
-                "Changing assignees needs triage access on this tracker."
+                t("Changing assignees needs triage access on this tracker.")
             };
             icon_button(id, glyph, reason, theme).opacity(0.64)
         };
@@ -4028,7 +4154,7 @@ impl IssuesView {
                     deferred(
                         div()
                             .absolute()
-                            .top(px(28.))
+                            .top(dp(28.))
                             .left_0()
                             .child(self.candidate_list(picker, theme, cx)),
                     )
@@ -4045,16 +4171,16 @@ impl IssuesView {
         let rows = self.candidate_rows(cx);
         let (empty, no_match, error_label, truncated_label) = match picker {
             Picker::Labels => (
-                "This tracker has no labels.",
-                "No label matches that.",
-                "The labels could not be read.",
-                "More labels exist than are listed here.",
+                t("This tracker has no labels."),
+                t("No label matches that."),
+                t("The labels could not be read."),
+                t("More labels exist than are listed here."),
             ),
             Picker::Assignees => (
-                "Nobody can be assigned here.",
-                "Nobody matches that.",
-                "The people could not be read.",
-                "More people exist than are listed here.",
+                t("Nobody can be assigned here."),
+                t("Nobody matches that."),
+                t("The people could not be read."),
+                t("More people exist than are listed here."),
             ),
         };
         let searching = picker == Picker::Assignees
@@ -4065,14 +4191,14 @@ impl IssuesView {
             div()
                 .p_2()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .child(text)
                 .into_any_element()
         };
         let mut body: Vec<AnyElement> = Vec::new();
         match &self.issue_candidates {
-            None => body.push(note("Loading…".into())),
+            None => body.push(note(t("Loading…").into())),
             Some(Err(error)) => body.push(note(format!("{error_label} {error}"))),
             Some(Ok(_)) if rows.is_empty() && !searching => {
                 body.push(note(if query.is_empty() { empty } else { no_match }.into()));
@@ -4093,7 +4219,7 @@ impl IssuesView {
                         .min_w_0()
                         .items_center()
                         .gap_2()
-                        .child(div().flex_none().size(px(8.)).rounded_full().bg(dot))
+                        .child(div().flex_none().size(dp(8.)).rounded_full().bg(dot))
                         .child(
                             div()
                                 .flex()
@@ -4122,7 +4248,7 @@ impl IssuesView {
                 .when(index == 0 && !query.is_empty(), |row| row.bg(theme.accent))
                 .child(content)
                 .when(picked, |row| {
-                    row.child(icon("check", px(14.), theme.foreground))
+                    row.child(icon("check", dp(14.), theme.foreground))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_pick(pick.clone(), cx)));
             body.push(menu::reachable(row, key.clone(), theme.accent).into_any_element());
@@ -4131,9 +4257,9 @@ impl IssuesView {
             body.push(
                 div()
                     .px_2()
-                    .py(px(6.))
+                    .py(dp(6.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .child(truncated_label)
                     .into_any_element(),
@@ -4146,10 +4272,10 @@ impl IssuesView {
             )
             .on_escape(cx.listener(|this, (): &(), _, cx| this.close_candidates(cx)))
             .id("issue-candidates")
-            .w(px(288.))
+            .w(dp(288.))
             .p_1()
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .text_color(theme.foreground)
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 if !this.over_candidates_trigger {
@@ -4164,7 +4290,7 @@ impl IssuesView {
             ))
             .child(
                 menu::List::new("issue-candidates-list")
-                    .max_h(px(288.))
+                    .max_h(dp(288.))
                     .children(body),
             )
             .into_any_element()
@@ -4181,7 +4307,7 @@ impl IssuesView {
             menu::radio_sub(
                 "state",
                 &self.submenus,
-                "State",
+                crate::i18n::meaning(0x7267_6bb6_ee02_59c2, "State"),
                 &STATE_OPTIONS,
                 self.state,
                 theme,
@@ -4194,7 +4320,7 @@ impl IssuesView {
             menu::radio_sub(
                 "involvement",
                 &self.submenus,
-                "Involvement",
+                t("Involvement"),
                 &INVOLVEMENT_OPTIONS,
                 self.who,
                 theme,
@@ -4217,15 +4343,15 @@ impl IssuesView {
     /// `ProjectChoices`: every project shown unless unchecked.
     fn projects_submenu(&self, theme: &Theme, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let trailing = if self.hidden.is_empty() {
-            "All projects".to_owned()
+            t("All projects").to_owned()
         } else {
-            format!("{} hidden", self.hidden.len())
+            tr!("{hidden} hidden", hidden = self.hidden.len())
         };
         menu::sub(
             "projects",
             &self.submenus,
             menu::glyph("folder-git-2", theme.muted_foreground.opacity(0.8)),
-            menu::Name("Projects".into()),
+            menu::Name(t("Projects").into()),
             Some(menu::value(trailing, theme)),
             theme,
             cx,
@@ -4257,7 +4383,7 @@ impl IssuesView {
                             .gap_2()
                             .min_w_0()
                             .child(menu::glyph("layers", theme.foreground))
-                            .child(div().flex_1().min_w_0().truncate().child("Show all")),
+                            .child(div().flex_1().min_w_0().truncate().child(t("Show all"))),
                         theme,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -4275,13 +4401,13 @@ impl IssuesView {
                     .filter(|(_, title)| title.to_lowercase().contains(&needle))
                     .collect();
                 if visible.is_empty() {
-                    rows.push(menu::disabled_row("No matching projects.", theme));
+                    rows.push(menu::disabled_row(t("No matching projects."), theme));
                 }
                 for (project, title) in visible {
                     let id = project.id.clone();
                     let shown = !self.is_hidden(&id);
                     let glyph =
-                        crate::project_icon::project_icon(Some(project), &title, px(14.), theme);
+                        crate::project_icon::project_icon(Some(project), &title, dp(14.), theme);
                     rows.push(
                         menu::checkbox(
                             SharedString::from(format!("issue-project-{id}")),
@@ -4309,15 +4435,15 @@ impl IssuesView {
     /// `LabelChoices`.
     fn labels_submenu(&self, theme: &Theme, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let trailing = match self.labels.as_slice() {
-            [] => "Any".to_owned(),
+            [] => t("Any").to_owned(),
             [one] => one.clone(),
-            many => format!("{} labels", many.len()),
+            many => tr!("{count} labels", count = many.len()),
         };
         menu::sub(
             "labels",
             &self.submenus,
             menu::glyph("tag", theme.muted_foreground.opacity(0.8)),
-            menu::Name("Labels".into()),
+            menu::Name(t("Labels").into()),
             Some(menu::value(trailing, theme)),
             theme,
             cx,
@@ -4328,9 +4454,9 @@ impl IssuesView {
                 if visible.is_empty() && !self.candidates.pending {
                     rows.push(menu::disabled_row(
                         if self.candidates.failed {
-                            "The labels could not be read"
+                            t("The labels could not be read")
                         } else {
-                            "No labels found"
+                            t("No labels found")
                         },
                         theme,
                     ));
@@ -4351,7 +4477,7 @@ impl IssuesView {
                                 .items_center()
                                 .gap_2()
                                 .min_w_0()
-                                .child(div().flex_none().size(px(10.)).rounded_full().bg(dot))
+                                .child(div().flex_none().size(dp(10.)).rounded_full().bg(dot))
                                 .child(div().flex_1().min_w_0().truncate().child(name.clone())),
                             theme,
                         )
@@ -4364,7 +4490,7 @@ impl IssuesView {
                 }
                 if self.candidates.truncated {
                     rows.push(menu::disabled_row(
-                        "More labels exist than are listed here.",
+                        t("More labels exist than are listed here."),
                         theme,
                     ));
                 }
@@ -4375,12 +4501,15 @@ impl IssuesView {
 
     /// `AssigneeChoices`.
     fn assignee_submenu(&self, theme: &Theme, focused: bool, cx: &mut Context<Self>) -> AnyElement {
-        let trailing = self.assignee.clone().unwrap_or_else(|| "Anyone".into());
+        let trailing = self
+            .assignee
+            .clone()
+            .unwrap_or_else(|| crate::i18n::meaning(0x309a_68dc_21af_399d, "Anyone").into());
         menu::sub(
             "assignee",
             &self.submenus,
             menu::glyph("user", theme.muted_foreground.opacity(0.8)),
-            menu::Name("Assignee".into()),
+            menu::Name(t("Assignee").into()),
             Some(menu::value(trailing, theme)),
             theme,
             cx,
@@ -4420,7 +4549,9 @@ impl IssuesView {
                             row.bg(theme.foreground.opacity(0.08))
                         })
                         .child(menu::glyph("layers", theme.foreground))
-                        .child(menu::Name("Anyone".into()))
+                        .child(menu::Name(
+                            crate::i18n::meaning(0x309a_68dc_21af_399d, "Anyone").into(),
+                        ))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if this.assignee.take().is_some() {
                                 this.load(cx);
@@ -4465,11 +4596,11 @@ impl IssuesView {
                     );
                 }
                 if visible.is_empty() && !self.candidates.pending && !searching && failed {
-                    rows.push(menu::disabled_row("The people could not be read", theme));
+                    rows.push(menu::disabled_row(t("The people could not be read"), theme));
                 }
                 if self.candidates.truncated {
                     rows.push(menu::disabled_row(
-                        "More people exist than are listed here.",
+                        t("More people exist than are listed here."),
                         theme,
                     ));
                 }
@@ -4503,24 +4634,30 @@ fn append_page(answer: &mut Value, mut page: Value, asked: &serde_json::Map<Stri
 fn event_sentence(event: &Value) -> String {
     let detail = event["detail"].as_str().filter(|d| !d.is_empty());
     match (event["kind"].as_str().unwrap_or_default(), detail) {
-        ("closed", Some(reason)) => format!("closed this as {}", reason.replace('-', " ")),
-        ("closed", None) => "closed this".into(),
-        ("reopened", _) => "reopened this".into(),
-        ("labeled", Some(label)) => format!("added the {label} label"),
-        ("labeled", None) => "added a label".into(),
-        ("unlabeled", Some(label)) => format!("removed the {label} label"),
-        ("unlabeled", None) => "removed a label".into(),
-        ("assigned", Some(person)) => format!("assigned {person}"),
-        ("assigned", None) => "assigned someone".into(),
-        ("unassigned", Some(person)) => format!("unassigned {person}"),
-        ("unassigned", None) => "unassigned someone".into(),
-        ("renamed", Some(title)) => format!("renamed this to “{title}”"),
-        ("renamed", None) => "renamed this".into(),
-        ("referenced", Some(_)) if event["reference"].is_object() => "referenced this from".into(),
-        ("referenced", Some(source)) => format!("referenced this from {source}"),
-        ("referenced", None) => "referenced this".into(),
-        ("state-changed", Some(state)) => format!("moved this to {state}"),
-        _ => "changed the state".into(),
+        ("closed", Some(reason)) => {
+            tr!("closed this as {reason}", reason = reason.replace('-', " "))
+        }
+        ("closed", None) => t("closed this").into(),
+        ("reopened", _) => t("reopened this").into(),
+        ("labeled", Some(label)) => tr!("added the {label} label", label),
+        ("labeled", None) => t("added a label").into(),
+        ("unlabeled", Some(label)) => tr!("removed the {label} label", label),
+        ("unlabeled", None) => t("removed a label").into(),
+        ("assigned", Some(person)) => tr!("assigned {person}", person),
+        ("assigned", None) => t("assigned someone").into(),
+        ("unassigned", Some(person)) => tr!("unassigned {person}", person),
+        ("unassigned", None) => t("unassigned someone").into(),
+        ("renamed", Some(title)) => tr!("renamed this to “{title}”", title),
+        ("renamed", None) => t("renamed this").into(),
+        ("referenced", Some(_)) if event["reference"].is_object() => {
+            tr!("referenced this from {source}", source = "")
+                .trim_end()
+                .to_owned()
+        }
+        ("referenced", Some(source)) => tr!("referenced this from {source}", source),
+        ("referenced", None) => t("referenced this").into(),
+        ("state-changed", Some(state)) => tr!("moved this to {state}", state),
+        _ => t("changed the state").into(),
     }
 }
 
@@ -4546,11 +4683,11 @@ impl Render for IssuesView {
         let now = crate::time::now();
         let panel = self.panel_open && self.selected.is_some();
         let width = self.panel_width(window);
-        let list_width = window.viewport_size().width
-            - crate::theme::sidebar_width(window)
-            - if panel { width } else { px(0.) };
+        let share = self.slide.at(panel, (), window, cx);
+        let list_width =
+            window.viewport_size().width - crate::theme::sidebar_room(window) - width * share;
         // `@lg/issue-list`: the search takes its own row below 32rem.
-        let narrow = list_width < px(512. + 60.);
+        let narrow = list_width < dp(512. + 60.);
         let preferences = self.view_preferences();
         self.saved.sync(&preferences);
         let saved_dialog = saved_views::dialog(self, &theme, window, cx);
@@ -4576,6 +4713,7 @@ impl Render for IssuesView {
                 &input,
                 window,
                 cx,
+                |thread| self.is_linked(thread),
                 IssuesView::link_thread,
                 |this, _| this.picker = None,
             )
@@ -4600,24 +4738,42 @@ impl Render for IssuesView {
             .child(self.header(true, &theme, cx))
             .child(
                 div()
-                    .id("issues-list-scroll")
+                    .relative()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.list_scroll)
                     .child(
-                        // `WorkspacePageContainer min-h-full`, so an empty state centres in the rest.
                         div()
-                            .flex()
-                            .flex_col()
-                            .min_h_full()
-                            .gap_4()
-                            .px(px(30.))
-                            .pt(px(24.))
-                            .pb_12()
-                            .child(self.toolbar(narrow, facet_focused, search_focused, &theme, cx))
-                            .child(self.list_body(&theme, now, cx)),
-                    ),
+                            .id("issues-list-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.list_scroll)
+                            .child(
+                                // `WorkspacePageContainer min-h-full`, so an empty state centres in the rest.
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .w_full()
+                                    .max_w(dp(1164.))
+                                    .mx_auto()
+                                    .min_h_full()
+                                    .gap_4()
+                                    .px(dp(30.))
+                                    .pt(dp(24.))
+                                    .pb_12()
+                                    .child(self.toolbar(
+                                        narrow,
+                                        facet_focused,
+                                        search_focused,
+                                        &theme,
+                                        cx,
+                                    ))
+                                    .child(self.list_body(&theme, now, cx)),
+                            ),
+                    )
+                    .child(crate::ui::top_fade(theme.background)),
             );
         div()
             .relative()
@@ -4625,8 +4781,9 @@ impl Render for IssuesView {
             .size_full()
             .font_family(crate::prefs::ui_font())
             .child(list)
-            .when(panel, |page| {
-                page.child(self.panel(width, &theme, now, window, cx))
+            .when(share > 0. && self.selected.is_some(), |page| {
+                let panel = self.panel(width, &theme, now, window, cx);
+                page.child(crate::motion::sliding(width, share, panel))
             })
             .children(link_picker)
             .children(saved_dialog)

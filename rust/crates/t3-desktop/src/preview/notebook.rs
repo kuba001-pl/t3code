@@ -19,6 +19,8 @@ use super::{border, contained, notice, plural, scroll_key};
 use crate::attachments::{decode, render_image, size_label};
 use crate::files::Text;
 use crate::files::view::source_preview;
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::prefs::mono_font;
 use crate::settings::widgets::outline_button;
 use crate::theme::Theme;
@@ -128,7 +130,7 @@ impl NotebookView {
                     if let Some(cell) = this.ready.get_mut(&index) {
                         cell.source = source.map(|text| {
                             let lines =
-                                ListState::new(text.lines.len(), ListAlignment::Top, px(200.));
+                                ListState::new(text.lines.len(), ListAlignment::Top, dp(200.));
                             (text, lines)
                         });
                         cell.images = images;
@@ -147,7 +149,7 @@ impl NotebookView {
                 .p_4()
                 .font_family(mono_font())
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .child(text.to_owned())
         };
         match output {
@@ -161,8 +163,8 @@ impl NotebookView {
                         .p_4()
                         .bg(theme.card)
                         .font_family(self.font.clone())
-                        .text_size(px(15.))
-                        .line_height(px(24.75))
+                        .text_size(dp(15.))
+                        .line_height(dp(24.75))
                         .text_color(theme.foreground)
                         .child(view),
                 )
@@ -209,7 +211,7 @@ impl NotebookView {
                     StyleRefinement::default()
                         .bg(gpui_kit::transparent_black())
                         .font_family(crate::prefs::ui_font())
-                        .text_size(px(15.))
+                        .text_size(dp(15.))
                         .px_0(),
                 );
             let text = inert(text);
@@ -238,18 +240,18 @@ impl NotebookView {
         div()
             .min_w_0()
             .overflow_hidden()
-            .rounded(px(8.))
+            .rounded(dp(8.))
             .border_1()
             .border_color(border(theme))
             .child(
                 div()
                     .px_3()
-                    .py(px(6.))
+                    .py(dp(6.))
                     .border_b_1()
                     .border_color(border(theme))
                     .bg(theme.muted.opacity(0.3))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .child(format!("{kind} · {}", index + 1)),
             )
@@ -277,17 +279,17 @@ pub fn html_style(
     cell_paragraphs: bool,
 ) -> gpui_kit::base::TextViewStyle {
     let cell = StyleRefinement::default()
-        .px(px(12.))
-        .py(px(if cell_paragraphs { 6. + size } else { 6. }))
-        .text_size(px(size))
+        .px(dp(12.))
+        .py(dp(if cell_paragraphs { 6. + size } else { 6. }))
+        .text_size(dp(size))
         .border_color(theme.border);
     let marker = StyleRefinement::default()
-        .min_w(px(40.))
+        .min_w(dp(40.))
         .pr(px(size * 0.5))
         .text_color(theme.foreground);
     let quote = StyleRefinement::default()
         .border_l_0()
-        .px(px(40.))
+        .px(dp(40.))
         .text_color(theme.foreground);
     gpui_kit::base::TextViewStyle::default()
         .with_foreground(theme.foreground)
@@ -300,7 +302,7 @@ pub fn html_style(
             let text = size * [2., 1.5, 1.17, 1., 0.83, 0.67][level];
             let margin = text * HEADING_MARGINS[level];
             let heading = StyleRefinement::default()
-                .text_size(px(text))
+                .text_size(dp(text))
                 // The block above has left a paragraph's margin already.
                 .pt(px((margin - size).max(0.)))
                 .pb(px(margin.max(size)))
@@ -358,7 +360,7 @@ impl Render for NotebookView {
         let cells = div()
             .mx_auto()
             .w_full()
-            .max_w(px(896.))
+            .max_w(dp(896.))
             .flex()
             .flex_col()
             .gap_5()
@@ -370,11 +372,11 @@ impl Render for NotebookView {
                     div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child("This notebook is empty."),
+                        .child(t("This notebook is empty.")),
                 )
             })
             .when(left > 0, |view| {
-                let label = format!("Show more cells ({left} remaining)");
+                let label = tr!("Show more cells ({count} remaining)", count = left);
                 let more = outline_button("notebook-more", None, label, false, &theme).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.visible += STEP;
@@ -397,12 +399,12 @@ impl Render for NotebookView {
                     .border_b_1()
                     .border_color(border(&theme))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .child(status),
             )
             .child(notice(
-                "Saved outputs only. Code is never executed.",
+                t("Saved outputs only. Code is never executed."),
                 &theme,
             ))
             .child(
@@ -417,7 +419,7 @@ impl Render for NotebookView {
                     }))
                     .flex_1()
                     .min_h_0()
-                    .px(px(6.))
+                    .px(dp(6.))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .child(cells),

@@ -13,9 +13,11 @@ use gpui_kit::component::text::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    StatefulInteractiveElement, Styled, Window, div, rgb,
 };
 
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::theme::Theme;
 use crate::ui::Tipped as _;
@@ -100,11 +102,57 @@ fn accent(kind: &str, dark: bool) -> Hsla {
         ("thread", false) => 0x00_6f_6b,
         ("terminal", true) => 0x08_a1_70,
         ("terminal", false) => 0x00_72_4f,
+        ("doc-pdf", true) => 0xe4_65_61,
+        ("doc-pdf", false) => 0xb3_37_39,
+        ("doc-word", true) => 0x3e_92_da,
+        ("doc-word", false) => 0x00_66_ab,
+        ("doc-spreadsheet", true) => 0x47_9e_58,
+        ("doc-spreadsheet", false) => 0x11_73_2f,
+        ("doc-slides", true) => 0xcd_78_33,
+        ("doc-slides", false) => 0x9b_4f_00,
+        ("doc-epub", true) => 0x93_7c_ea,
+        ("doc-epub", false) => 0x6b_51_bb,
         ("skill", true) => 0xbf_6e_cc,
         (_, false) => 0x92_43_9f,
         _ => 0xbf_6e_cc,
     };
     rgb(hex).into()
+}
+
+/// `DOCUMENT_CHIP_KINDS`.
+fn document_kind(path: &str) -> Option<&'static str> {
+    Some(match crate::file_icons::file_icon(path).0 {
+        "pierre-pdf" => "doc-pdf",
+        "pierre-word" => "doc-word",
+        "pierre-spreadsheet" => "doc-spreadsheet",
+        "pierre-slides" => "doc-slides",
+        "pierre-epub" => "doc-epub",
+        _ => return None,
+    })
+}
+
+/// The ink of the chip of the file at `path`; only a PDF's name keeps the text's colour.
+pub fn ink_of(path: &str, theme: &Theme) -> Hsla {
+    match document_kind(path) {
+        Some("doc-pdf") => theme.foreground,
+        kind => accent(kind.unwrap_or("mention"), theme.is_dark()),
+    }
+}
+
+/// The icon in that chip. Documents take the chip's accent (`--document-icon-stroke`).
+pub fn file_glyph(path: &str, size: gpui_kit::Pixels, theme: &Theme) -> AnyElement {
+    match document_kind(path) {
+        Some(kind) => {
+            let glyph = crate::file_icons::file_icon(path).0;
+            icon(glyph, size, accent(kind, theme.is_dark())).into_any_element()
+        }
+        None => crate::file_icons::entry_icon(path, size, theme),
+    }
+}
+
+/// The ink of a file's chip in a text.
+pub fn file_ink(theme: &Theme) -> Hsla {
+    accent("mention", theme.is_dark())
 }
 
 /// The icon of an attachment's chip (`FileChip`, `ImageChipButton`).
@@ -119,7 +167,7 @@ pub fn attachment_glyph(image: bool, name: &str) -> &'static str {
 }
 
 /// `middleTruncateAttachmentName`: 36 characters, the last 14 kept.
-fn short_name(name: &str) -> String {
+pub fn short_name(name: &str) -> String {
     let characters: Vec<char> = name.chars().collect();
     if characters.len() <= 36 {
         return name.to_owned();
@@ -140,23 +188,20 @@ pub fn attachment_chip(
         .flex()
         .max_w_full()
         .items_center()
-        .gap(px(2.8))
+        .gap(dp(2.8))
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .text_color(ink)
-        .child(icon(glyph, px(14.), ink))
+        .child(icon(glyph, dp(14.), ink))
         .child(div().min_w_0().truncate().child(short_name(name)))
-        .children(suffix.map(|suffix| div().ml(px(1.8)).text_size(px(10.)).child(suffix)))
+        .children(suffix.map(|suffix| div().ml(dp(1.8)).text_size(dp(10.)).child(suffix)))
 }
 
 /// One chip: 14px icon, 2.8px gap, medium label in the accent (models keep the text colour).
 pub fn render(chip: &Chip, label: &str, session: &Session, theme: &Theme) -> AnyElement {
     let dark = theme.is_dark();
-    let size = px(14.);
+    let size = dp(14.);
     let (glyph, ink): (AnyElement, Hsla) = match chip {
-        Chip::File { path } => (
-            crate::file_icons::entry_icon(path, size, theme),
-            accent("mention", dark),
-        ),
+        Chip::File { path } => (file_glyph(path, size, theme), ink_of(path, theme)),
         Chip::Thread { thread_id } => {
             let project = session.shell.threads.get(thread_id).and_then(|thread| {
                 session
@@ -194,7 +239,7 @@ pub fn render(chip: &Chip, label: &str, session: &Session, theme: &Theme) -> Any
         .flex()
         .max_w_full()
         .items_center()
-        .gap(px(2.8))
+        .gap(dp(2.8))
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .text_color(ink)
         .child(glyph)
@@ -498,11 +543,11 @@ pub fn title_seed(text: &str, attachments: &[crate::attachments::Attachment]) ->
     if normalized.is_empty() {
         match attachments.iter().filter(|file| file.image).count() {
             0 => match attachments.first() {
-                Some(file) => normalized = format!("File: {}", file.name),
-                None => return "New thread".into(),
+                Some(file) => normalized = tr!("File: {name}", name = file.name),
+                None => return t("New thread").into(),
             },
-            1 => return "Attached image".into(),
-            _ => return "Attached images".into(),
+            1 => return t("Attached image").into(),
+            _ => return t("Attached images").into(),
         }
     }
     let chars: Vec<char> = normalized.chars().collect();
@@ -683,13 +728,17 @@ impl MarkdownPlugin for ChipLinks {
                 .as_ref()
                 .is_some_and(|id| crate::sent_attachments::is_pasted_text(id, cx));
         let label = if pasted {
-            "Pasted text".into()
+            t("Pasted text").into()
         } else {
             link.label.clone()
         };
         let tip = match &link.chip {
             Chip::File { path } => path.clone(),
             _ => label.to_string(),
+        };
+        let file = match &link.chip {
+            Chip::File { path } => Some(path.clone()),
+            _ => None,
         };
         let session = cx.global::<crate::session::SessionHandle>().0.read(cx);
         let theme = theme(cx);
@@ -698,6 +747,11 @@ impl MarkdownPlugin for ChipLinks {
             .max_w_full()
             .child(render(&link.chip, &label, session, theme))
             .tip(tip)
+            .when_some(file, |chip, path| {
+                chip.cursor_pointer().on_click(move |_, _, cx| {
+                    crate::file_link::open(&path, None, cx);
+                })
+            })
             .when_some(reference, |chip, reference| {
                 chip.cursor_pointer().on_click(move |_, _, cx| {
                     crate::sent_attachments::open_reference(&reference, cx);

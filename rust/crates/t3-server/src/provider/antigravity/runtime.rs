@@ -766,8 +766,10 @@ impl Instance {
             &ConfigState::from_setup(setup),
             cwd,
             seen,
-            account,
-            email.as_deref(),
+            super::card::Account {
+                count: account,
+                email: email.as_deref(),
+            },
             super::text::is_available(&self.profile),
         );
         self.publish(false).await;

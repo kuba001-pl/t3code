@@ -11,6 +11,8 @@ use t3_client::t3_protocol::shell::ServerKey;
 
 use super::UsageView;
 use crate::dialog::{self, Dismissed};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::{Machine, Session};
 use crate::settings::pages::providers::driver_label;
 use crate::settings::widgets;
@@ -41,10 +43,10 @@ type Group = (ServerKey, String, Vec<(Prompt, String)>);
 /// `usageAccessReadsLabel`.
 fn reads(driver: &str) -> &'static str {
     match driver {
-        "claudeAgent" | "grok" | "antigravity" => "Session history and sign-in",
-        "opencode" => "Usage database and Go key",
-        "cursor" => "Account usage from Cursor",
-        _ => "Session history",
+        "claudeAgent" | "grok" | "antigravity" => t("Session history and sign-in"),
+        "opencode" => t("Usage database and Go key"),
+        "cursor" => t("Account usage from Cursor"),
+        _ => t("Session history"),
     }
 }
 
@@ -169,7 +171,7 @@ impl Question {
         if let Some(error) = error
             && !std::mem::replace(&mut self.failed, true)
         {
-            toast::show(Toast::new(Kind::Error, FAILED).description(error), cx);
+            toast::show(Toast::new(Kind::Error, t(FAILED)).description(error), cx);
         }
         if self.saving == 0 && !self.failed {
             cx.emit(Dismissed);
@@ -209,7 +211,7 @@ impl Question {
                     div()
                         .px_1()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
                         .child(label)
@@ -236,21 +238,21 @@ impl Question {
                         .flex()
                         .items_center()
                         .gap_3()
-                        .px(px(14.))
+                        .px(dp(14.))
                         .py_3()
-                        .child(crate::ui::driver_icon(&prompt.driver, px(20.), &theme))
+                        .child(crate::ui::driver_icon(&prompt.driver, dp(20.), &theme))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .flex_1()
                                 .min_w_0()
-                                .gap(px(2.))
+                                .gap(dp(2.))
                                 .child(super::heading(label))
                                 .child(
                                     div()
                                         .text_xs()
-                                        .line_height(px(16.))
+                                        .line_height(dp(16.))
                                         .text_color(theme.muted_foreground)
                                         .child(reads(&prompt.driver)),
                                 ),
@@ -271,15 +273,20 @@ impl Question {
         let theme = theme(cx).clone();
         let saving = self.saving > 0;
         let none = (self.prompts.iter()).all(|prompt| self.declined.contains(&prompt.key()));
-        let mut deny =
-            dialog::outline_button(false, "usage-deny", "Don't allow", &self.focus[0], &theme);
+        let mut deny = dialog::outline_button(
+            false,
+            "usage-deny",
+            t("Don't allow"),
+            &self.focus[0],
+            &theme,
+        );
         if saving {
             deny = deny.opacity(0.64).cursor_default();
         } else {
             deny = deny.on_click(cx.listener(|this, _, _, cx| this.answer(false, cx)));
         }
         let mut allow =
-            dialog::submit_button(false, "Allow", saving || none, &self.focus[1], &theme);
+            dialog::submit_button(false, t("Allow"), saving || none, &self.focus[1], &theme);
         if !saving && !none {
             allow = allow.on_click(cx.listener(|this, _, _, cx| this.answer(true, cx)));
         }
@@ -297,8 +304,8 @@ impl Render for Question {
             return dialog::Frame {
                 id: "usage-access-dialog",
                 width: 448.,
-                title: TITLE.into(),
-                description: Some(INTRO.into()),
+                title: t(TITLE).into(),
+                description: Some(t(INTRO).into()),
                 stops: self.focus.to_vec(),
                 ..Default::default()
             }
@@ -319,7 +326,7 @@ impl Render for Question {
             .justify_center()
             .mx_auto()
             .w_full()
-            .max_w(px(384.))
+            .max_w(dp(384.))
             .min_h(px(height.min(544.)))
             .gap_5()
             .child(
@@ -330,16 +337,16 @@ impl Render for Question {
                     .child(
                         div()
                             .text_xl()
-                            .line_height(px(27.5))
+                            .line_height(dp(27.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(TITLE),
+                            .child(t(TITLE)),
                     )
                     .child(
                         div()
                             .text_sm()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .text_color(theme.muted_foreground)
-                            .child(INTRO),
+                            .child(t(INTRO)),
                     ),
             )
             .child(rows)

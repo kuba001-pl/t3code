@@ -35,21 +35,31 @@ use t3_client::{
 use tokio::sync::watch;
 
 mod arrange;
+pub mod balance;
 mod cache;
+pub mod checkout;
 pub mod clones;
 pub mod diagnosis;
+pub mod fallback;
 pub mod grants;
 mod hosted;
 pub mod machine;
 pub mod picks;
+pub mod pull_routing;
 pub mod queue;
 pub mod rewind;
+pub mod server_update;
 pub mod side_chat;
+pub mod tasks;
+mod tool_icons;
 pub mod triage;
 
 use crate::attachments::Attachment;
 use crate::bridge::{self, Batch, Pump};
+use crate::composer::Intent;
 use crate::environments;
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::thread_list::Group;
 use crate::timeline::{self, Row, Timeline};
 use crate::work_log::detail::Details;
@@ -107,6 +117,8 @@ pub struct Outgoing {
     pub reply: Option<Value>,
     /// Starts a fresh provider session (`/clear`).
     pub fresh: bool,
+    /// The history is compacted first, and the message waits behind that.
+    pub compact: bool,
     pub delivery: queue::Delivery,
 }
 
@@ -166,9 +178,12 @@ pub struct Session {
     /// on, which the session dereferences to; `no_machine` stands in while there is none.
     pub machines: Vec<Rc<Machine>>,
     pub current: ServerKey,
+    /// The checkout being prepared for a new thread: the pull request and what it is for.
+    pub pull_checkout: Option<(String, checkout::Why)>,
     no_machine: Rc<Machine>,
     last_key: ServerKey,
     links: HashMap<ServerKey, machine::Link>,
+    pull_memory: pull_routing::Memory,
     /// The main session, when this one shows a thread beside it ([`Session::hosted`]).
     host: Option<Entity<Session>>,
     /// `sharedPullRequestSummaryAtom` in miniature: the state each pull request URL last
@@ -176,6 +191,10 @@ pub struct Session {
     pub observed_prs: HashMap<String, PrObservation>,
     /// The state of each thread's first linked issue, by [`issue_key`]; `None` until it answers.
     issue_states: HashMap<String, Option<Value>>,
+    /// The terminals in which a program runs, by thread; the terminal drawer keeps it.
+    running_terminals: HashMap<ThreadId, Vec<String>>,
+    tasks: Option<tasks::Tasks>,
+    pub sign_ins: crate::mcp_sign_in::Held,
     /// Project favicons being fetched, by `project_icon::favicon_key`.
     favicon_loading: HashSet<String>,
     /// The clones a toast was shown for, by project, and those the user is following in the
@@ -224,6 +243,9 @@ pub struct Session {
     pub picked_for: Option<String>,
     last_visit: Option<(ThreadId, String)>,
     side_chat: Option<side_chat::Starting>,
+    balance: balance::Balance,
+    /// Servers being updated, or whose update failed.
+    server_updates: HashMap<ServerKey, server_update::Update>,
 }
 
 /// An empty state's Add project button: the workspace opens the palette's Add project view.
@@ -252,6 +274,7 @@ pub enum Page {
     Workflows,
 }
 
+impl EventEmitter<crate::file_link::OpenFileLink> for Session {}
 impl EventEmitter<OpenSettings> for Session {}
 impl EventEmitter<OpenProjectSettings> for Session {}
 
@@ -272,6 +295,14 @@ impl EventEmitter<OpenPullRequest> for Session {}
 pub struct OpenLinkedItems(pub ThreadId);
 
 impl EventEmitter<OpenLinkedItems> for Session {}
+
+/// A row's running terminal: the workspace opens the thread with that terminal showing.
+pub struct OpenTerminal {
+    pub thread: ThreadId,
+    pub terminal: String,
+}
+
+impl EventEmitter<OpenTerminal> for Session {}
 
 /// A thread's "Open run": the workspace shows the workflow run the thread is a step of.
 pub struct OpenWorkflowRun(pub ServerKey, pub String);
@@ -300,9 +331,17 @@ impl EventEmitter<RequestThreadGroup> for Session {}
 impl EventEmitter<crate::subagents::OpenSubagent> for Session {}
 
 /// Opens "Move thread to project" (`openThreadWorkspaceDialog`).
-pub struct RequestThreadMove(pub ThreadId);
+pub struct RequestThreadMove {
+    pub thread: ThreadId,
+    /// The project picked already.
+    pub project: Option<ProjectId>,
+}
+
+/// Opens find in the thread that opens.
+pub struct FindInOpenThread(pub crate::palette::FindAt);
 
 impl EventEmitter<RequestThreadMove> for Session {}
+impl EventEmitter<FindInOpenThread> for Session {}
 
 /// Opens "Add to another machine" for a project (`openAddProjectToMachine`).
 pub struct RequestAddToMachine {
@@ -383,6 +422,7 @@ impl Session {
             no_machine: Rc::new(Machine::none()),
             last_key: 0,
             links: HashMap::new(),
+            pull_memory: pull_routing::Memory::default(),
             host: None,
             favicon_loading: HashSet::new(),
             told_clones: HashMap::new(),
@@ -392,6 +432,9 @@ impl Session {
             copies: HashMap::new(),
             observed_prs: HashMap::new(),
             issue_states: HashMap::new(),
+            running_terminals: HashMap::new(),
+            tasks: None,
+            sign_ins: crate::mcp_sign_in::Held::default(),
             undo: None,
             undo_claims_shortcut: false,
             draft_group: None,
@@ -399,6 +442,7 @@ impl Session {
             shell_version: 0,
             config_version: 0,
             selection: Selection::None,
+            pull_checkout: None,
             draft_created: 0,
             page: Page::Chat,
             thread,
@@ -413,6 +457,8 @@ impl Session {
             picked_for: None,
             last_visit: None,
             side_chat: None,
+            balance: balance::Balance::default(),
+            server_updates: HashMap::new(),
         }
     }
 
@@ -436,7 +482,7 @@ impl Session {
         let fields = match environments::parse_link(&pairing) {
             Some((host, code)) if url.trim().is_empty() => Ok((host, code)),
             Some((_, code)) => Ok((url, code)),
-            None if pairing.trim().is_empty() => Err("Enter a pairing token to continue."),
+            None if pairing.trim().is_empty() => Err(t("Enter a pairing token to continue.")),
             None if url.trim().is_empty() => Err("Enter the server URL, or paste a pairing link."),
             None => Ok((url, pairing)),
         };
@@ -576,7 +622,9 @@ impl Session {
             return;
         };
         let field = |name: &str| thread.extra.get(name).and_then(Value::as_str);
-        let visited_at = thread.updated_at.clone();
+        // A visit older than the wake would leave the row's Woke standing.
+        let woke = crate::snooze::woke_at(thread, crate::time::now_ms());
+        let visited_at = thread.updated_at.clone().max(woke.unwrap_or_default());
         let opened = self.open_visit.as_ref() == Some(id);
         let unseen_completion = match (field("latestRunCompletedAt"), field("lastVisitedAt")) {
             (Some(completed), Some(visited)) => completed > visited,
@@ -610,6 +658,18 @@ impl Session {
         };
         self.last_visit = Some((id.clone(), visited_at));
         self.open_visit = None;
+        self.dispatch(command, cx, |_, _| {});
+    }
+
+    /// Dismisses the row's Woke without opening the thread (`useAcknowledgeThreadWoke`).
+    pub fn acknowledge_woke(&mut self, id: ThreadId, woke: String, cx: &mut Context<Self>) {
+        let command = Command::ThreadVisit {
+            command_id: new_id(),
+            thread_id: id,
+            visited_at: woke,
+            opened: None,
+            search_query: None,
+        };
         self.dispatch(command, cx, |_, _| {});
     }
 
@@ -667,8 +727,11 @@ impl Session {
                     }
                 }
                 Err(error) => crate::toast::show(
-                    crate::toast::Toast::new(crate::toast::Kind::Error, "Could not switch machine")
-                        .description(error),
+                    crate::toast::Toast::new(
+                        crate::toast::Kind::Error,
+                        t("Could not switch machine"),
+                    )
+                    .description(error),
                     cx,
                 ),
             },
@@ -697,6 +760,28 @@ impl Session {
             created_at,
         };
         self.open_draft(id, home, cx);
+    }
+
+    /// A draft like the open one, for what comes after it
+    /// (`resolveBackgroundDraftWorkspaceOptions`): on its branch, in no worktree yet.
+    fn follow_up_draft(&mut self, cx: &mut Context<Self>) {
+        let Some((_, home)) = self.open_draft_home() else {
+            return;
+        };
+        let workspace = self.picks(cx).and_then(|picks| picks.workspace.clone());
+        let id = new_id();
+        self.seed_draft(&id, &home.project, cx);
+        if let Some(workspace) = workspace {
+            picks::edit(&id, cx, |picks| {
+                picks.workspace = Some(picks::Workspace {
+                    worktree_path: None,
+                    start_from_origin: workspace.new_worktree && workspace.start_from_origin,
+                    ..workspace
+                });
+            });
+        }
+        let created_at = crate::time::now_ms();
+        self.open_draft(id, DraftHome { created_at, ..home }, cx);
     }
 
     /// The open draft: its thread to be, and where it starts.
@@ -767,7 +852,7 @@ impl Session {
                     crate::toast::show(
                         crate::toast::Toast::new(
                             crate::toast::Kind::Error,
-                            "Some threads could not be updated",
+                            t("Some threads could not be updated"),
                         )
                         .id("thread-group-failed")
                         .description(error),
@@ -785,6 +870,26 @@ impl Session {
             Selection::Draft { id, .. } => Some(id.clone()),
             Selection::None => None,
         }
+    }
+
+    /// The providers that are on in the open thread's or draft's project.
+    pub fn project_providers(
+        &self,
+        cx: &App,
+    ) -> impl Iterator<Item = &t3_client::t3_protocol::config::ServerProvider> {
+        let project = self.current_project(cx);
+        self.providers
+            .iter()
+            .filter(move |provider| self.has_on(provider, project.as_ref()))
+    }
+
+    /// Those of them a turn can use.
+    pub fn runnable_providers(
+        &self,
+        cx: &App,
+    ) -> impl Iterator<Item = &t3_client::t3_protocol::config::ServerProvider> {
+        self.project_providers(cx)
+            .filter(|provider| provider.installed && !provider.models.is_empty())
     }
 
     /// The project for a new thread: the open thread's, else the first listed.
@@ -892,15 +997,18 @@ impl Session {
         &mut self,
         message: Outgoing,
         model: Option<ModelSelection>,
+        intent: Intent,
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.can_send() {
             crate::toast::show(
                 crate::toast::Toast::new(
                     crate::toast::Kind::Warning,
-                    "Not connected: message not sent",
+                    t("Not connected: message not sent"),
                 )
-                .description("Reconnecting to the environment. Try again once it is connected."),
+                .description(t(
+                    "Reconnecting to the environment. Try again once it is connected.",
+                )),
                 cx,
             );
             return false;
@@ -928,7 +1036,18 @@ impl Session {
                 if let Some(context) = message.context.clone() {
                     dispatch.extra.insert("context".into(), context);
                 }
-                message.delivery.mark(&mut dispatch, message.fresh);
+                let compaction = message.compact.then(|| {
+                    let mut compaction = MessageDispatch::new(thread_id.clone(), "/compact");
+                    compaction.model_selection = dispatch.model_selection.clone();
+                    let kind = json!("onReturn");
+                    compaction.extra.insert("idleCompaction".into(), kind);
+                    compaction
+                });
+                let delivery = match compaction {
+                    Some(_) => queue::Delivery::Queue,
+                    None => message.delivery,
+                };
+                delivery.mark(&mut dispatch, message.fresh);
                 if message.fresh {
                     dispatch.extra.insert("freshContext".into(), true.into());
                 }
@@ -936,13 +1055,38 @@ impl Session {
                 let mode = self
                     .compatible_runtime_mode(provider.map(|model| model.instance_id.as_str()), cx)
                     .1;
+                // Taken now: the turn this starts can move the thread in the list.
+                let next = match intent {
+                    Intent::Next => Some(self.next_thread(std::slice::from_ref(&thread_id), cx)),
+                    Intent::Background => Some(None),
+                    Intent::Foreground | Intent::Alternate => None,
+                };
                 let send = move |this: &mut Self, cx: &mut Context<Self>| {
-                    this.dispatch(Command::MessageDispatch(dispatch), cx, move |_, cx| {
-                        cx.emit(DraftRestored {
-                            selection,
-                            message,
-                            focus: false,
-                        });
+                    let command = Command::MessageDispatch(dispatch);
+                    let finish = move |this: &mut Self, sent: bool, cx: &mut Context<Self>| {
+                        if !sent {
+                            cx.emit(DraftRestored {
+                                selection,
+                                message,
+                                focus: false,
+                            });
+                        } else if this.selection == selection
+                            && let Some(next) = next
+                        {
+                            this.go_to(next, cx);
+                        }
+                    };
+                    let Some(compaction) = compaction else {
+                        this.dispatch_then(command, cx, finish);
+                        return;
+                    };
+                    let compaction = Command::MessageDispatch(compaction);
+                    this.dispatch_then(compaction, cx, move |this, sent, cx| {
+                        if sent {
+                            this.dispatch_then(command, cx, finish);
+                        } else {
+                            finish(this, false, cx);
+                        }
                     });
                 };
                 if self
@@ -985,7 +1129,7 @@ impl Session {
                 if self.thread.read(cx).busy {
                     return false;
                 }
-                self.launch(project_id, message, model, cx);
+                self.launch(project_id, message, model, intent == Intent::Background, cx);
                 true
             }
             Selection::None => false,
@@ -997,6 +1141,7 @@ impl Session {
         project_id: ProjectId,
         message: Outgoing,
         model: ModelSelection,
+        background: bool,
         cx: &mut Context<Self>,
     ) {
         let Some((client, epoch)) = self.machine_of_project(&project_id).commands() else {
@@ -1036,8 +1181,13 @@ impl Session {
                 .into_iter()
                 .collect(),
         };
-        self.thread
-            .update(cx, |thread, cx| thread.set_busy(true, cx));
+        let home = self.open_draft_home();
+        if background {
+            self.follow_up_draft(cx);
+        } else {
+            self.thread
+                .update(cx, |thread, cx| thread.set_busy(true, cx));
+        }
         let request = bridge::spawn(resend_after_socket_loss(client, epoch, move |client| {
             let launch = launch.clone();
             async move { client.launch_thread(&launch).await }
@@ -1045,8 +1195,10 @@ impl Session {
         cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| {
-                this.thread
-                    .update(cx, |thread, cx| thread.set_busy(false, cx));
+                if !background {
+                    this.thread
+                        .update(cx, |thread, cx| thread.set_busy(false, cx));
+                }
                 match result {
                     // Open the new thread only if the user is still on the draft that made it.
                     Some(Ok(launched)) if this.selection == draft => {
@@ -1072,9 +1224,31 @@ impl Session {
                         this.visit_open_thread(cx);
                         cx.emit(SelectionChanged);
                     }
-                    Some(Ok(_)) => {}
+                    Some(Ok(launched)) => {
+                        picks::forget(&launched.thread_id, cx);
+                        if background {
+                            started_in_background(launched.thread_id, cx);
+                        }
+                    }
                     Some(Err(error)) => {
-                        this.notice = Some(error.to_string().into());
+                        let reason = error.to_string();
+                        if this.selection == draft {
+                            this.notice = Some(reason.into());
+                        } else if let Some((id, home)) = home {
+                            let title = if background {
+                                t("Background task failed")
+                            } else {
+                                t("Could not start thread")
+                            };
+                            let session = cx.entity();
+                            let toast = crate::toast::Toast::new(crate::toast::Kind::Error, title)
+                                .description(reason)
+                                .action(t("Open draft"), move |cx| {
+                                    let (id, home) = (id.clone(), home.clone());
+                                    session.update(cx, |this, cx| this.open_draft(id, home, cx));
+                                });
+                            crate::toast::show(toast, cx);
+                        }
                         cx.emit(DraftRestored {
                             selection: draft,
                             message,
@@ -1216,9 +1390,23 @@ impl Session {
         cx: &mut Context<Self>,
         on_failure: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
     ) {
+        self.dispatch_then(command, cx, |this, sent, cx| {
+            if !sent {
+                on_failure(this, cx);
+            }
+        });
+    }
+
+    /// `done` learns whether the machine took the command.
+    fn dispatch_then(
+        &mut self,
+        command: Command,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
+    ) {
         let machine = self.machine_of_thread(command.thread_id());
         let Some((client, epoch)) = machine.commands() else {
-            on_failure(self, cx);
+            done(self, false, cx);
             return;
         };
         let request = bridge::spawn(resend_after_socket_loss(client, epoch, move |client| {
@@ -1226,13 +1414,15 @@ impl Session {
             async move { client.dispatch(&command).await }
         }));
         cx.spawn(async move |this, cx| {
-            if let Some(Err(error)) = request.await {
-                let _ = this.update(cx, |this, cx| {
+            let Some(result) = request.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                let sent = result.is_ok();
+                if let Err(error) = result {
                     this.notice = Some(error.to_string().into());
-                    on_failure(this, cx);
                     cx.notify();
-                });
-            }
+                }
+                done(this, sent, cx);
+            });
         })
         .detach();
     }
@@ -1265,7 +1455,8 @@ impl Session {
         // Same action in a row groups ("Settled 2,"); another action starts over.
         let mut actions = match self.undo.take() {
             Some(notice)
-                if notice.actions.first().map(UndoAction::label) == Some(action.label()) =>
+                if notice.actions.first().map(std::mem::discriminant)
+                    == Some(std::mem::discriminant(&action)) =>
             {
                 notice.actions
             }
@@ -1284,6 +1475,11 @@ impl Session {
             _expiry: expiry,
         });
         self.undo_claims_shortcut = true;
+        let summary = self.undo.as_ref().map(UndoNotice::spoken);
+        let summary = summary.unwrap_or_default();
+        let label = UndoNotice::undo_label(cx);
+        let words = tr!("{summary}, {label}", summary, label);
+        crate::announce::announce(words, Some("thread-undo-notice"), cx);
         cx.notify();
     }
 
@@ -1317,6 +1513,7 @@ impl Session {
         let Some(notice) = self.undo.take() else {
             return false;
         };
+        crate::announce::announce(notice.undone(), None, cx);
         for action in notice.actions {
             let (kind, thread_id, fields, failure) = match action {
                 UndoAction::Settled {
@@ -1326,22 +1523,22 @@ impl Session {
                     "thread.unsettle",
                     thread_id,
                     json!({"reason": "user", "restoreUnsettledAt": unsettled_at}),
-                    "Failed to undo settle",
+                    t("Failed to undo settle"),
                 ),
                 UndoAction::Snoozed { thread_id } => (
                     "thread.unsnooze",
                     thread_id,
                     json!({"reason": "user"}),
-                    "Failed to wake thread",
+                    t("Failed to wake thread"),
                 ),
                 UndoAction::Archived { thread_id } => (
                     "thread.unarchive",
                     thread_id,
                     json!({}),
-                    "Failed to undo archive",
+                    t("Failed to undo archive"),
                 ),
                 UndoAction::Unpinned { thread_id, key } => {
-                    self.pin_at(thread_id, key, "Failed to undo unpin", cx);
+                    self.pin_at(thread_id, key, t("Failed to undo unpin"), cx);
                     continue;
                 }
                 UndoAction::Discarded { thread_id, draft } => {
@@ -1349,9 +1546,9 @@ impl Session {
                         crate::toast::show(
                             crate::toast::Toast::new(
                                 crate::toast::Kind::Error,
-                                "Failed to restore draft",
+                                t("Failed to restore draft"),
                             )
-                            .description("The draft has new content."),
+                            .description(t("The draft has new content.")),
                             cx,
                         );
                     }
@@ -1373,14 +1570,29 @@ impl Session {
         if !leaving.contains(thread_id) {
             return;
         }
+        let next = self.next_thread(leaving, cx);
+        self.go_to(next, cx);
+    }
+
+    /// Opens a thread, or a new draft beside the open one.
+    fn go_to(&mut self, next: Option<ThreadId>, cx: &mut Context<Self>) {
+        if let Some(next) = next {
+            self.select_thread(next, cx);
+        } else if let Some(project) = self.current_project(cx) {
+            self.start_draft(project, cx);
+        }
+    }
+
+    /// The thread the list goes to when the open one leaves it with `leaving`.
+    fn next_thread(&self, leaving: &[ThreadId], cx: &mut Context<Self>) -> Option<ThreadId> {
+        let Selection::Thread(thread_id) = &self.selection else {
+            return None;
+        };
         let grouped = self.lists_groups();
-        let shelves = crate::thread_list::Shelves::of(
-            &self.shell,
-            "",
-            crate::time::now_ms(),
-            grouped,
-            crate::prefs::working_shelf(),
-        );
+        let arrangement = crate::thread_list::Arrangement::current(self, cx);
+        let now = crate::time::now_ms();
+        let mut shelves = crate::thread_list::Shelves::of(&self.shell, now, &arrangement);
+        crate::sidebar::order_in_folders(self, &mut shelves, cx);
         let toggled = grouped.then(|| crate::thread_groups::toggled(cx));
         let hidden = |id: &ThreadId| {
             toggled.as_ref().is_some_and(|toggled| {
@@ -1391,19 +1603,7 @@ impl Session {
                     .is_some_and(|group| toggled.contains(&group.id))
             })
         };
-        match shelves.neighbour(thread_id, leaving, hidden) {
-            Some(next) => self.select_thread(next, cx),
-            None => {
-                if let Some(project) = self
-                    .shell
-                    .threads
-                    .get(thread_id)
-                    .map(|t| t.project_id.clone())
-                {
-                    self.start_draft(project, cx);
-                }
-            }
-        }
+        shelves.neighbour(thread_id, leaving, hidden)
     }
 
     pub fn settle_all(&mut self, threads: Vec<ThreadId>, cx: &mut Context<Self>) {
@@ -1434,7 +1634,7 @@ impl Session {
             "thread.settle",
             thread_id,
             json!({}),
-            "Failed to settle thread",
+            t("Failed to settle thread"),
             Some(undo),
             cx,
         );
@@ -1445,7 +1645,7 @@ impl Session {
             "thread.unsettle",
             thread_id,
             json!({"reason": "user"}),
-            "Failed to un-settle thread",
+            t("Failed to un-settle thread"),
             None,
             cx,
         );
@@ -1467,7 +1667,7 @@ impl Session {
             "thread.snooze",
             thread_id,
             json!({"snoozedUntil": until}),
-            "Failed to snooze thread",
+            t("Failed to snooze thread"),
             Some(undo),
             cx,
         );
@@ -1478,7 +1678,7 @@ impl Session {
             "thread.unsnooze",
             thread_id,
             json!({"reason": "user"}),
-            "Failed to wake thread",
+            t("Failed to wake thread"),
             None,
             cx,
         );
@@ -1493,7 +1693,7 @@ impl Session {
             "thread.archive",
             thread_id,
             json!({}),
-            "Failed to archive thread",
+            t("Failed to archive thread"),
             Some(undo),
             cx,
         );
@@ -1505,7 +1705,7 @@ impl Session {
             "thread.delete",
             thread_id,
             json!({}),
-            "Failed to delete thread",
+            t("Failed to delete thread"),
             None,
             cx,
         );
@@ -1594,7 +1794,8 @@ impl Session {
             .values()
             .filter(|thread| crate::thread_list::is_pinned(thread));
         let key = crate::thread_order::top_pin_key(pinned);
-        self.pin_at(thread_id, key, "Failed to pin thread", cx);
+        self.pin_at(thread_id, key, t("Failed to pin thread"), cx);
+        crate::announce::announce(t("Pinned 1 thread").to_owned(), None, cx);
     }
 
     fn pin_at(
@@ -1622,7 +1823,7 @@ impl Session {
             "thread.unpin",
             thread_id,
             json!({}),
-            "Failed to unpin thread",
+            t("Failed to unpin thread"),
             Some(undo),
             cx,
         );
@@ -1694,7 +1895,7 @@ impl Session {
                 .unwrap_or(Err("The request was cancelled.".into()));
             let _ = this.update(cx, |this, cx| match outcome {
                 Err(error) => crate::toast::show(
-                    crate::toast::Toast::new(crate::toast::Kind::Error, "Unable to run command")
+                    crate::toast::Toast::new(crate::toast::Kind::Error, t("Unable to run command"))
                         .description(error),
                     cx,
                 ),
@@ -1702,11 +1903,11 @@ impl Session {
                     crate::toast::show(
                         crate::toast::Toast::new(
                             crate::toast::Kind::Success,
-                            "Agent session will restart",
+                            t("Agent session will restart"),
                         )
-                        .description(
+                        .description(t(
                             "Your next message restarts the agent. This conversation is kept.",
-                        ),
+                        )),
                         cx,
                     );
                     let Some(cwd) = cwd else {
@@ -1722,7 +1923,7 @@ impl Session {
                                 crate::toast::show(
                                     crate::toast::Toast::new(
                                         crate::toast::Kind::Error,
-                                        "Unable to run command",
+                                        t("Unable to run command"),
                                     )
                                     .description(error),
                                     cx,
@@ -1768,7 +1969,9 @@ impl Session {
             .or_else(|| payload["sourceThreadId"].as_str());
         let machine = thread.map_or(&**self, |id| self.machine_of_thread(id));
         let Some((client, epoch)) = machine.commands() else {
-            on_done(self, Some("Not connected.".into()), cx);
+            self.later(cx, |this, cx| {
+                on_done(this, Some(t("Not connected yet.").into()), cx);
+            });
             return;
         };
         let request = bridge::spawn(resend_after_socket_loss(client, epoch, move |client| {
@@ -1830,7 +2033,7 @@ impl Session {
             .shell
             .threads
             .get(&source)
-            .map(|thread| format!("{} fork", thread.title));
+            .map(|thread| tr!("{title} fork", title = thread.title));
         let mut fields = json!({"sourcePoint": {"type": "run", "runId": run}});
         if let Some(title) = title {
             fields["title"] = title.into();
@@ -1840,7 +2043,7 @@ impl Session {
             Err(error) => crate::toast::show(
                 crate::toast::Toast::new(
                     crate::toast::Kind::Error,
-                    "Failed to fork this response.",
+                    t("Failed to fork this response."),
                 )
                 .description(error),
                 cx,
@@ -1885,12 +2088,12 @@ impl Session {
         method: &'static str,
         payload: Value,
     ) -> impl Future<Output = Result<Value, CallFailure>> + use<> {
-        let request = self.machine(server).client().cloned().map(|client| {
-            bridge::spawn(async move { client.call::<Value>(method, payload).await })
-        });
+        let request = self
+            .pull_client(server)
+            .map(|client| bridge::spawn(async move { client.call(method, payload).await }));
         async move {
             let message = match request {
-                None => "Not connected.".to_owned(),
+                None => t("Not connected yet.").to_owned(),
                 Some(request) => match request.await {
                     Some(Ok(value)) => return Ok(value),
                     Some(Err(error)) => {
@@ -1959,27 +2162,42 @@ impl Session {
     pub fn open_in_editor(&mut self, target: String, cx: &mut Context<Self>) {
         let Some(editor) = self.host_editor(cx) else {
             crate::toast::show(
-                crate::toast::Toast::new(crate::toast::Kind::Error, "Unable to open path")
-                    .description("No available editors found."),
+                crate::toast::Toast::new(crate::toast::Kind::Error, t("Unable to open path"))
+                    .description(t("No installed editors found")),
                 cx,
             );
             return;
         };
         crate::settings::store::set_client(vec![("lastEditor".into(), Value::from(editor))], cx);
         let payload = serde_json::json!({ "cwd": target, "editor": editor });
-        self.open_on_host(payload, "Unable to open path", cx);
+        self.open_on_host(payload, t("Unable to open path"), cx);
     }
 
-    /// The first item of a stream (a subscription's snapshot), then unsubscribes.
-    pub fn stream_first(
+    /// Answers a call that failed at once after its caller is done: the caller is still borrowed.
+    fn later(
+        &self,
+        cx: &mut Context<Self>,
+        answer: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let this = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = this.update(cx, answer);
+        });
+    }
+
+    /// The first item of a machine's stream (a subscription's snapshot), then unsubscribes.
+    pub fn stream_first_on(
         &mut self,
+        server: ServerKey,
         method: &'static str,
         payload: Value,
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut Self, Result<Value, String>, &mut Context<Self>) + 'static,
     ) {
-        let Some(client) = self.client().cloned() else {
-            on_done(self, Err("Not connected.".into()), cx);
+        let Some(client) = self.machine(server).client().cloned() else {
+            self.later(cx, |this, cx| {
+                on_done(this, Err(t("Not connected yet.").into()), cx);
+            });
             return;
         };
         let request = bridge::spawn(async move {
@@ -2060,7 +2278,7 @@ impl Session {
             move |this, result, cx| match result {
                 Ok(_) => this.start_draft_on(server, project_id, cx),
                 Err(error) => crate::toast::show(
-                    crate::toast::Toast::new(crate::toast::Kind::Error, "Failed to add project")
+                    crate::toast::Toast::new(crate::toast::Kind::Error, t("Failed to add project"))
                         .description(error),
                     cx,
                 ),
@@ -2103,6 +2321,21 @@ impl Session {
     }
 
     /// `ThreadLinkedIssueBadgeControl`: the glyph, its ink and the key, or the count of several.
+    pub fn running_terminals(&self) -> &HashMap<ThreadId, Vec<String>> {
+        &self.running_terminals
+    }
+
+    pub fn set_running_terminals(
+        &mut self,
+        running: HashMap<ThreadId, Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.running_terminals = running;
+        // The sidebar draws again only when a version moves.
+        self.config_version += 1;
+        cx.notify();
+    }
+
     pub fn issue_badge(
         &self,
         thread: &ThreadShell,
@@ -2259,6 +2492,29 @@ impl Session {
                 (project.server, key, json!({ "resource": resource }))
             })
             .collect();
+        self.fetch_favicons(wanted, cx);
+    }
+
+    /// Images of a project's folder, small, for the picker of its icon.
+    pub fn load_pictures(
+        &mut self,
+        server: ServerKey,
+        cwd: &str,
+        paths: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let wanted = paths
+            .into_iter()
+            .filter(|(key, _)| !self.favicon_loading.contains(key))
+            .map(|(key, path)| {
+                let resource = json!({"_tag": "draft-workspace-file", "cwd": cwd, "path": path});
+                (server, key, json!({ "resource": resource }))
+            })
+            .collect();
+        self.fetch_favicons(wanted, cx);
+    }
+
+    fn fetch_favicons(&mut self, wanted: Vec<(ServerKey, String, Value)>, cx: &mut Context<Self>) {
         for (server, key, payload) in wanted {
             let Some((base, token)) = self.machine(server).media().cloned() else {
                 continue;
@@ -2349,7 +2605,7 @@ impl Session {
                 Err(error) => crate::toast::show(
                     crate::toast::Toast::new(
                         crate::toast::Kind::Error,
-                        "Could not start without a project",
+                        t("Could not start without a project"),
                     )
                     .description(error),
                     cx,
@@ -2380,7 +2636,7 @@ impl Session {
                         crate::toast::show(
                             crate::toast::Toast::new(
                                 crate::toast::Kind::Error,
-                                "Could not create the project",
+                                t("Could not create the project"),
                             )
                             .description(error),
                             cx,
@@ -2396,14 +2652,18 @@ impl Session {
                 let toast = match value["commitError"].as_str() {
                     None => crate::toast::Toast::new(
                         crate::toast::Kind::Success,
-                        format!("Created {name}"),
+                        tr!("Created {name}", name),
                     )
                     .description(root),
                     Some(error) => crate::toast::Toast::new(
                         crate::toast::Kind::Warning,
-                        format!("Created {name} without a first commit"),
+                        tr!("Created {name} without a first commit", name),
                     )
-                    .description(format!("{error} The project is in {root}.")),
+                    .description(tr!(
+                        "{error} The project is in {path}.",
+                        error,
+                        path = root
+                    )),
                 };
                 crate::toast::show(toast, cx);
                 if let Some(project) = value["projectId"].as_str() {
@@ -2458,8 +2718,7 @@ impl Session {
                 this.config_version += 1;
                 cx.notify();
                 crate::toast::show(
-                    crate::toast::Toast::new(crate::toast::Kind::Error, "Favorites not saved")
-                        .description("Could not save model preferences. Try again."),
+                    crate::toast::Toast::new(crate::toast::Kind::Error, t("Favorites not saved")),
                     cx,
                 );
             });
@@ -2523,7 +2782,9 @@ pub struct ThreadModel {
     pub sent_heights: Rc<RefCell<HashMap<String, f32>>>,
     /// What the open entries fetched.
     pub details: Details,
+    /// The folder the thread works in: its worktree, else its project's root.
     pub workspace_root: String,
+    project_root: String,
     pub list: ListState,
     pub error: Option<SharedString>,
     /// A message to scroll to once the thread is in.
@@ -2542,6 +2803,7 @@ pub struct ThreadModel {
     /// Repaints what counts seconds once a second, only while something is at work.
     ticker: Option<Task<()>>,
     pub end: crate::thread_end::State,
+    pub setup: crate::worktree_setup::State,
     /// The thread's file in the machine's cache.
     kept_at: Option<std::path::PathBuf>,
     /// Writes that file a while after a change; set while one waits.
@@ -2562,6 +2824,7 @@ impl ThreadModel {
             sent_heights: Rc::default(),
             details: Details::default(),
             workspace_root: String::new(),
+            project_root: String::new(),
             list: new_list_state(0),
             error: None,
             wanted: None,
@@ -2577,6 +2840,7 @@ impl ThreadModel {
             keep: None,
             working_drawn: std::cell::Cell::new(false),
             end: crate::thread_end::State::default(),
+            setup: crate::worktree_setup::State::default(),
         }
     }
 
@@ -2672,7 +2936,7 @@ impl ThreadModel {
     fn open(
         &mut self,
         id: ThreadId,
-        workspace_root: String,
+        project_root: String,
         client: Option<Client>,
         seed: Option<ThreadSnapshot>,
         cx: &mut Context<Self>,
@@ -2687,7 +2951,8 @@ impl ThreadModel {
         }
         self.close(cx);
         self.thread_id = Some(id);
-        self.workspace_root = workspace_root;
+        self.workspace_root.clone_from(&project_root);
+        self.project_root = project_root;
         self.client = client;
         if let Some(seed) = seed {
             self.detail = Some(ThreadDetail::from_snapshot(seed));
@@ -2792,6 +3057,11 @@ impl ThreadModel {
         let Some(detail) = &self.detail else {
             return;
         };
+        let worktree = detail.thread.worktree_path.as_ref();
+        let root = worktree.unwrap_or(&self.project_root);
+        if self.workspace_root != *root {
+            self.workspace_root.clone_from(root);
+        }
         let before = self.timeline.rows.len();
         let splice = self.timeline.update(
             detail,
@@ -2811,6 +3081,8 @@ impl ThreadModel {
                 .follow(detail, &self.timeline.rows, self.client.as_ref(), cx);
         }
         self.ensure_ticker(cx);
+        let client = self.client.clone();
+        self.follow_setup(client.as_ref(), cx);
         if let Some(message) = self.wanted.take() {
             self.show_message(message, cx);
         }
@@ -2822,7 +3094,7 @@ impl ThreadModel {
             item_ix: row,
             offset_in_item: px(0.),
         });
-        self.list.scroll_by(px(-24.));
+        self.list.scroll_by(dp(-24.));
         cx.notify();
     }
 
@@ -2950,7 +3222,7 @@ impl ThreadModel {
 
 /// The timeline follows the newest row until the user scrolls up.
 fn new_list_state(count: usize) -> ListState {
-    let state = ListState::new(count, ListAlignment::Top, px(800.));
+    let state = ListState::new(count, ListAlignment::Top, dp(800.));
     state.set_follow_mode(FollowMode::Tail);
     state
 }
@@ -2980,18 +3252,6 @@ pub enum UndoAction {
     },
 }
 
-impl UndoAction {
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Settled { .. } => "Settled",
-            Self::Snoozed { .. } => "Snoozed",
-            Self::Archived { .. } => "Archived",
-            Self::Unpinned { .. } => "Unpinned",
-            Self::Discarded { .. } => "Discarded",
-        }
-    }
-}
-
 pub struct UndoNotice {
     pub actions: Vec<UndoAction>,
     _expiry: Task<()>,
@@ -3000,10 +3260,62 @@ pub struct UndoNotice {
 impl UndoNotice {
     /// `SHORT_SUMMARY`: "Settled," or "Settled 2,".
     pub fn summary(&self) -> String {
-        let label = self.actions.first().map_or("", UndoAction::label);
-        match self.actions.len() {
-            1 => format!("{label},"),
-            count => format!("{label} {count},"),
+        let count = self.actions.len();
+        match self.actions.first() {
+            Some(UndoAction::Settled { .. }) => tr!("Settled {count},", count),
+            Some(UndoAction::Snoozed { .. }) => tr!("Snoozed {count},", count),
+            Some(UndoAction::Archived { .. }) => tr!("Archived {count},", count),
+            Some(UndoAction::Unpinned { .. }) => tr!("Unpinned {count},", count),
+            Some(UndoAction::Discarded { .. }) => tr!("Discarded {count},", count),
+            None => String::new(),
+        }
+    }
+
+    /// `SUMMARY`: the same for a screen reader, which hears it apart from the row it is about.
+    fn spoken(&self) -> String {
+        let (one, many) = match self.actions.first() {
+            Some(UndoAction::Settled { .. }) => ("Settled {n} thread", "Settled {n} threads"),
+            Some(UndoAction::Snoozed { .. }) => ("Snoozed {n} thread", "Snoozed {n} threads"),
+            Some(UndoAction::Archived { .. }) => ("Archived {n} thread", "Archived {n} threads"),
+            Some(UndoAction::Unpinned { .. }) => ("Unpinned {n} thread", "Unpinned {n} threads"),
+            Some(UndoAction::Discarded { .. }) => ("Discarded {n} draft", "Discarded {n} drafts"),
+            None => return String::new(),
+        };
+        crate::i18n::counted(self.actions.len(), one, many)
+    }
+
+    /// `UNDONE`.
+    fn undone(&self) -> String {
+        let (one, many) = match self.actions.first() {
+            Some(UndoAction::Settled { .. }) => {
+                ("Undid settle of {n} thread", "Undid settle of {n} threads")
+            }
+            Some(UndoAction::Snoozed { .. }) => {
+                ("Undid snooze of {n} thread", "Undid snooze of {n} threads")
+            }
+            Some(UndoAction::Archived { .. }) => (
+                "Undid archive of {n} thread",
+                "Undid archive of {n} threads",
+            ),
+            Some(UndoAction::Unpinned { .. }) => {
+                ("Undid unpin of {n} thread", "Undid unpin of {n} threads")
+            }
+            Some(UndoAction::Discarded { .. }) => {
+                ("Undid discard of {n} draft", "Undid discard of {n} drafts")
+            }
+            None => return String::new(),
+        };
+        crate::i18n::counted(self.actions.len(), one, many)
+    }
+
+    /// The way to take it back (`threadUndoLabel`).
+    pub fn undo_label(cx: &App) -> String {
+        match crate::keybindings::shortcut("thread.undo", "mod+z", cx) {
+            Some(spec) => tr!(
+                "{shortcut} to undo",
+                shortcut = crate::keybindings::label(&spec)
+            ),
+            None => t("Undo").to_owned(),
         }
     }
 }
@@ -3086,4 +3398,18 @@ fn issue_key(link: &Value) -> String {
     ["tracker", "host", "scope", "key"]
         .map(|field| link[field].as_str().unwrap_or_default().to_lowercase())
         .join(" ")
+}
+
+fn started_in_background(thread: ThreadId, cx: &mut Context<Session>) {
+    let session = cx.entity();
+    let toast = crate::toast::Toast::new(crate::toast::Kind::Success, t("Started in background"))
+        .timeout(Duration::from_secs(5))
+        .action(
+            crate::i18n::meaning(0x8165_e9cb_b12d_15bc, "Open"),
+            move |cx| {
+                let thread = thread.clone();
+                session.update(cx, |this, cx| this.select_thread(thread, cx));
+            },
+        );
+    crate::toast::show(toast, cx);
 }

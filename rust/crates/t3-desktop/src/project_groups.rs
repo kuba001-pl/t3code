@@ -7,6 +7,7 @@ use serde_json::Value;
 use t3_client::t3_protocol::common::{ProjectId, new_id};
 use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
 
+use crate::i18n::t;
 use crate::session::Session;
 use crate::settings::store::ClientSettings;
 
@@ -22,16 +23,45 @@ impl Grouping {
     pub fn current(cx: &App) -> Self {
         let settings = cx.try_global::<ClientSettings>();
         let mode = settings.and_then(|settings| settings.values.get("sidebarProjectGroupingMode"));
-        match mode.and_then(Value::as_str) {
-            Some("separate") => Self::Separate,
-            Some("repository_path") => Self::RepositoryPath,
+        Self::named(mode.and_then(Value::as_str).unwrap_or_default())
+    }
+
+    fn named(mode: &str) -> Self {
+        match mode {
+            "separate" => Self::Separate,
+            "repository_path" => Self::RepositoryPath,
             _ => Self::Repository,
         }
     }
+
+    /// `resolveProjectGroupingMode`: a checkout's own rule, else everyone's.
+    fn of(project: &ProjectShell, session: &Session, cx: &App) -> Self {
+        let settings = cx.try_global::<ClientSettings>();
+        let rules = settings.and_then(|settings| settings.values.get(RULES));
+        let own = rules
+            .filter(|rules| rules.as_object().is_some_and(|rules| !rules.is_empty()))
+            .and_then(|rules| rules[rule_key(project, session)].as_str());
+        own.map_or_else(|| Self::current(cx), Self::named)
+    }
+}
+
+/// The setting that keeps the checkouts' own rules.
+pub const RULES: &str = "sidebarProjectGroupingOverrides";
+
+/// `derivePhysicalProjectKey`: what a checkout's own rule is kept under.
+pub fn rule_key(project: &ProjectShell, session: &Session) -> String {
+    let environment = session.machine(project.server).environment_id();
+    let path = match project.workspace_root.trim_end_matches('/') {
+        "" => "/",
+        path => path,
+    };
+    format!("{}:{path}", environment.unwrap_or_default())
 }
 
 /// The projects of one repository, as one entry.
 pub struct Group<'a> {
+    /// What a saved choice of this entry is kept under.
+    pub key: String,
     pub label: String,
     /// The checkout a new thread starts in unless one is asked for.
     pub representative: &'a ProjectShell,
@@ -93,10 +123,27 @@ pub fn set_pinned(
     cx: &mut App,
 ) {
     let failure = if pinned {
-        "Failed to pin project"
+        t("Failed to pin project")
     } else {
-        "Failed to unpin project"
+        t("Failed to unpin project")
     };
+    update(
+        session,
+        members,
+        serde_json::json!({ "pinned": pinned }),
+        failure,
+        cx,
+    );
+}
+
+/// `updateProjectGroup`: the same change to every checkout, in turn.
+pub fn update(
+    session: &Entity<Session>,
+    members: Vec<(ServerKey, ProjectId)>,
+    patch: Value,
+    failure: &'static str,
+    cx: &mut App,
+) {
     let report = move |title: String, detail: String, cx: &mut App| {
         let toast = crate::toast::Toast::new(crate::toast::Kind::Error, title);
         crate::toast::show(toast.description(detail), cx);
@@ -105,7 +152,10 @@ pub fn set_pinned(
     let several = members.len() > 1;
     let mut machines = members.iter().map(|(server, _)| state.machine(*server));
     if let Some(away) = machines.find(|machine| !machine.is_connected()) {
-        let detail = format!("Connect {} and try again.", away.saved.label);
+        let detail = tr!(
+            "Connect {environment} and try again.",
+            environment = away.saved.label
+        );
         report(failure.into(), detail, cx);
         return;
     }
@@ -113,10 +163,12 @@ pub fn set_pinned(
     cx.spawn(async move |cx| {
         for (server, id) in members {
             let Ok((label, answer)) = session.read_with(cx, |session, _| {
-                let payload = serde_json::json!({
-                    "type": "project.update", "commandId": new_id(),
-                    "projectId": id, "pinned": pinned,
+                let mut payload = serde_json::json!({
+                    "type": "project.update", "commandId": new_id(), "projectId": id,
                 });
+                for (key, value) in patch.as_object().into_iter().flatten() {
+                    payload[key] = value.clone();
+                }
                 let label = session.machine(server).saved.label.clone();
                 (label, session.call_on(server, "projects.mutate", payload))
             }) else {
@@ -124,7 +176,11 @@ pub fn set_pinned(
             };
             if let Err(error) = answer.await {
                 let title = if several {
-                    format!("{failure} on {label}")
+                    tr!(
+                        "{provider} on {environment}",
+                        provider = failure,
+                        environment = label
+                    )
                 } else {
                     failure.to_owned()
                 };
@@ -342,10 +398,9 @@ fn label(key: &str, representative: &ProjectShell, members: &[&ProjectShell]) ->
 
 /// Every project, grouped, in the shell's order. "No project" stands alone on each machine.
 pub fn groups<'a>(session: &'a Session, cx: &App) -> Vec<Group<'a>> {
-    let grouping = Grouping::current(cx);
     let mut found: Vec<(String, Vec<&ProjectShell>)> = Vec::new();
     for project in &session.shell.projects {
-        let key = key(project, grouping);
+        let key = key(project, Grouping::of(project, session, cx));
         match found.iter_mut().find(|(known, _)| *known == key) {
             Some((_, members)) => members.push(project),
             None => found.push((key, vec![project])),
@@ -367,12 +422,25 @@ pub fn groups<'a>(session: &'a Session, cx: &App) -> Vec<Group<'a>> {
             let at = default(&members, true).or_else(|| default(&members, false));
             let representative = members[at.unwrap_or(0)];
             Group {
+                key: if key.starts_with('\0') {
+                    format!("project:{}", members[0].id)
+                } else {
+                    key.clone()
+                },
                 label: label(&key, representative, &members),
                 representative,
                 members,
             }
         })
         .collect()
+}
+
+/// The groups in the sidebar's order: `pickableProjectGroups`, then the archived ones.
+pub fn listed<'a>(session: &'a Session, cx: &App) -> Vec<Group<'a>> {
+    let mut groups = groups(session, cx);
+    sort(&mut groups, session, cx);
+    groups.sort_by_key(|group| (group.is_archived(), !group.is_pinned()));
+    groups
 }
 
 /// The name of every project that shares its group with another; the rest go by their own title.
@@ -389,13 +457,13 @@ pub fn shared_names(session: &Session, cx: &App) -> HashMap<ProjectId, String> {
 /// `resolveProjectDisplayTitle`: a project's own title, unless one of its other checkouts was
 /// renamed.
 pub fn shown_name(project: &ProjectShell, session: &Session, cx: &App) -> String {
-    let grouping = Grouping::current(cx);
-    let own = key(project, grouping);
+    let key = |project| key(project, Grouping::of(project, session, cx));
+    let own = key(project);
     if custom_title(project) || names_a_folder(&own, project) {
         return project.title.clone();
     }
     let projects = session.shell.projects.iter();
-    let members: Vec<_> = projects.filter(|p| key(p, grouping) == own).collect();
+    let members: Vec<_> = projects.filter(|p| key(p) == own).collect();
     shared(renamed(&own, &members))
         .unwrap_or(&project.title)
         .to_owned()
@@ -412,7 +480,7 @@ pub fn sort(groups: &mut [Group], session: &Session, cx: &App) {
     let time = |stamp: &str| crate::time::parse_iso_ms(stamp).unwrap_or(i64::MIN);
     let mut latest: HashMap<&ProjectId, i64> = HashMap::new();
     for thread in session.shell.threads.values() {
-        if thread.archived_at.is_some() || !thread.is_listed() {
+        if thread.archived_at.is_some() || !session.shell.family.is_listed(thread) {
             continue;
         }
         let used = thread
@@ -467,11 +535,11 @@ pub fn on_machines(
             }
         }
     } else {
-        let grouping = Grouping::current(cx);
-        let wanted = key(project, grouping);
+        let key = |project| key(project, Grouping::of(project, session, cx));
+        let wanted = key(project);
         for other in &session.shell.projects {
             let seen = found.iter().any(|(machine, _)| *machine == other.server);
-            if !seen && key(other, grouping) == wanted {
+            if !seen && key(other) == wanted {
                 found.push((other.server, Some(other.id.clone())));
             }
         }

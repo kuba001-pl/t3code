@@ -10,7 +10,7 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
     FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, StyledText, Subscription, WeakEntity, Window, deferred,
-    div, linear_color_stop, linear_gradient, px,
+    div, linear_color_stop, linear_gradient,
 };
 use icu_normalizer::DecomposingNormalizerBorrowed;
 use serde_json::json;
@@ -20,10 +20,12 @@ use t3_client::t3_protocol::thread::{TurnItem, TurnItemBody};
 
 use crate::dialog::{self, Dismissed};
 use crate::find::{Painting, Within};
+use crate::i18n::t;
 use crate::menu;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::settings::widgets::{badge, field, focus_ring, outline_button, outline_button_with};
-use crate::theme::RADIUS_2XL;
+use crate::theme::radius_2xl;
 use crate::timeline::plan_key;
 use crate::toast::{Kind, Toast, show as toast};
 use crate::ui::{icon, theme};
@@ -138,8 +140,8 @@ fn download(name: &str, contents: String, cx: &mut App) {
         if std::fs::write(target, contents).is_err() {
             cx.update(|cx| {
                 toast(
-                    Toast::new(Kind::Error, "Could not download file")
-                        .description("Please try again."),
+                    Toast::new(Kind::Error, t("Could not download file"))
+                        .description(t("Please try again.")),
                     cx,
                 );
             });
@@ -172,12 +174,12 @@ fn actions(plan: &str, card: &Entity<Kept>, place: &Place, cx: &mut App) -> AnyE
     let toggle = card.clone();
     let button = outline_button_with(
         "plan-actions",
-        Some(icon("ellipsis", px(16.), ink).into_any_element()),
+        Some(icon("ellipsis", dp(16.), ink).into_any_element()),
         "",
         true,
         theme,
     )
-    .w(px(24.))
+    .w(dp(24.))
     .px_0()
     .gap_0()
     .tab_index(0)
@@ -209,9 +211,9 @@ fn actions(plan: &str, card: &Entity<Kept>, place: &Place, cx: &mut App) -> AnyE
         let copy_row = menu::item(
             "plan-copy",
             if copied {
-                "Copied!"
+                t("Copied!")
             } else {
-                "Copy to clipboard"
+                t("Copy to clipboard")
             },
             theme,
         )
@@ -222,13 +224,14 @@ fn actions(plan: &str, card: &Entity<Kept>, place: &Place, cx: &mut App) -> AnyE
                 close(cx);
             }
         });
-        let download_row = menu::item("plan-download", "Download as markdown", theme).on_click({
-            let (close, name, contents) = (close.clone(), name.clone(), contents.clone());
-            move |_, _, cx| {
-                download(&name, contents.clone(), cx);
-                close(cx);
-            }
-        });
+        let download_row =
+            menu::item("plan-download", t("Download as markdown"), theme).on_click({
+                let (close, name, contents) = (close.clone(), name.clone(), contents.clone());
+                move |_, _, cx| {
+                    download(&name, contents.clone(), cx);
+                    close(cx);
+                }
+            });
         let request = RequestSavePlan {
             server: session.key,
             root,
@@ -238,17 +241,17 @@ fn actions(plan: &str, card: &Entity<Kept>, place: &Place, cx: &mut App) -> AnyE
         };
         let save_row = if can_save {
             let (close, session) = (close.clone(), place.session.clone());
-            menu::item("plan-save", "Save to workspace", theme)
+            menu::item("plan-save", t("Save to workspace"), theme)
                 .on_click(move |_, _, cx| {
                     close(cx);
                     session.update(cx, |_, cx| cx.emit(request.clone()));
                 })
                 .into_any_element()
         } else {
-            menu::disabled_row("Save to workspace", theme)
+            menu::disabled_row(t("Save to workspace"), theme)
         };
         deferred(
-            div().absolute().top(px(28.)).right_0().child(
+            div().absolute().top(dp(28.)).right_0().child(
                 menu::surface(theme)
                     .id("plan-menu")
                     .whitespace_nowrap()
@@ -283,7 +286,7 @@ pub fn render(
     let entry = crate::find::entry_id(item);
     let id = format!("plan-{}", item.base.id);
     let card = window.use_keyed_state(SharedString::from(id.clone()), cx, |_, _| Kept::default());
-    let title = plan::title(plan).unwrap_or_else(|| "Proposed plan".into());
+    let title = plan::title(plan).unwrap_or_else(|| t("Proposed plan").into());
     let (marks, before) =
         painting.map_or_else(Default::default, |painting| painting.in_line(entry, &title));
     let is_long = is_long(plan);
@@ -303,7 +306,7 @@ pub fn render(
     );
     let fade = is_cut.then(|| {
         let part = |from: f32, to: f32| {
-            div().h(px(48.)).bg(linear_gradient(
+            div().h(dp(48.)).bg(linear_gradient(
                 180.,
                 linear_color_stop(theme.card.opacity(from), 0.),
                 linear_color_stop(theme.card.opacity(to), 1.),
@@ -320,9 +323,9 @@ pub fn render(
     let expand = is_long.then(|| {
         let (key, model) = (plan_key(item), place.model.clone());
         let label = if is_open {
-            "Collapse plan"
+            t("Collapse plan")
         } else {
-            "Expand plan"
+            t("Expand plan")
         };
         let ring = dialog::focus_ring(theme);
         div().mt_4().flex().justify_center().child(
@@ -336,11 +339,11 @@ pub fn render(
     });
     div()
         .id(SharedString::from(id))
-        .rounded(RADIUS_2XL)
+        .rounded(radius_2xl())
         .border_1()
         .border_color(theme.border.opacity(0.8))
         .bg(theme.card.opacity(0.7))
-        .p(px(20.))
+        .p(dp(20.))
         .child(
             div()
                 .flex()
@@ -354,9 +357,13 @@ pub fn render(
                         .items_center()
                         .gap_2()
                         .child(
-                            badge("Plan", theme.foreground, theme.muted)
-                                .h(px(18.))
-                                .px(px(4.)),
+                            badge(
+                                crate::i18n::meaning(0xaa77_7039_f667_dfd0, "Plan"),
+                                theme.foreground,
+                                theme.muted,
+                            )
+                            .h(dp(18.))
+                            .px(dp(4.)),
                         )
                         .child(
                             div()
@@ -377,8 +384,8 @@ pub fn render(
                     div()
                         .relative()
                         .text_sm()
-                        .line_height(px(22.75))
-                        .when(is_cut, |text| text.max_h(px(CUT_AT)).overflow_hidden())
+                        .line_height(dp(22.75))
+                        .when(is_cut, |text| text.max_h(dp(CUT_AT)).overflow_hidden())
                         .child(text)
                         .children(fade),
                 )
@@ -446,7 +453,7 @@ impl SaveDialog {
         let typed = self.path.read(cx).value().to_string();
         let path = typed.trim().to_owned();
         if path.is_empty() {
-            toast(Toast::new(Kind::Warning, "Enter a workspace path"), cx);
+            toast(Toast::new(Kind::Warning, t("Enter a workspace path")), cx);
             return;
         }
         let _ = self
@@ -470,13 +477,14 @@ impl SaveDialog {
                     Ok(saved) => {
                         let path = saved["relativePath"].as_str().unwrap_or(&path).to_owned();
                         toast(
-                            Toast::new(Kind::Success, "Plan saved to workspace").description(path),
+                            Toast::new(Kind::Success, t("Plan saved to workspace"))
+                                .description(path),
                             cx,
                         );
                         cx.emit(Dismissed);
                     }
                     Err(error) => toast(
-                        Toast::new(Kind::Error, "Could not save plan").description(error),
+                        Toast::new(Kind::Error, t("Could not save plan")).description(error),
                         cx,
                     ),
                 }
@@ -492,8 +500,8 @@ impl Render for SaveDialog {
         let theme = theme(cx).clone();
         let focus = gpui_kit::Focusable::focus_handle(self.path.read(cx), cx);
         let input = field(&theme, None)
-            .h(px(32.))
-            .px(px(11.))
+            .h(dp(32.))
+            .px(dp(11.))
             .w_full()
             .when(focus.is_focused(window), |frame| focus_ring(frame, &theme))
             .child(
@@ -502,20 +510,20 @@ impl Render for SaveDialog {
                         .appearance(false)
                         .disabled(self.saving)
                         .px_0()
-                        .h(px(30.)),
+                        .h(dp(30.)),
                 ),
             );
         let body = div()
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(dp(6.))
             .child(
                 div()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
-                    .child("Workspace path"),
+                    .child(t("Workspace path")),
             )
             .child(input);
         let [cancel, confirm] = &self.stops;
@@ -529,7 +537,11 @@ impl Render for SaveDialog {
             .child(
                 dialog::submit_button(
                     true,
-                    if self.saving { "Saving..." } else { "Save" },
+                    if self.saving {
+                        t("Saving...")
+                    } else {
+                        t("Save")
+                    },
                     !may_save,
                     confirm,
                     &theme,
@@ -540,8 +552,8 @@ impl Render for SaveDialog {
         dialog::Frame {
             id: "save-plan-dialog",
             width: 576.,
-            title: "Save plan to workspace".into(),
-            description: Some(format!("Enter a path relative to {}.", self.request.root).into()),
+            title: t("Save plan to workspace").into(),
+            description: Some(tr!("Enter a path relative to {}.", _ = self.request.root).into()),
             stops: vec![focus, cancel.clone(), confirm.clone()],
             ..Default::default()
         }

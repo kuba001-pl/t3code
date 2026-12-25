@@ -19,9 +19,11 @@ use crate::bridge;
 use crate::files::Text;
 use crate::files::table::TablePreview;
 use crate::files::view::{self as files_view, Rendered};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::preview::{self, DocumentPreview};
 use crate::settings::widgets::outline_button;
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::Tipped as _;
 use crate::ui::{icon, theme};
 
@@ -38,6 +40,8 @@ pub enum Origin {
     Sent(Sent),
     /// A picture a preview already drew, with the size it counts as.
     Shown(Arc<RenderImage>, [f32; 2]),
+    /// A picture a message or a tool call points at.
+    Linked(crate::pictures::Source),
 }
 
 #[derive(Clone)]
@@ -82,14 +86,24 @@ impl Item {
         }
     }
 
+    pub fn linked(source: crate::pictures::Source, name: String) -> Self {
+        Self {
+            image: true,
+            name,
+            mime: String::new(),
+            size: 0,
+            origin: Origin::Linked(source),
+        }
+    }
+
     /// The file's preview, for the kinds that have one.
-    fn document(&self, cx: &App) -> Option<preview::Source> {
+    pub fn document(&self, cx: &App) -> Option<preview::Source> {
         let kind = preview::kind_of(&self.name, Some(&self.mime))?;
         let session = cx.global::<crate::session::SessionHandle>().0.read(cx);
         let (local, key) = match &self.origin {
             Origin::Draft(id, _) => (true, id.clone()),
             Origin::Sent(sent) => (session.on_this_machine(), sent.id.clone()),
-            Origin::Shown(..) => return None,
+            Origin::Shown(..) | Origin::Linked(_) => return None,
         };
         let item = self.clone();
         Some(preview::Source {
@@ -97,7 +111,10 @@ impl Item {
             kind,
             local,
             unavailable: None,
-            save: None,
+            save: (kind == t3_preview::protocol::Kind::Sound).then(|| {
+                let item = self.clone();
+                std::rc::Rc::new(move |cx: &mut App| save(&item, cx)) as preview::Save
+            }),
             key,
             read: std::rc::Rc::new(move |limit, cx| {
                 let size = item.size;
@@ -123,8 +140,13 @@ impl Item {
             .client()
             .cloned()
             .zip(session.media().map(|(base, _)| base.clone()));
+        let linked = match &origin {
+            Origin::Linked(source) => Some(source.bytes(cx)),
+            _ => None,
+        };
         let read = bridge::spawn(async move {
             match origin {
+                Origin::Linked(_) => linked?.await.map(Into::into),
                 Origin::Draft(_, source) => source.read().await,
                 Origin::Sent(sent) => {
                     let (client, base) = access?;
@@ -171,11 +193,8 @@ pub fn save(item: &Item, cx: &mut App) {
         if !saved {
             cx.update(|cx| {
                 crate::toast::show(
-                    crate::toast::Toast::new(
-                        crate::toast::Kind::Error,
-                        "Could not save attachment",
-                    )
-                    .description("Please try again."),
+                    crate::toast::Toast::new(crate::toast::Kind::Error, t("Could not save file"))
+                        .description(t("Please try again.")),
                     cx,
                 );
             });
@@ -196,8 +215,11 @@ fn attach(item: &Item, cx: &mut App) {
                 session.update(cx, |_, cx| cx.emit(AttachFile { name, mime, bytes }));
             }
             None => crate::toast::show(
-                crate::toast::Toast::new(crate::toast::Kind::Error, "Could not attach file")
-                    .description("The file could not be loaded. Try again."),
+                crate::toast::Toast::new(
+                    crate::toast::Kind::Error,
+                    tr!("Could not download {name}", name),
+                )
+                .description(t("The file could not be loaded. Try again.")),
                 cx,
             ),
         });
@@ -215,6 +237,8 @@ pub struct Lightbox {
     items: Vec<Item>,
     index: usize,
     picture: Picture,
+    /// The size the picture counts as, where that is not its pixels.
+    natural: Option<[f32; 2]>,
     zoom: f32,
     /// How far the zoomed image is scrolled under its viewport.
     pan: Point<Pixels>,
@@ -245,6 +269,7 @@ impl Lightbox {
             items: event.items.clone(),
             index: event.index,
             picture: Picture::Loading,
+            natural: None,
             zoom: 1.,
             pan: Point::default(),
             drag: None,
@@ -276,20 +301,19 @@ impl Lightbox {
             return;
         }
         let read = self.items[self.index].read(cx);
+        let svg = cx.svg_renderer();
+        self.natural = None;
         self.task = Some(cx.spawn(async move |this, cx| {
             let bytes = read.await;
             let picture = cx
-                .background_spawn(async move {
-                    let image = attachments::decode(&bytes?)?;
-                    Some(if image.width().max(image.height()) > VIEWER_EDGE {
-                        attachments::render_image(&image.thumbnail(VIEWER_EDGE, VIEWER_EDGE))
-                    } else {
-                        attachments::render_image(&image)
-                    })
-                })
+                .background_spawn(
+                    async move { crate::pictures::decode(&bytes?, VIEWER_EDGE, &svg) },
+                )
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.picture = picture.map_or(Picture::Failed, Picture::Ready);
+                this.natural = picture.as_ref().map(|picture| picture.natural);
+                this.picture =
+                    picture.map_or(Picture::Failed, |picture| Picture::Ready(picture.image));
                 cx.notify();
             });
         }));
@@ -310,7 +334,11 @@ impl Lightbox {
         let pixels = image.size(0);
         let [width, height] = match &self.items[self.index].origin {
             Origin::Shown(_, natural) => *natural,
-            _ => [pixels.width.0 as f32, pixels.height.0 as f32],
+            // What was scaled down for memory shows as large as that.
+            _ => match self.natural {
+                Some(natural) if natural[0] < pixels.width.0 as f32 => natural,
+                _ => [pixels.width.0 as f32, pixels.height.0 as f32],
+            },
         };
         let view = window.viewport_size();
         let (view_w, view_h) = (f32::from(view.width), f32::from(view.height));
@@ -418,7 +446,7 @@ impl Lightbox {
             .w(px(full_w.min(max_w)))
             .h(px(full_h.min(max_h)))
             .overflow_hidden()
-            .rounded(RADIUS)
+            .rounded(radius())
             .bg(theme.background)
             .shadow(vec![
                 BoxShadow {
@@ -447,7 +475,7 @@ impl Lightbox {
             .child(
                 img(image.clone())
                     .absolute()
-                    .rounded(if self.zoom <= 1. { RADIUS } else { px(0.) })
+                    .rounded(if self.zoom <= 1. { radius() } else { px(0.) })
                     .left(-self.pan.x)
                     .top(-self.pan.y)
                     .w(px(full_w))
@@ -463,7 +491,7 @@ impl Lightbox {
             )
             .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                 cx.stop_propagation();
-                let delta = event.delta.pixel_delta(px(16.));
+                let delta = event.delta.pixel_delta(dp(16.));
                 if event.modifiers.control {
                     let zoom = this.zoom * (f32::from(delta.y) * 0.01).exp();
                     this.zoom_to(zoom, Some(event.position), window, cx);
@@ -488,8 +516,8 @@ fn media_button(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(32.))
-        .rounded(RADIUS)
+        .size(dp(32.))
+        .rounded(radius())
         .cursor_pointer()
         .map(|button| {
             if filled {
@@ -504,7 +532,7 @@ fn media_button(
         })
         .child(icon(
             glyph,
-            px(size),
+            dp(size),
             gpui_kit::white().opacity(if filled { 1. } else { 0.9 }),
         ))
 }
@@ -525,14 +553,16 @@ impl Render for Lightbox {
                 .flex()
                 .items_center()
                 .justify_center()
-                .w(px(384.))
-                .min_h(px(160.))
+                .w(dp(384.))
+                .min_h(dp(160.))
                 .p_6()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .bg(theme.background)
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child("Image unavailable. The file may have been moved or deleted.")
+                .child(t(
+                    "Image unavailable. The file may have been moved or deleted.",
+                ))
                 .into_any_element(),
         };
         let several = self.items.len() > 1;
@@ -545,16 +575,16 @@ impl Render for Lightbox {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(20.))
-                .rounded(px(6.))
+                .size(dp(20.))
+                .rounded(dp(6.))
                 .bg(gpui_kit::black().opacity(0.7))
                 .child(icon(
                     "message-square-plus",
-                    px(12.),
+                    dp(12.),
                     gpui_kit::white().opacity(0.65),
                 ))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .tip("Add to chat")
+                .tip(t("Add to chat"))
                 .map(|button| {
                     if failed {
                         return button.opacity(0.64);
@@ -615,12 +645,12 @@ impl Render for Lightbox {
                         div().flex().flex_col().items_center().child(body).child(
                             div()
                                 .mt_2()
-                                .max_w(px(640.))
+                                .max_w(dp(640.))
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
                                 .text_xs()
-                                .line_height(px(16.))
+                                .line_height(dp(16.))
                                 .text_color(gpui_kit::white().opacity(0.8))
                                 .child(div().min_w_0().truncate().child(caption))
                                 .children(attach_button),
@@ -641,7 +671,7 @@ impl Render for Lightbox {
                                     .left_0()
                                     .top_0()
                                     .bottom_0()
-                                    .w(px(32.))
+                                    .w(dp(32.))
                                     .flex()
                                     .items_center()
                                     .child(
@@ -667,7 +697,7 @@ impl Render for Lightbox {
                                     .right_0()
                                     .top_0()
                                     .bottom_0()
-                                    .w(px(32.))
+                                    .w(dp(32.))
                                     .flex()
                                     .items_center()
                                     .child(
@@ -781,7 +811,7 @@ impl FilePreview {
             wrap: None,
             scroll_x: 0.,
             copied: false,
-            lines: ListState::new(0, ListAlignment::Top, px(400.)),
+            lines: ListState::new(0, ListAlignment::Top, dp(400.)),
             focus: cx.focus_handle(),
             _task: task,
             copy_task: None,
@@ -814,7 +844,7 @@ impl FilePreview {
         let item = &self.item;
         let draft = match &item.origin {
             Origin::Draft(id, _) => Some(id.clone()),
-            Origin::Sent(_) | Origin::Shown(..) => None,
+            Origin::Sent(_) | Origin::Shown(..) | Origin::Linked(_) => None,
         };
         // `in-data-[preview-panel-mode=inline]`: sent files show in the right panel.
         let inline = draft.is_none();
@@ -830,9 +860,9 @@ impl FilePreview {
             .px_3()
             .map(|row| {
                 if inline {
-                    row.h(px(28.)).mb_3()
+                    row.h(dp(28.)).mb_3()
                 } else {
-                    row.h(px(40.))
+                    row.h(dp(40.))
                         .border_b_1()
                         .border_color(theme.border.opacity(0.6))
                 }
@@ -847,18 +877,18 @@ impl FilePreview {
                     .child(
                         div()
                             .flex_none()
-                            .px(px(2.))
+                            .px(dp(2.))
                             .text_color(theme.muted_foreground)
                             .child(if draft.is_some() {
-                                "Draft"
+                                crate::i18n::meaning(0xb253_66e1_da67_a99e, "Draft")
                             } else {
-                                "Attachment"
+                                t("Attachment")
                             }),
                     )
                     .child(
                         icon(
                             "chevron-right",
-                            px(14.),
+                            dp(14.),
                             theme.muted_foreground.opacity(0.6),
                         )
                         .mx_1(),
@@ -867,7 +897,7 @@ impl FilePreview {
                         div()
                             .min_w_0()
                             .truncate()
-                            .px(px(2.))
+                            .px(dp(2.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .child(item.name.clone()),
@@ -902,11 +932,11 @@ impl FilePreview {
                     "preview-copy",
                     if self.copied { "check" } else { "copy" },
                     if self.copied {
-                        "Copied"
+                        t("Copied")
                     } else if text.truncated {
-                        "Copy preview"
+                        t("Copy preview")
                     } else {
-                        "Copy contents"
+                        t("Copy contents")
                     },
                     None,
                     theme,
@@ -914,7 +944,7 @@ impl FilePreview {
                 .on_click(cx.listener(|this, _, _, cx| this.copy(cx)))
             }))
             .child(
-                files_view::action("preview-save", "download", "Save file", None, theme)
+                files_view::action("preview-save", "download", t("Save file"), None, theme)
                     .on_click(cx.listener(|this, _, _, cx| save(&this.item, cx))),
             )
             .when(inline, |row| {
@@ -922,7 +952,7 @@ impl FilePreview {
                     files_view::action(
                         "preview-attach",
                         "message-square-plus",
-                        "Add to chat",
+                        t("Add to chat"),
                         None,
                         theme,
                     )
@@ -933,7 +963,7 @@ impl FilePreview {
                 files_view::action(
                     "preview-remove",
                     "trash-2",
-                    "Remove from draft",
+                    t("Remove from draft"),
                     None,
                     theme,
                 )
@@ -943,7 +973,7 @@ impl FilePreview {
             }))
             .when(matches!(item.origin, Origin::Draft(..)), |row| {
                 row.child(
-                    files_view::action("preview-close", "x", "Close", None, theme)
+                    files_view::action("preview-close", "x", t("Close"), None, theme)
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(PreviewEvent::Close))),
                 )
             })
@@ -964,16 +994,16 @@ impl FilePreview {
             .child(
                 div()
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .child(title),
             )
             .child(
                 div()
-                    .max_w(px(384.))
+                    .max_w(dp(384.))
                     .text_xs()
-                    .line_height(px(19.5))
+                    .line_height(dp(19.5))
                     .text_color(theme.muted_foreground)
                     .child(detail),
             )
@@ -990,7 +1020,7 @@ impl Render for FilePreview {
                 .flex_1()
                 .items_center()
                 .justify_center()
-                .child(icon("loader-circle", px(24.), theme.muted_foreground))
+                .child(icon("loader-circle", dp(24.), theme.muted_foreground))
                 .into_any_element(),
             Contents::Text(text) if self.rendered => match &self.table {
                 Some(table) => table.clone().into_any_element(),
@@ -1027,7 +1057,7 @@ impl Render for FilePreview {
                     &theme,
                 )
                 .child(
-                    outline_button("preview-retry", None, "Try again", false, &theme)
+                    outline_button("preview-retry", None, t("Try again"), false, &theme)
                         .mt_3()
                         .on_click(cx.listener(|this, _, _, cx| {
                             let focus = this.focus.clone();
@@ -1057,10 +1087,7 @@ impl Render for FilePreview {
                         .border_color(theme.border.opacity(0.6))
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(format!(
-                            "Preview limited to the first 1 MB of a {} byte file. Save the file to read it in full.",
-                            crate::locale::number(self.item.size)
-                        )),
+                        .child(tr!("Preview limited to the first 1 MB of a {size} byte file. Save the file to read it in full.", size = crate::locale::number(self.item.size))),
                 )
             })
             .child(body)
@@ -1093,7 +1120,7 @@ pub fn dialog(preview: &Entity<FilePreview>, window: &Window, theme: &Theme) -> 
         })
         .child(
             crate::dialog::card(theme)
-                .max_w(px(896.))
+                .max_w(dp(896.))
                 .h(px(height))
                 .overflow_hidden()
                 .child(preview.clone()),

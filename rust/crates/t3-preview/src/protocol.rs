@@ -14,10 +14,13 @@ pub enum Kind {
     Font,
     Notebook,
     Archive,
+    Sound,
     Sqlite,
     /// OpenDocument files and rich text.
     Document,
     Epub,
+    /// Word, Excel and PowerPoint files.
+    Office,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -49,6 +52,10 @@ pub enum Request {
     PageText {
         index: usize,
     },
+    /// Where a bookmark of a document is.
+    Bookmark {
+        name: String,
+    },
     /// The pages that hold the text.
     Find {
         query: String,
@@ -73,6 +80,40 @@ pub enum Request {
     /// A book's chapter.
     Chapter {
         index: usize,
+    },
+    /// Shows a workbook's sheet.
+    Sheet {
+        index: u32,
+    },
+    /// The cells of a sheet from this scroll position on, in its own pixels, drawn at `scale`.
+    /// Frozen panes stay in the top left corner.
+    Frame {
+        sheet: u32,
+        at: [f32; 2],
+        size: [f32; 2],
+        scale: f32,
+    },
+    /// Where a cell starts, and the one after it, as scroll positions.
+    Cell {
+        sheet: u32,
+        row: u32,
+        column: u32,
+    },
+    /// Makes a row or column larger, in the preview only.
+    Resize {
+        sheet: u32,
+        track: Track,
+        index: u32,
+        by: f32,
+    },
+    /// Cells as tab-separated text.
+    Copy {
+        sheet: u32,
+        cells: Cells,
+    },
+    /// The sound's next piece, from this second when given.
+    Samples {
+        from: Option<f64>,
     },
 }
 
@@ -127,8 +168,39 @@ pub enum Reply {
     Sheets {
         sheets: Vec<Sheet>,
     },
+    /// A Word file's pages or a PowerPoint file's slides, drawn on request.
+    Office {
+        slides: bool,
+        pages: Vec<OfficePage>,
+    },
+    /// The page a bookmark is on and how far down it, in the page's own pixels.
+    Place {
+        place: Option<(usize, f32)>,
+    },
+    Workbook {
+        tabs: Vec<SheetTab>,
+        grid: Grid,
+    },
+    Grid(Grid),
+    /// Straight BGRA pixels of a sheet's cells.
+    Frame(SheetFrame),
+    Cell {
+        start: [f32; 2],
+        next: [f32; 2],
+    },
     Book(Book),
     Chapter(Chapter),
+    /// A sound that can be played, in seconds.
+    Sound {
+        duration: f64,
+        rate: u32,
+        channels: u16,
+    },
+    /// Interleaved 16-bit samples, little endian, from this second.
+    Samples {
+        at: f64,
+        last: bool,
+    },
     Ready,
 }
 
@@ -138,6 +210,107 @@ pub enum Reply {
 pub struct DocumentPage {
     pub title: Option<String>,
     pub pieces: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OfficePage {
+    pub size: [f32; 2],
+    /// A slide left out of the show.
+    pub hidden: bool,
+    /// What a slide's speaker reads.
+    pub notes: Option<String>,
+}
+
+/// A sheet of a workbook that is not hidden.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SheetTab {
+    pub index: u32,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Track {
+    Row,
+    Column,
+}
+
+/// A block of cells, counted from 0, with its last row and column.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cells {
+    pub top: u32,
+    pub left: u32,
+    pub bottom: u32,
+    pub right: u32,
+}
+
+impl Cells {
+    /// A cell or range by its letters and numbers, such as `B2` or `$A$1:F20`.
+    pub fn parse(name: &str) -> Option<Self> {
+        let cell = |name: &str| {
+            let name = name.strip_prefix('$').unwrap_or(name);
+            let letters = name.find(|c: char| !c.is_ascii_alphabetic())?;
+            let (letters, row) = name.split_at(letters);
+            let row = row.strip_prefix('$').unwrap_or(row);
+            if !(1..=3).contains(&letters.len()) || !row.starts_with(|c: char| c.is_ascii_digit()) {
+                return None;
+            }
+            let digit = |c: u8| u32::from(c.to_ascii_uppercase() - b'A') + 1;
+            let column = letters.bytes().fold(0, |sum, c| sum * 26 + digit(c));
+            let row = row.parse::<u32>().ok()?;
+            ((1..=16_384).contains(&column) && (1..=1_048_576).contains(&row))
+                .then(|| (row - 1, column - 1))
+        };
+        let (first, last) = name.split_once(':').unwrap_or((name, name));
+        let ((a, b), (c, d)) = (cell(first)?, cell(last)?);
+        Some(Self {
+            top: a.min(c),
+            left: b.min(d),
+            bottom: a.max(c),
+            right: b.max(d),
+        })
+    }
+}
+
+/// What a sheet's grid needs before its first frame, in the sheet's own pixels.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Grid {
+    pub sheet: u32,
+    pub name: String,
+    /// How far its cells and charts reach.
+    pub content: [f32; 2],
+    /// Rows and columns that stay in place.
+    pub frozen: [u32; 2],
+    /// Where it was scrolled to when saved.
+    pub start: [f32; 2],
+    pub used: Option<Cells>,
+    pub merges: Vec<Cells>,
+    /// Runs of hidden rows and columns, with their last one.
+    pub hidden_rows: Vec<(u32, u32)>,
+    pub hidden_columns: Vec<(u32, u32)>,
+}
+
+/// Which rows or columns a frame shows, and where each starts and the last one ends.
+pub type Tracks = (Vec<u32>, Vec<f32>);
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SheetFrame {
+    pub width: u32,
+    pub height: u32,
+    pub columns: Tracks,
+    pub rows: Tracks,
+    /// The frozen panes' size.
+    pub panes: [f32; 2],
+    /// The furthest a frame may reach.
+    pub end: Option<[f32; 2]>,
+    pub links: Vec<CellLink>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellLink {
+    pub cells: Cells,
+    pub url: Option<String>,
+    /// A place in the workbook: its sheet, row and column.
+    pub place: Option<(u32, u32, u32)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,9 +368,11 @@ pub struct PageText {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextRun {
     pub text: String,
-    /// The run's box, and each character's right edge as a fraction of the run's width.
+    /// The run's box, and how far each character reaches as a fraction of the run's width.
     pub bounds: [f32; 4],
     pub edges: Vec<f32>,
+    /// It reads from the box's right side.
+    pub rtl: bool,
     /// The run ends its line.
     pub ends_line: bool,
 }
@@ -212,6 +387,7 @@ pub struct Link {
 pub enum LinkTarget {
     Url(String),
     Page(usize),
+    Bookmark(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -332,6 +508,18 @@ failures! {
     OfficeTooLargeExpanded = "The expanded document is too large to preview safely.",
     OfficeDecryptionLimit = "This document requires too much work to decrypt in the preview.",
     OfficeInvalid = "This file is damaged or is not a valid Office document.",
+    OfficeTooManyEntries = "This file contains too many archive entries to preview.",
+    OfficeNotOpenXml = "This is not a valid Office Open XML file.",
+    OfficeRender = "Could not render this Office document.",
+    PresentationSlideCount = "Preview limited to presentations with 1 to 500 slides.",
+    SlideFailed = "This slide could not be drawn.",
+    WorkbookNoSheets = "This workbook has no visible sheets.",
+    SheetFailed = "This sheet could not be opened.",
+    CellsFailed = "These cells could not be drawn. Try scrolling to another area.",
+    CellsNotCopied = "The selected cells could not be copied.",
+    TrackFailed = "This row or column could not be resized.",
+    WordNoPages = "The document produced no pages",
+    WordTooManyPages = "Preview limited to 1,000 pages.",
     EpubNoPackage = "This EPUB has no readable package.",
     EpubChapterCount = "This EPUB has no chapters or too many chapters to preview.",
     EpubNoChapters = "This EPUB has no readable chapters or image pages.",

@@ -4,6 +4,7 @@
 use gpui_kit::App;
 use serde_json::{Map, Value, json};
 
+use crate::i18n::t;
 use crate::settings::store;
 use crate::theme::{Appearance, THEMES};
 
@@ -11,6 +12,13 @@ use crate::theme::{Appearance, THEMES};
 pub type Colors = Map<String, Value>;
 
 const STORE_KEY: &str = "customThemes";
+fn css_too_long() -> String {
+    tr!(
+        "Theme CSS must be text of {max} characters or fewer.",
+        max = 100_000
+    )
+}
+
 pub const RESERVED: [&str; 13] = [
     "system",
     "light",
@@ -598,7 +606,7 @@ fn canonical_colors(colors: &Colors) -> Result<Colors, String> {
         .iter()
         .map(|(role, value)| {
             let color = value.as_str().and_then(canonical).ok_or_else(|| {
-                format!("The color for \"{role}\" must be a literal CSS color such as oklch(0.62 0.2 280).")
+                tr!("The color for \"{role}\" must be a literal CSS color such as oklch(0.62 0.2 280).", role)
             })?;
             Ok((role.clone(), Value::String(color)))
         })
@@ -1013,14 +1021,14 @@ pub struct Draft {
 pub fn build(draft: Draft) -> Result<Value, String> {
     let label = draft.label.trim();
     if label.is_empty() || label.chars().count() > 48 {
-        return Err("Theme files need a name (48 characters or fewer).".into());
+        return Err(t("Theme files need a name (48 characters or fewer).").into());
     }
     let id = draft.id.unwrap_or_else(|| id_from_name(label));
     if RESERVED.contains(&id.as_str()) {
-        return Err(format!("The theme id \"{id}\" is reserved."));
+        return Err(tr!("The theme id \"{id}\" is reserved.", id));
     }
     if draft.css.encode_utf16().count() > 100_000 {
-        return Err("Theme CSS must be text of 100000 characters or fewer.".into());
+        return Err(css_too_long());
     }
     let mut theme = json!({"id": id, "label": label, "appearance": mode_key(draft.base)});
     let mut variants = Map::new();
@@ -1058,9 +1066,9 @@ pub fn build(draft: Draft) -> Result<Value, String> {
 pub fn install(theme: Value, cx: &mut App) -> Result<(), String> {
     let mut themes = custom(cx);
     if themes.iter().any(|saved| saved["id"] == theme["id"]) {
-        return Err(format!(
-            "A theme named \"{}\" is already installed.",
-            theme["label"].as_str().unwrap_or_default()
+        return Err(tr!(
+            "A theme named \"{label}\" is already installed.",
+            label = theme["label"].as_str().unwrap_or_default()
         ));
     }
     themes.push(theme);
@@ -1072,9 +1080,9 @@ pub fn install(theme: Value, cx: &mut App) -> Result<(), String> {
 pub fn replace(theme: Value, retired: Option<&str>, cx: &mut App) -> Result<(), String> {
     let mut themes = custom(cx);
     let Some(slot) = themes.iter_mut().find(|saved| saved["id"] == theme["id"]) else {
-        return Err(format!(
-            "The theme \"{}\" is not installed.",
-            theme["label"].as_str().unwrap_or_default()
+        return Err(tr!(
+            "The theme \"{label}\" is not installed.",
+            label = theme["label"].as_str().unwrap_or_default()
         ));
     };
     *slot = theme;
@@ -1092,14 +1100,14 @@ pub fn remove(id: &str, cx: &mut App) {
 /// `parseThemeColorOverrides`.
 fn overrides(value: &Value) -> Result<Colors, String> {
     let Some(colors) = value.as_object() else {
-        return Err("Theme colors must be objects.".into());
+        return Err(t("Theme colors must be objects.").into());
     };
     let known = default_colors(Appearance::Dark);
     if let Some(role) = colors.keys().find(|role| !known.contains_key(*role)) {
-        return Err(format!("\"{role}\" is not a supported theme color role."));
+        return Err(tr!("\"{role}\" is not a supported theme color role.", role));
     }
     if colors.is_empty() {
-        return Err("Add at least one color role to the theme file.".into());
+        return Err(t("Add at least one color role to the theme file.").into());
     }
     canonical_colors(colors)
 }
@@ -1169,17 +1177,21 @@ fn syntax_from(value: &Value) -> Option<Value> {
 /// `parseThemeFile`.
 pub fn parse_file(value: &Value) -> Result<Value, String> {
     if !value.is_object() {
-        return Err("Theme files must contain a JSON object.".into());
+        return Err(t("Theme files must contain a JSON object.").into());
     }
     if value["version"].as_f64() != Some(1.) {
-        return Err("This theme file uses an unsupported version. Expected 1.".into());
+        return Err(tr!(
+            "This theme file uses an unsupported version. Expected {version}.",
+            version = 1
+        ));
     }
     let label =
-        label_from(&value["name"]).ok_or("Theme files need a name (48 characters or fewer).")?;
-    let base = parse_appearance(&value["appearance"])
-        .ok_or("Theme files need an appearance of \"light\" or \"dark\".")?;
+        label_from(&value["name"]).ok_or(t("Theme files need a name (48 characters or fewer)."))?;
+    let base = parse_appearance(&value["appearance"]).ok_or(t(
+        "Theme files need an appearance of \"light\" or \"dark\".",
+    ))?;
     if !value["colors"].is_object() {
-        return Err("Theme files need a colors object.".into());
+        return Err(t("Theme files need a colors object.").into());
     }
     let id = match value.get("id") {
         None => id_from_name(label),
@@ -1192,17 +1204,19 @@ pub fn parse_file(value: &Value) -> Result<Value, String> {
                         .bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             })
-            .ok_or("Theme ids may only contain lowercase letters, numbers, and hyphens.")?
+            .ok_or(t(
+                "Theme ids may only contain lowercase letters, numbers, and hyphens.",
+            ))?
             .to_owned(),
     };
     if RESERVED.contains(&id.as_str()) {
-        return Err(format!("The theme id \"{id}\" is reserved."));
+        return Err(tr!("The theme id \"{id}\" is reserved.", id));
     }
     let colors = overrides(&value["colors"])?;
     let collection = match value.get("collection") {
         None => None,
         Some(collection) => Some(
-            collection_from(collection).ok_or("Theme collections need a valid id and label.")?,
+            collection_from(collection).ok_or(t("Theme collections need a valid id and label."))?,
         ),
     };
     let css = match value.get("css") {
@@ -1210,7 +1224,7 @@ pub fn parse_file(value: &Value) -> Result<Value, String> {
         Some(css) => css
             .as_str()
             .filter(|css| css.encode_utf16().count() <= 100_000)
-            .ok_or("Theme CSS must be text of 100000 characters or fewer.")?,
+            .ok_or_else(css_too_long)?,
     };
     let seed = |name: &str| match value.get(name) {
         None => Ok(None),
@@ -1218,7 +1232,7 @@ pub fn parse_file(value: &Value) -> Result<Value, String> {
             .as_str()
             .filter(|color| is_color(color))
             .map(Some)
-            .ok_or_else(|| format!("The theme's \"{name}\" must be a literal CSS color.")),
+            .ok_or_else(|| tr!("The theme's \"{name}\" must be a literal CSS color.", name)),
     };
     let fallback = if value.get("canvas").is_some() && value.get("accent").is_some() {
         match (seed("canvas")?, seed("accent")?) {
@@ -1232,13 +1246,14 @@ pub fn parse_file(value: &Value) -> Result<Value, String> {
     if let Some(named) = value.get("variants") {
         let named = named
             .as_object()
-            .ok_or("Theme variants must be an object.")?;
+            .ok_or(t("Theme variants must be an object."))?;
         for (key, colors) in named {
             let mode = parse_appearance(&Value::from(key.as_str()))
-                .ok_or("Theme variants may only be named \"light\" or \"dark\".")?;
+                .ok_or(t("Theme variants may only be named \"light\" or \"dark\"."))?;
             if mode == base {
-                return Err(format!(
-                    "Theme variants must not repeat the base appearance \"{key}\"."
+                return Err(tr!(
+                    "Theme variants must not repeat the base appearance \"{appearance}\".",
+                    appearance = key
                 ));
             }
             variants.insert(
@@ -1305,9 +1320,10 @@ pub fn replace_collection(
     cx: &mut App,
 ) -> Result<(), String> {
     if collection(id, cx) != expected {
-        return Err(
-            "Your installed themes changed while this package was downloading. Try again.".into(),
-        );
+        return Err(t(
+            "Your installed themes changed while this package was downloading. Try again.",
+        )
+        .into());
     }
     let saved = custom(cx);
     let owned = |theme: &Value| theme["collection"]["id"] == id;
@@ -1318,9 +1334,9 @@ pub fn replace_collection(
                 .any(|other| !owned(other) && other["id"] == theme["id"])
     };
     if let Some(theme) = themes.iter().find(|theme| taken(theme)) {
-        return Err(format!(
-            "A theme named \"{}\" is already installed.",
-            theme["label"].as_str().unwrap_or_default()
+        return Err(tr!(
+            "A theme named \"{label}\" is already installed.",
+            label = theme["label"].as_str().unwrap_or_default()
         ));
     }
     let at = saved.iter().position(owned).unwrap_or(saved.len());

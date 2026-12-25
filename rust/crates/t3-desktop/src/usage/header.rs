@@ -14,8 +14,10 @@ use super::{
     Filter, METRICS, Metric, PROVIDERS, Phase, Report, UsageEvent, UsageView, WINDOWS, provider,
     provider_mark,
 };
+use crate::i18n::t;
 use crate::keybindings;
 use crate::menu;
+use crate::prefs::dp;
 use crate::settings::widgets::{fade, shadow_xs};
 use crate::theme::Theme;
 use crate::ui::{Tipped as _, icon};
@@ -39,10 +41,10 @@ pub(super) fn segmented(items: Vec<Segment>, theme: &Theme) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(2.))
-        .h(px(28.))
-        .p(px(2.))
-        .rounded(px(8.))
+        .gap(dp(2.))
+        .h(dp(28.))
+        .p(dp(2.))
+        .rounded(dp(8.))
         .bg(fade(theme.input, 0.4))
         .children(
             items
@@ -52,11 +54,11 @@ pub(super) fn segmented(items: Vec<Segment>, theme: &Theme) -> Div {
                         .id(id)
                         .flex()
                         .items_center()
-                        .h(px(24.))
-                        .px(px(10.))
-                        .rounded(px(6.))
+                        .h(dp(24.))
+                        .px(dp(11.))
+                        .rounded(dp(6.))
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if pressed {
                             theme.foreground
@@ -98,13 +100,13 @@ fn icon_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(28.))
-        .rounded(px(8.))
+        .size(dp(28.))
+        .rounded(dp(8.))
         .cursor_pointer()
         .tab_index(0)
         .focus_visible(move |style| style.shadow(vec![ring]))
         .hover(move |style| style.bg(hover))
-        .child(icon(name, px(size), theme.muted_foreground))
+        .child(icon(name, dp(size), theme.muted_foreground))
         .tip(label)
 }
 
@@ -143,9 +145,9 @@ impl UsageView {
             "refresh-cw",
             14.,
             if limits {
-                "Refresh limits"
+                t("Refresh limits")
             } else {
-                "Refresh usage"
+                t("Refresh usage")
             },
             theme,
         )
@@ -171,13 +173,13 @@ impl UsageView {
             .flex_none()
             .items_center()
             .gap_1()
-            .h(px(48.))
-            .pl(px(20.))
-            .pr(px(8.))
+            .h(dp(48.))
+            .pl(dp(20.))
+            .pr(dp(8.))
             .border_b_1()
             .border_color(theme.border)
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .child(
                 div()
                     .flex()
@@ -197,7 +199,7 @@ impl UsageView {
                                     .flex_none()
                                     .text_color(muted)
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child("Usage"),
+                                    .child(t("Usage")),
                             )
                             .child(slash())
                             .child(machines)
@@ -207,7 +209,7 @@ impl UsageView {
                     .child(controls.child(refresh)),
             )
             .child(
-                icon_button("usage-close", "x", 16., "Close (Esc)", theme)
+                icon_button("usage-close", "x", 16., t("Close (Esc)"), theme)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(UsageEvent::Close))),
             )
     }
@@ -219,6 +221,7 @@ impl UsageView {
 
     fn periods(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let items = WINDOWS.map(|(days, label, command, keys)| {
+            let label = t(label);
             (
                 command.into(),
                 label,
@@ -232,6 +235,7 @@ impl UsageView {
 
     fn metrics(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let items = METRICS.map(|(metric, name, label, keys)| {
+            let label = t(label);
             let command = format!("usage.{name}");
             let title = titled(label, &command, keys, cx);
             (
@@ -257,15 +261,15 @@ impl UsageView {
         let current = if period {
             (WINDOWS.iter())
                 .find(|(days, ..)| *days == self.days)
-                .map(|(_, label, ..)| *label)
+                .map(|(_, label, ..)| t(label))
         } else {
             (METRICS.iter())
                 .find(|(metric, ..)| *metric == self.metric)
-                .map(|(_, _, label, _)| *label)
+                .map(|(_, _, label, _)| t(label))
         };
         let rows = (self.filter == Some(filter)).then(|| {
             let choose = |label: &'static str, checked, theme: &Theme| {
-                menu::checkbox((id, label.len()), checked, label, theme)
+                menu::checkbox((id, label.len()), checked, t(label), theme)
             };
             let mut rows: Vec<AnyElement> = Vec::new();
             if period {
@@ -294,14 +298,24 @@ impl UsageView {
             .id(id)
             .flex()
             .items_center()
-            .h(px(28.))
+            .h(dp(28.))
             .gap_1()
-            .px(px(10.))
-            .rounded(px(8.))
+            .pl(dp(8.))
+            .pr(dp(4.))
+            .rounded(dp(6.))
+            .text_sm()
+            .line_height(dp(20.))
             .text_color(theme.secondary_label)
+            .when(self.filter == Some(filter), |trigger| {
+                trigger.bg(hover).text_color(ink)
+            })
             .hover(move |style| style.bg(hover).text_color(ink))
             .child(current.unwrap_or_default())
-            .child(icon("chevron-down", px(14.), fade(theme.icon_muted, 0.7)));
+            .child(icon(
+                "chevron-down",
+                dp(14.),
+                fade(theme.secondary_label, 0.7),
+            ));
         let popup = rows.map(|rows| self.list(id, rows, true, theme, cx));
         self.opens(trigger, filter, cx).children(popup)
     }
@@ -346,7 +360,7 @@ impl UsageView {
         deferred(
             div()
                 .absolute()
-                .top(px(if end { 32. } else { 24. }))
+                .top(dp(if end { 32. } else { 24. }))
                 .map(|place| if end { place.right_0() } else { place.left_0() })
                 .child(
                     menu::surface(theme)
@@ -385,17 +399,17 @@ impl UsageView {
             .flex()
             .min_w_0()
             .items_center()
-            .gap(px(2.))
+            .gap(dp(2.))
             .text_color(theme.foreground)
             .font_weight(FontWeight::MEDIUM)
             .hover(Styled::underline)
-            .focus_visible(move |style| style.rounded(px(2.)).shadow(vec![ring]))
+            .focus_visible(move |style| style.rounded(dp(2.)).shadow(vec![ring]))
             .child(div().min_w_0().truncate().child(label))
             .child(if issue {
-                icon("circle-alert", px(14.), theme.warning_foreground)
+                icon("circle-alert", dp(14.), theme.warning_foreground)
             } else {
                 let rest = fade(ink, if open { 1. } else { 0.6 });
-                icon("chevron-down", px(14.), rest)
+                icon("chevron-down", dp(14.), rest)
                     .group_hover(id, move |style| style.text_color(ink))
             });
         let popup = rows.map(|rows| self.list(id, rows, false, theme, cx));
@@ -413,12 +427,12 @@ impl UsageView {
             && (machines.iter().filter(|report| self.counts(report.key)))
                 .any(|report| report.error.is_some() || report.newer.is_some());
         let label = match (&self.picked, &counted[..]) {
-            (None, _) => "All environments".to_owned(),
+            (None, _) => t("All environments").to_owned(),
             (_, [only]) => (machines.iter())
                 .find(|report| report.key == *only)
                 .map(|report| report.label.clone())
                 .unwrap_or_default(),
-            (_, several) => format!("{} environments", several.len()),
+            (_, several) => tr!("{count} environments", count = several.len()),
         };
         let rows = (self.filter == Some(Filter::Machines))
             .then(|| self.machine_rows(&machines, &counted, theme, cx));
@@ -441,7 +455,7 @@ impl UsageView {
     ) -> Vec<AnyElement> {
         let all = self.picked.is_none();
         let mut rows = vec![
-            menu::checkbox("usage-all-machines", all, "All environments", theme)
+            menu::checkbox("usage-all-machines", all, t("All environments"), theme)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_machines(all.then(HashSet::new), cx);
                 }))
@@ -509,7 +523,7 @@ impl UsageView {
         rows.push(
             menu::row("usage-prices", theme)
                 .child(menu::glyph("sliders-horizontal", theme.muted_foreground))
-                .child(menu::Name("Model prices".into()))
+                .child(menu::Name(t("Model prices").into()))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.filter = None;
                     this.open_prices(None, window, cx);
@@ -524,15 +538,15 @@ impl UsageView {
             .filter(|kind| !self.hidden.contains(*kind))
             .collect();
         let label = match shown[..] {
-            [] => "No providers".to_owned(),
+            [] => t("No providers").to_owned(),
             [only] => provider(only).0.to_owned(),
-            _ if self.hidden.is_empty() => "All providers".to_owned(),
-            _ => format!("{} providers", shown.len()),
+            _ if self.hidden.is_empty() => t("All providers").to_owned(),
+            _ => tr!("{count} providers", count = shown.len()),
         };
         let rows = (self.filter == Some(Filter::Providers)).then(|| {
             let all = self.hidden.is_empty();
             let mut rows = vec![
-                menu::checkbox("usage-all-providers", all, "All providers", theme)
+                menu::checkbox("usage-all-providers", all, t("All providers"), theme)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let hidden = if all { &PROVIDERS[..] } else { &[] };
                         let hidden = hidden.iter().map(|kind| (*kind).to_owned()).collect();
@@ -579,24 +593,24 @@ impl UsageView {
             .collect();
         lines.extend(counted().filter_map(|Report { label, newer, .. }| {
             Some(if (*newer)? {
-                format!("This client is older than the server on {label}; its usage is excluded from totals.")
+                tr!("This client is older than the server on {environment}; its usage is excluded from totals.", environment = label)
             } else {
-                format!("{label} runs an older server version and is excluded from totals.")
+                tr!("{environment} runs an older server version and is excluded from totals.", environment = label)
             })
         }));
         let duplicates = (self.shown.as_ref()).map_or(&[][..], |shown| &shown.usage.duplicates[..]);
         if !duplicates.is_empty() {
-            lines.push(format!(
-                "Counted once across environments sharing a transcript directory: {}",
-                duplicates.join(", ")
+            lines.push(tr!(
+                "Counted once across environments sharing a transcript directory: {sources}",
+                sources = duplicates.join(", ")
             ));
         }
         let note = || {
             div()
                 .p_2()
-                .max_w(px(384.))
+                .max_w(dp(384.))
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
         };
         let answered =
@@ -604,7 +618,7 @@ impl UsageView {
         let partial = answered && counted().any(|report| matches!(report.phase, Phase::Loading));
         let partial = partial.then(|| {
             note()
-                .child("Totals are partial while selected environments scan.")
+                .child(t("Totals are partial while selected environments scan."))
                 .into_any_element()
         });
         let missing = (!lines.is_empty()).then(|| {

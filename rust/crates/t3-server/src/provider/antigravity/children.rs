@@ -90,10 +90,10 @@ pub(in super::super) fn update_of(tool: &ToolState) -> Option<SubagentUpdate> {
         .or_else(|| tool.detail.clone())
         .or_else(|| tool.title.clone())
         .unwrap_or_else(|| BATCH_TITLE.to_owned());
-    let status = match tool.status {
-        Some(status @ ("failed" | "pending")) => status,
-        _ => "running",
-    };
+    let status = tool
+        .status
+        .filter(|status| matches!(*status, "failed" | "pending"))
+        .unwrap_or("running");
     Some(SubagentUpdate {
         task_id: tool.id.clone(),
         child_session_id: protocol::swarm_child_session(tool),

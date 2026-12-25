@@ -25,6 +25,7 @@ use gpui_kit::{
 
 pub use keys::{List, Name, Surface, TYPING, reachable, typed_row};
 
+use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::ui::{Tipped as _, icon, popup};
 
@@ -68,9 +69,9 @@ pub fn surface(theme: &Theme) -> Surface {
     Surface::new(
         popup(theme)
             .p_1()
-            .min_w(px(160.))
+            .min_w(dp(160.))
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .text_color(theme.foreground),
     )
 }
@@ -110,13 +111,13 @@ fn row_over(id: impl Into<ElementId>, hover: Hsla, text: Hsla) -> Stateful<Div> 
         .flex()
         .items_center()
         .gap_2()
-        .min_h(px(28.))
+        .min_h(dp(28.))
         .px_2()
         .py_1()
-        .rounded(px(4.))
+        .rounded(dp(4.))
         .cursor_pointer()
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(text)
         .hover(move |style| style.bg(hover))
         .tab_index(0)
@@ -125,7 +126,7 @@ fn row_over(id: impl Into<ElementId>, hover: Hsla, text: Hsla) -> Stateful<Div> 
 
 /// A 14px row glyph (`size-3.5`), nudged out like the web's `[&_svg]:-mx-0.5`.
 pub fn glyph(name: &'static str, color: Hsla) -> AnyElement {
-    icon(name, px(14.), color).mx(px(-2.)).into_any_element()
+    icon(name, dp(14.), color).mx(dp(-2.)).into_any_element()
 }
 
 /// `MenuRadioItem`: the checked row is tinted (`bg-foreground/8`). Some menus add a [`tick`].
@@ -144,7 +145,7 @@ pub fn radio(
 
 /// `MenuRadioItemIndicator`.
 pub fn tick(checked: bool, theme: &Theme) -> Option<AnyElement> {
-    checked.then(|| icon("check", px(14.), theme.foreground).into_any_element())
+    checked.then(|| icon("check", dp(14.), theme.foreground).into_any_element())
 }
 
 /// `MenuRadioItem` around richer content than a glyph and a label.
@@ -176,8 +177,8 @@ pub fn checkbox(
 ) -> Stateful<Div> {
     row(id, theme)
         .pr_4()
-        .child(div().flex().flex_none().w(px(16.)).when(checked, |slot| {
-            slot.child(icon("check", px(16.), theme.foreground))
+        .child(div().flex().flex_none().w(dp(16.)).when(checked, |slot| {
+            slot.child(icon("check", dp(16.), theme.foreground))
         }))
         .child(div().flex_1().min_w_0().child(content))
 }
@@ -186,9 +187,9 @@ pub fn checkbox(
 pub fn group_label(label: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
         .px_2()
-        .py(px(6.))
+        .py(dp(6.))
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .text_color(theme.muted_foreground)
         .child(label.into())
@@ -203,10 +204,10 @@ pub fn separator(theme: &Theme) -> Div {
 pub fn value(text: impl Into<SharedString>, theme: &Theme) -> AnyElement {
     div()
         .min_w_0()
-        .max_w(px(128.))
+        .max_w(dp(128.))
         .truncate()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(theme.muted_foreground)
         .child(text.into())
         .into_any_element()
@@ -236,10 +237,10 @@ pub fn sub<T: HasSubmenus>(
         .child(
             icon(
                 "chevron-right",
-                px(16.),
+                dp(16.),
                 theme.muted_foreground.opacity(0.8),
             )
-            .mr(px(-2.))
+            .mr(dp(-2.))
             .ml_auto(),
         )
         .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
@@ -290,7 +291,7 @@ pub fn sub<T: HasSubmenus>(
             anchored()
                 .attach(bounds, Anchor::TopRight)
                 .anchor(Anchor::TopLeft)
-                .offset(point(px(0.), px(-5.)))
+                .offset(point(px(0.), dp(-5.)))
                 .child(
                     surface(theme)
                         .id(SharedString::from(format!("submenu-popup-{key}-{by_key}")))
@@ -341,7 +342,7 @@ fn open_sub<T: HasSubmenus>(
 }
 
 /// A filter option: value, label and glyph.
-pub type Choice = (&'static str, &'static str, &'static str);
+pub type Choice = (&'static str, crate::i18n::Word, &'static str);
 
 /// `PullRequestFilterRadioSubmenu`: radio choices under a group label; the trigger leads with
 /// the current choice's glyph and trails its label.
@@ -383,7 +384,7 @@ impl PickRow {
     pub fn choice(&(value, label, icon_name): &Choice) -> Self {
         Self {
             value: Some(value.to_owned()),
-            ..Self::all(label, icon_name)
+            ..Self::all(label.shown(), icon_name)
         }
     }
 
@@ -415,7 +416,10 @@ pub fn pick_rows<T: 'static>(
             return row_over(id, gpui_kit::transparent_black(), theme.foreground)
                 .children(mark)
                 .child(div().min_w_0().truncate().child(option.label))
-                .child(div().flex_none().child("· Unavailable"))
+                .when(ticks, |row| {
+                    let word = crate::i18n::meaning(0x6160_bfe9_a5c8_03d3, "Unavailable");
+                    row.child(div().flex_none().child(format!("· {word}")))
+                })
                 .opacity(0.64)
                 .cursor_default()
                 .tip(reason)
@@ -463,7 +467,7 @@ pub fn pick_sub<T: HasSubmenus>(
 /// it has focus.
 pub fn search_field(input: &Entity<InputState>, focused: bool, theme: &Theme) -> AnyElement {
     // The native field's intrinsic width (`size=20`) is what widens these submenus on the web.
-    search_field_sized(input, focused, Some(px(256.)), theme)
+    search_field_sized(input, focused, Some(dp(256.)), theme)
 }
 
 /// [`search_field`] at a given width, or filling its popup (`ComboboxSearchInput`).
@@ -476,31 +480,31 @@ pub fn search_field_sized(
     div()
         .when_some(width, Styled::w)
         .px_2()
-        .pt(px(6.))
+        .pt(dp(6.))
         .pb_1()
         .child(
             div()
                 .relative()
                 .top(px(-1.))
-                .pb(px(6.))
+                .pb(dp(6.))
                 .border_b_1()
                 .border_color(if focused {
                     theme.ring
                 } else {
                     theme.border.opacity(0.7)
                 })
-                .child(div().absolute().top(px(5.)).left_0().child(icon(
+                .child(div().absolute().top(dp(5.)).left_0().child(icon(
                     "search",
-                    px(16.),
+                    dp(16.),
                     theme.muted_foreground.opacity(0.55),
                 )))
                 .child(
                     // Single-line inputs only come in 24 or 32px; the web's is `h-6.5`.
-                    div().h(px(26.)).flex().items_center().child(
+                    div().h(dp(26.)).flex().items_center().child(
                         Input::new(input)
                             .appearance(false)
                             .small()
-                            .pl(px(20.))
+                            .pl(dp(20.))
                             .pr_0()
                             .text_sm(),
                     ),
@@ -514,7 +518,7 @@ pub fn disabled_row(text: impl Into<SharedString>, theme: &Theme) -> AnyElement 
     div()
         .flex()
         .items_center()
-        .min_h(px(28.))
+        .min_h(dp(28.))
         .px_2()
         .py_1()
         .opacity(0.64)

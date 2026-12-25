@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 
 use crate::SharedState;
 use crate::auth::{self, MCP_CLIENT_SUBJECT, NewSession, SessionMethod};
+use crate::http::unsupported_media;
 use crate::secrets::SecretStore;
 
 const SIGNING_SECRET_NAME: &str = "mcp-oauth-signing-key";
@@ -282,38 +283,6 @@ fn empty(status: StatusCode) -> Response {
 /// `HttpApiSchemaError`: a payload that fails its schema gets an empty 400.
 pub(crate) fn schema_error() -> Response {
     empty(StatusCode::BAD_REQUEST)
-}
-
-enum Payload {
-    Json,
-    Form,
-}
-
-/// The HTTP API's content-type dispatch: a missing type reads as JSON, anything the endpoint
-/// doesn't take is a 415.
-fn content_type_refused(headers: &HeaderMap, expected: Payload) -> Option<Response> {
-    let media = auth::header(headers, "content-type")
-        .map(|value| {
-            value
-                .split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-        })
-        .unwrap_or_else(|| "application/json".to_owned());
-    let wanted = match expected {
-        Payload::Json => "application/json",
-        Payload::Form => "application/x-www-form-urlencoded",
-    };
-    (media != wanted).then(|| {
-        (
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            [(header::CONTENT_TYPE, "text/plain")],
-            format!("Unsupported content-type: {media}"),
-        )
-            .into_response()
-    })
 }
 
 async fn protected_resource(headers: HeaderMap) -> Response {
@@ -918,7 +887,7 @@ async fn approving_session(
 }
 
 pub(crate) fn read_json_payload(headers: &HeaderMap, body: &[u8]) -> Result<Value, Response> {
-    if let Some(refused) = content_type_refused(headers, Payload::Json) {
+    if let Some(refused) = unsupported_media(headers, "application/json") {
         return Err(refused);
     }
     serde_json::from_slice(body).map_err(|_| schema_error())
@@ -1262,7 +1231,7 @@ fn read_form(
     body: &[u8],
     fields: &[&str],
 ) -> Result<HashMap<String, String>, Response> {
-    if let Some(refused) = content_type_refused(headers, Payload::Form) {
+    if let Some(refused) = unsupported_media(headers, "application/x-www-form-urlencoded") {
         return Err(refused);
     }
     let mut form = HashMap::new();

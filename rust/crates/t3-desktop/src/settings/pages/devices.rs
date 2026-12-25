@@ -3,10 +3,12 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, deferred, div, px,
+    StatefulInteractiveElement, Styled, Window, deferred, div,
 };
 use serde_json::{Value, json};
 
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView, title};
 use crate::theme::Theme;
@@ -31,6 +33,8 @@ pub fn render(
 ) -> Vec<AnyElement> {
     let enabled = view.bool("enableDeviceSupport", cx);
     let agent = view.bool("enableAgentDeviceAccess", cx);
+    // The hub and its sources are the machine's; a project only says whether its agents use them.
+    let project = view.in_project();
     // `deviceEnvironment.configure`: the switches change the hub through `device.configure`,
     // which saves the settings and starts or stops it.
     let configure = |input: Value| {
@@ -42,7 +46,7 @@ pub fn render(
                         crate::toast::show(
                             crate::toast::Toast::new(
                                 crate::toast::Kind::Error,
-                                "Device settings not saved on all environments",
+                                t("Device settings not saved on all environments"),
                             )
                             .description(error),
                             cx,
@@ -58,9 +62,21 @@ pub fn render(
                 .flex()
                 .flex_wrap()
                 .gap_1()
-                .child("Open simulators and emulators in the Device panel. Hub:")
-                .child(version_link("device-hub-version", "Version unknown", theme)),
+                .child(
+                    tr!(
+                        "Open simulators and emulators in the Device panel. Hub: {}",
+                        _ = ""
+                    )
+                    .trim_end()
+                    .to_owned(),
+                )
+                .child(version_link(
+                    "device-hub-version",
+                    t("Version unknown"),
+                    theme,
+                )),
         )
+        .reset(view.reset_for("device-hub", "enableDeviceSupport", theme, cx))
         .control(view.switch(
             "device-hub",
             enabled,
@@ -79,14 +95,27 @@ pub fn render(
                 .flex()
                 .flex_wrap()
                 .gap_1()
-                .child("New agent sessions can open and drive these devices. agent-device:")
+                .child(
+                    tr!(
+                        "New agent sessions can open and drive these devices. agent-device: {}",
+                        _ = ""
+                    )
+                    .trim_end()
+                    .to_owned(),
+                )
                 .child(version_link(
                     "agent-device-version",
-                    "Version unknown",
+                    t("Version unknown"),
                     theme,
                 )),
         )
-        .control(if enabled {
+        .reset(view.reset_for("agent-device-access", "enableAgentDeviceAccess", theme, cx))
+        .control(if project {
+            let set = move |this: &mut SettingsView, cx: &mut Context<SettingsView>| {
+                this.update(vec![("enableAgentDeviceAccess", (!agent).into())], cx);
+            };
+            view.switch("agent-device-access", agent, set, theme, cx)
+        } else if enabled {
             view.switch(
                 "agent-device-access",
                 agent,
@@ -98,7 +127,8 @@ pub fn render(
             widgets::switch("agent-device-access-switch", agent, true, theme).into_any_element()
         })
         .render(theme);
-    let devices = crate::settings::page_section("devices", "Devices", vec![hub, agent_row], theme);
+    let devices =
+        crate::settings::page_section("devices", t("Devices"), vec![hub, agent_row], theme);
 
     let state = match view.loaded("device-state") {
         Some(Load::Ready(value)) => value.clone(),
@@ -113,21 +143,21 @@ pub fn render(
     }));
     let popup = open.then(|| {
         deferred(
-            div().absolute().top(px(32.)).right_0().child(
+            div().absolute().top(dp(32.)).right_0().child(
                 crate::menu::surface(theme)
                     .id("device-add-source-popup")
-                    .min_w(px(160.))
+                    .min_w(dp(160.))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .child(
                         widgets::menu_item(
                             "device-add-ssh",
                             None,
-                            "Machine over SSH",
+                            t("Machine over SSH"),
                             false,
                             false,
                             theme,
                         )
-                        .h(px(28.))
+                        .h(dp(28.))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.open_menu = None;
                             open_ssh_editor(this, None, cx);
@@ -138,12 +168,12 @@ pub fn render(
                             widgets::menu_item(
                                 "device-add-eas",
                                 None,
-                                "Expo Simulators",
+                                t("Expo Simulators"),
                                 false,
                                 false,
                                 theme,
                             )
-                            .h(px(28.))
+                            .h(dp(28.))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_menu = None;
                                 open_eas_editor(this, None, cx);
@@ -155,9 +185,9 @@ pub fn render(
         .with_priority(1)
     });
     let mut cards = vec![source_row(
-        "Local simulators",
+        t("Local simulators"),
         None,
-        "Simulators and emulators installed on this environment's machine.",
+        t("Simulators and emulators installed on this environment's machine."),
         platform_icons(&state, theme),
         theme,
     )];
@@ -179,7 +209,7 @@ pub fn render(
             cx,
             move |this, cx| open_ssh_editor(this, Some(&edit_host), cx),
             Some((
-                "Test connection",
+                t("Test connection"),
                 std::rc::Rc::new(
                     move |this: &mut SettingsView, cx: &mut Context<SettingsView>| {
                         test_saved_host(this, test_host.clone(), cx);
@@ -194,7 +224,7 @@ pub fn render(
             &label,
             Some("SSH"),
             host["target"].as_str().unwrap_or_default(),
-            Some(actions),
+            Some(widgets::usable("ssh-actions-held", actions, !project)),
             theme,
         ));
     }
@@ -221,18 +251,22 @@ pub fn render(
                 host["label"].as_str().unwrap_or_default(),
                 Some("Expo"),
                 &eas_limits(&host),
-                Some(actions),
+                Some(widgets::usable("eas-actions-held", actions, !project)),
                 theme,
             ));
         }
     }
     let sources = widgets::section(
         "device-sources",
-        "Device sources",
+        t("Device sources"),
         Some(
             div()
                 .relative()
-                .child(add)
+                .child(widgets::usable(
+                    "device-add-source-held",
+                    add.into_any_element(),
+                    !project,
+                ))
                 .children(popup)
                 .into_any_element(),
         ),
@@ -254,30 +288,30 @@ fn add_source_button(id: SharedString, theme: &Theme) -> gpui_kit::Stateful<gpui
     };
     let glyph = |name| {
         div()
-            .mx(px(-2.))
-            .child(icon(name, px(14.), theme.muted_foreground))
+            .mx(dp(-2.))
+            .child(icon(name, dp(14.), theme.muted_foreground))
     };
     div()
         .id(id)
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(6.))
-        .h(px(28.))
-        .px(px(9.))
-        .rounded(crate::theme::RADIUS)
+        .gap(dp(6.))
+        .h(dp(28.))
+        .px(dp(9.))
+        .rounded(crate::theme::radius())
         .border_1()
         .border_color(theme.input)
         .bg(widgets::outline_bg(theme))
         .shadow(widgets::shadow_xs(theme))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .child(glyph("plus"))
-        .child("Add source")
+        .child(t("Add source"))
         .child(glyph("chevron-down"))
 }
 
@@ -299,17 +333,17 @@ fn platform_icons(state: &Value, theme: &Theme) -> Option<AnyElement> {
             } else {
                 theme.muted_foreground.opacity(0.45)
             };
-            let glyph = icon(glyph, px(14.), ink);
+            let glyph = icon(glyph, dp(14.), ink);
             Some(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .size(px(24.))
+                    .size(dp(24.))
                     .child(
                         div()
-                            .when(platform == "ios", |lift| lift.mt(px(-2.)))
+                            .when(platform == "ios", |lift| lift.mt(dp(-2.)))
                             .child(glyph),
                     ),
             )
@@ -320,11 +354,11 @@ fn platform_icons(state: &Value, theme: &Theme) -> Option<AnyElement> {
 /// `easSessionLimits`.
 pub fn eas_limits(host: &Value) -> String {
     let sessions = host["maxConcurrentSessions"].as_i64().unwrap_or(0);
-    format!(
-        "Up to {sessions} {} at once, each stopped after {} min or {} idle min",
-        if sessions == 1 { "session" } else { "sessions" },
-        host["maxSessionMinutes"].as_i64().unwrap_or(0),
-        host["idleMinutes"].as_i64().unwrap_or(0),
+    tr!(
+        "Up to {sessions} sessions at once, each stopped after {maxMinutes} min or {idleMinutes} idle min",
+        sessions,
+        maxMinutes = host["maxSessionMinutes"].as_i64().unwrap_or(0),
+        idleMinutes = host["idleMinutes"].as_i64().unwrap_or(0),
     )
 }
 
@@ -461,7 +495,7 @@ pub fn save_ssh_hosts(
             .map(|(index, _)| index)
             .collect();
         if matches.len() > 1 {
-            return Err("Multiple hosts match this SSH destination. Select the environment to edit its hosts.".into());
+            return Err(t("Multiple hosts match this SSH destination. Select the environment to edit its hosts.").into());
         }
         Ok(matches.first().copied())
     };
@@ -476,7 +510,7 @@ pub fn save_ssh_hosts(
             && let Some(index) = by_destination
             && hosts[index]["label"] != original["label"]
         {
-            return Err("This device host no longer exists.".into());
+            return Err(t("This device host no longer exists.").into());
         }
         let existing = match (by_id, by_destination) {
             (Some(index), _) | (None, Some(index)) => Some(index),
@@ -507,9 +541,9 @@ pub fn save_ssh_hosts(
                 crate::toast::Toast::new(
                     crate::toast::Kind::Error,
                     if remove {
-                        "Device host not removed everywhere"
+                        t("Device host not removed everywhere")
                     } else {
-                        "Device host not saved everywhere"
+                        t("Device host not saved everywhere")
                     },
                 )
                 .description(error),
@@ -564,12 +598,19 @@ fn test_saved_host(view: &mut SettingsView, host: Value, cx: &mut Context<Settin
         let toast = match result {
             Ok(_) => crate::toast::Toast::new(
                 crate::toast::Kind::Success,
-                format!("{label}: connection checks passed"),
+                tr!("{host}: connection checks passed", host = label),
             )
-            .description("Connected or already available locally on each selected environment."),
+            .description(t(
+                "Connected or already available locally on each selected environment.",
+            )),
             Err(error) => crate::toast::Toast::new(
                 crate::toast::Kind::Error,
-                format!("{label}: 1 of 1 environments failed"),
+                tr!(
+                    "{host}: {count} of {total} environments failed",
+                    host = label,
+                    count = 1,
+                    total = 1
+                ),
             )
             .description(format!("{environment}: {error}")),
         };
@@ -586,7 +627,7 @@ pub fn call(
     on_done: impl FnOnce(&mut SettingsView, Result<Value, String>, &mut Context<SettingsView>) + 'static,
 ) {
     let Some(client) = view.session.read(cx).client().cloned() else {
-        on_done(view, Err("Not connected.".into()), cx);
+        on_done(view, Err(t("Not connected yet.").into()), cx);
         return;
     };
     let request = crate::bridge::spawn(async move { client.call::<Value>(method, input).await });
@@ -618,10 +659,10 @@ fn row_actions(
     let hover = theme.accent;
     let popup = open.then(|| {
         deferred(
-            div().absolute().top(px(32.)).right_0().child(
+            div().absolute().top(dp(32.)).right_0().child(
                 crate::menu::surface(theme)
                     .id(SharedString::from(format!("device-row-popup-{key}")))
-                    .min_w(px(160.))
+                    .min_w(dp(160.))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .children(extra.map(|(label, action)| {
                         widgets::menu_item(
@@ -632,7 +673,7 @@ fn row_actions(
                             false,
                             theme,
                         )
-                        .h(px(28.))
+                        .h(dp(28.))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_menu = None;
                             action(this, cx);
@@ -643,12 +684,12 @@ fn row_actions(
                         widgets::menu_item(
                             SharedString::from(format!("device-row-remove-{key}")),
                             None,
-                            "Remove",
+                            t("Remove"),
                             false,
                             false,
                             theme,
                         )
-                        .h(px(28.))
+                        .h(dp(28.))
                         .text_color(theme.destructive)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_menu = None;
@@ -670,25 +711,25 @@ fn row_actions(
             widgets::outline_button(
                 SharedString::from(format!("device-row-edit-{key}")),
                 None,
-                "Edit",
+                crate::i18n::meaning(0xb0d6_a54d_a63a_a886, "Edit"),
                 false,
                 theme,
             )
-            .px(px(9.))
+            .px(dp(9.))
             .on_click(cx.listener(move |this, _, _, cx| on_edit(this, cx))),
         )
         .child(
             div()
                 .id(menu_id.clone())
                 .flex()
-                .size(px(28.))
+                .size(dp(28.))
                 .items_center()
                 .justify_center()
-                .rounded(px(8.))
+                .rounded(dp(8.))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .when(open, |trigger| trigger.bg(hover))
-                .child(icon("ellipsis-vertical", px(16.), theme.muted_foreground))
+                .child(icon("ellipsis-vertical", dp(16.), theme.muted_foreground))
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx))),
         )
         .children(popup)
@@ -719,13 +760,13 @@ fn source_row(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .min_w_0()
                         .child(
                             div()
                                 .truncate()
                                 .text_sm()
-                                .line_height(px(20.))
+                                .line_height(dp(20.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground)
                                 .child(title.to_owned()),
@@ -734,11 +775,11 @@ fn source_row(
                             div()
                                 .flex_none()
                                 .px_1()
-                                .rounded(px(4.))
+                                .rounded(dp(4.))
                                 .border_1()
                                 .border_color(theme.border)
-                                .text_size(px(10.))
-                                .line_height(px(14.))
+                                .text_size(dp(10.))
+                                .line_height(dp(14.))
                                 .text_color(theme.muted_foreground)
                                 .child(kind.to_uppercase())
                         })),
@@ -747,7 +788,7 @@ fn source_row(
                     div()
                         .truncate()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
                         .child(description.to_owned()),
                 ),

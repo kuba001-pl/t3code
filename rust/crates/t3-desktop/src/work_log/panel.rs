@@ -12,7 +12,7 @@ use gpui_kit::{
     StyleRefinement, Styled, StyledText, Window, div, px,
 };
 use regex::{Regex, RegexBuilder};
-use serde_json::Value;
+use serde_json::{Value, json};
 use t3_client::t3_protocol::thread::{ProjectedTurnItem, TurnItem, TurnItemBody};
 
 use super::ansi::{self, Span};
@@ -22,15 +22,19 @@ use super::row::{Place, bare_code, chained, fetched_item, ring};
 use super::{Action, action, answers, fields, kind, text, trimmed};
 use crate::diff::OpenToolDiff;
 use crate::highlight;
+use crate::i18n::t;
+use crate::pictures::{self, Source};
 use crate::prefs::mono_font;
+use crate::prefs::{code_size, dp};
 use crate::settings::widgets::outline_button;
 use crate::theme::Theme;
 use crate::timeline::display_path;
 use crate::ui::icon;
 
 /// `--font-size-code` with `leading-relaxed`.
-pub(super) const LINE: Pixels = px(21.125);
-pub(super) const CODE: Pixels = px(13.);
+pub(super) fn line_height() -> Pixels {
+    code_size() * 1.625
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Frame {
@@ -66,6 +70,10 @@ enum Part {
     Found(Found),
     Links(Vec<(String, Option<String>, Option<String>)>),
     Answer(String, String),
+    /// Files that came with an answer: their names, and the source of a picture.
+    Attached(Vec<(String, bool, Value)>),
+    /// Pictures a tool gave back, as asset resources.
+    Pictures(Vec<Value>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -107,11 +115,12 @@ impl Panel {
 /// What the server's answer says when there is no item to show.
 fn status(fetched: Option<&Fetched>) -> Option<Part> {
     Some(match fetched? {
-        Fetched::Loading => Part::Status("Loading output…"),
-        Fetched::Gone => {
-            Part::Failed("Couldn't load output: Output is no longer available.".into())
-        }
-        Fetched::Failed(error) => Part::Failed(format!("Couldn't load output: {error}")),
+        Fetched::Loading => Part::Status(t("Loading output…")),
+        Fetched::Gone => Part::Failed(tr!(
+            "Couldn't load output: {}",
+            _ = t("Output is no longer available.")
+        )),
+        Fetched::Failed(error) => Part::Failed(tr!("Couldn't load output: {}", _ = error)),
         Fetched::Item(_) | Fetched::Output(_) => return None,
     })
 }
@@ -142,7 +151,7 @@ pub fn panel(row: &ProjectedTurnItem, fetched: Option<&Fetched>, label: &str, ro
         } else if let Some(status) = status(fetched) {
             parts.push(status);
         } else if matches!(fetched, Some(Fetched::Item(_))) {
-            parts.push(Part::Status("No output."));
+            parts.push(Part::Status(t("No output.")));
         }
     };
     match &full.body {
@@ -152,7 +161,9 @@ pub fn panel(row: &ProjectedTurnItem, fetched: Option<&Fetched>, label: &str, ro
                 parts.push(Part::Thought(text.clone()));
             }
             match fetched {
-                Some(Fetched::Gone) => parts.push(Part::Status("Output is no longer available.")),
+                Some(Fetched::Gone) => {
+                    parts.push(Part::Status(t("Output is no longer available.")));
+                }
                 fetched => parts.extend(status(fetched)),
             }
         }
@@ -169,7 +180,7 @@ pub fn panel(row: &ProjectedTurnItem, fetched: Option<&Fetched>, label: &str, ro
                     });
                 }
                 Some(Fetched::Output(output)) if output.running => {}
-                Some(Fetched::Output(_)) => parts.push(Part::Status("No output.")),
+                Some(Fetched::Output(_)) => parts.push(Part::Status(t("No output."))),
                 _ => match body::output(full) {
                     Some(text) => parts.push(Part::Output {
                         text: text.into(),
@@ -186,11 +197,13 @@ pub fn panel(row: &ProjectedTurnItem, fetched: Option<&Fetched>, label: &str, ro
         }
         TurnItemBody::UserInputRequest { .. } if fields(full).contains_key("questionAnswer") => {
             frame = Frame::Answers;
-            parts.extend(
-                answers(full)
-                    .into_iter()
-                    .map(|(question, answer)| Part::Answer(question, answer)),
-            );
+            for (id, question, answer) in answers(full) {
+                parts.push(Part::Answer(question, answer));
+                let files = attached(full, &id);
+                if !files.is_empty() {
+                    parts.push(Part::Attached(files));
+                }
+            }
         }
         TurnItemBody::UserInputRequest { .. } => push_text(&mut parts, body::questions(full)),
         TurnItemBody::ApprovalRequest { .. } => {
@@ -287,11 +300,69 @@ pub fn panel(row: &ProjectedTurnItem, fetched: Option<&Fetched>, label: &str, ro
             _ => {}
         },
     }
+    let pictures = output_pictures(full);
+    if !pictures.is_empty() {
+        parts.push(Part::Pictures(pictures));
+    }
     Panel {
         frame,
         parts,
         follows: body::revision(item) == "live",
     }
+}
+
+/// The files that came with the answer to question `id`.
+fn attached(item: &TurnItem, id: &str) -> Vec<(String, bool, Value)> {
+    let files = fields(item)
+        .get("questionAnswer")
+        .and_then(|answer| answer["attachmentsByQuestionId"][id].as_array());
+    let read = |file: &Value| {
+        let resource = json!({"_tag": "attachment", "attachmentId": file["id"].as_str()?});
+        let name = file["name"].as_str().unwrap_or_default().to_owned();
+        Some((name, file["type"] == "image", resource))
+    };
+    files.into_iter().flatten().filter_map(read).collect()
+}
+
+/// `turnItemOutputImages`: the pictures in a tool's result, which the server serves by index.
+fn output_pictures(item: &TurnItem) -> Vec<Value> {
+    if kind(item) != "dynamic_tool" || super::viewed_image(item).is_some() {
+        return Vec::new();
+    }
+    let output = fields(item).get("output");
+    let blocks = match output {
+        Some(Value::Array(blocks)) => blocks.as_slice(),
+        Some(Value::Object(record)) => match record.get("content") {
+            Some(Value::Array(blocks)) => blocks.as_slice(),
+            _ => output.map_or(&[][..], std::slice::from_ref),
+        },
+        _ => return Vec::new(),
+    };
+    let is_picture = |block: &&Value| {
+        let source = &block["source"];
+        let mime = if source.is_null() {
+            &block["mimeType"]
+        } else {
+            &source["media_type"]
+        };
+        let known = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+        block["type"] == "image"
+            && (source.is_null() || source["type"] == "base64")
+            && mime
+                .as_str()
+                .is_some_and(|mime| known.iter().any(|of| of.eq_ignore_ascii_case(mime)))
+    };
+    let count = blocks.iter().filter(is_picture).take(8).count();
+    (0..count)
+        .map(|index| {
+            json!({
+                "_tag": "tool-output-image",
+                "threadId": item.base.thread_id,
+                "itemId": item.base.id,
+                "index": index,
+            })
+        })
+        .collect()
 }
 
 fn edit(item: &TurnItem, label: &str, root: &str, call: OpenToolDiff, parts: &mut Vec<Part>) {
@@ -319,7 +390,9 @@ fn edit(item: &TurnItem, label: &str, root: &str, call: OpenToolDiff, parts: &mu
 
 fn link(result: &Value) -> (String, Option<String>, Option<String>) {
     let url = result["url"].as_str();
-    let title = trimmed(&result["title"]).or(url).unwrap_or("Search result");
+    let title = trimmed(&result["title"])
+        .or(url)
+        .unwrap_or(t("Search result"));
     let opens = url.filter(|url| url.starts_with("https://") || url.starts_with("http://"));
     (
         title.to_owned(),
@@ -519,7 +592,7 @@ fn path(path: &str, theme: &Theme) -> Div {
 
 fn framed(theme: &Theme) -> Div {
     div()
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .border_1()
         .border_color(theme.border.opacity(0.7))
         .bg(theme.muted.opacity(0.45))
@@ -527,7 +600,7 @@ fn framed(theme: &Theme) -> Div {
 
 /// Digits the last line number of a column takes.
 fn number_width(last: u64, window: &Window) -> Pixels {
-    crate::ui::mono_width(&"0".repeat(last.to_string().len()), CODE, window)
+    crate::ui::mono_width(&"0".repeat(last.to_string().len()), code_size(), window)
 }
 
 fn read(
@@ -615,20 +688,20 @@ fn read(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .min_h(LINE)
+                        .min_h(line_height())
                         .child(StyledText::new(line.clone()).with_highlights(styles)),
                 )
         });
     let rows: Vec<Div> = rows.collect();
     let body = scroller(id, 256., None, place, window, cx)
-        .px(px(10.))
-        .py(px(6.))
+        .px(dp(10.))
+        .py(dp(6.))
         .text_color(theme.foreground.opacity(0.9))
         .children(rows);
     framed(theme)
         .font_family(mono_font())
-        .text_size(CODE)
-        .line_height(LINE)
+        .text_size(code_size())
+        .line_height(line_height())
         .child(
             div()
                 .flex()
@@ -638,8 +711,8 @@ fn read(
                 .gap_2()
                 .border_b_1()
                 .border_color(theme.border.opacity(0.6))
-                .px(px(10.))
-                .py(px(6.))
+                .px(dp(10.))
+                .py(dp(6.))
                 .child(path(&display_path(&excerpt.path, root), theme))
                 .children(range.map(|range| {
                     div()
@@ -653,8 +726,8 @@ fn read(
             div()
                 .border_t_1()
                 .border_color(theme.border.opacity(0.6))
-                .px(px(10.))
-                .py(px(6.))
+                .px(dp(10.))
+                .py(dp(6.))
                 .text_color(theme.muted_foreground)
                 .child(note)
         }))
@@ -695,8 +768,8 @@ fn matches(
     let text = |element: gpui_kit::Stateful<Div>| {
         element
             .font_family(mono_font())
-            .text_size(CODE)
-            .line_height(LINE)
+            .text_size(code_size())
+            .line_height(line_height())
     };
     let list = text(scroller(id, 384., None, place, window, cx));
     if found.files.iter().all(|(_, hits)| hits.is_empty()) {
@@ -720,8 +793,8 @@ fn matches(
         let width = number_width(last, window);
         div()
             .min_w_0()
-            .px(px(10.))
-            .py(px(6.))
+            .px(dp(10.))
+            .py(dp(6.))
             .when(at > 0, |file| {
                 file.border_t_1().border_color(theme.border.opacity(0.6))
             })
@@ -736,7 +809,7 @@ fn matches(
                             div()
                                 .flex_none()
                                 .text_color(theme.muted_foreground.opacity(0.6))
-                                .child(format!("{} matches", lines.len())),
+                                .child(tr!("{count} matches", count = lines.len())),
                         )
                     })
                     .children(inline.clone().map(|note| {
@@ -747,7 +820,7 @@ fn matches(
                     })),
             )
             .when(!lines.is_empty(), |file| {
-                file.child(div().mt(px(2.)).children(lines.iter().map(|hit| {
+                file.child(div().mt(dp(2.)).children(lines.iter().map(|hit| {
                     let styles = marks(&hit.text, found.pattern.as_ref(), ink, mark);
                     div()
                         .flex()
@@ -766,6 +839,7 @@ fn matches(
                                 .flex_1()
                                 .min_w_0()
                                 .line_clamp(3)
+                                .text_ellipsis()
                                 .text_color(theme.muted_foreground)
                                 .child(StyledText::new(hit.text.clone()).with_highlights(styles)),
                         )
@@ -774,7 +848,7 @@ fn matches(
             .when(inline.is_none() && !notes.is_empty(), |file| {
                 file.child(
                     div()
-                        .mt(px(2.))
+                        .mt(dp(2.))
                         .text_color(theme.muted_foreground)
                         .child(notes.join("\n")),
                 )
@@ -800,13 +874,13 @@ impl Panel {
             Frame::Thoughts => {
                 let follows = self.follows.then_some(4.);
                 div()
-                    .ml(px(28.))
+                    .ml(dp(28.))
                     .child(
                         scroller(id, 384., follows, place, window, cx)
-                            .px(px(2.))
+                            .px(dp(2.))
                             .py_1()
                             .text_sm()
-                            .line_height(px(22.75))
+                            .line_height(dp(22.75))
                             .child(div().flex().flex_col().gap_3().children(parts)),
                     )
                     .into_any_element()
@@ -815,23 +889,23 @@ impl Panel {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .ml(px(30.))
+                .ml(dp(30.))
                 .mt_2()
                 .children(parts)
                 .into_any_element(),
             frame => div()
                 .flex()
                 .flex_col()
-                .gap(px(if frame == Frame::Compact { 4. } else { 6. }))
-                .ml(px(30.))
+                .gap(dp(if frame == Frame::Compact { 4. } else { 6. }))
+                .ml(dp(30.))
                 .map(|panel| match frame {
-                    Frame::Compact => panel.my(px(2.)),
-                    _ => panel.mt(px(2.)).mb(px(6.)).pb_2(),
+                    Frame::Compact => panel.my(dp(2.)),
+                    _ => panel.mt(dp(2.)).mb(dp(6.)).pb_2(),
                 })
                 .when(count == 0, Styled::hidden)
                 .font_family(mono_font())
-                .text_size(CODE)
-                .line_height(LINE)
+                .text_size(code_size())
+                .line_height(line_height())
                 .children(parts)
                 .into_any_element(),
         }
@@ -899,7 +973,7 @@ impl Part {
                             div()
                                 .italic()
                                 .text_color(ink)
-                                .child("Earlier output not shown"),
+                                .child(t("Earlier output not shown")),
                         )
                     })
                     .child(text)
@@ -950,7 +1024,7 @@ impl Part {
                 .into_any_element(),
             Self::Exit(code) => div()
                 .text_color(theme.destructive)
-                .child(format!("exit {code}"))
+                .child(tr!("exit {}", _ = code))
                 .into_any_element(),
             Self::Read(excerpt) => read(id, &excerpt, root, place, window, cx),
             Self::Edit(counts, call) => {
@@ -976,7 +1050,7 @@ impl Part {
                         outline_button(
                             SharedString::from(format!("{id}/diff")),
                             None,
-                            "Open diff",
+                            t("Open diff"),
                             true,
                             theme,
                         )
@@ -997,13 +1071,54 @@ impl Part {
                 .flex_col()
                 .gap_1()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(question)
                 .when(!answer.is_empty(), |pair| {
                     pair.child(div().ml_3().child(answer))
                 })
                 .into_any_element(),
+            Self::Attached(files) => {
+                let theme = theme.clone();
+                let server = place.session.read(cx).key;
+                let mut row = div().flex().flex_wrap().gap_2();
+                for (nth, (name, is_image, resource)) in files.into_iter().enumerate() {
+                    let id = SharedString::from(format!("{id}/file-{nth}"));
+                    let source = Source::asset(server, &resource);
+                    let (shown, label) = (source.clone(), name.clone());
+                    let open = move |cx: &mut App| {
+                        pictures::open(vec![(shown.clone(), label.clone())], &shown, cx);
+                    };
+                    row = row.child(if is_image {
+                        pictures::framed(id, Some(&source), &name, 80., open, &theme, window, cx)
+                    } else {
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(name)
+                            .into_any_element()
+                    });
+                }
+                row.into_any_element()
+            }
+            Self::Pictures(pictures) => {
+                let theme = theme.clone();
+                let server = place.session.read(cx).key;
+                let sources: Vec<(Source, String)> = pictures
+                    .iter()
+                    .map(|of| (Source::asset(server, of), t("Tool output image").to_owned()))
+                    .collect();
+                let mut column = div().flex().flex_col().items_start().gap(dp(6.));
+                for (nth, (source, name)) in sources.iter().enumerate() {
+                    let id = SharedString::from(format!("{id}/picture-{nth}"));
+                    let (all, own) = (sources.clone(), source.clone());
+                    let open = move |cx: &mut App| pictures::open(all.clone(), &own, cx);
+                    let shown =
+                        pictures::framed(id, Some(source), name, 256., open, &theme, window, cx);
+                    column = column.child(shown);
+                }
+                column.into_any_element()
+            }
         }
     }
 }
@@ -1043,7 +1158,7 @@ fn links_of(
                 title
                     .cursor_pointer()
                     .hover(Styled::underline)
-                    .child(icon("external-link", px(12.), theme.foreground))
+                    .child(icon("external-link", dp(12.), theme.foreground))
                     .on_click(move |_, _, cx| cx.open_url(&url))
             });
         div().child(div().flex().child(title)).children(
@@ -1053,10 +1168,10 @@ fn links_of(
     div()
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(dp(6.))
         .font_family(crate::prefs::ui_font())
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .children(links.into_iter().enumerate().map(one))
         .into_any_element()
 }

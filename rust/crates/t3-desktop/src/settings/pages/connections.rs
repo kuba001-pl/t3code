@@ -3,11 +3,13 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::shell::ServerKey;
 
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Machine;
 use crate::session::grants::Grants;
 use crate::settings::widgets::{self, Row};
@@ -136,38 +138,44 @@ pub(super) fn permissions(
 ) -> AnyElement {
     let muted = theme.muted_foreground;
     let machine = view.host.read(cx).machine(key);
-    let panel = div().py_3().text_xs().line_height(px(16.));
+    let panel = div().py_3().text_xs().line_height(dp(16.));
     let refusal = if !machine.is_connected() {
-        Some("Connect to this environment to view this session’s permissions.")
+        Some(t(
+            "Connect to this environment to view this session’s permissions.",
+        ))
     } else {
         match &machine.grants {
             grants if grants.is_signed_in() => None,
-            Grants::Known(_) => {
-                Some("This environment did not accept your session. Reconnect to try again.")
-            }
-            Grants::Failed => Some("Could not verify your permissions. Retrying automatically."),
-            Grants::Unknown => Some("Checking permissions…"),
+            Grants::Known(_) => Some(t(
+                "This environment did not accept your session. Reconnect to try again.",
+            )),
+            Grants::Failed => Some(t(
+                "Could not verify your permissions. Retrying automatically.",
+            )),
+            Grants::Unknown => Some(t("Checking permissions…")),
         }
     };
     if let Some(message) = refusal {
         return panel.text_color(muted).child(message).into_any_element();
     }
     let note = if route_context {
-        "These permissions apply to your active route. Other routes may have different permissions."
+        t(
+            "These permissions apply to your active route. Other routes may have different permissions.",
+        )
     } else {
-        "These permissions apply to this client’s current connection."
+        t("These permissions apply to this client’s current connection.")
     };
     let scopes = SCOPES.iter().map(|(scope, title, _)| {
         let state = if machine.may(scope) {
-            "Allowed"
+            crate::i18n::meaning(0x1c68_3ad0_ce11_16f0, "Allowed")
         } else {
-            "Not granted"
+            t("Not granted")
         };
         div()
             .flex()
             .justify_between()
             .gap_3()
-            .child(div().text_color(theme.foreground).child(*title))
+            .child(div().text_color(theme.foreground).child(t(title)))
             .child(div().flex_none().text_color(muted).child(state))
     });
     panel
@@ -201,11 +209,12 @@ fn preview_tunnel(
     let locked = (policy["lockedSettings"].as_array())
         .is_some_and(|locked| locked.iter().any(|path| path == SETTING));
     let managed = if denied {
-        Some(format!(
-            "{organization}'s policy does not allow opening this machine's local servers on other devices."
+        Some(tr!(
+            "{organization}'s policy does not allow opening this machine's local servers on other devices.",
+            organization
         ))
     } else {
-        locked.then(|| format!("Managed by {organization}."))
+        locked.then(|| tr!("Managed by {organization}.", organization))
     };
     let on = !denied && machine.server_settings[SETTING] != false;
     let disabled = !can_write || managed.is_some();
@@ -218,8 +227,8 @@ fn preview_tunnel(
         Some(reason) => switch.tip(reason).into_any_element(),
         None => switch.into_any_element(),
     };
-    Row::new("Preview tunnel")
-        .description("Lets other devices open this machine's local servers: browser tabs loaded on the device, Open on this device, and port forwarding. Off: browser tabs stream from this machine.")
+    Row::new(t("Preview tunnel"))
+        .description(t("Lets other devices open this machine's local servers: browser tabs loaded on the device, Open on this device, and port forwarding. Off: browser tabs stream from this machine."))
         .control(switch)
         .render(theme)
 }
@@ -250,7 +259,7 @@ pub fn access(
         widgets::outline_button(id, None, label, false, theme).on_click(move |_, _, cx| {
             cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
             crate::toast::show(
-                crate::toast::Toast::new(crate::toast::Kind::Success, "Copied"),
+                crate::toast::Toast::new(crate::toast::Kind::Success, t("Copied")),
                 cx,
             );
         })
@@ -262,35 +271,35 @@ pub fn access(
         _ => "",
     };
     let network = match policy {
-        "remote-reachable" => {
-            "Remote access is already configured. Change network exposure where the server starts."
-        }
+        "remote-reachable" => t(
+            "Remote access is already configured. Change network exposure where the server starts.",
+        ),
         "loopback-browser" => {
-            "Only this machine can connect. Restart with a non-loopback host for remote pairing."
+            t("Only this machine can connect. Restart with a non-loopback host for remote pairing.")
         }
-        _ => "Network exposure information is unavailable.",
+        _ => t("Network exposure information is unavailable."),
     };
     let exposure = matches!(policy, "remote-reachable" | "loopback-browser").then(|| {
         widgets::switch("network-access", policy == "remote-reachable", true, theme).tip(
-            "Network exposure changes restart the backend and must be controlled where the server process is launched.",
+            t("Network exposure changes restart the backend and must be controlled where the server process is launched."),
         )
     });
     let mut rows = Vec::new();
     if maintains {
         rows.push(
-            Row::new("Version")
+            Row::new(t("Version"))
                 .description(format!("{version} · {base}"))
                 .control(
                     div()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
-                        .child("Up to date"),
+                        .child(t("Up to date")),
                 )
                 .render(theme),
         );
         rows.push(
-            Row::new("Network access")
+            Row::new(t("Network access"))
                 .description(network)
                 .control(div().children(exposure))
                 .render(theme),
@@ -298,11 +307,12 @@ pub fn access(
     }
     if let Some(mcp_url) = mcp_url.filter(|_| own) {
         rows.push(
-            Row::new("MCP URL")
-                .description(format!(
-                    "Give this URL to an agent running on this machine: {mcp_url}"
+            Row::new(t("MCP URL"))
+                .description(tr!(
+                    "Give this URL to an agent running on this machine: {url}",
+                    url = mcp_url
                 ))
-                .control(copy("copy-mcp-url", "Copy", mcp_url))
+                .control(copy("copy-mcp-url", t("Copy"), mcp_url))
                 .render(theme),
         );
     }
@@ -318,8 +328,8 @@ pub fn access(
                     .id("access-permissions-toggle")
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .h(px(44.))
+                    .gap_2()
+                    .h(dp(44.))
                     .px_4()
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
@@ -328,14 +338,14 @@ pub fn access(
                     .on_click(
                         cx.listener(|this, _, _, cx| this.toggle_fold("access-permissions", cx)),
                     )
-                    .child("Permissions")
+                    .child(t("Permissions"))
                     .child(icon(
                         if open {
                             "chevron-down"
                         } else {
                             "chevron-right"
                         },
-                        px(12.),
+                        dp(12.),
                         theme.muted_foreground,
                     )),
             )
@@ -358,15 +368,13 @@ pub fn access(
                 .or_else(|| value["clientSessions"].as_array())
                 .map_or(0, Vec::len);
             let links = visible_pairing_links(value).count();
-            let mut summary = if count == 1 {
-                "1 client".to_owned()
-            } else {
-                format!("{count} clients")
-            };
+            let mut summary = tr!("{count} clients", count);
             match links {
                 0 => {}
-                1 => summary.push_str(" · 1 pairing link"),
-                n => summary.push_str(&format!(" · {n} pairing links")),
+                count => {
+                    summary.push_str(" · ");
+                    summary.push_str(&tr!("{count} pairing links", count));
+                }
             }
             summary
         }
@@ -379,7 +387,7 @@ pub fn access(
         .flex()
         .items_center()
         .gap_2()
-        .h(px(44.))
+        .h(dp(44.))
         .px_4()
         .cursor_pointer()
         .on_click(cx.listener(|this, _, _, cx| this.toggle_fold("access-clients", cx)))
@@ -389,7 +397,7 @@ pub fn access(
             } else {
                 "chevron-right"
             },
-            px(16.),
+            dp(16.),
             theme.muted_foreground,
         ))
         .child(
@@ -397,7 +405,7 @@ pub fn access(
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
-                .child("Authorized clients"),
+                .child(t("Authorized clients")),
         )
         .child(
             div()
@@ -409,23 +417,26 @@ pub fn access(
     let actions = |header: gpui_kit::Stateful<gpui_kit::Div>| {
         header
             .child(
-                widgets::outline_button(
+                widgets::outline_button_with(
                     "access-mcp",
-                    Some("plug"),
-                    "Use in another app (MCP)",
+                    Some(icon("plug", dp(12.), theme.muted_foreground).into_any_element()),
+                    t("Use in another app (MCP)"),
                     true,
                     theme,
                 )
-                .opacity(0.64),
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    super::wizard::open(this, "mcp-in-another-app", cx);
+                })),
             )
             .child(
                 widgets::outline_button(
                     "access-revoke",
                     None,
                     if revoking_others {
-                        "Revoking…"
+                        t("Revoking…")
                     } else {
-                        "Revoke others"
+                        t("Revoke others")
                     },
                     true,
                     theme,
@@ -437,7 +448,7 @@ pub fn access(
                         this,
                         "/api/auth/clients/revoke-others",
                         json!({}),
-                        "Could not revoke other clients",
+                        t("Could not revoke other clients"),
                         "others".into(),
                         cx,
                     );
@@ -449,18 +460,20 @@ pub fn access(
                     .id("access-create-link")
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .h(px(24.))
+                    .gap(dp(6.))
+                    .h(dp(24.))
                     .px_2()
-                    .rounded(px(8.))
+                    .rounded(dp(8.))
                     .bg(theme.primary)
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.primary_foreground)
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .child(icon("plus", px(12.), theme.primary_foreground))
-                    .child("Create link")
+                    .child(
+                        icon("plus", dp(12.), theme.primary_foreground).mx(dp(widgets::ICON_INSET)),
+                    )
+                    .child(t("Create link"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         super::wizard::open(this, "create-pairing-link", cx);
@@ -469,7 +482,7 @@ pub fn access(
     };
     let header = header.when(can_write, actions);
     let rows = if clients_open && !can_read {
-        let note = "This connection can create access links but cannot view authorized clients.";
+        let note = t("This connection can create access links but cannot view authorized clients.");
         vec![
             div()
                 .px_4()
@@ -487,7 +500,7 @@ pub fn access(
     let authorized = div()
         .flex()
         .flex_col()
-        .rounded(px(12.))
+        .rounded(dp(12.))
         .border_1()
         .border_color(widgets::fade(theme.border, 0.6))
         .bg(widgets::fade(theme.card, 0.4))
@@ -533,13 +546,13 @@ fn access_picker(
     let label = host.distinct_label(host.machine(shown));
     let trigger = widgets::select_trigger(ID, None, label, 0., theme)
         .w_auto()
-        .max_w(px(288.))
+        .max_w(dp(288.))
         .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(ID, cx)));
     let open = view.open_menu.as_deref() == Some(ID);
     let popup = open.then(|| {
         let rows = machines.into_iter().map(|machine| {
             let key = machine.key;
-            let lead = icon(machine.icon(), px(14.), theme.foreground).into_any_element();
+            let lead = icon(machine.icon(), dp(14.), theme.foreground).into_any_element();
             let label = host.distinct_label(machine);
             widgets::menu_item(
                 ("access-of", key as usize),
@@ -555,7 +568,7 @@ fn access_picker(
                     .flex_none()
                     .text_xs()
                     .text_color(muted)
-                    .child("Offline")
+                    .child(t("Offline"))
             }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_menu = None;
@@ -563,7 +576,7 @@ fn access_picker(
             }))
         });
         gpui_kit::deferred(
-            div().absolute().top(px(32.)).left_0().child(
+            div().absolute().top(dp(32.)).left_0().child(
                 crate::menu::surface(theme)
                     .id("access-environment-popup")
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
@@ -576,11 +589,11 @@ fn access_picker(
         div()
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(dp(6.))
             .px_4()
             .text_sm()
             .text_color(muted)
-            .child(div().flex_none().child("Showing access for"))
+            .child(div().flex_none().child(t("Showing access for")))
             .child(div().relative().child(trigger).children(popup))
             .into_any_element(),
     )
@@ -631,10 +644,8 @@ fn scope_count(record: &Value, theme: &Theme) -> gpui_kit::Div {
     } else {
         &record["scopes"]
     };
-    let label = match scopes.as_array().map_or(0, Vec::len) {
-        1 => "1 scope".to_owned(),
-        n => format!("{n} scopes"),
-    };
+    let count = scopes.as_array().map_or(0, Vec::len);
+    let label = tr!("{count} scopes", count);
     div()
         .underline()
         .text_decoration_color(theme.border)
@@ -646,10 +657,10 @@ fn status_dot(color: gpui_kit::Hsla) -> gpui_kit::Div {
     div()
         .flex()
         .flex_none()
-        .size(px(12.))
+        .size(dp(12.))
         .items_center()
         .justify_center()
-        .child(div().size(px(8.)).rounded_full().bg(color))
+        .child(div().size(dp(8.)).rounded_full().bg(color))
 }
 
 fn meta_line(bits: Vec<String>, record: &Value, theme: &Theme) -> gpui_kit::Div {
@@ -720,11 +731,11 @@ fn pairing_url(server_url: &str, credential: &str) -> Option<String> {
 /// `formatExpiresInLabel`.
 fn expires_in_label(diff_ms: i64) -> String {
     if diff_ms <= 0 {
-        return "Expired".into();
+        return t("Expired").into();
     }
     let total = diff_ms / 1000;
     if total < 5 {
-        return "Expires in a moment".into();
+        return t("Expires in a moment").into();
     }
     let (days, hours, minutes, seconds) = (
         total / 86_400,
@@ -737,7 +748,7 @@ fn expires_in_label(diff_ms: i64) -> String {
         .filter(|(value, _)| *value > 0)
         .map(|(value, unit)| format!("{value}{unit}"))
         .collect();
-    format!("Expires in {}", parts.join(" "))
+    tr!("Expires in {duration}", duration = parts.join(" "))
 }
 
 /// `useNowSecond` while a pairing link is listed: its countdown ticks and it drops at expiry.
@@ -809,7 +820,10 @@ fn pairing_link_row(
     let id = link["id"].as_str().unwrap_or_default().to_owned();
     let expires_in = expires_in_label(expires.map_or(0, |at| at - now));
     let revoking = busy == Some(id.as_str());
-    let label = link["label"].as_str().unwrap_or("Pairing link").to_owned();
+    let label = link["label"]
+        .as_str()
+        .unwrap_or(t("Pairing link"))
+        .to_owned();
     let credential = view
         .scratch
         .get(CREDENTIALS)
@@ -825,8 +839,8 @@ fn pairing_link_row(
     let copied = view.scratch.get(COPIED).and_then(Value::as_str);
     let note = |text: &'static str| {
         div()
-            .text_size(px(11.))
-            .line_height(px(16.))
+            .text_size(dp(11.))
+            .line_height(dp(16.))
             .text_color(theme.muted_foreground.opacity(0.7))
             .child(text)
     };
@@ -838,7 +852,7 @@ fn pairing_link_row(
             widgets::outline_button(
                 SharedString::from(format!("access-link-share-{id}")),
                 Some("qr-code"),
-                "Share",
+                t("Share"),
                 true,
                 theme,
             )
@@ -850,7 +864,11 @@ fn pairing_link_row(
             widgets::outline_button(
                 SharedString::from(format!("access-link-code-{id}")),
                 copied_icon(is_copied),
-                if is_copied { "Copied" } else { "Copy code" },
+                if is_copied {
+                    t("Copied")
+                } else {
+                    t("Copy code")
+                },
                 true,
                 theme,
             )
@@ -862,7 +880,11 @@ fn pairing_link_row(
         widgets::outline_button(
             SharedString::from(format!("access-link-revoke-{id}")),
             None,
-            if revoking { "Revoking…" } else { "Revoke" },
+            if revoking {
+                t("Revoking…")
+            } else {
+                crate::i18n::meaning(0xc363_4a39_f8c0_33a6, "Revoke")
+            },
             true,
             theme,
         )
@@ -872,7 +894,7 @@ fn pairing_link_row(
                 this,
                 "/api/auth/pairing-links/revoke",
                 json!({ "id": revoke_id }),
-                "Could not revoke the pairing link",
+                t("Could not revoke pairing link"),
                 revoke_id.clone(),
                 cx,
             );
@@ -884,18 +906,18 @@ fn pairing_link_row(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .child(status_dot(theme.warning))
                 .child(label),
         )
         .description_element(meta_line(vec![expires_in], link, theme))
         .control(controls);
     if credential.is_none() {
-        row = row.status(note("Create a new link to share from this client."));
+        row = row.status(note(t("Create a new link to share from this client.")));
     } else if share_url.is_none() {
-        row = row.status(note(
+        row = row.status(note(t(
             "Copy the token and pair from another client using this backend's reachable host.",
-        ));
+        )));
     }
     let row = row.render(theme);
     let (Some(url), Some(code), true) = (share_url, credential, share_open) else {
@@ -908,7 +930,7 @@ fn pairing_link_row(
         widgets::ghost_button(
             SharedString::from(id),
             copied_icon(copied),
-            Some(if copied { "Copied" } else { label }.into()),
+            Some(if copied { t("Copied") } else { label }.into()),
             24.,
             theme,
         )
@@ -938,9 +960,9 @@ fn pairing_link_row(
                         .items_center()
                         .gap_2()
                         .w_full()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .rounded(px(8.))
+                        .px(dp(10.))
+                        .py(dp(6.))
+                        .rounded(dp(8.))
                         .border_1()
                         .border_color(widgets::fade(theme.border, 0.6))
                         .bg(theme.muted.opacity(0.3))
@@ -950,23 +972,29 @@ fn pairing_link_row(
                                 .min_w_0()
                                 .truncate()
                                 .font_family(crate::prefs::mono_font())
-                                .text_size(px(11.))
-                                .line_height(px(16.))
+                                .text_size(dp(11.))
+                                .line_height(dp(16.))
                                 .text_color(theme.muted_foreground)
                                 .child(url),
                         )
                         .child(
-                            ghost(format!("access-link-copy-{id}"), link_copied, "Copy link")
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                            ghost(
+                                format!("access-link-copy-{id}"),
+                                link_copied,
+                                t("Copy link"),
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
                                     copy(this, link_value.clone(), cx);
-                                })),
+                                },
+                            )),
                         ),
                 )
                 .child(
                     ghost(
                         format!("access-link-copy-code-{id}"),
                         code_copied,
-                        "Copy code only",
+                        t("Copy code only"),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| copy(this, code.clone(), cx))),
                 ),
@@ -975,7 +1003,7 @@ fn pairing_link_row(
             div()
                 .flex_none()
                 .p_3()
-                .rounded(px(12.))
+                .rounded(dp(12.))
                 .bg(gpui_kit::white())
                 .child(crate::qr::element(code, 168., 1, gpui_kit::black()))
         }));
@@ -1020,10 +1048,10 @@ fn access_rows(
         let meta = &client["client"];
         let text = |key: &str| meta[key].as_str().filter(|value| !value.is_empty());
         let device = match text("deviceType") {
-            Some("desktop") => Some("Desktop"),
-            Some("mobile") => Some("Mobile"),
-            Some("tablet") => Some("Tablet"),
-            Some("bot") => Some("Bot"),
+            Some("desktop") => Some(crate::i18n::meaning(0x6926_af8e_f81a_a40a, "Desktop")),
+            Some("mobile") => Some(crate::i18n::meaning(0xe291_3823_3134_f2b1, "Mobile")),
+            Some("tablet") => Some(t("Tablet")),
+            Some("bot") => Some(t("Bot")),
             _ => None,
         };
         let bits: Vec<String> = [device, text("os"), text("browser"), text("ipAddress")]
@@ -1046,7 +1074,7 @@ fn access_rows(
         let title = div()
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(dp(6.))
             .child(status_dot(if live {
                 success
             } else {
@@ -1057,16 +1085,16 @@ fn access_rows(
                 title.child(
                     div()
                         .px_1()
-                        .py(px(2.))
-                        .rounded(px(6.))
+                        .py(dp(2.))
+                        .rounded(dp(6.))
                         .border_1()
                         .border_color(widgets::fade(theme.border, 0.5))
                         .bg(theme.muted.opacity(0.5))
-                        .text_size(px(10.))
-                        .line_height(px(12.))
+                        .text_size(dp(10.))
+                        .line_height(dp(12.))
                         .font_weight(FontWeight::NORMAL)
                         .text_color(theme.muted_foreground.opacity(0.8))
-                        .child("This device"),
+                        .child(t("This device")),
                 )
             });
         let mut row = Row::new(label)
@@ -1079,7 +1107,11 @@ fn access_rows(
                 widgets::outline_button(
                     SharedString::from(format!("access-client-revoke-{session_id}")),
                     None,
-                    if revoking { "Revoking…" } else { "Revoke" },
+                    if revoking {
+                        t("Revoking…")
+                    } else {
+                        crate::i18n::meaning(0xc363_4a39_f8c0_33a6, "Revoke")
+                    },
                     true,
                     theme,
                 )
@@ -1089,7 +1121,7 @@ fn access_rows(
                         this,
                         "/api/auth/clients/revoke",
                         json!({ "sessionId": revoke_id }),
-                        "Could not revoke the client",
+                        t("Could not revoke client access"),
                         revoke_id.clone(),
                         cx,
                     );
@@ -1105,7 +1137,7 @@ fn access_rows(
                 .py_3()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("No pairing links or client sessions.")
+                .child(t("No pairing links or client sessions."))
                 .into_any_element(),
         );
     }

@@ -1000,7 +1000,7 @@ fn merge_settings(current: &mut Map<String, Value>, patch: Map<String, Value>) {
     for (key, value) in patch {
         match (current.get_mut(&key), value) {
             (Some(Value::Object(existing)), Value::Object(value)) => {
-                merge_settings(existing, value)
+                merge_settings(existing, value);
             }
             (_, value) => {
                 current.insert(key, value);

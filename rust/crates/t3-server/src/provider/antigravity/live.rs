@@ -414,6 +414,9 @@ pub(in super::super) struct Opening<'a> {
     pub relaunch: bool,
 }
 
+/// Why no session opened, with the agent that said so.
+type NotOpened = Box<(Option<Arc<AcpClient>>, StartError)>;
+
 struct Agent {
     launched: Launched,
     killer: KillOnDrop,
@@ -426,7 +429,7 @@ async fn start(
     instance: &Instance,
     flavor: &mut Flavor,
     opening: &Opening<'_>,
-) -> Result<Agent, (Option<Arc<AcpClient>>, StartError)> {
+) -> Result<Agent, NotOpened> {
     let launch = Launch {
         cwd: Path::new(opening.cwd),
         env: Some(&opening.env),
@@ -435,7 +438,7 @@ async fn start(
     let launched = instance
         .launch(&launch, None)
         .await
-        .map_err(|error| (None, error))?;
+        .map_err(|error| Box::new((None, error)))?;
     let killer = KillOnDrop(Some(launched.client.clone()));
     let params = flavor.initialize_params();
     let ready = async {
@@ -447,7 +450,7 @@ async fn start(
     };
     let initialize = ready
         .await
-        .map_err(|error| (Some(launched.client.clone()), error))?;
+        .map_err(|error| Box::new((Some(launched.client.clone()), error)))?;
     let capabilities = &initialize["agentCapabilities"];
     let appends = capabilities["_meta"]["antigravity"]["systemPrompt"]["append"] == true;
     flavor.session_meta = appends.then(|| {
@@ -486,7 +489,7 @@ impl Agent {
         flavor: &Flavor,
         opening: &Opening<'_>,
         resume: Option<&str>,
-    ) -> Result<Value, (Option<Arc<AcpClient>>, StartError)> {
+    ) -> Result<Value, NotOpened> {
         let (method, params) = match resume {
             Some(id) => (
                 "session/resume",
@@ -498,16 +501,16 @@ impl Agent {
         instance
             .session(&self.launched.client, &self.initialize, method, params)
             .await
-            .map_err(|error| (Some(self.launched.client.clone()), error))
+            .map_err(|error| Box::new((Some(self.launched.client.clone()), error)))
     }
 }
 
-fn session_id(setup: &Value) -> Result<String, (Option<Arc<AcpClient>>, StartError)> {
+fn session_id(setup: &Value) -> Result<String, NotOpened> {
     str_field(setup, "sessionId")
         .map(str::to_owned)
         .ok_or_else(|| {
             let error = StartError::transport("session/new", "session/new returned no sessionId");
-            (None, error)
+            Box::new((None, error))
         })
 }
 
@@ -558,7 +561,8 @@ pub(in super::super) async fn open(
         if let Some(id) = opening.resume.as_deref().filter(|_| !opening.relaunch) {
             match agent.session(&instance, flavor, &opening, Some(id)).await {
                 Ok(setup) => return Ok((agent, id.to_owned(), setup, true)),
-                Err((client, error)) => {
+                Err(failure) => {
+                    let (client, error) = *failure;
                     // The native session no longer loads: a new agent shows that the provider
                     // works at all, and the run goes on in a fresh session.
                     lost = Some(describe(client.as_deref(), error).await);
@@ -578,14 +582,17 @@ pub(in super::super) async fn open(
                 let resumed = match resumed {
                     Ok(resumed) => resumed,
                     // The run goes on in a fresh session (`recoverLostNativeSession`).
-                    Err((
-                        client,
-                        error @ (StartError::Exited(_)
-                        | StartError::Acp {
-                            error: AcpError::Rpc { .. } | AcpError::Closed,
-                            ..
-                        }),
-                    )) => {
+                    Err(failure)
+                        if matches!(
+                            failure.1,
+                            StartError::Exited(_)
+                                | StartError::Acp {
+                                    error: AcpError::Rpc { .. } | AcpError::Closed,
+                                    ..
+                                }
+                        ) =>
+                    {
+                        let (client, error) = *failure;
                         let ended = !matches!(
                             &error,
                             StartError::Acp {
@@ -614,7 +621,8 @@ pub(in super::super) async fn open(
     let opened = instance
         .sign_in
         .with_process(async {
-            opened.await.map_err(|(client, error)| {
+            opened.await.map_err(|failure: NotOpened| {
+                let (client, error) = *failure;
                 failed_client = client;
                 error
             })

@@ -25,6 +25,8 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use crate::bridge;
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::{Selection, Session, ThreadModel};
 use crate::ui::theme;
 use patch::{Change, FileDiff, Row};
@@ -334,7 +336,7 @@ fn change_of(change_type: Option<&str>, prev: Option<&str>) -> Change {
 impl DiffPanel {
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = session.read(cx).thread.clone();
-        let ref_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search refs..."));
+        let ref_query = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search refs...")));
         let subscriptions = vec![
             cx.observe(&model, |this, _, cx| this.on_thread_changed(cx)),
             cx.observe(&session, |this, _, cx| {
@@ -375,7 +377,7 @@ impl DiffPanel {
             commits: Commits::default(),
             refs: Refs::default(),
             ref_query,
-            list: ListState::new(0, ListAlignment::Top, px(600.)),
+            list: ListState::new(0, ListAlignment::Top, dp(600.)),
             rows: Vec::new(),
             scroll_x: HashMap::new(),
             expansions: HashMap::new(),
@@ -488,11 +490,15 @@ impl DiffPanel {
     pub fn choice(&self, cx: &App) -> Choice {
         self.thread_choice(cx)
             .choice
-            .unwrap_or(match self.default_scope {
-                DefaultScope::Branch => Choice::Branch,
-                DefaultScope::Unstaged => Choice::Unstaged,
-                DefaultScope::LatestTurn => Choice::LatestTurn,
-            })
+            .unwrap_or_else(|| self.default_choice())
+    }
+
+    fn default_choice(&self) -> Choice {
+        match self.default_scope {
+            DefaultScope::Branch => Choice::Branch,
+            DefaultScope::Unstaged => Choice::Unstaged,
+            DefaultScope::LatestTurn => Choice::LatestTurn,
+        }
     }
 
     /// `diffSelection` and `selectedTurn`.
@@ -716,7 +722,7 @@ impl DiffPanel {
             return;
         }
         let Some(client) = self.session.read(cx).client().cloned() else {
-            self.fail(generation, "Not connected.".into(), cx);
+            self.fail(generation, t("Not connected yet.").into(), cx);
             return;
         };
         let (method, payload) = match &resolved {
@@ -780,7 +786,7 @@ impl DiffPanel {
                 .await
                 .map_err(|error| error_text(&error))?;
             if answer["item"].is_null() {
-                return Err("Output is no longer available.".into());
+                return Err(t("Output is no longer available.").into());
             }
             tokio::task::spawn_blocking(move || tool_call::read(&answer["item"], &root, whitespace))
                 .await
@@ -829,7 +835,7 @@ impl DiffPanel {
         let session = self.session.read(cx);
         let project = reference["projectId"].as_str().unwrap_or_default();
         let Some((base, token)) = session.machine_of_project(project).media().cloned() else {
-            self.fail(generation, "Not connected.".into(), cx);
+            self.fail(generation, t("Not connected yet.").into(), cx);
             return;
         };
         let request = bridge::spawn(async move {
@@ -1137,6 +1143,11 @@ impl DiffPanel {
     }
 
     /// `selectScopeValue`.
+    /// `selectDefaultScope`: the thread shows the scope new threads start with.
+    pub fn select_default_scope(&mut self, cx: &mut Context<Self>) {
+        self.select(self.default_choice(), cx);
+    }
+
     pub fn select(&mut self, choice: Choice, cx: &mut Context<Self>) {
         match &choice {
             Choice::Branch => self.default_scope = DefaultScope::Branch,
@@ -1788,7 +1799,7 @@ fn recorded_content<'a>(
 ) -> impl IntoElement {
     let blocks = content.map(|(label, text)| {
         let text = if text.is_empty() {
-            "Empty content.".to_owned()
+            t("Empty content.").to_owned()
         } else {
             text.clone()
         };
@@ -1802,8 +1813,8 @@ fn recorded_content<'a>(
                     .id(*label)
                     .overflow_x_scroll()
                     .font_family(crate::prefs::mono_font())
-                    .text_size(px(11.))
-                    .line_height(px(16.))
+                    .text_size(dp(11.))
+                    .line_height(dp(16.))
                     .map(|block| {
                         if wraps {
                             block
@@ -1827,7 +1838,7 @@ fn recorded_content<'a>(
         .child(
             div()
                 .text_color(theme.muted_foreground)
-                .child("The provider recorded file content without a diff."),
+                .child(t("The provider recorded file content without a diff.")),
         )
         .children(blocks)
 }
@@ -1921,31 +1932,33 @@ impl DiffPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.thread_key(cx).is_none() {
-            return Self::message("Select a thread to inspect turn diffs.", theme);
+            return Self::message(t("Select a thread to inspect turn diffs."), theme);
         }
         let resolved = self.resolved(cx);
         if self.pull_request.is_none()
             && matches!(self.choice(cx), Choice::Turn(_))
             && self.turns.is_empty()
         {
-            return Self::message("No completed turns yet.", theme);
+            return Self::message(t("No completed turns yet."), theme);
         }
         let Some(loaded) = self.loaded.as_ref() else {
-            return Self::message("No patch available for this selection.", theme);
+            return Self::message(t("No patch available for this selection."), theme);
         };
         let loading_label = match &resolved {
-            Resolved::Turn { .. } if self.pull_request.is_some() => "Loading pull request diff...",
-            Resolved::Turn { .. } => "Loading checkpoint diff...",
-            Resolved::ToolCall(_) => "Loading tool call diff...",
+            Resolved::Turn { .. } if self.pull_request.is_some() => {
+                t("Loading pull request diff...")
+            }
+            Resolved::Turn { .. } => t("Loading checkpoint diff..."),
+            Resolved::ToolCall(_) => t("Loading tool call diff..."),
             Resolved::Git {
                 kind: GitKind::Unstaged,
                 ..
-            } => "Loading uncommitted changes...",
+            } => t("Loading uncommitted changes..."),
             Resolved::Git {
                 kind: GitKind::Commit,
                 ..
-            } => "Loading commit...",
-            Resolved::Git { .. } => "Loading changes...",
+            } => t("Loading commit..."),
+            Resolved::Git { .. } => t("Loading changes..."),
         };
         let mut column = div()
             .flex()
@@ -1962,18 +1975,18 @@ impl DiffPanel {
                 .border_color(theme.border.opacity(0.7))
                 .bg(theme.muted.opacity(0.4))
                 .px_3()
-                .py(px(6.))
-                .text_size(px(11.))
-                .line_height(px(16.))
+                .py(dp(6.))
+                .text_size(dp(11.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .child(text)
         };
         if loaded.truncated && !loaded.lazy {
             column = column.child(notice(SharedString::from(
                 if matches!(resolved, Resolved::Git { .. }) && loaded.source.is_some() {
-                    "This preview exceeds the size limit. Changes shown are incomplete. Totals include all changes."
+                    t("This preview exceeds the size limit. Changes shown are incomplete. Totals include all changes.")
                 } else {
-                    "This preview exceeds the size limit. Changes shown are incomplete."
+                    t("This preview exceeds the size limit. Changes shown are incomplete.")
                 },
             )));
         }
@@ -1981,10 +1994,7 @@ impl DiffPanel {
             let (recorded, shown) = (loaded.recorded, loaded.entries.len());
             if shown > 0 && recorded > shown {
                 column = column.child(notice(
-                    format!(
-                        "This tool call changed {recorded} files. The recorded patch omits {} of them.",
-                        recorded - shown
-                    )
+                    tr!("This tool call changed {recorded} files. The recorded patch omits {omitted} of them.", recorded, omitted = recorded - shown)
                     .into(),
                 ));
             }
@@ -2004,13 +2014,13 @@ impl DiffPanel {
                     div().px_3().child(
                         div()
                             .mb_2()
-                            .text_size(px(11.))
+                            .text_size(dp(11.))
                             .text_color(theme.error_foreground.opacity(0.8))
                             .child(error.clone()),
                     ),
                 )
                 .child(Self::message(
-                    "No patch available for this selection.",
+                    t("No patch available for this selection."),
                     theme,
                 ))
                 .into_any_element();
@@ -2024,9 +2034,9 @@ impl DiffPanel {
             return column
                 .child(Self::message(
                     if loaded.empty {
-                        "No net changes in this selection."
+                        t("No net changes in this selection.")
                     } else {
-                        "No patch available for this selection."
+                        t("No patch available for this selection.")
                     },
                     theme,
                 ))
@@ -2035,11 +2045,7 @@ impl DiffPanel {
         let shown = self.shown_entries(cx);
         if shown.is_empty() {
             let count = self.test_file_count();
-            let label = if count == 1 {
-                "1 test file hidden".to_owned()
-            } else {
-                format!("{count} test files hidden")
-            };
+            let label = tr!("{count} test files hidden", count);
             return column
                 .child(
                     div()
@@ -2061,7 +2067,7 @@ impl DiffPanel {
                                 .text_color(theme.foreground)
                                 .font_weight(FontWeight::MEDIUM)
                                 .hover(Styled::underline)
-                                .child("Show test files")
+                                .child(t("Show test files"))
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.set_hide_tests(false, cx)),
                                 ),

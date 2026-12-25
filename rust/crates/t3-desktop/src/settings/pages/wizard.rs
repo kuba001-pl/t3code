@@ -9,9 +9,10 @@ use gpui_kit::{
 };
 use serde_json::Value;
 
+use crate::prefs::dp;
 use crate::settings::SettingsView;
 use crate::settings::widgets;
-use crate::theme::{RADIUS, RADIUS_2XL, Theme};
+use crate::theme::{Theme, radius, radius_2xl};
 use crate::ui::icon;
 
 /// Opens a dialog by kind, kept in `view.scratch["dialog"]`.
@@ -26,8 +27,12 @@ pub fn close(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
         return;
     }
     view.links.close();
+    view.rows = super::row_layout::Editor::default();
     view.scratch.retain(|key, _| !key.starts_with("dialog"));
     view.inputs.retain(|key, _| !key.starts_with("dialog-"));
+    if view.alone {
+        cx.emit(crate::settings::SettingsEvent::Close);
+    }
     cx.notify();
 }
 
@@ -48,6 +53,7 @@ pub fn overlay(
     let kind = kind(view)?;
     let card = match kind.as_str() {
         "add-provider" => super::add_provider::render(view, theme, window, cx),
+        super::row_layout::DIALOG => super::row_layout::dialog(view, theme, window, cx),
         "theme-remove" => super::theme_collection::remove_dialog(view, theme, cx),
         other => super::dialogs::render(other, view, theme, window, cx)?,
     };
@@ -72,7 +78,7 @@ pub fn overlay(
                         return;
                     }
                     cx.stop_propagation();
-                    if this.open_menu.take().is_some() {
+                    if this.rows.cancel(cx) || this.open_menu.take().is_some() {
                         cx.notify();
                     } else {
                         close(this, cx);
@@ -134,9 +140,9 @@ pub fn alert_card(
         .flex()
         .flex_col()
         .w_full()
-        .max_w(px(max_width))
+        .max_w(dp(max_width))
         .max_h_full()
-        .rounded(RADIUS_2XL)
+        .rounded(radius_2xl())
         .border_1()
         .border_color(border)
         // `dialog-glass` over the dimmed page reads as the background.
@@ -169,7 +175,7 @@ pub fn header(
         .child(
             div()
                 .text_xl()
-                .line_height(px(27.5))
+                .line_height(dp(28.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
                 .child(title.to_owned()),
@@ -177,7 +183,7 @@ pub fn header(
         .children(description.map(|description| {
             div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(description)
         }))
@@ -205,9 +211,10 @@ pub fn steps<T: 'static>(
     div()
         .flex()
         .gap_1()
-        // `ring-1` draws inside the box; the 1px border takes it out of the padding.
-        .p(px(3.))
-        .rounded(px(12.))
+        // `ring-1` lies outside the box.
+        .m(px(-1.))
+        .p_1()
+        .rounded(dp(12.))
         .border_1()
         .border_color(ring)
         .bg(if dark {
@@ -223,7 +230,8 @@ pub fn steps<T: 'static>(
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(20.))
+                .size(dp(20.) + px(2.))
+                .m(px(-1.))
                 .rounded_full()
                 .border_1()
                 .text_sm()
@@ -233,7 +241,7 @@ pub fn steps<T: 'static>(
                         badge
                             .bg(theme.primary)
                             .border_color(theme.primary)
-                            .child(icon("check", px(16.), theme.primary_foreground))
+                            .child(icon("check", dp(16.), theme.primary_foreground))
                     } else if active {
                         badge
                             .bg(widgets::fade(theme.primary, 0.1))
@@ -265,9 +273,9 @@ pub fn steps<T: 'static>(
                 .min_w_0()
                 .items_center()
                 .gap_2()
-                .px(px(9.))
-                .py(px(7.))
-                .rounded(px(8.))
+                .px(dp(9.))
+                .py(dp(7.))
+                .rounded(dp(8.))
                 .border_1()
                 .when(active, |step| step.bg(theme.card).border_color(ring))
                 .when(!active, |step| {
@@ -286,7 +294,7 @@ pub fn steps<T: 'static>(
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if active {
                             theme.foreground
@@ -309,6 +317,7 @@ pub fn panel(id: &str, content: impl IntoElement, theme: &Theme) -> AnyElement {
         .min_h_0()
         .flex_shrink(1.)
         .overflow_y_scroll()
+        .my(px(-1.))
         .border_t_1()
         .border_b_1()
         .border_color(if dark {
@@ -322,6 +331,35 @@ pub fn panel(id: &str, content: impl IntoElement, theme: &Theme) -> AnyElement {
             widgets::fade(theme.background, 0.8)
         })
         .child(div().px_6().py_5().child(content))
+        .into_any_element()
+}
+
+/// `DialogPanel` between a header and a bare footer: it scrolls on the card itself, and its rows
+/// fade at the edges.
+pub fn scroll_panel(
+    id: &str,
+    scroll: &gpui_kit::ScrollHandle,
+    content: impl IntoElement,
+    theme: &Theme,
+) -> AnyElement {
+    let group = SharedString::from(format!("{id}-panel"));
+    div()
+        .group(group.clone())
+        .relative()
+        .flex()
+        .flex_col()
+        .min_h_0()
+        .flex_shrink(1.)
+        .child(
+            div()
+                .id(group.clone())
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                .child(div().px_6().py_1().child(content)),
+        )
+        .child(crate::ui::scroll_fades(scroll, 24., theme.background))
+        .child(crate::ui::scrollbar(scroll, group, theme))
         .into_any_element()
 }
 
@@ -348,7 +386,7 @@ pub fn bordered_footer(buttons: Vec<AnyElement>, theme: &Theme) -> AnyElement {
         .border_t_1()
         .border_color(theme.border)
         .bg(theme.muted.opacity(0.72))
-        .rounded_b(RADIUS_2XL - px(1.))
+        .rounded_b(radius_2xl() - px(1.))
         .children(buttons)
         .into_any_element()
 }
@@ -367,13 +405,13 @@ pub fn primary_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .gap(px(6.))
-        .h(px(28.))
-        .px(px(10.))
-        .rounded(RADIUS)
+        .gap(dp(6.))
+        .h(dp(28.))
+        .px(dp(10.))
+        .rounded(radius())
         .bg(theme.primary)
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.primary_foreground)
         .when(disabled, |button| button.opacity(0.64))
@@ -397,11 +435,11 @@ pub fn muted_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .h(px(28.))
-        .px(px(10.))
-        .rounded(RADIUS)
+        .h(dp(28.))
+        .px(dp(10.))
+        .rounded(radius())
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.muted_foreground)
         .cursor_pointer()

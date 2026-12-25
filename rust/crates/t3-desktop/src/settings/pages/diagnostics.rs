@@ -12,6 +12,8 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::prefs::mono_font;
 use crate::settings::widgets;
 use crate::settings::{Load, SettingsView};
@@ -148,15 +150,18 @@ fn cpu_time(seconds: f64) -> String {
     let digits = if seconds >= 10. { 1 } else { 2 };
     let short = round_to(seconds, digits);
     if short < 60. {
-        return format!("{}s", short_number(short, digits as usize));
+        let value = short_number(short, digits as usize);
+        return meant!(0x5316_e9d9_a5da_0eb9, "{value}s", value);
     }
     let minutes = seconds / 60.;
     let digits = if minutes >= 10. { 1 } else { 2 };
     let short = round_to(minutes, digits);
     if short < 60. {
-        return format!("{}m", short_number(short, digits as usize));
+        let value = short_number(short, digits as usize);
+        return meant!(0x0c53_d0b5_7b21_7d4b, "{value}m", value);
     }
-    format!("{}h", short_number(round_to(seconds / 3600., 2), 2))
+    let value = short_number(round_to(seconds / 3600., 2), 2);
+    meant!(0x23fe_7d8d_ce85_d3f8, "{value}h", value)
 }
 
 fn duration_seconds(value: f64) -> String {
@@ -188,25 +193,26 @@ fn diagnostics_duration(value: f64) -> String {
 fn window_label(window: i64) -> String {
     let minutes = (window as f64 / 60_000.).round() as i64;
     if minutes < 60 {
-        format!("{minutes}m")
+        meant!(0x2c50_aed5_9a4f_08c7, "{value}m", value = minutes)
     } else {
-        format!("{}h", (minutes as f64 / 60.).round() as i64)
+        let hours = (minutes as f64 / 60.).round();
+        meant!(0x7fd6_e543_b3d4_75d1, "{value}h", value = hours)
     }
 }
 
 fn sampling_status(interval: f64) -> String {
     if interval <= 0. {
-        "Sampling on demand".into()
+        t("Sampling on demand").into()
     } else if interval < 1_000. {
-        format!("Sampling every {} ms", interval.round() as i64)
+        tr!("Sampling every {ms} ms", ms = interval.round() as i64)
     } else {
         let seconds = interval / 1_000.;
         let text = short_number(round_to(seconds, 1), 1);
-        if seconds == 1. {
-            format!("Sampling every {text} second")
-        } else {
-            format!("Sampling every {text} seconds")
-        }
+        tr!(
+            "Sampling every {seconds} seconds",
+            count = seconds,
+            seconds = text
+        )
     }
 }
 
@@ -253,32 +259,25 @@ fn read_at(load: Option<&Load>) -> Option<String> {
 
 // ---- primitives
 
-/// `tracking-*`: GPUI has no letter spacing, so each glyph gets its own box. Layout rounds
-/// each glyph box up, which the spacing gives back.
-pub fn tracked(text: &str, spacing: f32) -> Div {
+/// `tracking-*`, in ems.
+pub fn tracked(text: &str, ems: f32) -> Div {
     div()
-        .flex()
         .flex_none()
-        .children(text.chars().map(move |ch| {
-            div()
-                .flex_none()
-                .mr(px(spacing - 0.85))
-                .child(if ch == ' ' {
-                    "\u{a0}".to_owned()
-                } else {
-                    ch.to_string()
-                })
-        }))
+        .whitespace_nowrap()
+        .font_features(crate::prefs::font_features(&[
+            crate::prefs::letter_spacing(ems),
+        ]))
+        .child(text.to_owned())
 }
 
 /// `text-3xs`/`text-2xs font-semibold uppercase tracking-widest`.
 fn eyebrow(text: &str, size: f32, color: Hsla) -> Div {
     div()
         .text_size(px(size))
-        .line_height(px(if size <= 10. { 14. } else { 16. }))
+        .line_height(dp(if size <= 10. { 14. } else { 16. }))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(color)
-        .child(tracked(&text.to_uppercase(), size * 0.1))
+        .child(tracked(&text.to_uppercase(), 0.1))
 }
 
 fn muted(theme: &Theme, alpha: f32) -> Hsla {
@@ -306,14 +305,14 @@ fn section(
         .id(id)
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(dp(10.))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_4()
-                .min_h(px(28.))
+                .min_h(dp(28.))
                 .px_4()
                 .child(
                     div()
@@ -321,10 +320,10 @@ fn section(
                         .items_center()
                         .gap_2()
                         .text_base()
-                        .line_height(px(24.))
+                        .line_height(dp(24.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .children(icon_name.map(|name| icon(name, px(16.), theme.muted_foreground)))
+                        .children(icon_name.map(|name| icon(name, dp(16.), theme.muted_foreground)))
                         .child(title.to_owned()),
                 )
                 .children(action),
@@ -349,12 +348,12 @@ fn refresh_button(
         .items_center()
         .justify_center()
         .size(px(size))
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .child(icon(
             "refresh-cw",
-            px(if size <= 20. { 12. } else { 14. }),
+            dp(if size <= 20. { 12. } else { 14. }),
             theme.muted_foreground,
         ))
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
@@ -362,17 +361,21 @@ fn refresh_button(
 }
 
 /// `LastSampleLabel` / `DiagnosticsLastChecked`.
-fn last_checked(prefix: &str, at: Option<String>, waiting: &str, theme: &Theme) -> AnyElement {
+fn last_checked(at: Option<String>, theme: &Theme) -> AnyElement {
     let text = match at {
-        Some(at) => format!(
-            "{prefix} {}",
-            crate::time::relative_ago(&at, crate::time::now())
+        Some(at) => tr!(
+            "Checked {time}",
+            time = crate::time::relative_ago(&at, crate::time::now())
         ),
-        None => waiting.to_owned(),
+        None => t("Checking").to_owned(),
     };
+    sample_label(text, theme)
+}
+
+fn sample_label(text: String, theme: &Theme) -> AnyElement {
     div()
-        .text_size(px(11.))
-        .line_height(px(16.))
+        .text_size(dp(11.))
+        .line_height(dp(16.))
         .text_color(muted(theme, 0.6))
         .child(text)
         .into_any_element()
@@ -397,9 +400,9 @@ fn window_selector(
     };
     div()
         .flex()
-        .gap(px(2.))
-        .p(px(2.))
-        .rounded(px(8.))
+        .gap(dp(2.))
+        .p(dp(2.))
+        .rounded(dp(8.))
         .bg(widgets::fade(theme.input, 0.4))
         .children(windows.iter().map(|&(window, _)| {
             let active = window == selected;
@@ -407,9 +410,9 @@ fn window_selector(
                 .id(SharedString::from(format!("{id}-{window}")))
                 .flex()
                 .items_center()
-                .h(px(24.))
-                .px(px(10.))
-                .rounded(px(6.))
+                .h(dp(24.))
+                .px(dp(11.))
+                .rounded(dp(6.))
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
@@ -451,20 +454,20 @@ fn stats_grid(cells: Vec<(&str, String, bool, Option<Hsla>)>, theme: &Theme) -> 
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.))
-                                .text_size(px(11.))
-                                .line_height(px(16.))
+                                .gap(dp(6.))
+                                .text_size(dp(11.))
+                                .line_height(dp(16.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(muted(theme, 0.7))
-                                .child(tracked(&label.to_uppercase(), 1.1))
+                                .child(tracked(&label.to_uppercase(), 0.1))
                                 .when(info, |row| {
                                     row.child(
                                         div()
                                             .flex()
-                                            .size(px(14.))
+                                            .size(dp(14.))
                                             .items_center()
                                             .justify_center()
-                                            .child(icon("info", px(12.), muted(theme, 0.6))),
+                                            .child(icon("info", dp(12.), muted(theme, 0.6))),
                                     )
                                 }),
                         )
@@ -472,7 +475,7 @@ fn stats_grid(cells: Vec<(&str, String, bool, Option<Hsla>)>, theme: &Theme) -> 
                             div()
                                 .mt_1()
                                 .text_lg()
-                                .line_height(px(28.))
+                                .line_height(dp(28.))
                                 .font_family(mono_font())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(tone.unwrap_or(theme.foreground))
@@ -498,16 +501,16 @@ fn errors(messages: Vec<(String, Hsla)>, theme: &Theme) -> Option<AnyElement> {
             .px_5()
             .py_3()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .children(messages.into_iter().map(|(message, color)| {
                 div()
                     .flex()
                     .items_start()
                     .gap_2()
                     .text_color(color)
-                    .child(div().flex().h(px(16.)).items_center().child(icon(
+                    .child(div().flex().h(dp(16.)).items_center().child(icon(
                         "triangle-alert",
-                        px(14.),
+                        dp(14.),
                         color,
                     )))
                     .child(message)
@@ -552,8 +555,8 @@ fn table(
             .min_w_0()
             .flex()
             .when(column.right, Styled::justify_end)
-            .pl(px(if index == 0 { 20. } else { pad_x }))
-            .pr(px(if index == last { 20. } else { pad_x }))
+            .pl(dp(if index == 0 { 20. } else { pad_x }))
+            .pr(dp(if index == last { 20. } else { pad_x }))
     };
     let header = div()
         .flex()
@@ -565,12 +568,12 @@ fn table(
             header.bg(theme.card)
         })
         .text_size(px(header_size))
-        .line_height(px(if header_size <= 10. { 14. } else { 16. }))
+        .line_height(dp(if header_size <= 10. { 14. } else { 16. }))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(muted(theme, if header_size <= 10. { 0.65 } else { 0.7 }))
         .children(columns.iter().enumerate().map(|(index, column)| {
             cell(index, column)
-                .py(px(if compact { 8. } else { 10. }))
+                .py(dp(if compact { 8. } else { 10. }))
                 .when(column.right, Styled::text_right)
                 .child(
                     div()
@@ -580,7 +583,7 @@ fn table(
                         .children(column.header.split(' ').map(|word| {
                             div()
                                 .mr(px(header_size * 0.35))
-                                .child(tracked(&word.to_uppercase(), header_size * 0.1))
+                                .child(tracked(&word.to_uppercase(), 0.1))
                         })),
                 )
         }));
@@ -591,7 +594,7 @@ fn table(
                 .px_5()
                 .py(px(empty_py))
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .child(empty.to_owned())
                 .into_any_element(),
@@ -604,7 +607,7 @@ fn table(
                     .flex()
                     .items_start()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .when(row_index > 0, |row| row.border_t_1().border_color(divider))
                     .children(cells.into_iter().zip(columns).enumerate().map(
                         |(index, (content, column))| {
@@ -694,19 +697,19 @@ fn status_badge(label: &str, status: &str, neutral: Option<&str>, theme: &Theme)
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(6.))
-        .px(px(10.))
+        .gap(dp(6.))
+        .px(dp(10.))
         .py_1()
         .rounded_full()
         .border_1()
         .border_color(border)
         .bg(bg)
-        .text_size(px(10.))
-        .line_height(px(14.))
+        .text_size(dp(10.))
+        .line_height(dp(14.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(fg)
         .child(dot(dot_color, 6.))
-        .child(tracked(text.trim().to_uppercase().as_str(), 1.))
+        .child(tracked(text.trim().to_uppercase().as_str(), 0.1))
         .into_any_element()
 }
 
@@ -767,11 +770,15 @@ fn resource_telemetry(
         .flex()
         .items_center()
         .gap_2()
-        .children(has.then(|| status_badge("Native", native_status, None, theme)))
-        .child(last_checked(
-            "Updated",
-            snap["readAt"].as_str().map(str::to_owned),
-            "Waiting for sample",
+        .children(has.then(|| status_badge(t("Native"), native_status, None, theme)))
+        .child(sample_label(
+            match snap["readAt"].as_str() {
+                Some(at) => tr!(
+                    "Updated {time}",
+                    time = crate::time::relative_ago(at, crate::time::now())
+                ),
+                None => t("Waiting for sample").to_owned(),
+            },
             theme,
         ))
         .child(refresh_button(
@@ -803,15 +810,15 @@ fn resource_telemetry(
             div()
                 .flex()
                 .flex_col()
-                .child(eyebrow("T3 system footprint", 10., muted(theme, 0.7)))
+                .child(eyebrow(t("T3 system footprint"), 10., muted(theme, 0.7)))
                 .child(
                     div()
                         .mt_1()
-                        .max_w(px(576.))
+                        .max_w(dp(576.))
                         .text_xs()
-                        .line_height(px(19.5))
+                        .line_height(dp(19.5))
                         .text_color(theme.muted_foreground)
-                        .child("Live native counters for the server, providers, terminals, desktop processes, and the monitor itself."),
+                        .child(t("Live native counters for the server, providers, terminals, desktop processes, and the monitor itself.")),
                 ),
         )
         .child(
@@ -820,14 +827,14 @@ fn resource_telemetry(
                 .flex_none()
                 .items_center()
                 .gap_2()
-                .text_size(px(11.))
-                .line_height(px(16.))
+                .text_size(dp(11.))
+                .line_height(dp(16.))
                 .text_color(muted(theme, 0.65))
                 .child(dot(
                     if has && sampling > 0. { rgb(SUCCESS).into() } else { muted(theme, 0.55) },
                     6.,
                 ))
-                .child(if has { sampling_status(sampling) } else { "Sampling every ...".into() }),
+                .child(if has { sampling_status(sampling) } else { t("Sampling every ...").into() }),
         );
     let write_rate = number(all, "ioWriteBytesPerSecond");
     let speed_limit = some(&snap["speedLimitPercent"]).and_then(Value::as_f64);
@@ -840,34 +847,34 @@ fn resource_telemetry(
     let stats: Vec<(&str, &str, String, Option<String>, Option<Hsla>)> = vec![
         (
             "cpu",
-            "Current CPU",
+            t("Current CPU"),
             shown(format!(
                 "{}%",
                 cpu_percent(number(all, "currentCpuPercent"))
             )),
             has.then(|| {
-                format!(
-                    "{} observed CPU time",
-                    cpu_time(number(all, "cpuTimeMs") / 1_000.)
+                tr!(
+                    "{time} observed CPU time",
+                    time = cpu_time(number(all, "cpuTimeMs") / 1_000.)
                 )
             }),
             None,
         ),
         (
             "memory-stick",
-            "Resident memory",
+            t("Resident memory"),
             shown(bytes(number(all, "currentRssBytes"))),
             has.then(|| {
-                format!(
-                    "{} combined process peaks",
-                    bytes(number(all, "peakRssBytes"))
+                tr!(
+                    "{bytes} combined process peaks",
+                    bytes = bytes(number(all, "peakRssBytes"))
                 )
             }),
             None,
         ),
         (
             "activity",
-            "Process count",
+            t("Process count"),
             shown(format!("{}", number(all, "processCount") as i64)),
             has.then(|| {
                 format!(
@@ -880,16 +887,26 @@ fn resource_telemetry(
         ),
         (
             "hard-drive",
-            "Read throughput",
+            t("Read throughput"),
             shown(rate(number(all, "ioReadBytesPerSecond"))),
-            has.then(|| format!("{} observed", bytes(number(all, "ioReadBytes")))),
+            has.then(|| {
+                tr!(
+                    "{bytes} observed",
+                    bytes = bytes(number(all, "ioReadBytes"))
+                )
+            }),
             None,
         ),
         (
             "database",
-            "Write throughput",
+            t("Write throughput"),
             shown(rate(write_rate)),
-            has.then(|| format!("{} observed", bytes(number(all, "ioWriteBytes")))),
+            has.then(|| {
+                tr!(
+                    "{bytes} observed",
+                    bytes = bytes(number(all, "ioWriteBytes"))
+                )
+            }),
             if write_rate >= 10. * 1_048_576. {
                 Some(theme.destructive)
             } else if write_rate >= 1_048_576. {
@@ -900,12 +917,14 @@ fn resource_telemetry(
         ),
         (
             "gauge",
-            "CPU speed limit",
-            shown(speed_limit.map_or_else(|| "Unknown".to_owned(), |limit| format!("{limit:.0}%"))),
+            t("CPU speed limit"),
+            shown(
+                speed_limit.map_or_else(|| t("Unknown").to_owned(), |limit| format!("{limit:.0}%")),
+            ),
             has.then(|| {
-                format!(
-                    "{} thermal state",
-                    snap["power"]["thermalState"].as_str().unwrap_or("unknown")
+                tr!(
+                    "{thermalState} thermal state",
+                    thermalState = snap["power"]["thermalState"].as_str().unwrap_or("unknown")
                 )
             }),
             speed_limit
@@ -936,25 +955,25 @@ fn resource_telemetry(
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(icon(icon_name, px(14.), muted(theme, 0.55)))
+                    .child(icon(icon_name, dp(14.), muted(theme, 0.55)))
                     .child(eyebrow(label, 10., muted(theme, 0.7))),
             )
             .child(
                 div()
-                    .mt(px(10.))
-                    .text_size(px(24.))
-                    .line_height(px(32.))
+                    .mt(dp(10.))
+                    .text_size(dp(24.))
+                    .line_height(dp(32.))
                     .font_family(mono_font())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(tone.unwrap_or(theme.foreground))
-                    .child(tracked(&value, -1.2)),
+                    .child(tracked(&value, -0.05)),
             )
             .children(detail.map(|detail| {
                 div()
-                    .mt(px(6.))
+                    .mt(dp(6.))
                     .truncate()
-                    .text_size(px(10.))
-                    .line_height(px(14.))
+                    .text_size(dp(10.))
+                    .line_height(dp(14.))
                     .text_color(muted(theme, 0.6))
                     .child(detail)
             }))
@@ -978,7 +997,7 @@ fn resource_telemetry(
                         .truncate()
                         .font_family(mono_font())
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground.opacity(0.9))
                         .child(value),
@@ -999,7 +1018,7 @@ fn resource_telemetry(
                     .top_0()
                     .left_5()
                     .right_5()
-                    .h(px(2.))
+                    .h(dp(2.))
                     .rounded_full()
                     .bg(accent.opacity(0.8 * 0.75)),
             )
@@ -1012,36 +1031,36 @@ fn resource_telemetry(
                     .child(eyebrow(label, 10., muted(theme, 0.75)))
                     .child(
                         div()
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(px(6.))
+                            .px(dp(6.))
+                            .py(dp(2.))
+                            .rounded(dp(6.))
                             .bg(widgets::fade(theme.muted, 0.55))
                             .font_family(mono_font())
-                            .text_size(px(10.))
-                            .line_height(px(14.))
+                            .text_size(dp(10.))
+                            .line_height(dp(14.))
                             .text_color(muted(theme, 0.7))
                             .child(plural(count, "process", "processes")),
                     ),
             )
             .child(
                 div()
-                    .mt(px(14.))
+                    .mt(dp(14.))
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
+                    .gap(dp(10.))
                     .child(
                         div()
                             .flex()
                             .gap_4()
                             .child(
                                 pair(
-                                    "CPU",
+                                    t("CPU"),
                                     format!("{}%", cpu_percent(number(group, "currentCpuPercent"))),
                                 )
                                 .flex_1(),
                             )
                             .child(
-                                pair("Memory", bytes(number(group, "currentRssBytes"))).flex_1(),
+                                pair(t("Memory"), bytes(number(group, "currentRssBytes"))).flex_1(),
                             ),
                     )
                     .child(
@@ -1049,11 +1068,15 @@ fn resource_telemetry(
                             .flex()
                             .gap_4()
                             .child(
-                                pair("Read", rate(number(group, "ioReadBytesPerSecond"))).flex_1(),
+                                pair(t("Read"), rate(number(group, "ioReadBytesPerSecond")))
+                                    .flex_1(),
                             )
                             .child(
-                                pair("Write", rate(number(group, "ioWriteBytesPerSecond")))
-                                    .flex_1(),
+                                pair(
+                                    crate::i18n::meaning(0x5a79_186d_58d2_f394, "Write"),
+                                    rate(number(group, "ioWriteBytesPerSecond")),
+                                )
+                                .flex_1(),
                             ),
                     ),
             )
@@ -1076,7 +1099,7 @@ fn resource_telemetry(
                 .py_3()
                 .text_xs()
                 .text_color(theme.destructive)
-                .child(icon("triangle-alert", px(14.), theme.destructive))
+                .child(icon("triangle-alert", dp(14.), theme.destructive))
                 .child(error)
         }))
         .children(has.then(|| {
@@ -1087,18 +1110,23 @@ fn resource_telemetry(
                 .bg(widgets::fade(theme.muted, 0.1))
                 .child(aggregate(
                     "backend",
-                    "Backend + agents",
+                    t("Backend + agents"),
                     rgb(SUCCESS).into(),
                     0,
                 ))
-                .child(aggregate("electron", "Desktop", rgb(INFO).into(), 1))
-                .child(aggregate("monitor", "Monitor overhead", theme.warning, 2))
+                .child(aggregate("electron", t("Desktop"), rgb(INFO).into(), 1))
+                .child(aggregate(
+                    "monitor",
+                    t("Monitor overhead"),
+                    theme.warning,
+                    2,
+                ))
         }))
         .into_any_element();
     let monitor = section(
         "resource-monitor",
         Some("activity"),
-        "Resource monitor",
+        t("Resource monitor"),
         Some(action),
         monitor_body,
         theme,
@@ -1112,7 +1140,7 @@ fn resource_telemetry(
         widgets::outline_button(
             "telemetry-retry",
             Some("refresh-cw"),
-            "Retry monitor",
+            t("Retry monitor"),
             true,
             theme,
         )
@@ -1142,7 +1170,7 @@ fn resource_telemetry(
                                     Err(error) => crate::toast::show(
                                         crate::toast::Toast::new(
                                             crate::toast::Kind::Error,
-                                            "Could not restart resource monitor",
+                                            t("Could not restart resource monitor"),
                                         )
                                         .description(error),
                                         cx,
@@ -1174,12 +1202,12 @@ fn resource_telemetry(
             .child(
                 div()
                     .flex()
-                    .size(px(24.))
+                    .size(dp(24.))
                     .items_center()
                     .justify_center()
-                    .rounded(px(6.))
+                    .rounded(dp(6.))
                     .bg(widgets::fade(theme.muted, 0.6))
-                    .child(icon(icon_name, px(14.), muted(theme, 0.7))),
+                    .child(icon(icon_name, dp(14.), muted(theme, 0.7))),
             )
             .child(eyebrow(label, 10., muted(theme, 0.7)))
     };
@@ -1189,14 +1217,14 @@ fn resource_telemetry(
             .items_center()
             .justify_between()
             .gap_4()
-            .py(px(10.))
+            .py(dp(10.))
             .when(index > 0, |row| {
                 row.border_t_1().border_color(hairline(theme, 0.5))
             })
             .child(
                 div()
-                    .text_size(px(11.))
-                    .line_height(px(16.))
+                    .text_size(dp(11.))
+                    .line_height(dp(16.))
                     .text_color(muted(theme, 0.75))
                     .child(label.to_owned()),
             )
@@ -1205,8 +1233,8 @@ fn resource_telemetry(
                     .min_w_0()
                     .truncate()
                     .font_family(mono_font())
-                    .text_size(px(11.))
-                    .line_height(px(16.))
+                    .text_size(dp(11.))
+                    .line_height(dp(16.))
                     .text_color(color.unwrap_or(theme.foreground.opacity(0.85)))
                     .child(value),
             )
@@ -1215,7 +1243,7 @@ fn resource_telemetry(
     let bool_label = |key: &str, yes: &str, no: &str| match power[key].as_str() {
         Some("true") => yes.to_owned(),
         Some("false") => no.to_owned(),
-        _ => "Unknown".to_owned(),
+        _ => t("Unknown").to_owned(),
     };
     let host: Vec<AnyElement> = if host_signal {
         let idle_seconds = power["idleSeconds"].as_f64();
@@ -1226,22 +1254,26 @@ fn resource_telemetry(
         vec![
             detail_row(
                 0,
-                "Power source",
-                bool_label("onBattery", "Battery", "External power"),
+                t("Power source"),
+                bool_label("onBattery", t("Battery"), t("External power")),
                 None,
             ),
             detail_row(
                 1,
-                "Low power mode",
-                bool_label("lowPowerMode", "Enabled", "Disabled"),
+                t("Low power mode"),
+                bool_label("lowPowerMode", t("Enabled"), t("Disabled")),
                 None,
             ),
             detail_row(
                 2,
-                "Idle",
+                t("Idle"),
                 format!(
                     "{}{}",
-                    bool_label("idle", "Idle", "Active"),
+                    bool_label(
+                        "idle",
+                        crate::i18n::meaning(0x8d60_a0a2_7c14_6cab, "Idle"),
+                        crate::i18n::meaning(0x2cca_418a_60f6_3106, "Active")
+                    ),
                     idle_seconds.map_or(String::new(), |seconds| format!(
                         " · {}s",
                         seconds.round() as i64
@@ -1251,17 +1283,17 @@ fn resource_telemetry(
             ),
             detail_row(
                 3,
-                "Session",
+                t("Session"),
                 if power["suspended"].as_bool() == Some(true) {
-                    "Suspended".into()
+                    t("Suspended").into()
                 } else {
-                    bool_label("locked", "Locked", "Unlocked")
+                    bool_label("locked", t("Locked"), t("Unlocked"))
                 },
                 None,
             ),
             detail_row(
                 4,
-                "Thermal",
+                t("Thermal"),
                 thermal.clone(),
                 matches!(thermal.as_str(), "serious" | "critical").then_some(theme.destructive),
             ),
@@ -1269,7 +1301,7 @@ fn resource_telemetry(
     } else {
         vec![
             div()
-                .rounded(px(12.))
+                .rounded(dp(12.))
                 .border_1()
                 .border_dashed()
                 .border_color(hairline(theme, 0.7))
@@ -1279,19 +1311,19 @@ fn resource_telemetry(
                 .child(
                     div()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child("Desktop host signals not connected"),
+                        .child(t("Desktop host signals not connected")),
                 )
                 .child(
                     div()
-                        .mt(px(6.))
-                        .max_w(px(384.))
-                        .text_size(px(11.))
-                        .line_height(px(17.875))
+                        .mt(dp(6.))
+                        .max_w(dp(384.))
+                        .text_size(dp(11.))
+                        .line_height(dp(17.875))
                         .text_color(muted(theme, 0.7))
-                        .child("Power, idle, lock, and thermal state are supplied by the desktop host. Process telemetry remains fully active in this browser session."),
+                        .child(t("Power, idle, lock, and thermal state are supplied by the desktop host. Process telemetry remains fully active in this browser session.")),
                 )
                 .into_any_element(),
         ]
@@ -1317,7 +1349,7 @@ fn resource_telemetry(
                     .child(
                         div()
                             .text_sm()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .child(label.to_owned()),
@@ -1325,20 +1357,21 @@ fn resource_telemetry(
                     .child(
                         div()
                             .mt_1()
-                            .text_size(px(11.))
-                            .line_height(px(17.875))
+                            .text_size(dp(11.))
+                            .line_height(dp(17.875))
                             .text_color(muted(theme, 0.65))
                             .child(if in_browser {
-                                "Available when this page runs inside the desktop app.".to_owned()
+                                t("Available when this page runs inside the desktop app.")
+                                    .to_owned()
                             } else {
-                                error.unwrap_or("No reported errors").to_owned()
+                                error.unwrap_or(t("No reported errors")).to_owned()
                             }),
                     ),
             )
             .child(status_badge(
                 "",
                 status,
-                in_browser.then_some("Desktop only"),
+                in_browser.then_some(t("Desktop only")),
                 theme,
             ))
             .into_any_element()
@@ -1347,7 +1380,7 @@ fn resource_telemetry(
         let sidecar = some(&health["sidecarVersion"])
             .and_then(Value::as_str)
             .map_or_else(
-                || "Unavailable".to_owned(),
+                || t("Unavailable").to_owned(),
                 |version| {
                     format!(
                         "{version}{}",
@@ -1359,34 +1392,34 @@ fn resource_telemetry(
             );
         let inaccessible = number(health, "inaccessibleProcessCount") as i64;
         vec![
-            health_source(0, "Native process monitor", &health["native"]),
-            health_source(1, "Electron main process", &health["desktop"]),
+            health_source(0, t("Native process monitor"), &health["native"]),
+            health_source(1, t("Electron main process"), &health["desktop"]),
             detail_row(
                 2,
-                "Collection time",
+                t("Collection time"),
                 duration_micros(number(health, "collectionDurationMicros")),
                 None,
             ),
             detail_row(
                 3,
-                "Process scan",
-                format!(
-                    "{}/{} retained",
-                    number(health, "retainedProcessCount") as i64,
-                    number(health, "scannedProcessCount") as i64
+                t("Process scan"),
+                tr!(
+                    "{retained}/{scanned} retained",
+                    retained = number(health, "retainedProcessCount") as i64,
+                    scanned = number(health, "scannedProcessCount") as i64
                 ),
                 None,
             ),
             detail_row(
                 4,
-                "Inaccessible",
+                t("Inaccessible"),
                 inaccessible.to_string(),
                 (inaccessible > 0).then_some(theme.warning_foreground),
             ),
-            detail_row(5, "Sidecar", sidecar, None),
+            detail_row(5, t("Sidecar"), sidecar, None),
             detail_row(
                 6,
-                "Restarts",
+                t("Restarts"),
                 (number(health, "restartCount") as i64).to_string(),
                 None,
             ),
@@ -1397,7 +1430,7 @@ fn resource_telemetry(
                 .py_4()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("Waiting for collector health.")
+                .child(t("Waiting for collector health."))
                 .into_any_element(),
         ]
     };
@@ -1409,7 +1442,7 @@ fn resource_telemetry(
                 .min_w_0()
                 .px_5()
                 .py_4()
-                .child(column_title("battery", "Host state"))
+                .child(column_title("battery", t("Host state")))
                 .children(host),
         )
         .child(
@@ -1420,14 +1453,14 @@ fn resource_telemetry(
                 .py_4()
                 .border_l_1()
                 .border_color(hairline(theme, 0.6))
-                .child(column_title("gauge", "Collection health"))
+                .child(column_title("gauge", t("Collection health")))
                 .children(collection),
         )
         .into_any_element();
     let host_section = section(
         "host-collection",
         Some("gauge"),
-        "Host & collection",
+        t("Host & collection"),
         retry,
         host_body,
         theme,
@@ -1485,8 +1518,8 @@ fn resource_telemetry(
         div()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .child(div().h(px(6.)).w(px(12.)).rounded_full().bg(color))
+            .gap(dp(6.))
+            .child(div().h(dp(6.)).w(dp(12.)).rounded_full().bg(color))
             .child(label.to_owned())
     };
     let info: Hsla = rgb(INFO).into();
@@ -1503,21 +1536,21 @@ fn resource_telemetry(
                 .items_center()
                 .gap_x_4()
                 .gap_y_1()
-                .text_size(px(10.))
-                .line_height(px(14.))
+                .text_size(dp(10.))
+                .line_height(dp(14.))
                 .text_color(muted(theme, 0.65))
-                .child(legend(theme.foreground.opacity(0.7), "CPU average"))
-                .child(legend(info.opacity(0.7), "I/O reads"))
-                .child(legend(theme.warning.opacity(0.8), "I/O writes")),
+                .child(legend(theme.foreground.opacity(0.7), t("CPU average")))
+                .child(legend(info.opacity(0.7), t("I/O reads")))
+                .child(legend(theme.warning.opacity(0.8), t("I/O writes"))),
         )
         .child(
             div()
                 .flex()
                 .items_end()
                 .gap_1()
-                .h(px(128.))
+                .h(dp(128.))
                 .overflow_hidden()
-                .rounded(px(10.))
+                .rounded(dp(10.))
                 .border_1()
                 .border_color(hairline(theme, 0.4))
                 .bg(widgets::fade(theme.muted, 0.08))
@@ -1529,13 +1562,13 @@ fn resource_telemetry(
                         div()
                             .flex_1()
                             .h(relative(height as f32 / 100.))
-                            .rounded_t(px(2.))
+                            .rounded_t(dp(2.))
                             .bg(color)
                     };
                     div()
                         .flex()
                         .flex_1()
-                        .min_w(px(4.))
+                        .min_w(dp(4.))
                         .h_full()
                         .items_end()
                         .gap(px(1.))
@@ -1555,22 +1588,22 @@ fn resource_telemetry(
         );
     let category = |value: &Value| -> &'static str {
         match value["category"].as_str().unwrap_or_default() {
-            "server" => "Server",
-            "server-child" => "Backend child",
-            "provider-root" => "Provider",
-            "terminal-root" => "Terminal",
-            "electron-main" => "Electron main",
-            "electron-renderer" => "Renderer",
+            "server" => t("Server"),
+            "server-child" => t("Backend child"),
+            "provider-root" => t("Provider"),
+            "terminal-root" => t("Terminal"),
+            "electron-main" => t("Electron main"),
+            "electron-renderer" => t("Renderer"),
             "electron-gpu" => "GPU",
-            "electron-utility" => "Electron utility",
-            "resource-monitor" => "Monitor",
-            _ => "T3 process",
+            "electron-utility" => t("Electron utility"),
+            "resource-monitor" => t("Monitor"),
+            _ => t("T3 process"),
         }
     };
     let category_cell = |value: &Value| {
         div()
             .truncate()
-            .text_size(px(11.))
+            .text_size(dp(11.))
             .text_color(theme.muted_foreground)
             .child(category(value))
             .into_any_element()
@@ -1628,7 +1661,7 @@ fn resource_telemetry(
                 .py_3()
                 .text_xs()
                 .text_color(theme.destructive)
-                .child(icon("triangle-alert", px(14.), theme.destructive))
+                .child(icon("triangle-alert", dp(14.), theme.destructive))
                 .child(error)
         }))
         .child(chart)
@@ -1639,18 +1672,22 @@ fn resource_telemetry(
                 .child(table(
                     "timeline-table",
                     &[
-                        col("Process", 0.24, false),
-                        col("Category", 0.11, false),
-                        col("CPU Time", 0.10, true),
-                        col("Peak CPU", 0.10, true),
-                        col("Peak Mem", 0.11, true),
-                        col("Read", 0.11, true),
-                        col("Write", 0.11, true),
-                        col("Samples", 0.07, true),
-                        col("PID", 0.05, true),
+                        col(t("Process"), 0.24, false),
+                        col(t("Category"), 0.11, false),
+                        col(t("CPU Time"), 0.10, true),
+                        col(t("Peak CPU"), 0.10, true),
+                        col(t("Peak Mem"), 0.11, true),
+                        col(t("Read"), 0.11, true),
+                        col(
+                            crate::i18n::meaning(0x5a79_186d_58d2_f394, "Write"),
+                            0.11,
+                            true,
+                        ),
+                        col(t("Samples"), 0.07, true),
+                        col(t("PID"), 0.05, true),
                     ],
                     history_rows,
-                    "No retained process samples in this window.",
+                    t("No retained process samples in this window."),
                     1020.,
                     10.,
                     true,
@@ -1662,7 +1699,7 @@ fn resource_telemetry(
     let timeline = section(
         "resource-timeline",
         Some("hard-drive"),
-        "Resource timeline",
+        t("Resource timeline"),
         Some(timeline_action),
         timeline_body,
         theme,
@@ -1782,7 +1819,7 @@ fn resource_telemetry(
                     )
                 } else {
                     div()
-                        .text_size(px(10.))
+                        .text_size(dp(10.))
                         .text_color(muted(theme, 0.35))
                         .child("-")
                         .into_any_element()
@@ -1790,36 +1827,44 @@ fn resource_telemetry(
             ]
         })
         .collect();
-    let tree_action = has.then(|| {
-        div()
-            .flex()
-            .text_size(px(10.))
-            .line_height(px(14.))
-            .text_color(muted(theme, 0.55))
-            .child("Identity:\u{a0}")
-            .child(div().font_family(mono_font()).child("PID + start time"))
-            .into_any_element()
-    });
+    let tree_action =
+        has.then(|| {
+            div()
+                .flex()
+                .text_size(dp(10.))
+                .line_height(dp(14.))
+                .text_color(muted(theme, 0.55))
+                .child(
+                    crate::i18n::around(tr_pieces!("Identity: PID + start time"))[0]
+                        .trim_end()
+                        .to_owned()
+                        + "\u{a0}",
+                )
+                .child(div().font_family(mono_font()).child(
+                    crate::i18n::around(tr_pieces!("Identity: PID + start time"))[1].clone(),
+                ))
+                .into_any_element()
+        });
     let tree_body = div()
         .border_t_1()
         .border_color(hairline(theme, 0.6))
         .child(table(
             "tree-table",
             &[
-                col("Process", 0.20, false),
-                col("Category", 0.10, false),
-                col("CPU", 0.07, true),
-                col("CPU Time", 0.08, true),
-                col("Memory", 0.09, true),
-                col("Read/s", 0.09, true),
-                col("Write/s", 0.09, true),
-                col("Read Total", 0.10, true),
-                col("Write Total", 0.08, true),
-                col("PID", 0.06, true),
-                col("Kill", 0.04, true),
+                col(t("Process"), 0.20, false),
+                col(t("Category"), 0.10, false),
+                col(t("CPU"), 0.07, true),
+                col(t("CPU Time"), 0.08, true),
+                col(t("Memory"), 0.09, true),
+                col(t("Read/s"), 0.09, true),
+                col(t("Write/s"), 0.09, true),
+                col(t("Read Total"), 0.10, true),
+                col(t("Write Total"), 0.08, true),
+                col(t("PID"), 0.06, true),
+                col(t("Kill"), 0.04, true),
             ],
             tree_rows,
-            "Waiting for the native process monitor.",
+            t("Waiting for the native process monitor."),
             1320.,
             10.,
             true,
@@ -1830,7 +1875,7 @@ fn resource_telemetry(
     let tree = section(
         "process-tree",
         Some("cpu"),
-        "Live process tree",
+        t("Live process tree"),
         tree_action,
         tree_body,
         theme,
@@ -1874,10 +1919,10 @@ fn resource_telemetry(
         })
         .collect();
     let io_action = div()
-        .text_size(px(10.))
-        .line_height(px(14.))
+        .text_size(dp(10.))
+        .line_height(dp(14.))
         .text_color(muted(theme, 0.55))
-        .child("Logical bytes by operation")
+        .child(t("Logical bytes by operation"))
         .into_any_element();
     let io_body = div()
         .flex()
@@ -1887,23 +1932,23 @@ fn resource_telemetry(
                 .bg(widgets::fade(theme.muted, 0.15))
                 .px_5()
                 .py_3()
-                .text_size(px(11.))
-                .line_height(px(17.875))
+                .text_size(dp(11.))
+                .line_height(dp(17.875))
                 .text_color(theme.muted_foreground)
-                .child("Native counters identify which process is reading or writing. These application-level counters identify known T3 operations so process spikes can be correlated with specific persistence and logging paths."),
+                .child(t("Native counters identify which process is reading or writing. These application-level counters identify known T3 operations so process spikes can be correlated with specific persistence and logging paths.")),
         )
         .child(div().border_t_1().border_color(hairline(theme, 0.6)).child(table(
             "attribution-table",
             &[
-                col("Component", 0.22, false),
-                col("Operation", 0.28, false),
-                col("Logical Read", 0.14, true),
-                col("Logical Write", 0.14, true),
-                col("Count", 0.10, true),
-                col("Time", 0.12, true),
+                col(t("Component"), 0.22, false),
+                col(t("Operation"), 0.28, false),
+                col(t("Logical Read"), 0.14, true),
+                col(t("Logical Write"), 0.14, true),
+                col(t("Count"), 0.10, true),
+                col(t("Time"), 0.12, true),
             ],
             attribution_rows,
-            "No instrumented application I/O has been recorded yet.",
+            t("No instrumented application I/O has been recorded yet."),
             720.,
             10.,
             true,
@@ -1914,7 +1959,7 @@ fn resource_telemetry(
     let io = section(
         "instrumented-io",
         Some("database"),
-        "Instrumented application I/O",
+        t("Instrumented application I/O"),
         Some(io_action),
         io_body,
         theme,
@@ -1947,10 +1992,10 @@ fn tree_name(
                 .id(id)
                 .flex()
                 .flex_none()
-                .size(px(20.))
+                .size(dp(20.))
                 .items_center()
                 .justify_center()
-                .rounded(px(6.))
+                .rounded(dp(6.))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .child(icon(
@@ -1959,12 +2004,12 @@ fn tree_name(
                     } else {
                         "chevron-down"
                     },
-                    px(14.),
+                    dp(14.),
                     theme.muted_foreground,
                 ))
                 .on_click(cx.listener(move |this, _, _, cx| on_toggle(this, cx)))
                 .into_any_element(),
-            None => div().flex_none().size(px(20.)).into_any_element(),
+            None => div().flex_none().size(dp(20.)).into_any_element(),
         })
         .child(dot(dot_color, 6.))
         .child(strong(name.to_owned(), theme))
@@ -1986,9 +2031,9 @@ fn signal_actions(
         div()
             .id(SharedString::from(format!("diag-signal-{signal}-{key}")))
             .px_1()
-            .rounded(px(4.))
+            .rounded(dp(4.))
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(color)
             .cursor_pointer()
@@ -2027,7 +2072,7 @@ fn signal_actions(
                                         crate::toast::show(
                                             crate::toast::Toast::new(
                                                 crate::toast::Kind::Error,
-                                                format!("Could not send {signal}"),
+                                                tr!("Could not send {signal}", signal),
                                             )
                                             .description(message),
                                             cx,
@@ -2042,8 +2087,9 @@ fn signal_actions(
                 };
                 if signal == "SIGKILL" {
                     this.confirm(
-                        format!(
-                            "Send SIGKILL to process {pid}? This cannot be handled by the process."
+                        tr!(
+                            "Send SIGKILL to process {pid}? This cannot be handled by the process.",
+                            pid
                         ),
                         "",
                         send,
@@ -2058,7 +2104,7 @@ fn signal_actions(
         .flex()
         .items_center()
         .justify_end()
-        .gap(px(6.))
+        .gap(dp(6.))
         .child(button("SIGINT", "INT", theme.muted_foreground))
         .child(button("SIGKILL", "KILL", theme.destructive))
         .into_any_element()
@@ -2086,8 +2132,8 @@ fn live_processes(
     let action = div()
         .flex()
         .items_center()
-        .gap(px(6.))
-        .child(last_checked("Checked", read_at(load), "Checking", theme))
+        .gap(dp(6.))
+        .child(last_checked(read_at(load), theme))
         .child(refresh_button(
             "processes-refresh",
             24.,
@@ -2105,25 +2151,25 @@ fn live_processes(
     let stats = stats_grid(
         vec![
             (
-                "Child Processes",
+                t("Child Processes"),
                 shown((number(snap, "processCount") as i64).to_string()),
                 false,
                 None,
             ),
             (
-                "CPU",
+                t("CPU"),
                 shown(format!("{}%", cpu_percent(number(snap, "totalCpuPercent")))),
                 true,
                 None,
             ),
             (
-                "Memory",
+                t("Memory"),
                 shown(bytes(number(snap, "totalRssBytes"))),
                 true,
                 None,
             ),
             (
-                "Server PID",
+                t("Server PID"),
                 shown((number(snap, "serverPid") as i64).to_string()),
                 false,
                 None,
@@ -2159,7 +2205,7 @@ fn live_processes(
         }
         let command = process["command"].as_str().unwrap_or_default().to_owned();
         let kind = if depth > 0 {
-            "Subprocess"
+            t("Subprocess")
         } else if ["codex", "claude", "opencode", "cursor"]
             .iter()
             .any(|agent| {
@@ -2168,9 +2214,9 @@ fn live_processes(
                     .any(|word| word.eq_ignore_ascii_case(agent))
             })
         {
-            "Agent"
+            t("Agent")
         } else {
-            "Process"
+            t("Process")
         };
         let has_children = process["childPids"]
             .as_array()
@@ -2225,19 +2271,19 @@ fn live_processes(
                 .child(table(
                     "processes-table",
                     &[
-                        col("Name", 0.24, false),
-                        col("CPU", 0.08, true),
-                        col("Memory", 0.10, true),
-                        col("Command", 0.33, false),
-                        col("PID", 0.08, true),
-                        col("Type", 0.11, false),
-                        col("Kill", 0.06, true),
+                        col(t("Name"), 0.24, false),
+                        col(t("CPU"), 0.08, true),
+                        col(t("Memory"), 0.10, true),
+                        col(t("Command"), 0.33, false),
+                        col(t("PID"), 0.08, true),
+                        col(t("Type"), 0.11, false),
+                        col(t("Kill"), 0.06, true),
                     ],
                     rows,
                     if loading {
-                        "Loading live processes..."
+                        t("Loading live processes...")
                     } else {
-                        "No live descendant processes found."
+                        t("No live descendant processes found.")
                     },
                     1040.,
                     11.,
@@ -2250,7 +2296,7 @@ fn live_processes(
     section(
         "live-processes",
         None,
-        "Live Processes",
+        t("Live Processes"),
         Some(action),
         body,
         theme,
@@ -2276,7 +2322,7 @@ fn resource_history(
     let action = div()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(dp(6.))
         .child(window_selector(
             "history-window",
             "diag-history-window",
@@ -2286,7 +2332,7 @@ fn resource_history(
             theme,
             cx,
         ))
-        .child(last_checked("Checked", checked, "Checking", theme))
+        .child(last_checked(checked, theme))
         .child(refresh_button(
             "history-refresh",
             24.,
@@ -2306,28 +2352,28 @@ fn resource_history(
     let stats = stats_grid(
         vec![
             (
-                "CPU Time",
+                t("CPU Time"),
                 shown(cpu_time(number(snap, "totalCpuSecondsApprox"))),
                 true,
                 None,
             ),
             (
-                "Samples",
+                t("Samples"),
                 shown((number(snap, "retainedSampleCount") as i64).to_string()),
                 true,
                 None,
             ),
             (
-                "Interval",
+                t("Interval"),
                 shown(if interval == 0. {
-                    "On demand".into()
+                    t("On demand").into()
                 } else {
                     diagnostics_duration(interval)
                 }),
                 false,
                 None,
             ),
-            ("Processes", shown(top.len().to_string()), false, None),
+            (t("Processes"), shown(top.len().to_string()), false, None),
         ],
         theme,
     );
@@ -2353,9 +2399,9 @@ fn resource_history(
                 .flex()
                 .items_end()
                 .gap_1()
-                .h(px(112.))
+                .h(dp(112.))
                 .overflow_hidden()
-                .rounded(px(2.))
+                .rounded(dp(2.))
                 .bg(widgets::fade(theme.muted, 0.1))
                 .p_2()
                 .children(buckets.iter().map(|bucket| {
@@ -2364,7 +2410,7 @@ fn resource_history(
                     div()
                         .relative()
                         .flex_1()
-                        .min_w(px(4.))
+                        .min_w(dp(4.))
                         .h_full()
                         .child(
                             div()
@@ -2373,7 +2419,7 @@ fn resource_history(
                                 .left_0()
                                 .right_0()
                                 .h(relative(peak as f32 / 100.))
-                                .rounded_t(px(2.))
+                                .rounded_t(dp(2.))
                                 .bg(theme.foreground.opacity(0.15)),
                         )
                         .child(
@@ -2383,7 +2429,7 @@ fn resource_history(
                                 .left_0()
                                 .right_0()
                                 .h(relative(average as f32 / 100.))
-                                .rounded_t(px(2.))
+                                .rounded_t(dp(2.))
                                 .bg(theme.foreground.opacity(0.6)),
                         )
                 })),
@@ -2409,7 +2455,7 @@ fn resource_history(
                     .gap_2()
                     .min_w_0()
                     .pl(px(depth.min(6) as f32 * 10.))
-                    .child(div().flex_none().size(px(20.)))
+                    .child(div().flex_none().size(dp(20.)))
                     .child(dot(
                         if root {
                             theme.warning.opacity(0.9)
@@ -2462,20 +2508,24 @@ fn resource_history(
                 .child(table(
                     "history-table",
                     &[
-                        col("Process", 0.24, false),
-                        col("CPU Time", 0.10, true),
-                        col("Current", 0.10, true),
-                        col("Average", 0.10, true),
-                        col("Peak", 0.10, true),
-                        col("Max Mem", 0.10, true),
-                        col("Command", 0.16, false),
-                        col("PID", 0.10, true),
+                        col(t("Process"), 0.24, false),
+                        col(t("CPU Time"), 0.10, true),
+                        col(
+                            crate::i18n::meaning(0x4842_a70a_611c_de2a, "Current"),
+                            0.10,
+                            true,
+                        ),
+                        col(t("Average"), 0.10, true),
+                        col(t("Peak"), 0.10, true),
+                        col(t("Max Mem"), 0.10, true),
+                        col(t("Command"), 0.16, false),
+                        col(t("PID"), 0.10, true),
                     ],
                     rows,
                     if loading {
-                        "Collecting process resource samples..."
+                        t("Collecting process resource samples...")
                     } else {
-                        "No process resource samples found for this window."
+                        t("No process resource samples found for this window.")
                     },
                     980.,
                     11.,
@@ -2488,7 +2538,7 @@ fn resource_history(
     section(
         "resource-history",
         None,
-        "Resource History",
+        t("Resource History"),
         Some(action),
         body,
         theme,
@@ -2518,15 +2568,15 @@ fn trace_sections(
         .id("trace-open-logs")
         .flex()
         .flex_none()
-        .size(px(24.))
+        .size(dp(24.))
         .items_center()
         .justify_center()
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .when(logs.is_none(), |button| button.opacity(0.64))
         .when(logs.is_some(), |button| {
             button.cursor_pointer().hover(move |style| style.bg(hover))
         })
-        .child(icon("folder-open", px(14.), theme.muted_foreground))
+        .child(icon("folder-open", dp(14.), theme.muted_foreground))
         .on_click(cx.listener(move |_, _, _, cx| {
             if let Some(path) = &logs {
                 cx.open_with_system(std::path::Path::new(path));
@@ -2535,8 +2585,8 @@ fn trace_sections(
     let action = div()
         .flex()
         .items_center()
-        .gap(px(6.))
-        .child(last_checked("Checked", read_at(load), "Checking", theme))
+        .gap(dp(6.))
+        .child(last_checked(read_at(load), theme))
         .child(folder)
         .child(refresh_button(
             "trace-refresh",
@@ -2558,21 +2608,21 @@ fn trace_sections(
     let parse_errors = number(snap, "parseErrorCount");
     let stats = stats_grid(
         vec![
-            ("Spans", shown(count("recordCount")), false, None),
+            (t("Spans"), shown(count("recordCount")), false, None),
             (
-                "Failures",
+                t("Failures"),
                 shown(count("failureCount")),
                 false,
                 (failures > 0.).then_some(theme.destructive),
             ),
             (
-                "Slow Spans",
+                t("Slow Spans"),
                 shown(count("slowSpanCount")),
                 true,
                 (slow > 0.).then_some(theme.warning_foreground),
             ),
             (
-                "Parse Errors",
+                t("Parse Errors"),
                 shown(count("parseErrorCount")),
                 false,
                 (parse_errors > 0.).then_some(theme.warning_foreground),
@@ -2585,9 +2635,7 @@ fn trace_sections(
         let partial = some(&snap["partialFailure"]).and_then(Value::as_bool) == Some(true);
         messages.push(if partial {
             (
-                format!(
-                    "Some trace files could not be read, so diagnostics may be incomplete. {error}"
-                ),
+                tr!("Some trace files could not be read, so diagnostics may be incomplete. {message}", message = error),
                 theme.warning_foreground,
             )
         } else {
@@ -2611,7 +2659,7 @@ fn trace_sections(
             .px_5()
             .py_4()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .text_color(theme.muted_foreground)
             .child(label.to_owned())
             .into_any_element()
@@ -2641,18 +2689,18 @@ fn trace_sections(
     let latest = list("latestFailures");
     let latest_body = if latest.is_empty() {
         empty_rows(if loading {
-            "Loading failures..."
+            t("Loading failures...")
         } else {
-            "No failed spans found."
+            t("No failed spans found.")
         })
     } else {
         table(
             "latest-failures",
             &[
-                col("Span", 0.3, false),
-                col("Cause", 0.4, false),
-                col("Duration", 0.15, false),
-                col("Ended", 0.15, false),
+                col(t("Span"), 0.3, false),
+                col(t("Cause"), 0.4, false),
+                col(t("Duration"), 0.15, false),
+                col(t("Ended"), 0.15, false),
             ],
             latest
                 .iter()
@@ -2682,18 +2730,18 @@ fn trace_sections(
     let common = list("commonFailures");
     let common_body = if common.is_empty() {
         empty_rows(if loading {
-            "Loading failure groups..."
+            t("Loading failure groups...")
         } else {
-            "No repeated failures found."
+            t("No repeated failures found.")
         })
     } else {
         table(
             "common-failures",
             &[
-                col("Span", 0.3, false),
-                col("Count", 0.12, false),
-                col("Cause", 0.43, false),
-                col("Last Seen", 0.15, false),
+                col(t("Span"), 0.3, false),
+                col(t("Count"), 0.12, false),
+                col(t("Cause"), 0.43, false),
+                col(t("Last Seen"), 0.15, false),
             ],
             common
                 .iter()
@@ -2723,18 +2771,18 @@ fn trace_sections(
     let slowest = list("slowestSpans");
     let slowest_body = if slowest.is_empty() {
         empty_rows(if loading {
-            "Loading slow spans..."
+            t("Loading slow spans...")
         } else {
-            "No spans found."
+            t("No spans found.")
         })
     } else {
         table(
             "slowest-spans",
             &[
-                col("Span", 0.44, false),
-                col("Duration", 0.14, false),
-                col("Ended", 0.12, false),
-                col("Trace", 0.30, false),
+                col(t("Span"), 0.44, false),
+                col(t("Duration"), 0.14, false),
+                col(t("Ended"), 0.12, false),
+                col(t("Trace"), 0.30, false),
             ],
             slowest
                 .iter()
@@ -2761,19 +2809,19 @@ fn trace_sections(
     let span_logs = list("latestWarningAndErrorLogs");
     let logs_body = if span_logs.is_empty() {
         empty_rows(if loading {
-            "Loading recent logs..."
+            t("Loading recent logs...")
         } else {
-            "No warnings or errors found."
+            t("No warnings or errors found.")
         })
     } else {
         table(
             "span-logs",
             &[
-                col("Time", 0.11, false),
-                col("Level", 0.09, false),
-                col("Span", 0.24, false),
-                col("Message", 0.26, false),
-                col("Trace", 0.30, false),
+                col(t("Time"), 0.11, false),
+                col(t("Level"), 0.09, false),
+                col(t("Span"), 0.24, false),
+                col(t("Message"), 0.26, false),
+                col(t("Trace"), 0.30, false),
             ],
             span_logs
                 .iter()
@@ -2781,12 +2829,12 @@ fn trace_sections(
                     vec![
                         mono(ago(&event["seenAt"]), theme.muted_foreground),
                         div()
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(px(4.))
+                            .px(dp(6.))
+                            .py(dp(2.))
+                            .rounded(dp(4.))
                             .bg(theme.muted)
                             .font_family(mono_font())
-                            .text_size(px(11.))
+                            .text_size(dp(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground.opacity(0.8))
                             .child(event["level"].as_str().unwrap_or_default().to_uppercase())
@@ -2798,6 +2846,7 @@ fn trace_sections(
                         div()
                             .min_w_0()
                             .line_clamp(2)
+                            .text_ellipsis()
                             .text_color(theme.muted_foreground)
                             .child(event["message"].as_str().unwrap_or_default().to_owned())
                             .into_any_element(),
@@ -2816,19 +2865,19 @@ fn trace_sections(
     let top = list("topSpansByCount");
     let top_body = if top.is_empty() {
         empty_rows(if loading {
-            "Loading span names..."
+            t("Loading span names...")
         } else {
-            "No spans found."
+            t("No spans found.")
         })
     } else {
         table(
             "top-spans",
             &[
-                col("Span", 0.48, false),
-                col("Count", 0.13, false),
-                col("Failures", 0.13, false),
-                col("Average", 0.13, false),
-                col("Max", 0.13, false),
+                col(t("Span"), 0.48, false),
+                col(t("Count"), 0.13, false),
+                col(t("Failures"), 0.13, false),
+                col(t("Average"), 0.13, false),
+                col(t("Max"), 0.13, false),
             ],
             top.iter()
                 .map(|span| {
@@ -2862,7 +2911,7 @@ fn trace_sections(
         section(
             "trace-diagnostics",
             None,
-            "Trace Diagnostics",
+            t("Trace Diagnostics"),
             Some(action),
             trace_body,
             theme,
@@ -2870,7 +2919,7 @@ fn trace_sections(
         section(
             "latest-failures",
             None,
-            "Latest Failures",
+            t("Latest Failures"),
             None,
             latest_body,
             theme,
@@ -2878,7 +2927,7 @@ fn trace_sections(
         section(
             "common-failures",
             None,
-            "Most Common Failures",
+            t("Most Common Failures"),
             None,
             common_body,
             theme,
@@ -2886,16 +2935,16 @@ fn trace_sections(
         section(
             "slowest-spans",
             None,
-            "Slowest Spans",
+            t("Slowest Spans"),
             None,
             slowest_body,
             theme,
         ),
-        section("span-logs", None, "Span Logs", None, logs_body, theme),
+        section("span-logs", None, t("Span Logs"), None, logs_body, theme),
         section(
             "top-span-names",
             None,
-            "Top Span Names",
+            t("Top Span Names"),
             None,
             top_body,
             theme,
@@ -2945,11 +2994,11 @@ fn telemetry_export(
                     .flex()
                     .items_center()
                     .gap_2()
-                    .min_h(px(44.))
+                    .min_h(dp(44.))
                     .px_4()
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .child(icon(machine.icon(), px(16.), theme.muted_foreground))
+                    .child(icon(machine.icon(), dp(16.), theme.muted_foreground))
                     .child(
                         div()
                             .text_sm()
@@ -2965,7 +3014,7 @@ fn telemetry_export(
                             .text_color(theme.muted_foreground)
                             .children(machine.address()),
                     )
-                    .child(icon("chevron-right", px(16.), theme.muted_foreground))
+                    .child(icon("chevron-right", dp(16.), theme.muted_foreground))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_scope(Some(key), cx)))
                     .into_any_element()
             })
@@ -2976,19 +3025,21 @@ fn telemetry_export(
                 div()
                     .flex()
                     .flex_col()
-                    .px(px(30.))
+                    .px(dp(30.))
                     .pt_2()
                     .pb_8()
-                    .child(view.scope_sentence(theme, cx))
+                    .child(view.scope_sentence(theme, window, cx))
                     .child(
                         div()
                             .mt_8()
                             .mb_3()
                             .px_4()
                             .text_sm()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .text_color(theme.muted_foreground)
-                            .child("Choose one environment to configure its telemetry exports."),
+                            .child(t(
+                                "Choose one environment to configure its telemetry exports.",
+                            )),
                     )
                     .child(widgets::group(environments, theme)),
             )
@@ -2996,7 +3047,7 @@ fn telemetry_export(
         return section(
             "telemetry-export",
             None,
-            "OpenTelemetry export",
+            t("OpenTelemetry export"),
             None,
             body,
             theme,
@@ -3023,6 +3074,7 @@ fn telemetry_export(
     let mut rows = Vec::new();
     let mut changed = false;
     for (key, source_key, variable_key, label, signal) in OTLP_SIGNALS {
+        let label = t(label);
         let id = format!("otlp-{key}");
         let saved_url = saved[key].as_str().unwrap_or_default().to_owned();
         let placeholder = format!("http://localhost:4318/v1/{signal}");
@@ -3039,8 +3091,8 @@ fn telemetry_export(
             .unwrap_or_default();
         changed |= value != saved_url;
         let override_label = match running[source_key].as_str() {
-            Some("environment") if running[key].is_string() => Some("Set by environment"),
-            Some("bootstrap") if running[key].is_string() => Some("Set by desktop"),
+            Some("environment") if running[key].is_string() => Some(t("Set by environment")),
+            Some("bootstrap") if running[key].is_string() => Some(t("Set by desktop")),
             _ => None,
         };
         let running_url = running[key].as_str().unwrap_or_default().to_owned();
@@ -3063,30 +3115,36 @@ fn telemetry_export(
         // `endpointStatus`.
         let status: Option<(String, Hsla)> = can_check.then(|| {
             if url.is_empty() {
-                return ("Off".to_owned(), gray);
+                return (
+                    crate::i18n::meaning(0xaf08_2143_2672_6066, "Off").to_owned(),
+                    gray,
+                );
             }
             let Some(check) = check.as_ref().filter(|check| check["url"] == json!(url)) else {
-                return ("Not checked".to_owned(), gray);
+                return (t("Not checked").to_owned(), gray);
             };
             let result = &check["result"];
             match result["_tag"].as_str() {
-                None => ("Checking…".to_owned(), theme.warning),
+                None => (t("Checking…").to_owned(), theme.warning),
                 Some("Accepted") => (
-                    format!(
-                        "Connected · {} ms",
-                        number(result, "latencyMs").round() as i64
+                    tr!(
+                        "Connected · {ms} ms",
+                        ms = number(result, "latencyMs").round() as i64
                     ),
                     rgb(SUCCESS).into(),
                 ),
                 Some("Rejected") => (
-                    format!("Rejected · HTTP {}", number(result, "status") as i64),
+                    tr!(
+                        "Rejected · HTTP {status}",
+                        status = number(result, "status") as i64
+                    ),
                     theme.destructive,
                 ),
                 _ => (
                     if result["timedOut"].as_bool() == Some(true) {
-                        "Timed out"
+                        t("Timed out")
                     } else {
-                        "Unreachable"
+                        t("Unreachable")
                     }
                     .to_owned(),
                     theme.destructive,
@@ -3104,7 +3162,7 @@ fn telemetry_export(
             widgets::outline_button(
                 SharedString::from(format!("otlp-test-{key}")),
                 None,
-                "Test",
+                crate::i18n::meaning(0xf7c3_ae7a_79ed_e728, "Test"),
                 false,
                 theme,
             )
@@ -3154,7 +3212,7 @@ fn telemetry_export(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .child(
                     div()
                         .flex()
@@ -3165,11 +3223,11 @@ fn telemetry_export(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.))
+                                .gap(dp(6.))
                                 .children(status.as_ref().map(|(_, color)| {
                                     div()
                                         .flex()
-                                        .size(px(12.))
+                                        .size(dp(12.))
                                         .items_center()
                                         .justify_center()
                                         .child(dot(*color, 8.))
@@ -3178,7 +3236,7 @@ fn telemetry_export(
                                 .child(
                                     div()
                                         .text_sm()
-                                        .line_height(px(16.))
+                                        .line_height(dp(16.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.foreground)
                                         .child(label),
@@ -3187,7 +3245,7 @@ fn telemetry_export(
                         .children(status.map(|(text, _)| {
                             div()
                                 .text_xs()
-                                .line_height(px(16.))
+                                .line_height(dp(16.))
                                 .text_color(theme.muted_foreground)
                                 .child(text)
                         })),
@@ -3206,24 +3264,26 @@ fn telemetry_export(
                 )
                 .children((saved_url != running_url || variable.is_some()).then(|| {
                     let running_text = if running_url.is_empty() {
-                        "Disabled".to_owned()
+                        t("Disabled").to_owned()
                     } else {
                         running_url.clone()
                     };
                     div()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
                         .child(match &variable {
-                            Some(variable) => format!("Running: {running_text} from {variable}"),
-                            None => format!("Running: {running_text}"),
+                            Some(variable) => {
+                                tr!("Running: {} from {}", _ = running_text, _ = variable)
+                            }
+                            None => tr!("Running: {url}", url = running_text),
                         })
                 }))
                 .into_any_element(),
         );
     }
     let enabled = changed && !saving;
-    let discard = widgets::outline_button("otlp-discard", None, "Discard", true, theme)
+    let discard = widgets::outline_button("otlp-discard", None, t("Discard"), true, theme)
         .when(!enabled, |button| button.opacity(0.64))
         .on_click(cx.listener(move |this, _, _, cx| {
             if !enabled {
@@ -3240,16 +3300,16 @@ fn telemetry_export(
         .id("otlp-save")
         .flex()
         .items_center()
-        .h(px(24.))
+        .h(dp(24.))
         .px_2()
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .bg(primary)
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.primary_foreground)
         .when(!enabled, |button| button.opacity(0.64))
         .when(enabled, Styled::cursor_pointer)
-        .child(if saving { "Saving…" } else { "Save" })
+        .child(if saving { t("Saving…") } else { t("Save") })
         .on_click(cx.listener(move |this, _, _, cx| {
             if this.scratch.contains_key("otlp-saving") {
                 return;
@@ -3295,7 +3355,7 @@ fn telemetry_export(
                                 Err(error) => crate::toast::show(
                                     crate::toast::Toast::new(
                                         crate::toast::Kind::Error,
-                                        "Setting not saved",
+                                        t("Setting not saved"),
                                     )
                                     .description(error),
                                     cx,
@@ -3317,9 +3377,9 @@ fn telemetry_export(
         .child(
             div()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
-                .child("Send traces, metrics, and logs to an OTLP HTTP receiver. Restart the server to apply. Environment variables override these settings."),
+                .child(t("Send traces, metrics, and logs to an OTLP HTTP receiver. Restart the server to apply. Environment variables override these settings.")),
         )
         .children(rows)
         .child(
@@ -3340,7 +3400,7 @@ fn telemetry_export(
     section(
         "telemetry-export",
         None,
-        "OpenTelemetry export",
+        t("OpenTelemetry export"),
         None,
         body,
         theme,

@@ -20,6 +20,8 @@ use super::limits::{
 };
 use super::{PROVIDERS, UsageView, driver_of, heading, provider_color, tabular};
 use crate::dialog::{self, Confirm, ConfirmFocus};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::pages::providers::{accent_foreground, driver_label, initials, parse_hex};
 use crate::settings::pages::source_control::redact;
 use crate::settings::store::client_value;
@@ -154,8 +156,8 @@ fn chip(email: &str) -> Div {
         .justify_center()
         .size_4()
         .rounded_full()
-        .text_size(px(10.))
-        .line_height(px(10.))
+        .text_size(dp(10.))
+        .line_height(dp(10.))
         .font_weight(FontWeight::SEMIBOLD)
         .bg(oklch(0.85, 0.08, hue))
         .text_color(oklch(0.35, 0.1, hue))
@@ -194,15 +196,15 @@ fn avatar(account: &Account, theme: &Theme) -> Option<AnyElement> {
             .flex()
             .items_center()
             .justify_center()
-            .h(px(14.))
-            .min_w(px(14.))
-            .px(px(2.))
+            .h(dp(14.))
+            .min_w(dp(14.))
+            .px(dp(2.))
             .rounded_full()
             .border_1()
             .border_color(theme.popover)
             .bg(fill)
-            .text_size(px(8.))
-            .line_height(px(8.))
+            .text_size(dp(8.))
+            .line_height(dp(8.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(ink)
             .child(initials(name))
@@ -215,7 +217,7 @@ fn avatar(account: &Account, theme: &Theme) -> Option<AnyElement> {
             .items_center()
             .justify_center()
             .size_5()
-            .child(driver_icon(&account.driver, px(16.), theme))
+            .child(driver_icon(&account.driver, dp(16.), theme))
             .children(badge)
             .into_any_element(),
     )
@@ -273,7 +275,7 @@ fn bar(limit: &Limit, refill: f64, color: Hsla, look: &Look, theme: &Theme) -> D
             .top_0()
             .w(px(look.width))
             .h_full()
-            .rounded(px(6.))
+            .rounded(dp(6.))
             .bg(theme.muted)
             .child(
                 div()
@@ -282,7 +284,7 @@ fn bar(limit: &Limit, refill: f64, color: Hsla, look: &Look, theme: &Theme) -> D
                     .left_0()
                     .w(px(fill))
                     .h_full()
-                    .rounded(px(6.))
+                    .rounded(dp(6.))
                     .bg(color.opacity(0.35)),
             )
             .when(stripes > 0., |bar| {
@@ -319,10 +321,10 @@ fn bar(limit: &Limit, refill: f64, color: Hsla, look: &Look, theme: &Theme) -> D
         .child(
             div()
                 .absolute()
-                .top(px(2.))
-                .bottom(px(2.))
+                .top(dp(2.))
+                .bottom(dp(2.))
                 .left(px(at - 1.))
-                .w(px(2.))
+                .w(dp(2.))
                 .rounded_full()
                 .bg(theme.foreground),
         )
@@ -333,16 +335,16 @@ fn tickets(count: u64, theme: &Theme) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(px(2.))
+        .gap(dp(2.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.foreground)
-        .child(icon("ticket", px(12.), theme.foreground))
+        .child(icon("ticket", dp(12.), theme.foreground))
         .child(count.to_string())
 }
 
 /// "↻ 2h 5m · 3" of a segment or its legend.
 fn resets(account: &Account, limit: &Limit, now: i64, theme: &Theme) -> Option<Div> {
-    let time = limit.resets_in(now, "↻");
+    let time = limit.resets_in(now, true);
     let credits = account.credits();
     if time.is_none() && credits == 0 {
         return None;
@@ -353,9 +355,9 @@ fn resets(account: &Account, limit: &Limit, now: i64, theme: &Theme) -> Option<D
         tabular(div())
             .flex()
             .items_center()
-            .gap(px(6.))
-            .text_size(px(11.))
-            .line_height(px(16.))
+            .gap(dp(6.))
+            .text_size(dp(11.))
+            .line_height(dp(16.))
             .whitespace_nowrap()
             .children(time)
             .children(dot)
@@ -363,29 +365,29 @@ fn resets(account: &Account, limit: &Limit, now: i64, theme: &Theme) -> Option<D
     )
 }
 
-fn pace_icon(pace: Pace, id: String, theme: &Theme) -> impl IntoElement + use<> {
+pub(super) fn pace_icon(pace: Pace, id: String, theme: &Theme) -> impl IntoElement + use<> {
     let (glyph, label) = match pace {
         Pace::Ahead => (
             "trending-up",
-            "Ahead of pace: spending faster than the window elapses",
+            t("Ahead of pace: spending faster than the window elapses"),
         ),
-        Pace::On => ("gauge", "On pace with the window"),
+        Pace::On => ("gauge", t("On pace with the window")),
         Pace::Under => (
             "trending-down",
-            "Under pace: headroom left for the rest of the window",
+            t("Under pace: headroom left for the rest of the window"),
         ),
     };
     div()
         .id(gpui_kit::ElementId::Name(id.into()))
         .flex()
-        .child(icon(glyph, px(14.), theme.muted_foreground))
+        .child(icon(glyph, dp(14.), theme.muted_foreground))
         .tip(label)
 }
 
 fn note(text: impl Into<gpui_kit::SharedString>, theme: &Theme) -> Div {
     div()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(theme.muted_foreground)
         .child(text.into())
 }
@@ -398,7 +400,7 @@ fn detail(label: &'static str, text: String, theme: &Theme) -> Div {
         .child(
             div()
                 .flex_none()
-                .w(px(72.))
+                .w(dp(72.))
                 .text_color(theme.muted_foreground)
                 .child(label),
         )
@@ -409,10 +411,10 @@ fn manage(link: &Link, theme: &Theme) -> Stateful<Div> {
     let url = link.url.clone();
     let ring = dialog::focus_ring(theme);
     let id = gpui_kit::ElementId::Name(format!("usage-manage-{url}").into());
-    widgets::ghost_muted_button(id, None, Some("Manage usage".into()), 24., theme)
+    widgets::ghost_muted_button(id, None, Some(t("Manage usage").into()), 24., theme)
         .tab_index(0)
         .focus_visible(move |style| style.shadow(vec![ring]))
-        .child(icon("external-link", px(14.), theme.muted_foreground))
+        .child(icon("external-link", dp(14.), theme.muted_foreground).mx(dp(widgets::ICON_INSET)))
         .on_click(move |_, _, cx| cx.open_url(&url))
 }
 
@@ -537,9 +539,11 @@ impl UsageView {
         let empty = data.is_empty().then(|| {
             div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
-                .child("No provider on the selected environments reports subscription limits.")
+                .child(t(
+                    "No provider on the selected environments reports subscription limits.",
+                ))
         });
         let agents = data.agents.iter().map(|agent| {
             let links = (data.links.iter())
@@ -551,7 +555,7 @@ impl UsageView {
                 .items_center()
                 .justify_center()
                 .size_5()
-                .child(driver_icon(&agent.driver, px(16.), theme));
+                .child(driver_icon(&agent.driver, dp(16.), theme));
             let head = div()
                 .flex()
                 .items_center()
@@ -578,18 +582,22 @@ impl UsageView {
                 let lines = windows.map(|window| {
                     let window = Limit::new(window);
                     let share = displayed(window.left(), show_used);
-                    let word = if show_used { "used" } else { "left" };
-                    let resets = (window.resets_in(self.limits.now, "resets in"))
+                    let text = if show_used {
+                        tr!("{used}% used", used = share)
+                    } else {
+                        tr!("{remaining}% left", remaining = share)
+                    };
+                    let resets = (window.resets_text(self.limits.now))
                         .map_or_else(String::new, |resets| format!(" · {resets}"));
                     div()
                         .flex()
                         .justify_between()
                         .gap_3()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .text_color(theme.muted_foreground)
                         .child(window.label.clone())
-                        .child(format!("{share}% {word}{resets}"))
+                        .child(format!("{text}{resets}"))
                 });
                 div()
                     .flex()
@@ -612,7 +620,7 @@ impl UsageView {
             .map(|link| {
                 let mark = link
                     .is_chatgpt()
-                    .then(|| driver_icon("codex", px(20.), theme));
+                    .then(|| driver_icon("codex", dp(20.), theme));
                 card(theme)
                     .flex()
                     .items_center()
@@ -635,7 +643,7 @@ impl UsageView {
                                     .child(heading(link.label.clone()))
                                     .child(note(link.accounts.join(", "), theme))
                                     .children(
-                                        link.text().map(|text| note(text, theme).max_w(px(576.))),
+                                        link.text().map(|text| note(text, theme).max_w(dp(576.))),
                                     ),
                             ),
                     )
@@ -677,7 +685,13 @@ impl UsageView {
                             .text_color(theme.foreground)
                             .child(format!("↻ +{}%", refill.restores)),
                     )
-                    .child(format!("\u{a0}in {}", limits::duration(refill.at - now)))
+                    .child(format!(
+                        "\u{a0}{}",
+                        tr!(
+                            "in {duration}",
+                            duration = limits::duration(refill.at - now)
+                        )
+                    ))
             });
         let id = format!("{}/{}", agent.driver, pool.id);
         let label = (!pool.label.is_empty()).then(|| heading(pool.label.clone()));
@@ -686,7 +700,7 @@ impl UsageView {
             .flex_col()
             .flex_none()
             .gap_1()
-            .when(wide, |figures| figures.w(px(176.)))
+            .when(wide, |figures| figures.w(dp(176.)))
             .children(label)
             .child(
                 div()
@@ -695,8 +709,8 @@ impl UsageView {
                     .gap_2()
                     .child(
                         tabular(div())
-                            .text_size(px(30.))
-                            .line_height(px(36.))
+                            .text_size(dp(30.))
+                            .line_height(dp(36.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(format!("{}%", displayed(pool.left, look.show_used))),
                     )
@@ -707,11 +721,11 @@ impl UsageView {
                             .gap_2()
                             // Its line shares the number's baseline in a browser.
                             .relative()
-                            .top(px(-2.))
+                            .top(dp(-2.))
                             .text_sm()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .text_color(theme.muted_foreground)
-                            .child(if look.show_used { "used" } else { "left" })
+                            .child(if look.show_used { t("used") } else { t("left") })
                             .children(
                                 pool.pace
                                     .map(|pace| pace_icon(pace, format!("pace-{id}"), theme)),
@@ -725,7 +739,7 @@ impl UsageView {
             .flex_col()
             .gap_3()
             .p_4()
-            .rounded(crate::theme::RADIUS)
+            .rounded(crate::theme::radius())
             .border_1()
             .border_color(widgets::fade(theme.border, 0.6))
             .child(
@@ -758,7 +772,7 @@ impl UsageView {
             .into_iter()
             .find(|kind| driver_of(kind) == agent.driver);
         let own = kind.map_or(theme.foreground, |kind| provider_color(kind, theme));
-        let mut row = div().flex().gap(px(GAP));
+        let mut row = div().flex().gap(dp(GAP));
         let mut legend = Vec::new();
         let mut statuses = Vec::new();
         for (index, member) in pool.columns.iter().enumerate() {
@@ -779,8 +793,8 @@ impl UsageView {
                 .relative()
                 .flex_none()
                 .w(px(look.width))
-                .h(px(if look.roomy { 32. } else { 20. }))
-                .rounded(px(6.))
+                .h(dp(if look.roomy { 32. } else { 20. }))
+                .rounded(dp(6.))
                 .child(bar(limit, refill, color, look, theme))
                 .child(if look.roomy {
                     segment_text(account, limit, look, theme)
@@ -801,7 +815,7 @@ impl UsageView {
                 .get(&(id.to_owned(), account.key.clone()));
             let status = redeem.and_then(|redeem| {
                 if redeem.busy {
-                    Some("Using reset credit…".to_owned())
+                    Some(t("Using reset credit…").to_owned())
                 } else {
                     redeem.status.clone()
                 }
@@ -937,9 +951,9 @@ impl UsageView {
             .items_center()
             .justify_center()
             .size_5()
-            .rounded(px(6.))
+            .rounded(dp(6.))
             .hover(move |style| style.bg(hover))
-            .child(icon("info", px(14.), theme.muted_foreground));
+            .child(icon("info", dp(14.), theme.muted_foreground));
         self.opens_popover(button, Spot::Link(link.url.clone()), theme, cx)
     }
 
@@ -956,7 +970,7 @@ impl UsageView {
                 let (pool, member) = data.member(pool, account)?;
                 let at = (Anchor::TopCenter, Anchor::BottomCenter);
                 let content = self.segment_details(open, pool, member, show_used, (theme, cx));
-                (content?.p_4(), at.0, at.1, px(-6.))
+                (content?.p_4(), at.0, at.1, dp(-6.))
             }
             Spot::Link(url) => {
                 let link = data.links.iter().find(|link| link.url == *url)?;
@@ -964,20 +978,20 @@ impl UsageView {
                     .flex()
                     .flex_col()
                     .items_start()
-                    .w(px(318.))
-                    .gap(px(6.))
+                    .w(dp(318.))
+                    .gap(dp(6.))
                     .px_3()
                     .py_2()
                     .children(link.text())
                     .child(note(link.accounts.join(", "), theme))
-                    .child(div().ml(px(-8.)).child(manage(link, theme)));
-                (content, Anchor::BottomLeft, Anchor::TopLeft, px(4.))
+                    .child(div().ml(dp(-8.)).child(manage(link, theme)));
+                (content, Anchor::BottomLeft, Anchor::TopLeft, dp(4.))
             }
         };
         let content = content
             .id("usage-popover")
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .text_color(theme.foreground)
             .on_hover(cx.listener(|this, over: &bool, _, cx| {
                 if *over {
@@ -1033,7 +1047,7 @@ impl UsageView {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .pt(px(10.))
+                .pt(dp(10.))
                 .border_t_1()
                 .border_color(widgets::fade(theme.border, 0.6))
         };
@@ -1048,16 +1062,16 @@ impl UsageView {
                 div()
                     .id("usage-popover-email")
                     .font_family(crate::prefs::mono_font())
-                    .text_size(px(11.))
-                    .line_height(px(16.5))
+                    .text_size(dp(11.))
+                    .line_height(dp(16.5))
                     .text_color(theme.muted_foreground)
                     .cursor_pointer()
                     .hover(move |style| style.text_color(hover))
                     .child(text)
                     .tip(if open.revealed {
-                        "Click to hide email"
+                        t("Click to hide email")
                     } else {
-                        "Click to reveal email"
+                        t("Click to reveal email")
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(open) = &mut this.limits.popover {
@@ -1071,14 +1085,14 @@ impl UsageView {
         let head = div()
             .flex()
             .flex_col()
-            .gap(px(2.))
+            .gap(dp(2.))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .font_weight(FontWeight::MEDIUM)
                     .children(avatar(account, theme))
                     .child(div().min_w_0().truncate().child(label)),
@@ -1088,25 +1102,38 @@ impl UsageView {
             .map(|(_, label)| label.as_str())
             .collect();
         let place = if places.is_empty() {
-            (account.source.clone()).map(|source| detail("Via", source, theme))
+            (account.source.clone()).map(|source| detail(t("Via"), source, theme))
         } else {
-            Some(detail("Signed in", places.join(", "), theme))
+            Some(detail(
+                crate::i18n::meaning(0x2c5a_d323_3c36_87d6, "Signed in"),
+                places.join(", "),
+                theme,
+            ))
         };
         let resets = limit.resets.as_ref().map(|at| {
             let mut text = time::upcoming(at);
-            if let Some(left) = limit.resets_in(now, "in") {
+            if let Some(left) = limit.resets_in(now, false) {
                 text.push_str(" · ");
                 text.push_str(&left);
             }
-            detail("Resets", text, theme)
+            detail(t("Resets"), text, theme)
         });
         let pace = limit.time_left(now).map(|left| {
-            let word = if show_used { "used" } else { "left" };
-            let text = format!("{}% {word} by now", displayed(left, show_used));
-            detail("Even pace", text, theme)
+            let share = displayed(left, show_used);
+            let text = if show_used {
+                tr!("{elapsed}% used by now", elapsed = share)
+            } else {
+                tr!("{timeLeft}% left by now", timeLeft = share)
+            };
+            detail(t("Even pace"), text, theme)
         });
-        let restores = refill
-            .map(|refill| detail("Restores", format!("+{}% of pool", refill.restores), theme));
+        let restores = refill.map(|refill| {
+            detail(
+                t("Restores"),
+                tr!("+{percent}% of pool", percent = refill.restores),
+                theme,
+            )
+        });
         let share = format!("{}%", displayed(limit.left(), show_used));
         let key = (pool_id.clone(), account_key.clone());
         let credits =
@@ -1116,7 +1143,7 @@ impl UsageView {
                     .into_iter()
                     .map(|credit| self.credit_row(credit, *machine, &key, (theme, cx)));
                 part()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .text_color(theme.muted_foreground)
                     .children(rows)
             });
@@ -1124,18 +1151,23 @@ impl UsageView {
             div()
                 .flex()
                 .flex_col()
-                .w(px(320.))
-                .gap(px(10.))
+                .w(dp(320.))
+                .gap(dp(10.))
                 .child(head)
                 .child(
                     part()
-                        .children(account.plan.clone().map(|plan| detail("Plan", plan, theme)))
+                        .children(
+                            account
+                                .plan
+                                .clone()
+                                .map(|plan| detail(t("Plan"), plan, theme)),
+                        )
                         .children(place),
                 )
                 .child(
                     part()
                         .child(detail(
-                            if show_used { "Used" } else { "Left" },
+                            if show_used { t("Used") } else { t("Left") },
                             share,
                             theme,
                         ))
@@ -1164,7 +1196,7 @@ impl UsageView {
             .read(cx)
             .machine(machine)
             .may("providers:manage");
-        let label = if busy { "Using…" } else { credit.action };
+        let label = if busy { t("Using…") } else { credit.action };
         let id = gpui_kit::ElementId::Name(format!("usage-credit-{}", credit.summary).into());
         let summary = credit.summary.clone();
         let button = (credit.count > 0).then(|| {
@@ -1201,10 +1233,10 @@ impl UsageView {
     ) -> Option<AnyElement> {
         let asked = self.limits.asked.as_ref()?;
         let confirm = Confirm {
-            title: "Use a reset credit?".into(),
+            title: t("Use a reset credit?").into(),
             description: Some(asked.credit.description.clone().into()),
             action: Some(dialog::Action {
-                label: "Use credit",
+                label: t("Use credit"),
                 destructive: false,
                 small: false,
             }),
@@ -1268,7 +1300,7 @@ impl UsageView {
                             None => outcome(value["outcome"].as_str().unwrap_or_default()).into(),
                         },
                         Err(error) if error.is_empty() => {
-                            "Could not use the reset credit.".to_owned()
+                            t("Could not use the reset credit.").to_owned()
                         }
                         Err(error) => error,
                     };
@@ -1291,10 +1323,10 @@ impl UsageView {
 /// `OUTCOME_TEXT`.
 fn outcome(outcome: &str) -> &'static str {
     match outcome {
-        "nothingToReset" => "Nothing to reset right now.",
-        "noCredit" => "No reset credit left.",
-        "alreadyRedeemed" => "That credit was already redeemed.",
-        _ => "Reset applied. Your windows have cleared.",
+        "nothingToReset" => t("Nothing to reset right now."),
+        "noCredit" => t("No reset credit left."),
+        "alreadyRedeemed" => t("That credit was already redeemed."),
+        _ => t("Reset applied. Your windows have cleared."),
     }
 }
 
@@ -1336,7 +1368,7 @@ impl Data {
 fn card(theme: &Theme) -> Div {
     div()
         .p_4()
-        .rounded(crate::theme::RADIUS_XL)
+        .rounded(crate::theme::radius_xl())
         .border_1()
         .border_color(theme.border)
 }
@@ -1346,15 +1378,15 @@ fn no_window(account: &Account, capped: bool, look: &Look, theme: &Theme) -> Div
     let cell = div()
         .flex_none()
         .w(px(look.width))
-        .h(px(if look.roomy { 32. } else { 20. }));
+        .h(dp(if look.roomy { 32. } else { 20. }));
     if !capped {
         return cell;
     }
     cell.flex()
         .items_center()
-        .gap(px(6.))
+        .gap(dp(6.))
         .overflow_hidden()
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .border_1()
         .border_dashed()
         .border_color(theme.border)
@@ -1364,15 +1396,15 @@ fn no_window(account: &Account, capped: bool, look: &Look, theme: &Theme) -> Div
             if look.roomy {
                 cell.px_2()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .child(name(account, theme).text_color(theme.muted_foreground))
             } else {
                 cell.justify_center()
-                    .text_size(px(10.))
-                    .line_height(px(14.))
+                    .text_size(dp(10.))
+                    .line_height(dp(14.))
             }
         })
-        .child("$0 cap")
+        .child(t("$0 cap"))
 }
 
 /// What a roomy segment says over its bar. An account alone repeats the headline, so it has
@@ -1393,9 +1425,9 @@ fn segment_text(account: &Account, limit: &Limit, look: &Look, theme: &Theme) ->
             resets
                 .min_w_0()
                 .overflow_hidden()
-                .px(px(6.))
-                .py(px(2.))
-                .rounded(px(4.))
+                .px(dp(6.))
+                .py(dp(2.))
+                .rounded(dp(4.))
                 .bg(theme.background.opacity(0.85)),
         )
     });
@@ -1405,11 +1437,11 @@ fn segment_text(account: &Account, limit: &Limit, look: &Look, theme: &Theme) ->
         .size_full()
         .min_w_0()
         .items_center()
-        .gap(px(6.))
+        .gap(dp(6.))
         .overflow_hidden()
         .px_2()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .children(named.into_iter().flatten())
         .children(resets)
 }
@@ -1420,8 +1452,8 @@ fn number(index: usize, theme: &Theme) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(10.))
-        .line_height(px(10.))
+        .text_size(dp(10.))
+        .line_height(dp(10.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.foreground.opacity(0.8))
         .child((index + 1).to_string())
@@ -1442,18 +1474,18 @@ fn legend_row(
         .relative()
         .flex()
         .items_center()
-        .gap(px(6.))
-        .h(px(28.))
+        .gap(dp(6.))
+        .h(dp(28.))
         .px_2()
-        .rounded(crate::theme::RADIUS)
+        .rounded(crate::theme::radius())
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .hover(move |style| style.bg(hover))
         .child(
             number(index, theme)
                 .flex_none()
                 .size_4()
-                .rounded(px(4.))
+                .rounded(dp(4.))
                 .bg(color.opacity(0.35)),
         )
         .child(name(&member.account, theme))
@@ -1475,19 +1507,19 @@ fn notices(notices: &[String], theme: &Theme) -> Option<Div> {
             .flex()
             .items_start()
             .gap_2()
-            .px(px(14.))
+            .px(dp(14.))
             .py_3()
-            .rounded(crate::theme::RADIUS_XL)
+            .rounded(crate::theme::radius_xl())
             .border_1()
             .border_color(theme.warning.opacity(0.32))
             .bg(theme.warning.opacity(tint))
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.warning_foreground)
-            .child(div().mt(px(2.)).flex_none().child(icon(
+            .child(div().mt(dp(2.)).flex_none().child(icon(
                 "triangle-alert",
-                px(16.),
+                dp(16.),
                 theme.warning,
             )))
             .child(
@@ -1496,7 +1528,7 @@ fn notices(notices: &[String], theme: &Theme) -> Option<Div> {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(2.))
+                    .gap(dp(2.))
                     .children(notices.iter().map(|notice| div().child(notice.clone()))),
             )
     })

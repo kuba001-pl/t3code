@@ -487,7 +487,6 @@ fn session_args(
     native_id: &str,
     resume: bool,
     head: Option<&str>,
-    t3_mcp: bool,
     tools: Option<&crate::mcp::sessions::McpTools>,
 ) -> Vec<String> {
     let launch = &plan.base.launch_args;
@@ -511,7 +510,7 @@ fn session_args(
     if resume {
         args.push(format!("--resume={native_id}"));
     }
-    if t3_mcp {
+    if tools.is_some() {
         args.push(format!("--allowedTools={T3_MCP_TOOL_WILDCARD}"));
     }
     args.push("--tools=default".into());
@@ -1617,7 +1616,6 @@ async fn open_session(
         &native_id,
         resume,
         point.at.as_deref().or(head),
-        mcp_servers.is_some(),
         prepared.as_ref().map(|(credential, _)| &credential.tools),
     );
     let mut env = base.env.clone();

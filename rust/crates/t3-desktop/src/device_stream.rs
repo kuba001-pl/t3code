@@ -17,6 +17,7 @@ use url::Url;
 
 use crate::bridge;
 use crate::device_video::{self, Target, VideoFrame};
+use crate::i18n::t;
 
 pub const HUB: &str = "api/device-hub/vendor";
 
@@ -225,14 +226,14 @@ async fn run_input(
                             unavailable = config.get("inputUnavailable") == Some(&json!(true));
                             state.send_replace(InputState {
                                 connected: admitted && !unavailable,
-                                detail: unavailable.then(|| "Simulator input is unavailable".into()),
+                                detail: unavailable.then(|| t("Simulator input is unavailable").into()),
                             });
                         }
                         Some(0x83) => {
                             admitted = true;
                             state.send_replace(InputState {
                                 connected: !unavailable,
-                                detail: unavailable.then(|| "Simulator input is unavailable".into()),
+                                detail: unavailable.then(|| t("Simulator input is unavailable").into()),
                             });
                         }
                         _ => {}

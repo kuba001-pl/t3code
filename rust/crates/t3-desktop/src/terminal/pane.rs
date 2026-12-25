@@ -15,7 +15,7 @@ use gpui_kit::{
     App, AppContext, Bounds, ClipboardItem, Context, DispatchPhase, Entity, EventEmitter,
     FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ScrollEvent,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, deferred, div, px,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, deferred, div,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -26,6 +26,8 @@ use super::links::{self, Kind};
 use super::paint::{self, Metrics, PADDING, TerminalColors};
 use super::text::{self, Match};
 use crate::context_menu::{self, Item, KeyOutcome, MenuState};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::ui::{icon, theme};
 
 /// The pane's shell ended; the drawer closes its tab.
@@ -354,7 +356,7 @@ impl TerminalPane {
         if self.find.is_none() {
             let input = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Find in terminal")
+                    .placeholder(t("Find in terminal"))
                     .context_menu(false)
             });
             let events = cx.subscribe_in(
@@ -483,50 +485,47 @@ impl TerminalPane {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(24.))
+                .size(dp(24.))
                 .rounded_full()
-                .child(icon(glyph, px(16.), theme.muted_foreground))
+                .child(icon(glyph, dp(16.), theme.muted_foreground))
                 .when(disabled, |button| button.opacity(0.64))
                 .when(!disabled, |button| {
                     button.cursor_pointer().hover(move |style| style.bg(hover))
                 })
         };
-        let width = self.layout.get().map_or(px(352.), |layout| {
-            px(352.).min(layout.bounds.size.width - px(24.))
+        let width = self.layout.get().map_or(dp(352.), |layout| {
+            dp(352.).min(layout.bounds.size.width - dp(24.))
         });
         Some(
             deferred(
-                div().absolute().top(px(8.)).right(px(8.)).w(width).child(
+                div().absolute().top(dp(8.)).right(dp(8.)).w(width).child(
                     crate::ui::popup(&theme)
                         .id("terminal-find")
-                        // `dropdown-glass` over the terminal: the surface at 18% + 82% × 80%.
-                        // Its backdrop blur hides the text under it, so the mix is drawn flat.
-                        .bg(theme.background.blend(theme.popover.opacity(0.836)))
                         .when(focused, |bar| bar.border_color(contrast.opacity(0.18)))
-                        .rounded(px(16.))
+                        .rounded(dp(16.))
                         .flex()
                         .items_center()
-                        .h(px(36.))
+                        .h(dp(36.))
                         .w_full()
                         .text_sm()
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .pl(px(15.))
-                                .pr(px(8.))
-                                .child(Input::new(&find.input).appearance(false).px_0().h(px(26.))),
+                                .pl(dp(15.))
+                                .pr(dp(8.))
+                                .child(Input::new(&find.input).appearance(false).px_0().h(dp(26.))),
                         )
                         .child(
                             div()
                                 .flex()
                                 .flex_none()
                                 .items_center()
-                                .gap(px(2.))
+                                .gap(dp(2.))
                                 .pr_1()
                                 .child(
                                     div()
-                                        .min_w(px(40.))
+                                        .min_w(dp(40.))
                                         .text_center()
                                         .text_xs()
                                         .text_color(if no_results {
@@ -572,11 +571,18 @@ impl TerminalPane {
         let selected = lock(&self.handle().emulator).has_selection();
         self.menu = Some(MenuState::new(
             vec![
-                Item::new("add-to-chat", "Add to chat").disabled(!selected),
-                Item::new("copy", "Copy").disabled(!selected),
-                Item::new("paste", "Paste").disabled(!self.running()),
-                Item::new("select-all", "Select all"),
-                Item::new("scroll-to-bottom", "Jump to latest"),
+                Item::new("add-to-chat", t("Add to chat")).disabled(!selected),
+                Item::new("copy", t("Copy")).disabled(!selected),
+                Item::new(
+                    "paste",
+                    crate::i18n::meaning(0xe210_444d_674a_40d1, "Paste"),
+                )
+                .disabled(!self.running()),
+                Item::new(
+                    "select-all",
+                    crate::i18n::meaning(0xc84c_b9c7_47bf_311d, "Select all"),
+                ),
+                Item::new("scroll-to-bottom", t("Jump to latest")),
             ],
             position,
         ));

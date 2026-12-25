@@ -13,10 +13,12 @@ use t3_client::t3_protocol::shell::ServerKey;
 use super::rows::{self, action, heading};
 use super::{Request, ThreadDetails};
 use crate::bridge;
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Selection;
 use crate::settings::pages::scheduled_tasks::schedule_line;
 use crate::settings::widgets::{nested_scroll, switch};
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::toast::{Kind, Toast};
 use crate::ui::{Tipped, icon};
 
@@ -167,9 +169,9 @@ impl ThreadDetails {
                 let row_key = format!("server:{port}");
                 let stopping = self.is_busy(&row_key);
                 let started = if server["terminal"].is_null() {
-                    "Agent"
+                    t("Agent")
                 } else {
-                    "Terminal"
+                    t("Terminal")
                 };
                 let about = match server["processName"]
                     .as_str()
@@ -182,30 +184,30 @@ impl ThreadDetails {
                 let group = gpui_kit::SharedString::from(format!("details-server-{index}"));
                 let row = rows::row(("details-server", index), theme)
                     .h_auto()
-                    .py(px(7.))
-                    .child(icon("globe", px(16.), theme.muted_foreground))
+                    .py(dp(7.))
+                    .child(icon("globe", dp(16.), theme.muted_foreground))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .gap(px(2.))
-                            .line_height(px(16.))
+                            .gap(dp(2.))
+                            .line_height(dp(16.))
                             .when(pid.is_some(), Styled::pr_6)
                             .child(
                                 div()
                                     .truncate()
                                     .text_sm()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .text_color(theme.foreground.opacity(0.85))
                                     .child(format!("localhost:{port}")),
                             )
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(11.))
-                                    .line_height(px(16.))
+                                    .text_size(dp(11.))
+                                    .line_height(dp(16.))
                                     .font_weight(FontWeight::NORMAL)
                                     .text_color(theme.muted_foreground)
                                     .child(about),
@@ -219,33 +221,30 @@ impl ThreadDetails {
                         }
                         // This computer's browser would open its own port instead.
                         report(
-                            "Unable to open in browser",
-                            format!(
-                                "localhost:{port} runs on another machine, and port forwarding \
-                             isn't available for it right now."
-                            ),
+                            t("Unable to open in browser"),
+                            tr!("localhost:{port} runs on another machine, and port forwarding isn't available for it right now.", port),
                             cx,
                         );
                     }));
                 let stop = pid.map(|pid| {
                     let ink = theme.destructive;
                     let glyph = if stopping {
-                        icon("loader-circle", px(12.), ink).into_any_element()
+                        icon("loader-circle", dp(12.), ink).into_any_element()
                     } else {
                         div()
-                            .size(px(9.))
+                            .size(dp(9.))
                             .rounded(px(1.5))
                             .bg(ink)
                             .into_any_element()
                     };
                     let button = action(("details-server-stop", index), glyph, !stopping, theme)
-                        .tip_left(4., "Stop server", Vec::new())
+                        .tip_left(4., t("Stop server"), Vec::new())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.change(
                                 row_key.clone(),
                                 "preview.stopLocalServer",
                                 json!({ "pid": pid, "port": port }),
-                                "Could not stop server",
+                                t("Could not stop server"),
                                 cx,
                             );
                         }));
@@ -276,7 +275,11 @@ impl ThreadDetails {
         });
         Some(
             div()
-                .child(heading("Servers", None, theme))
+                .child(heading(
+                    crate::i18n::meaning(0x0959_2a93_0d28_bb13, "Servers"),
+                    None,
+                    theme,
+                ))
                 .children(list)
                 .children(more)
                 .into_any_element(),
@@ -305,11 +308,11 @@ impl ThreadDetails {
         let ink = theme.muted_foreground;
         let manage = action(
             "details-automations-manage",
-            icon("settings-2", px(14.), ink),
+            icon("settings-2", dp(14.), ink),
             true,
             theme,
         )
-        .tip("Manage scheduled tasks")
+        .tip(t("Manage scheduled tasks"))
         .on_click(cx.listener(|_, _, _, cx| cx.emit(Request::Automations(None))));
         let list = tasks.into_iter().enumerate().map(|(index, task)| {
             let id = task["id"].as_str().unwrap_or_default().to_owned();
@@ -328,18 +331,18 @@ impl ThreadDetails {
                 let enabled = !busy && !running;
                 let button = action(
                     ("details-automation-run", index),
-                    icon("play", px(14.), theme.foreground.opacity(0.8)),
+                    icon("play", dp(14.), theme.foreground.opacity(0.8)),
                     enabled,
                     theme,
                 )
-                .tip("Run now");
+                .tip(t("Run now"));
                 button.when(enabled, |button| {
                     button.on_click(cx.listener(move |this, _, _, cx| {
                         this.change(
                             id.clone(),
                             "scheduledTasks.runNow",
                             json!({ "id": id }),
-                            "Could not run automation",
+                            t("Could not run automation"),
                             cx,
                         );
                     }))
@@ -347,11 +350,11 @@ impl ThreadDetails {
             });
             let edit = action(
                 ("details-automation-edit", index),
-                icon("pencil", px(14.), theme.foreground.opacity(0.8)),
+                icon("pencil", dp(14.), theme.foreground.opacity(0.8)),
                 true,
                 theme,
             )
-            .tip("Edit automation")
+            .tip(t("Edit automation"))
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.emit(Request::Automations(Some(task.clone())));
             }));
@@ -359,21 +362,21 @@ impl ThreadDetails {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(10.))
-                .px(px(10.))
-                .py(px(6.))
-                .rounded(RADIUS)
+                .gap(dp(10.))
+                .px(dp(10.))
+                .py(dp(6.))
+                .rounded(radius())
                 .child(
                     div()
                         .relative()
                         .flex_none()
-                        .child(icon("calendar-clock", px(16.), ink))
+                        .child(icon("calendar-clock", dp(16.), ink))
                         .child(
                             div()
                                 .absolute()
-                                .top(px(-4.))
-                                .right(px(-4.))
-                                .size(px(6.))
+                                .top(dp(-4.))
+                                .right(dp(-4.))
+                                .size(dp(6.))
                                 .rounded_full()
                                 .bg(dot),
                         ),
@@ -387,7 +390,7 @@ impl ThreadDetails {
                             div()
                                 .truncate()
                                 .text_sm()
-                                .line_height(px(20.))
+                                .line_height(dp(20.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground.opacity(0.8))
                                 .child(title.clone()),
@@ -395,8 +398,8 @@ impl ThreadDetails {
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(11.))
-                                .line_height(px(16.))
+                                .text_size(dp(11.))
+                                .line_height(dp(16.))
                                 .text_color(ink)
                                 .child(schedule.clone()),
                         )
@@ -413,7 +416,7 @@ impl ThreadDetails {
                                     id.clone(),
                                     "scheduledTasks.setEnabled",
                                     json!({ "id": id, "enabled": !enabled }),
-                                    "Could not update automation",
+                                    t("Could not update automation"),
                                     cx,
                                 );
                             }))
@@ -426,26 +429,26 @@ impl ThreadDetails {
                 .id("details-automations")
                 .flex()
                 .flex_col()
-                .max_h(px(216.))
+                .max_h(dp(216.))
                 .children(list),
             &self.automations_scroll,
         );
         Some(
             div()
                 .child(heading(
-                    "Automations",
+                    t("Automations"),
                     Some(manage.into_any_element()),
                     theme,
                 ))
                 .child(rows)
                 .children(failure.map(|error| {
                     div()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .text_size(px(11.))
-                        .line_height(px(16.))
+                        .px(dp(10.))
+                        .py(dp(6.))
+                        .text_size(dp(11.))
+                        .line_height(dp(16.))
                         .text_color(theme.destructive)
-                        .child(format!("Could not load automations: {error}"))
+                        .child(tr!("Could not load automations: {}", _ = error))
                 }))
                 .into_any_element(),
         )

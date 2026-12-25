@@ -499,7 +499,7 @@ fn decode_array(pass: Pass, kind: &'static Value, items: &[Value]) -> Decoded {
 }
 
 /// `SpeechCustomWords`: every term and alias is spelled once, whatever its case.
-fn unique_terms(entries: &[Value]) -> bool {
+pub(crate) fn unique_terms(entries: &[Value]) -> bool {
     let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
     let mut seen = HashSet::new();
     entries
