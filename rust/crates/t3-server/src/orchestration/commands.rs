@@ -1805,23 +1805,14 @@ pub fn decide_message_dispatch(
     let ordinal = next_run_ordinal(connection, thread_id)?;
     let now = crate::time::now_iso();
     let scope_id = ids::root_scope(thread_id);
-    let mut scope = read_payload(
-        connection,
-        "orchestration_v2_projection_checkpoint_scopes",
-        "scope_id",
-        &scope_id,
-    )
-    .map_err(sql)?;
-    if let Some(scope) = scope.as_mut() {
-        // The thread may have moved since the scope was stored.
-        scope["cwd"] = match str_field(&thread, "worktreePath") {
-            Some(worktree) => json!(worktree),
-            None => json!(project_root(
-                connection,
-                str_field(&thread, "projectId").unwrap_or_default(),
-            )?),
-        };
-    }
+    // Not a stored scope's folder: the thread may have moved since.
+    let cwd = match str_field(&thread, "worktreePath") {
+        Some(worktree) => worktree.to_owned(),
+        None => project_root(
+            connection,
+            str_field(&thread, "projectId").unwrap_or_default(),
+        )?,
+    };
     let mut fresh_detaches = (Vec::new(), Vec::new());
     if fresh {
         // `/clear`: a new native conversation on a new provider thread and session.
@@ -1854,9 +1845,6 @@ pub fn decide_message_dispatch(
             "createdAt": now,
             "updatedAt": now,
         });
-        if let Some(scope) = scope.as_mut() {
-            scope["providerThreadId"] = json!(provider_thread_id);
-        }
     } else {
         provider_thread["lastRunOrdinal"] = json!(ordinal);
         if provider_thread.get("pendingBackgroundTasks").is_none() {
@@ -1909,7 +1897,7 @@ pub fn decide_message_dispatch(
         creation_source: &creation_source,
         created_by: message_actor(command),
         status: "starting",
-        checkpoint_scope_id: scope.as_ref().map(|_| scope_id.as_str()),
+        checkpoint_scope_id: Some(&scope_id),
         now: &now,
         context: command.extra.get("context").filter(|c| c.is_object()),
     };
@@ -1949,19 +1937,25 @@ pub fn decide_message_dispatch(
         created.payload = canonical_run(created.payload.take());
     }
     events.extend(run_events);
-    if let Some(scope) = scope.as_mut() {
-        // `prepareRootRunScope`: a rewind to the thread start may have moved to a new thread.
-        scope["providerThreadId"] = json!(provider_thread_id);
-        scope["runId"] = json!(run);
-        scope["nodeId"] = json!(node);
-        scope["createdAt"] = json!(now);
-        events.push(
-            Event::new(thread_id, "checkpoint-scope.created", &now, scope.clone())
-                .run(Some(&run))
-                .node(Some(&node))
-                .instance(Some(&instance_id)),
-        );
-    }
+    let scope = json!({
+        "id": scope_id,
+        "threadId": thread_id,
+        "runId": run,
+        "nodeId": node,
+        "parentScopeId": null,
+        "providerThreadId": provider_thread_id,
+        "kind": "root_run",
+        "ordinalWithinParent": 0,
+        "advancesAppRunCount": true,
+        "cwd": cwd,
+        "createdAt": now,
+    });
+    events.push(
+        Event::new(thread_id, "checkpoint-scope.created", &now, scope)
+            .run(Some(&run))
+            .node(Some(&node))
+            .instance(Some(&instance_id)),
+    );
     if let Some(merge) = &merge {
         events.push(
             super::fork_dispatch::HandoffItem {

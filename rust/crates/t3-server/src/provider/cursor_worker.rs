@@ -227,6 +227,13 @@ impl Worker {
             .stderr(Stdio::piped());
         let mut child = GroupChild::spawn_in(&mut command, launch.unit)
             .map_err(|error| WorkerFailure::new("worker.spawn", error.to_string()))?;
+        let registration = match child.pid().map(agent_scope::register).transpose() {
+            Ok(registration) => registration.flatten(),
+            Err(error) => {
+                child.kill().await;
+                return Err(WorkerFailure::new("worker.register", error.to_string()));
+            }
+        };
         let stdin = child.inner().stdin.take();
         let stdout = child.inner().stdout.take();
         let stderr = child.inner().stderr.take();
@@ -293,6 +300,7 @@ impl Worker {
                 // Drain the stderr tail before failing what is still waiting.
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 reader.fail_all(code);
+                drop(registration);
             });
         }
         Ok(worker)

@@ -68,7 +68,7 @@ zstd = "0.11"
 
 [target.'cfg(unix)'.dependencies]
 # Network interfaces, and whether this process holds its terminal.
-nix = { version = "0.28", features = ["net", "term", "process", "signal", "user"] }
+nix = { version = "0.28", features = ["net", "term", "process", "signal", "user", "fs"] }
 
 [dev-dependencies]
 t3-client = { path = "../t3-client" }

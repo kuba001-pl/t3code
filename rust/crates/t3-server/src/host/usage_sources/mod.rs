@@ -7,7 +7,7 @@
 
 pub(crate) mod cliproxy;
 mod decode;
-mod readings;
+pub(super) mod readings;
 
 use std::sync::LazyLock;
 use std::time::Duration;

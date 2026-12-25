@@ -847,8 +847,7 @@ impl Manager {
             if !std::path::Path::new(shell).exists() {
                 continue;
             }
-            let args: Vec<String> = shell_args(shell).into_iter().map(Into::into).collect();
-            let launch = crate::agent_scope::wrap_terminal(shell, &args);
+            let launch = crate::agent_scope::wrap_terminal(shell, &shell_args(shell));
             let mut command = CommandBuilder::new(&launch.command);
             command.args(&launch.args);
             command.cwd(&cwd);

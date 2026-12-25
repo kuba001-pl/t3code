@@ -11,10 +11,11 @@ use serde_json::{Value, json};
 use super::acp::Inbound;
 use super::acp_registry::operation_error;
 use super::acp_registry_manage as manage;
-use super::{Providers, acp_flavor, acp_tools, acp_updates};
+use super::{Providers, Reopening, acp_flavor, acp_tools, acp_updates};
 use crate::orchestration::imported_history::{self, Message};
 use crate::orchestration::runtime::Orchestrator;
 use crate::orchestration::{ids, str_field};
+use crate::schema::{self, Decoded, Presence::*};
 use crate::time::now_iso;
 
 const PREFIX: &str = "agent-session-import:v2";
@@ -31,6 +32,35 @@ fn import_failed(message: &str, thread_id: Option<&str>, cause: &str) -> Value {
     }
     error["cause"] = json!({"message": cause, "name": "Error"});
     error
+}
+
+/// `AcpRegistryImportSessionInput`.
+pub(crate) fn decode(payload: &Value) -> Decoded {
+    let nullable = |max: usize| {
+        move |value: &Value| {
+            if value.is_null() {
+                return Ok(Value::Null);
+            }
+            schema::trimmed(max)(value).map_err(|issue| match &*issue {
+                "Expected string" => "Expected string | null".to_owned(),
+                _ => issue,
+            })
+        }
+    };
+    let id = schema::trimmed(usize::MAX);
+    schema::object(
+        payload,
+        "{ readonly instanceId: ProviderInstanceId; readonly projectId: ProjectId; \
+         readonly sessionId: string; readonly title?: string | null; \
+         readonly updatedAt?: string | null }",
+        &[
+            ("instanceId", Required, &id),
+            ("projectId", Required, &id),
+            ("sessionId", Required, &schema::trimmed(1_024)),
+            ("title", OptionalKey, &nullable(1_024)),
+            ("updatedAt", OptionalKey, &nullable(128)),
+        ],
+    )
 }
 
 /// A thread bound to a native session, as an import sees it.
@@ -352,7 +382,7 @@ async fn replayed(
     env.extend(context.process_env.iter().cloned());
     env.extend(super::claude_acp_env(&flavor, &env));
     let resume = Some(native_id.to_owned());
-    let mut opened = super::open_agent(cwd, &[], &flavor, &context, env, resume, false)
+    let mut opened = super::open_agent(cwd, &[], &flavor, &context, env, resume, Reopening::History)
         .await
         .map_err(|error| error.to_string())?;
     let mut replay = Replay::default();

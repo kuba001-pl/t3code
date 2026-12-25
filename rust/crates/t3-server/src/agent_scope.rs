@@ -281,6 +281,14 @@ pub async fn kill(thread_id: &str) -> bool {
     }
 }
 
+/// The groups agents run in, where scopes are on and the first agent started their slice.
+pub async fn control_groups() -> Option<ControlGroups> {
+    match current() {
+        Some(scope) => scope.control_groups().await,
+        None => None,
+    }
+}
+
 /// Forgets the thread's scope: a new provider session is about to open for it.
 pub async fn clear(thread_id: &str) {
     if let Some(scope) = current() {

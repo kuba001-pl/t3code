@@ -376,7 +376,11 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             }
         }
         "server.importAcpRegistrySession" => {
-            match crate::provider::acp_import::import(&state.orchestrator, &payload).await {
+            let input = match crate::provider::acp_import::decode(&payload) {
+                Ok(input) => input,
+                Err(issue) => return Reply::Exit(die(issue)),
+            };
+            match crate::provider::acp_import::import(&state.orchestrator, &input).await {
                 Ok(value) => success(value),
                 Err(error) => Reply::Exit(fail(error)),
             }

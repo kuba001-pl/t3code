@@ -2590,7 +2590,11 @@ impl Providers {
                     &context,
                     env,
                     resume,
-                    relaunch,
+                    if relaunch {
+                        Reopening::Relaunch
+                    } else {
+                        Reopening::Turn
+                    },
                 )
                 .await?
             }
@@ -4824,6 +4828,17 @@ fn claude_acp_env(
 }
 
 /// Launches an ACP agent and opens the thread's session: its own, or a new one.
+/// What an agent opens the thread's own session for.
+#[derive(Clone, Copy, PartialEq)]
+enum Reopening {
+    /// A turn, which fails when the session no longer loads.
+    Turn,
+    /// Its history, which a new agent is asked for once more when the first cannot load it.
+    History,
+    /// A replacement of an agent that died.
+    Relaunch,
+}
+
 async fn open_agent(
     cwd: &str,
     extra_roots: &[String],
@@ -4831,10 +4846,10 @@ async fn open_agent(
     context: &acp_flavor::McpContext,
     env: Vec<(String, String)>,
     resume: Option<String>,
-    relaunch: bool,
+    reopening: Reopening,
 ) -> Result<Opened, ProviderError> {
     let folder = PathBuf::from(cwd);
-    let spawn = || {
+    let spawn = async || {
         AcpClient::spawn_with(&acp::Spawn {
             command: &flavor.command,
             args: &flavor.args,
@@ -4864,7 +4879,7 @@ async fn open_agent(
         }
         Err(error) => Err(error.into()),
     };
-    let (mut client, mut inbound) = spawn()?;
+    let (mut client, mut inbound) = spawn().await?;
     let mut killer = KillOnDrop(Some(client.clone()));
     let answer = client
         .request("initialize", flavor.initialize_params())
@@ -4890,7 +4905,10 @@ async fn open_agent(
             "session/load"
         }
     };
-    let resumed = match resume.as_ref().filter(|_| !relaunch) {
+    let resumed = match resume
+        .as_ref()
+        .filter(|_| reopening != Reopening::Relaunch)
+     {
         Some(native_id) => {
             let method = reopen_method(&initialize);
             let params = flavor.session_params(
@@ -4916,7 +4934,7 @@ async fn open_agent(
                     if let Some(old) = killer.0.take() {
                         old.kill().await;
                     }
-                    (client, inbound) = spawn()?;
+                    (client, inbound) = spawn().await?;
                     killer.0 = Some(client.clone());
                     let answer = client
                         .request("initialize", flavor.initialize_params())
@@ -4938,15 +4956,17 @@ async fn open_agent(
             let native_id = str_field(&result, "sessionId")
                 .ok_or_else(|| failed("session/new returned no sessionId"))?
                 .to_owned();
-            if let Some(error) = load_failure
-                && resume.as_deref() != Some(native_id.as_str())
-            {
-                return Err(ProviderError::ResumeLost(error.to_string()));
-            }
-            // A replacement agent starts a session, then activates the thread's own
-            // (`restartAcpRuntime`, then `activateSession`).
-            match resume.filter(|old| relaunch && *old != native_id) {
-                Some(old) => {
+            let old = resume.filter(|old| *old != native_id);
+            match (old, load_failure) {
+                (Some(_), Some(error)) if reopening == Reopening::Turn => {
+                    return Err(ProviderError::ResumeLost(error.to_string()));
+                }
+                (Some(_), Some(_)) if reopen_method(&initialize) != "session/load" => {
+                    return Err(failed("ACP driver does not support session/load snapshots"));
+                }
+                // A replacement agent starts a session, then activates the thread's own
+                // (`restartAcpRuntime`, then `activateSession`; `readThreadSnapshot`).
+                (Some(old), _) => {
                     let loaded = client
                         .request(
                             reopen_method(&initialize),
@@ -4964,7 +4984,7 @@ async fn open_agent(
                     }
                     (old, setup)
                 }
-                None => (native_id, result),
+                (None, _) => (native_id, result),
             }
         }
     };
