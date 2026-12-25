@@ -356,7 +356,7 @@ async fn poll(this: WeakEntity<AppUpdate>, cx: &mut AsyncApp) {
         cx.background_executor().timer(delay).await;
         delay = POLL_INTERVAL;
         for retry in [Some(RETRY_DELAY), None] {
-            let Ok(checked) = this.update(cx, |this, cx| this.check(cx)) else {
+            let Ok(checked) = this.update(cx, AppUpdate::check) else {
                 return;
             };
             if checked.await {

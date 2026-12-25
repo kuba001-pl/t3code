@@ -3,8 +3,8 @@
 //! in a worker, because they hold over a hundred megabytes that only this needs.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use rquickjs::{CatchResultExt as _, Context, Function, Promise, Runtime};
@@ -91,7 +91,7 @@ impl MathSpeech {
     }
 
     fn known(&self) -> std::sync::MutexGuard<'_, Known> {
-        self.0.known.lock().unwrap_or_else(|lock| lock.into_inner())
+        self.0.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     async fn read(&self, formulas: &[Formula], locale: &str) -> Option<Vec<Option<String>>> {

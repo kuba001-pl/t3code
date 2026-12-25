@@ -1,7 +1,7 @@
 //! What `t3 update` draws while it works (`cli/updateProgress.ts`), on stderr.
 
 use std::io::{IsTerminal as _, Write as _};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::host::release::Progress;
@@ -57,7 +57,7 @@ impl UpdateProgress {
     }
 
     fn drawn(&self) -> MutexGuard<'_, Drawn> {
-        self.drawn.lock().unwrap_or_else(|lock| lock.into_inner())
+        self.drawn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn finish(&self) {

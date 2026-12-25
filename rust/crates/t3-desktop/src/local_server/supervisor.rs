@@ -256,12 +256,16 @@ impl Server {
                 return;
             }
         }
-        self.record.take().map(Tracked::ended);
+        if let Some(record) = self.record.take() {
+            record.ended();
+        }
     }
 
     /// What it wrote last. A process it left behind may hold its output open.
     async fn ended(mut self) -> String {
-        self.record.take().map(Tracked::ended);
+        if let Some(record) = self.record.take() {
+            record.ended();
+        }
         let deadline = Instant::now() + DRAIN;
         for reader in &mut self.readers {
             let _ = tokio::time::timeout_at(deadline, reader).await;

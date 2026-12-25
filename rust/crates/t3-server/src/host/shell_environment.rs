@@ -139,7 +139,7 @@ async fn ask(names: &[&'static str]) -> (Values, bool) {
                 return (values, login_shell::user_shells().contains(shell));
             }
             Answer::Values(_) => {
-                eprintln!("[server] Failed to read PATH from login shell {shell}.")
+                eprintln!("[server] Failed to read PATH from login shell {shell}.");
             }
             Answer::TimedOut => {
                 eprintln!("[server] Timed out reading PATH from login shell {shell}.");

@@ -736,7 +736,9 @@ impl ThemeAdd {
             "update" => self.resolve(true, cx),
             "copy" => self.resolve(false, cx),
             "back" => self.conflicts = None,
-            "scroll" => self.scroll.set_offset(gpui_kit::point(px(0.), px(-(index as f32)))),
+            "scroll" => self
+                .scroll
+                .set_offset(gpui_kit::point(px(0.), px(-(index as f32)))),
             "close" => self.close(cx),
             _ => {}
         }

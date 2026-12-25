@@ -217,8 +217,7 @@ mod tests {
         let runtime = dir.join("t3/runtime");
         let version = runtime.join("versions/1.0.0");
         std::fs::create_dir_all(&version).unwrap();
-        crate::cli::launcher::write_script(&version.join("t3"), Path::new("/bin/true"), true)
-            .unwrap();
+        launcher::write_script(&version.join("t3"), Path::new("/bin/true"), true).unwrap();
         std::os::unix::fs::symlink("versions/1.0.0", runtime.join("app")).unwrap();
         let mut machine = Machine {
             executable: version.join("t3"),
@@ -247,7 +246,7 @@ mod tests {
         assert_eq!(state.installed_path.as_ref(), Some(&link));
         assert_eq!(state.setup_file.as_deref(), Some("~/.bashrc"));
         for _ in 0..2 {
-            let (done, state) = on(&machine, &AppCommand::add_to_path);
+            let (done, state) = on(&machine, &|it| it.add_to_path());
             done.unwrap();
             assert!(state.setup_added);
         }
@@ -255,17 +254,17 @@ mod tests {
         assert_eq!(text.matches("export PATH").count(), 1);
 
         machine.path = link.parent().unwrap().to_string_lossy().into_owned();
-        assert!(on(&machine, &AppCommand::install).1.on_path);
-        let (_, state) = on(&machine, &AppCommand::uninstall);
+        assert!(on(&machine, &|it| it.install()).1.on_path);
+        let (_, state) = on(&machine, &|it| it.uninstall());
         assert_eq!(state, CommandState::default());
         // What was removed stays removed.
         assert_eq!(on(&machine, &|it| it.first_launch(true)).1, state);
 
-        crate::cli::launcher::write_script(&link, Path::new("/bin/false"), true).unwrap();
-        let (done, state) = on(&machine, &AppCommand::install);
+        launcher::write_script(&link, Path::new("/bin/false"), true).unwrap();
+        let (done, state) = on(&machine, &|it| it.install());
         assert!(done.is_err());
         assert_eq!(state.shadowed_by.as_ref(), Some(&link));
-        on(&machine, &AppCommand::uninstall).0.unwrap();
+        on(&machine, &|it| it.uninstall()).0.unwrap();
         assert!(link.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }

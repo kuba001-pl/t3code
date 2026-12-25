@@ -423,7 +423,7 @@ pub fn dialog(
     let input = dialogs::input(view, PORT, "", false, false, theme, window, cx);
     if fresh && let Some(state) = view.inputs.get(PORT).cloned() {
         state.update(cx, |state, cx| {
-            state.set_value(saved.to_string(), window, cx)
+            state.set_value(saved.to_string(), window, cx);
         });
     }
     let typed = dialogs::text(view, PORT);

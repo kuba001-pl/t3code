@@ -11,6 +11,7 @@
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, kill};
@@ -132,7 +133,7 @@ async fn install(runtime: &Path, version: &str, database: &Path) -> Result<(), S
     let progress = |progress: Progress| {
         if let Progress::Download { received, total } = progress {
             let percent = (received as f64 * 100.0 / total.max(1) as f64).floor();
-            let mut shown = shown.lock().unwrap_or_else(|lock| lock.into_inner());
+            let mut shown = shown.lock().unwrap_or_else(PoisonError::into_inner);
             if percent > *shown {
                 *shown = percent;
                 say(&Line::Progress { percent });
