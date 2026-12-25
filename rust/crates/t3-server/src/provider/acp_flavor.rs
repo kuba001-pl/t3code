@@ -88,11 +88,13 @@ fn registry_agent(config: &Value) -> String {
     }
     match command_name(config).as_str() {
         "claude-agent-acp" => "claude-acp",
+        "agy" | "antigravity" | "agy.bat" | "antigravity.bat" => super::acp_wake::AGY,
         "copilot" => COPILOT,
         "kimi" => "kimi-code",
         "omp" => "omp",
         "opencode" | "opencode-v2" => "opencode",
         "droid" | "factory-droid" => "factory-droid",
+        "glm" | "glm-acp-agent" => "glm-acp-agent",
         "vibe" | "vibe-acp" | "mistral-vibe" | "mistral-vibe-acp" => "mistral-vibe",
         _ => "",
     }

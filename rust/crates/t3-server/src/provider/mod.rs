@@ -27,6 +27,7 @@ mod acp_subagents;
 mod acp_terminals;
 pub(crate) mod acp_tools;
 mod acp_updates;
+mod acp_usage;
 mod acp_v2;
 mod acp_wake;
 pub mod attachments;
@@ -665,6 +666,8 @@ impl Session {
             } else {
                 lock(&self.wake).keep_end_of_reply(&native_id, &message);
             }
+        } else if lock(&self.wake).ends == Some(acp_wake::EndOfWork::Reply) {
+            lock(&self.wake).keep_end_of_reply(&native_id, &message);
         }
         if let Some(event) = idle_thread_update(idle, &native_id, &message) {
             return vec![event];
@@ -5390,6 +5393,9 @@ async fn run_turn(
     let mut accepted = false;
     let mut replayed = false;
     let mut quiet_at: Option<tokio::time::Instant> = None;
+    let quiet_ends = ends.filter(|ends| ends.is_quiet());
+    // Nothing replayed: the reply the run was asked for is still to come.
+    let mut reply_open = true;
     let mut resend_at: Option<tokio::time::Instant> = None;
     // Its answer arrives on `inbound` after every update the agent sent before it.
     let mut prompt = match &prompt_parts {
@@ -5462,8 +5468,8 @@ async fn run_turn(
                     replayed = true;
                     let wake = lock(&session.wake);
                     match (ends, wake.working) {
-                        (Some(acp_wake::EndOfWork::Quiet), _) => {
-                            quiet_at = Some(tokio::time::Instant::now() + acp_wake::QUIET);
+                        (Some(ends), _) if ends.is_quiet() => {
+                            quiet_at = Some(tokio::time::Instant::now() + ends.silence(reply_open));
                         }
                         (Some(acp_wake::EndOfWork::State), Some(false))
                             if lock(&active.pending).is_empty() =>
@@ -5490,8 +5496,9 @@ async fn run_turn(
                     let idle = (start.waking && replayed)
                         .then(|| acp_wake::idle_state(&native_id, &message))
                         .flatten();
-                    if replayed && ends == Some(acp_wake::EndOfWork::Quiet) {
-                        quiet_at = Some(tokio::time::Instant::now() + acp_wake::QUIET);
+                    reply_open = acp_wake::reply_open(&native_id, &message).unwrap_or(reply_open);
+                    if replayed && let Some(ends) = quiet_ends {
+                        quiet_at = Some(tokio::time::Instant::now() + ends.silence(reply_open));
                     }
                     if cancel_at.is_some() && active.progress.borrow().started {
                         cancel_at = Some(tokio::time::Instant::now());
@@ -5520,6 +5527,11 @@ async fn run_turn(
                     && lock(&active.pending).is_empty()
                 {
                     break Ok(acp_v2::end_of(&wake.idle));
+                }
+                // The agent goes on with its reply once the question is answered.
+                if ends == Some(acp_wake::EndOfWork::Reply) {
+                    reply_open = true;
+                    quiet_at = Some(tokio::time::Instant::now() + acp_wake::EndOfWork::Reply.silence(true));
                 }
             }
             Some(steer) = steers.recv() => {
@@ -5631,7 +5643,8 @@ async fn run_turn(
                     prompt = client.request_in_order("session/prompt", params).await.map(Some);
                 }
             }
-            () = due(quiet_at) => break Ok(json!({"stopReason": "end_turn"})),
+            () = due(quiet_at), if ends != Some(acp_wake::EndOfWork::Reply)
+                || lock(&active.pending).is_empty() => break Ok(json!({"stopReason": "end_turn"})),
             () = &mut stopped, if !settled_by_stop => {
                 settled_by_stop = true;
                 let _ = active.interrupt.send(tokio::sync::oneshot::channel().0);
@@ -5805,12 +5818,18 @@ async fn run_turn(
     // Cancelled, refused or failed prompts may have been dropped: their notes go out again.
     let took_notes = outcome.as_ref().is_ok_and(takes_notes);
     session.settle_app_notes(app_notes, took_notes && !turn.interrupted);
+    let mut usage = acp_usage::Usage::default();
+    if session.flavor.agent == "glm-acp-agent"
+        && let Ok(result) = &outcome
+    {
+        usage.add(&result["usage"]);
+    }
     let ending = Ending {
         status,
         failure,
         events,
         model: None,
-        usage: json!({"usageScope": "main_agent", "hasSubagents": has_subagents, "usageStatus": "unavailable"}),
+        usage: usage.report(status == "completed", has_subagents, None, false),
         settled_by_stop,
     };
     if took_notes && let Some(parts) = prompt_parts {

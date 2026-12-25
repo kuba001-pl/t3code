@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -16,6 +16,7 @@ use super::super::acp::{AcpError, Inbound};
 use super::super::acp_adapter::{self, AcpTurn, PendingRequest};
 use super::super::acp_elicitation::Form;
 use super::super::acp_tools::ToolState;
+use super::super::acp_usage::Usage;
 use super::super::app_context::Offer;
 use super::super::failure::Failure;
 use super::super::{
@@ -129,73 +130,6 @@ struct Silence {
     slice_started: i64,
     slice: i64,
     tokens: Option<HashSet<String>>,
-}
-
-#[derive(Default)]
-struct Usage(Option<Map<String, Value>>);
-
-impl Usage {
-    /// `addAcpUsage`: a steered turn spans several prompts, each with its own counters.
-    fn add(&mut self, usage: &Value) {
-        let Some(usage) = usage.as_object() else {
-            return;
-        };
-        let Some(total) = &mut self.0 else {
-            self.0 = Some(usage.clone());
-            return;
-        };
-        for key in [
-            "inputTokens",
-            "outputTokens",
-            "thoughtTokens",
-            "cachedReadTokens",
-            "cachedWriteTokens",
-        ] {
-            let count = |usage: &Map<String, Value>| usage.get(key).and_then(Value::as_u64);
-            let (left, right) = (count(total), count(usage));
-            if left.is_some() || right.is_some() {
-                let sum = left.unwrap_or(0) + right.unwrap_or(0);
-                total.insert(key.into(), json!(sum));
-            }
-        }
-    }
-
-    /// `acpPerTurnPromptUsage` with `geminiUsage`: input is reported without what the cache read.
-    fn report(&self, completed: bool, has_subagents: bool, model: Option<&str>) -> Value {
-        let Some(usage) = &self.0 else {
-            let mut report = json!({"usageScope": "main_agent", "usageStatus": "unavailable",
-                "hasSubagents": has_subagents});
-            if let Some(model) = model {
-                report["models"] = json!([model]);
-            }
-            return report;
-        };
-        let count = |key: &str| usage.get(key).and_then(Value::as_u64);
-        let cached = count("cachedReadTokens");
-        let input = count("inputTokens").unwrap_or(0) + cached.unwrap_or(0);
-        let output = count("outputTokens").unwrap_or(0);
-        let mut report = json!({
-            "usageScope": "main_agent",
-            "usageStatus": if completed { "complete" } else { "partial" },
-            "hasSubagents": has_subagents,
-            "inputTokens": input,
-            "outputTokens": output,
-        });
-        if let Some(cached) = cached {
-            report["cachedInputTokens"] = json!(cached.min(input));
-        }
-        if let Some(written) = count("cachedWriteTokens") {
-            report["cacheCreationTokens"] =
-                json!(written.min(input - cached.unwrap_or(0).min(input)));
-        }
-        if let Some(thought) = count("thoughtTokens") {
-            report["reasoningTokens"] = json!(thought.min(output));
-        }
-        if let Some(model) = model {
-            report["models"] = json!([model]);
-        }
-        report
-    }
 }
 
 /// How the turn ends.
@@ -1582,7 +1516,7 @@ impl Run {
         }
         let usage = self
             .usage
-            .report(completed, self.turn.has_subagents(), model.as_deref());
+            .report(completed, self.turn.has_subagents(), model.as_deref(), true);
         let ending = Ending {
             status,
             failure,

@@ -17,6 +17,12 @@ pub const QUIET: Duration = Duration::from_secs(3);
 /// Ends the kept messages a run was given.
 pub const REPLAYED: &str = "_t3/wake/replayed";
 
+/// `ACP_OPEN_REPLY_QUIET_LIMIT`.
+const OPEN_REPLY_QUIET: Duration = Duration::from_mins(2);
+
+/// What the registry flavor calls Antigravity's own CLI set up as a local ACP agent.
+pub const AGY: &str = "agy";
+
 /// How T3 knows that such work is over.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EndOfWork {
@@ -26,6 +32,9 @@ pub enum EndOfWork {
     Foreground,
     /// Nothing says so; the agent is quiet for a while (Hermes).
     Quiet,
+    /// Quiet too, but each reply ends with a `usage_update` (`replyEndsWithUsageUpdate`): the agy
+    /// CLI as a plain ACP agent.
+    Reply,
     /// Antigravity's turn decides itself when it is over.
     Settled,
 }
@@ -42,10 +51,40 @@ impl EndOfWork {
             Some(Self::Foreground)
         } else if initialize["agentInfo"]["name"] == "hermes-agent" {
             Some(Self::Quiet)
+        } else if flavor.agent == AGY {
+            Some(Self::Reply)
         } else {
             None
         }
     }
+
+    /// Whether only silence ends the work.
+    pub fn is_quiet(self) -> bool {
+        matches!(self, Self::Quiet | Self::Reply)
+    }
+
+    /// How long the agent must be silent after `reply_open` or its end.
+    pub fn silence(self, reply_open: bool) -> Duration {
+        if self == Self::Reply && reply_open {
+            OPEN_REPLY_QUIET
+        } else {
+            QUIET
+        }
+    }
+}
+
+/// Whether a reply is still open after `message`, `None` when it says nothing about that.
+pub fn reply_open(root: &str, message: &Inbound) -> Option<bool> {
+    let Inbound::Notification { method, params } = message else {
+        return None;
+    };
+    if method != "session/update" || str_field(params, "sessionId") != Some(root) {
+        return None;
+    }
+    if params["update"]["sessionUpdate"] == "usage_update" {
+        return Some(false);
+    }
+    has_output(&params["update"]).then_some(true)
 }
 
 #[derive(Default)]
@@ -149,7 +188,10 @@ impl Wake {
 
     /// Whether a question asked while no run is open gets a run of its own.
     pub fn takes_requests(&self) -> bool {
-        matches!(self.ends, Some(EndOfWork::State | EndOfWork::Settled)) && !self.stopped
+        matches!(
+            self.ends,
+            Some(EndOfWork::State | EndOfWork::Settled | EndOfWork::Reply)
+        ) && !self.stopped
     }
 
     /// Whether the agent has work that its process must stay up for.
