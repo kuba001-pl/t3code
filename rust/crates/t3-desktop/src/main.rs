@@ -35,6 +35,7 @@ mod dialog;
 mod diff;
 mod editors;
 mod environments;
+mod error_banner;
 mod file_icons;
 mod file_link;
 mod files;

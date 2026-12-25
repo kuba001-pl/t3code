@@ -265,8 +265,13 @@ impl ThreadDetails {
             .extra
             .get("branchPullRequest")
             .filter(|pr| pr.is_object());
-        let status = toolbar.status.remote.as_ref().map(|remote| &remote["pr"]);
-        Self::branch_row(project, branch.or(status.filter(|pr| pr.is_object()))?)
+        let put_away = |pr: &Value| {
+            let links = thread.extra.get("pullRequests").and_then(Value::as_array);
+            let mut links = links.into_iter().flatten();
+            links.any(|link| link["source"] == "stack-dismissed" && link["url"] == pr["url"])
+        };
+        let shown = || toolbar.displayed_pr().filter(|pr| !put_away(pr));
+        Self::branch_row(project, branch.or_else(shown)?)
     }
 
     fn branch_row(project: &ProjectId, pr: &Value) -> Option<Rows> {

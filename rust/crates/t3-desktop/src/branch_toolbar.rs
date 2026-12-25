@@ -220,6 +220,8 @@ pub struct BranchToolbar {
     picked: Option<String>,
     /// "New worktree" instead of the current checkout.
     new_worktree: bool,
+    /// The open thread's worktree is still being made.
+    preparing: bool,
     /// The worktree base (or, on the checkout, the branch an existing worktree holds).
     chosen: Option<String>,
     /// A ref checked out in another worktree was picked: the thread runs there.
@@ -279,6 +281,7 @@ impl BranchToolbar {
     ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search refs...")));
         let permissions = cx.new(|cx| PermissionsMenu::new(session.clone(), cx));
+        let thread = session.read(cx).thread.clone();
         let subscriptions = vec![
             cx.observe(&permissions, |_, _, cx| cx.notify()),
             cx.subscribe_in(&permissions, window, |this, _, _: &Closed, window, cx| {
@@ -287,6 +290,7 @@ impl BranchToolbar {
                     .update(cx, |composer, cx| composer.focus(window, cx));
             }),
             cx.observe(&session, |this, _, cx| this.sync(cx)),
+            cx.observe(&thread, |this, _, cx| this.follow_setup(cx)),
             cx.observe_global::<crate::settings::store::ClientSettings>(BranchToolbar::sync),
             cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -312,6 +316,7 @@ impl BranchToolbar {
             status_stream: None,
             picked: None,
             new_worktree: false,
+            preparing: false,
             chosen: None,
             worktree_path: None,
             start_from_origin: false,
@@ -375,6 +380,7 @@ impl BranchToolbar {
         } else {
             Workspace::default()
         });
+        self.preparing = false;
         self.switching = None;
         self.refs = RefList::default();
         self.refs_task = None;
@@ -387,6 +393,22 @@ impl BranchToolbar {
         self.follow_status(cx);
         self.publish(cx);
         cx.notify();
+    }
+
+    /// `resolveEffectiveEnvMode`: a thread is in its new worktree while that is still being made.
+    fn follow_setup(&mut self, cx: &mut Context<Self>) {
+        let preparing = self.thread.is_some() && self.worktree_path.is_none() && {
+            let model = self.session.read(cx).thread.read(cx);
+            model.thread_id == self.thread && model.prepares_worktree()
+        };
+        if self.preparing != preparing {
+            self.preparing = preparing;
+            self.new_worktree = preparing;
+            self.start_from_origin = false;
+            self.follow_status(cx);
+            self.publish(cx);
+            cx.notify();
+        }
     }
 
     /// A thread keeps its own branch and worktree on the server.
@@ -405,6 +427,7 @@ impl BranchToolbar {
             self.follow_status(cx);
             cx.notify();
         }
+        self.follow_setup(cx);
     }
 
     /// `branchCwd`: the worktree the thread runs in, else the project root.
@@ -478,7 +501,8 @@ impl BranchToolbar {
     /// branch, or what a pick on the checkout set.
     fn thread_branch(&self) -> Option<String> {
         if self.new_worktree {
-            return self.chosen.clone().or_else(|| self.default_base());
+            let base = || self.default_base().filter(|_| !self.preparing);
+            return self.chosen.clone().or_else(base);
         }
         if self.worktree_path.is_some() {
             return self.chosen.clone();
@@ -571,7 +595,7 @@ impl BranchToolbar {
             return self
                 .chosen
                 .clone()
-                .or_else(|| self.default_base())
+                .or_else(|| self.default_base().filter(|_| !self.preparing))
                 .or_else(|| self.current());
         }
         self.switching

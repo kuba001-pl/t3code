@@ -288,7 +288,7 @@ fn stage_icon(status: &str) -> &'static str {
 
 fn stage_ink(status: &str, theme: &Theme) -> Hsla {
     match status {
-        "failed" => theme.destructive,
+        "failed" => theme.error_foreground,
         "warning" => theme.warning_foreground,
         "pending" => theme.secondary_label.opacity(0.4),
         _ => theme.secondary_label,
@@ -315,7 +315,9 @@ fn line(status: &str, label: AnyElement, trailing: Vec<Div>, theme: &Theme) -> D
     div()
         .flex()
         .items_center()
-        .min_h(dp(24.))
+        // `WorkLogRow` outside a group.
+        .min_h(dp(28.))
+        .px(dp(2.))
         .min_w_0()
         .gap(dp(6.))
         .text_sm()
@@ -417,7 +419,7 @@ fn tail(stage: &Value, theme: &Theme) -> Div {
         (
             theme.destructive.opacity(0.2),
             theme.destructive.opacity(share),
-            theme.destructive,
+            theme.error_foreground,
         )
     } else {
         (theme.border, theme.code_background, theme.muted_foreground)
@@ -537,7 +539,7 @@ fn card(
     let mut body = div().flex().flex_col();
     if !embedded && matches!(phase, "failed" | "cancelled") {
         let ink = if phase == "failed" {
-            theme.destructive
+            theme.error_foreground
         } else {
             theme.muted_foreground
         };

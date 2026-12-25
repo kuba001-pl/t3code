@@ -22,6 +22,7 @@ use t3_client::t3_protocol::thread::{TurnItem, TurnItemBody};
 
 use crate::chat_header::ChatHeader;
 use crate::composer::Composer;
+use crate::error_banner::Failure;
 use crate::find::{Painting, ThreadFind, Within};
 use crate::i18n::t;
 use crate::prefs::chat_width;
@@ -75,6 +76,7 @@ pub struct ThreadView {
     triage_copied: Rc<Cell<bool>>,
     minimap: Entity<crate::minimap::Minimap>,
     pub find: Entity<ThreadFind>,
+    pub failures: crate::error_banner::State,
     view: gpui_kit::WeakEntity<Self>,
 }
 
@@ -90,6 +92,7 @@ struct SessionView {
     selection: Selection,
     project: Option<ProjectShell>,
     shell_title: Option<String>,
+    failure: Option<Failure>,
     responding: HashSet<String>,
     rewinding: bool,
     triage: bool,
@@ -111,7 +114,12 @@ impl SessionView {
             } => (Some(project_id.clone()), None),
             Selection::None => (None, None),
         };
+        let failure = match &session.selection {
+            Selection::Thread(id) => session.shell.threads.get(id).and_then(Failure::of),
+            _ => None,
+        };
         Self {
+            failure,
             selection: session.selection.clone(),
             project: project_id.and_then(|id| {
                 session
@@ -164,6 +172,7 @@ impl ThreadView {
             triage_copied: Rc::default(),
             minimap,
             find,
+            failures: crate::error_banner::State::default(),
             view: cx.entity().downgrade(),
             terminal_open: false,
             terminal_available: false,
@@ -963,27 +972,36 @@ impl Render for ThreadView {
                 } else {
                     self.timeline(model, cx)
                 };
+                let failure = self.seen.failure.as_ref();
+                let banner = failure.and_then(|failure| self.failures.draw(failure, &theme, cx));
+                let banner = banner.map(|banner| {
+                    let lane = div().absolute().top_0();
+                    lane.left(px(self.insets.start))
+                        .right(px(self.insets.end))
+                        .child(banner)
+                });
                 root.children(top_bar)
-                    .child(self.drop_target(self.canvas(body, cx), &theme).when(
-                        self.find.read(cx).is_open(),
-                        |canvas| {
-                            canvas.child(
-                                div()
-                                    .absolute()
-                                    .top_3()
-                                    .right_3()
-                                    .left_3()
-                                    .flex()
-                                    .justify_end()
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .max_w(dp(crate::thread_details::WIDTH))
-                                            .child(self.find.clone()),
-                                    ),
-                            )
-                        },
-                    ))
+                    .child(
+                        self.drop_target(self.canvas(body, cx), &theme)
+                            .children(banner)
+                            .when(self.find.read(cx).is_open(), |canvas| {
+                                canvas.child(
+                                    div()
+                                        .absolute()
+                                        .top_3()
+                                        .right_3()
+                                        .left_3()
+                                        .flex()
+                                        .justify_end()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .max_w(dp(crate::thread_details::WIDTH))
+                                                .child(self.find.clone()),
+                                        ),
+                                )
+                            }),
+                    )
                     .child(self.minimap.clone())
             }
             (Selection::Thread(_), None) => root.children(top_bar).child(
