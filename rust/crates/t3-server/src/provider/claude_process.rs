@@ -78,7 +78,11 @@ pub(super) async fn spawn(
         let tree = Arc::new(Tree {
             pid,
             marker,
-            state: Mutex::default(),
+            state: Mutex::new(TreeState {
+                // A CLI can end before the first read, and its jobs are still told by their age.
+                started: provider_processes::process(pid).map(|process| process.started),
+                ..TreeState::default()
+            }),
         });
         tree.work();
         tree

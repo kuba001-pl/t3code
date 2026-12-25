@@ -384,8 +384,8 @@ mod tests {
     #[test]
     fn a_detached_job_is_told_from_an_app_the_cli_opened() {
         let table = parse_table(
-            "  90     1    90 Thu Dec 25 01:00:00 2026\n  91    90    90 Thu Dec 25 01:00:01 2026\n \
-             92     1    92 Fri Dec  5 09:08:07 2026\n  93     1    93 Fri Dec 25 01:00:03 2026\n",
+            "  90     1    90 Fri Dec 25 01:00:00 2026\n  91    90    90 Fri Dec 25 01:00:01 2026\n \
+             92     1    92 Sat Dec  5 09:08:07 2026\n  93     1    93 Fri Dec 25 01:00:03 2026\n",
         );
         assert_eq!(table.len(), 4);
         assert_eq!(table[2].started, 1_796_461_687);
