@@ -10,6 +10,7 @@ use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ThreadShell;
 
 use super::messages::{self, FindAt};
+use crate::i18n::t;
 
 const WHOLE_WORD: f64 = 1.;
 const WHOLE_NAME: f64 = 1.5;
@@ -30,6 +31,18 @@ const FILLER: [&str; 10] = [
 
 fn is_accent(c: char) -> bool {
     matches!(c, '\u{300}'..='\u{36f}')
+}
+
+/// `normalizeSearchText`: no case or accents, and single spaces.
+pub(crate) fn normalize(text: &str) -> String {
+    let plain: String = DecomposingNormalizerBorrowed::new_nfkd()
+        .normalize_iter(text.chars())
+        .filter(|c| !is_accent(*c))
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == 'ς' { 'σ' } else { c })
+        .collect();
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    words.join(" ")
 }
 
 fn is_cjk(c: char) -> bool {
@@ -185,6 +198,8 @@ pub(super) struct Query {
     /// In double quotes: its words together, as typed.
     exact: bool,
     filler_optional: bool,
+    /// Threads picked for the same words before come first.
+    picks: bool,
 }
 
 fn is_filler(token: &[char]) -> bool {
@@ -219,7 +234,14 @@ impl Query {
             filler_optional: tokens.iter().any(|token| !is_filler(token)),
             tokens,
             exact,
+            picks: true,
         })
+    }
+
+    /// For a list filter, where a pick would move rows unexplained.
+    pub fn without_picks(mut self) -> Self {
+        self.picks = false;
+        self
     }
 
     /// `pickedQuery`: as the server keeps it with the thread picked for it.
@@ -236,7 +258,7 @@ impl Query {
     /// `threadFieldQuery`: without the prefixes the stored fields leave out.
     fn for_thread(&self) -> Option<Self> {
         let mut text = self.text.as_str();
-        for prefix in ["pull request", "pull", "pr"] {
+        for prefix in [t("pull request"), "pull", "pr"] {
             if let Some(rest) = text.strip_prefix(prefix).map(str::trim_start)
                 && rest
                     .trim_start_matches('#')
@@ -576,7 +598,7 @@ fn match_exact(query: &Query, fields: &[Weighted]) -> Option<FieldsMatch> {
 
 /// Why a thread is listed when its title does not show it.
 #[derive(Clone)]
-pub(super) struct Hint {
+pub struct Hint {
     pub label: &'static str,
     /// The text is a message, the user's own or an agent's.
     pub message: Option<bool>,
@@ -755,7 +777,7 @@ fn canonical_link(link: &str) -> String {
 
 /// `linkedItemHint`: the pull request or issue the whole query names.
 fn names_linked(query: &str, links: &[Linked]) -> Option<Hint> {
-    let bare = ["pull request", "pull", "pr", "issue"]
+    let bare = [t("pull request"), "pull", "pr", "issue"]
         .iter()
         .find_map(|kind| Some((*kind, query.strip_prefix(kind)?.trim_start())));
     let digits = |text: &str| {
@@ -790,7 +812,7 @@ fn names_linked(query: &str, links: &[Linked]) -> Option<Hint> {
     }?;
     Some(Hint {
         message: None,
-        label: if item.issue { "Issue" } else { "PR" },
+        label: if item.issue { t("Issue") } else { t("PR") },
         text: match &item.title {
             Some(title) => format!("{} {title}", item.name),
             None => item.name.clone(),
@@ -846,7 +868,7 @@ fn explain(query: &Query, fields: &[(&'static str, String)], typos: bool) -> Opt
         return Some(hint);
     }
     let named = |label: &str| fields.iter().find(|(name, _)| *name == label);
-    let (project, environment) = (named("Project"), named("Environment"));
+    let (project, environment) = (named(t("Project")), named(t("Environment")));
     let (mut ranges, mut rest, mut words) = (Vec::new(), Vec::new(), 0);
     for token in &query.tokens {
         if query.filler_optional && is_filler(token) {
@@ -913,6 +935,9 @@ fn usage(thread: &ThreadShell, now: f64) -> f64 {
 
 /// `activePick`: when the thread was last picked for this query, and whether for exactly it.
 fn picked(thread: &ThreadShell, query: &Query, now: f64) -> Option<(f64, bool)> {
+    if !query.picks {
+        return None;
+    }
     let typed = query.picked();
     let picks = thread.extra.get("opens")?["picks"].as_array()?;
     picks
@@ -983,7 +1008,7 @@ pub(super) fn score_thread(
     } else if reference {
         Some(Hint {
             message: None,
-            label: "ID or link",
+            label: t("ID or link"),
             text: query.text.clone(),
             ranges: Vec::new(),
         })
@@ -992,14 +1017,14 @@ pub(super) fn score_thread(
             .iter()
             .filter(|link| !link.issue)
             .map(|link| match &link.title {
-                Some(title) => ("PR", format!("{} {title}", link.name)),
-                None => ("PR", link.name.clone()),
+                Some(title) => (t("PR"), format!("{} {title}", link.name)),
+                None => (t("PR"), link.name.clone()),
             })
             .collect();
         let named = [
-            ("Branch", branch),
-            ("Project", project),
-            ("Environment", environment),
+            (t("Branch"), branch),
+            (t("Project"), project),
+            (t("Environment"), environment),
         ];
         places.extend(
             named

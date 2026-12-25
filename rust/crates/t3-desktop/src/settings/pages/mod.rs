@@ -3,6 +3,7 @@
 mod add_provider;
 mod agents;
 pub mod appearance;
+mod balancing;
 mod chat;
 pub mod color_picker;
 pub mod connections;
@@ -15,6 +16,7 @@ mod diffs;
 mod environments;
 mod environments_details;
 pub mod environments_map;
+mod environments_stack;
 pub mod fleet;
 mod font_previews;
 mod general;
@@ -29,12 +31,15 @@ mod scheduled_deliveries;
 mod scheduled_editor;
 pub mod scheduled_tasks;
 pub use more::LICENSES_SEARCH_OPEN;
+mod project;
 mod provider_models;
 mod provider_sections;
 mod provider_setup;
 pub mod providers;
+pub mod row_layout;
 pub mod source_control;
 mod source_control_hosts;
+mod storage;
 mod theme_collection;
 mod threads;
 mod voice;
@@ -51,6 +56,8 @@ use serde_json::Value;
 
 use super::widgets::{self, Row};
 use super::{Page, SettingsView, store};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::ui::Tipped as _;
 
@@ -59,7 +66,7 @@ pub fn unavailable(message: &str, rows: Vec<AnyElement>, theme: &Theme) -> AnyEl
     div()
         .flex()
         .flex_col()
-        .py(px(6.))
+        .py(dp(6.))
         .bg(widgets::fade(theme.muted, 0.2))
         .child(
             div()
@@ -69,12 +76,12 @@ pub fn unavailable(message: &str, rows: Vec<AnyElement>, theme: &Theme) -> AnyEl
                 .px_4()
                 .py_2()
                 .text_xs()
-                .line_height(px(19.5))
+                .line_height(dp(19.5))
                 .text_color(theme.muted_foreground)
                 .child(
                     div()
-                        .mt(px(2.))
-                        .child(crate::ui::icon("info", px(14.), theme.warning)),
+                        .mt(dp(2.))
+                        .child(crate::ui::icon("info", dp(14.), theme.warning)),
                 )
                 .child(message.to_owned()),
         )
@@ -181,7 +188,7 @@ fn load_licenses(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
     let Some(base) = view.session.read(cx).server_url() else {
         view.data.insert(
             "licenses".into(),
-            super::Load::Failed("The license manifest could not load.".into()),
+            super::Load::Failed(t("The license manifest could not load.").into()),
         );
         return;
     };
@@ -200,7 +207,7 @@ fn load_licenses(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
                 "licenses".into(),
                 match result {
                     Some(manifest) => super::Load::Ready(manifest),
-                    None => super::Load::Failed("The license manifest could not load.".into()),
+                    None => super::Load::Failed(t("The license manifest could not load.").into()),
                 },
             );
             cx.notify();
@@ -248,7 +255,7 @@ pub fn render(
 fn unported(page: Page, theme: &Theme) -> AnyElement {
     div()
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(theme.muted_foreground)
         .child(format!(
             "{} is not available in this client yet.",
@@ -273,6 +280,28 @@ pub struct Choice {
     pub disabled: bool,
 }
 
+/// The width of a select that grows with its label from the 160 px every row's one has
+/// (`[&_[data-slot=select-trigger]]:min-w-40`).
+pub const FIT: f32 = 0.;
+
+/// The `xs`, `sm` and default sizes of a `SelectTrigger`: 24, 28 and 32 px high.
+#[derive(Clone, Copy)]
+pub enum SelectSize {
+    Tiny,
+    Small,
+    Default,
+}
+
+impl SelectSize {
+    fn height(self) -> f32 {
+        match self {
+            Self::Tiny => 24.,
+            Self::Small => 28.,
+            Self::Default => 32.,
+        }
+    }
+}
+
 impl Choice {
     pub fn new(value: impl Into<Value>, label: impl Into<SharedString>) -> Self {
         Self {
@@ -290,7 +319,7 @@ impl Choice {
 pub fn choices(pairs: &[(&'static str, &'static str)]) -> Vec<Choice> {
     pairs
         .iter()
-        .map(|(value, label)| Choice::new(*value, *label))
+        .map(|(value, label)| Choice::new(*value, t(label)))
         .collect()
 }
 
@@ -298,7 +327,7 @@ fn swatch_row(swatches: &[gpui_kit::Hsla]) -> impl IntoElement {
     div().flex().flex_none().items_center().gap_1().children(
         swatches
             .iter()
-            .map(|color| div().size(px(8.)).rounded_full().bg(*color)),
+            .map(|color| div().size(dp(8.)).rounded_full().bg(*color)),
     )
 }
 
@@ -344,6 +373,7 @@ const RESTORABLE: &[(&str, &str)] = &[
     ("confirmThreadUnpin", "Unpin confirmation"),
     ("confirmThreadArchive", "Archive confirmation"),
     ("confirmTerminalClose", "Terminal close confirmation"),
+    ("confirmQuit", "Quit shortcut"),
     ("confirmThreadDelete", "Delete confirmation"),
 ];
 
@@ -354,14 +384,14 @@ pub fn changed_device_settings(cx: &mut App) -> Vec<&'static str> {
         .as_array()
         .is_none_or(Vec::is_empty)
     {
-        labels.push("Navigation entries");
+        labels.push(t("Navigation entries"));
     }
     if crate::appearance_mode(cx) != crate::theme::AppearanceMode::System {
-        labels.push("Theme");
+        labels.push(t("Theme"));
     }
     for (key, label) in RESTORABLE {
         if store::client_value(key, cx) != store::default_of(key) {
-            labels.push(label);
+            labels.push(t(label));
         }
     }
     labels
@@ -374,8 +404,9 @@ pub fn restore_device_defaults(view: &mut SettingsView, cx: &mut Context<Setting
         return;
     }
     cx.emit(super::SettingsEvent::Confirm {
-        title: "Restore default settings?".into(),
-        description: format!("This will reset: {}.", labels.join(", ")).into(),
+        title: t("Restore default settings?").into(),
+        description: tr!("This will reset: {settings}.", settings = labels.join(", ")).into(),
+        answer: None,
         action: super::ConfirmAction::RestoreDefaults,
     });
     let _ = view;
@@ -433,6 +464,21 @@ impl SettingsView {
         cx: &mut Context<Self>,
         commit: impl Fn(&mut Self, String, &mut Context<Self>) + 'static,
     ) -> AnyElement {
+        self.unframed_field(id, value, placeholder, window, cx, commit)
+            .into_any_element()
+    }
+
+    /// `bare_text_field` while it can still be styled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn unframed_field(
+        &mut self,
+        id: &str,
+        value: &str,
+        placeholder: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        commit: impl Fn(&mut Self, String, &mut Context<Self>) + 'static,
+    ) -> gpui_kit::component::input::Input {
         let fresh = !self.inputs.contains_key(id);
         let input = self.input(id, placeholder, value, window, cx);
         if fresh {
@@ -480,9 +526,8 @@ impl SettingsView {
         gpui_kit::component::input::Input::new(&input)
             .appearance(false)
             .px_0()
-            .h(px(26.))
+            .h(dp(26.))
             .text_sm()
-            .into_any_element()
     }
 
     /// `DraftInput`: a text field that commits on blur or Enter, showing `value` while unfocused.
@@ -503,6 +548,84 @@ impl SettingsView {
             .into_any_element()
     }
 
+    /// `Textarea rows={4}` under a row's title (`mt-3 max-w-2xl pb-3.5`); saves when it loses the
+    /// focus.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_area(
+        &mut self,
+        id: &'static str,
+        value: &str,
+        hint: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        commit: impl Fn(&mut Self, String, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        use gpui_kit::AppContext as _;
+        use gpui_kit::component::Sizable as _;
+        use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+        let area = if let Some(area) = self.areas.get(id) {
+            area.clone()
+        } else {
+            let area = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(4, 12)
+                    .default_value(value.to_owned())
+            });
+            let edited = std::cell::Cell::new(false);
+            self.field_subscriptions.push(cx.subscribe_in(
+                &area,
+                window,
+                move |this, area, event: &InputEvent, _, cx| {
+                    match event {
+                        InputEvent::Change => edited.set(true),
+                        InputEvent::Blur if edited.take() => {
+                            let text = area.read(cx).value().trim().to_owned();
+                            commit(this, text, cx);
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                },
+            ));
+            self.areas.insert(id.to_owned(), area.clone());
+            area
+        };
+        let focused = area.read(cx).focus_handle(cx).is_focused(window);
+        if !focused && area.read(cx).value().as_ref() != value {
+            let value = value.to_owned();
+            area.update(cx, |area, cx| area.set_value(value, window, cx));
+        }
+        let theme = theme_of(cx).clone();
+        let frame = div()
+            .relative()
+            .rounded(crate::theme::radius())
+            .border_1()
+            .border_color(theme.input)
+            .bg(widgets::field_bg(&theme))
+            .shadow(widgets::shadow_xs(&theme))
+            .text_sm()
+            .line_height(dp(20.))
+            .when(focused, |frame| widgets::focus_ring(frame, &theme))
+            .when(area.read(cx).value().is_empty(), |frame| {
+                frame.child(crate::ui::textarea_hint(hint, 11., 5., &theme))
+            })
+            .child(crate::ui::resizable(id, (90., 254.), move |height| {
+                Textarea::new(&area)
+                    .appearance(false)
+                    .small()
+                    .px(dp(3.))
+                    .py(dp(3.))
+                    .when_some(height, Textarea::h)
+                    .into_any_element()
+            }));
+        div()
+            .mt_3()
+            .max_w(dp(672.))
+            .pb(dp(14.))
+            .child(frame)
+            .into_any_element()
+    }
+
     /// `AdvancedSettings`: a folded "Advanced" row closing a group; its rows show when open.
     pub fn advanced(
         &self,
@@ -516,19 +639,26 @@ impl SettingsView {
         let foreground = theme.foreground;
         let fold_id = id.to_owned();
         let divider = widgets::fade(theme.border, 0.5);
+        let ring = gpui_kit::BoxShadow {
+            inset: true,
+            ..crate::ui::outline(theme)
+        };
         div()
             .flex()
             .flex_col()
             .child(
                 div()
                     .id(SharedString::from(format!("{id}-advanced")))
+                    .tab_index(0)
+                    .when(!open, |row| row.rounded_b(dp(12.)))
+                    .focus_visible(move |style| style.shadow(vec![ring]))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .min_h(px(40.))
+                    .gap(dp(6.))
+                    .min_h(dp(40.))
                     .px_4()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(muted)
                     .cursor_pointer()
@@ -540,10 +670,10 @@ impl SettingsView {
                         } else {
                             "chevron-right"
                         },
-                        px(14.),
+                        dp(14.),
                         muted,
                     ))
-                    .child("Advanced"),
+                    .child(t("Advanced")),
             )
             .when(open, |fold| {
                 fold.child(
@@ -573,12 +703,30 @@ impl SettingsView {
     ) -> super::lock::Saved {
         let default = store::default_of(key);
         let locked = self.lock(key, cx);
+        let scope = self.project_scope(cx);
+        if !scope.is_empty() && !store::is_client_key(key) {
+            let own = (scope.iter()).any(|(at, _)| self.projects_own(*at, key, cx).is_some());
+            let reset = (own && locked.is_none()).then(|| {
+                widgets::reset_button(SharedString::from(format!("{id}-reset")), theme)
+                    .tip(t("Reset to inherited value"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.update_project(&serde_json::Map::new(), &[key], cx);
+                    }))
+            });
+            let source = self.value_source(id, key, theme, cx);
+            let marks = (reset.is_some() || source.is_some()).then(|| {
+                let marks = div().flex().gap(dp(6.));
+                marks.children(reset).children(source).into_any_element()
+            });
+            return super::lock::Saved { marks, locked };
+        }
         let resets = locked.is_none()
             && !WITHOUT_RESET.contains(&key)
             && (self.mixed(key, cx) || self.value(key, cx) != default);
         let reset = resets.then(|| {
             widgets::reset_button(SharedString::from(format!("{id}-reset")), theme)
-                .tip("Reset to default")
+                .tip(t("Reset to default"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.update(vec![(key, default.clone())], cx);
@@ -586,7 +734,7 @@ impl SettingsView {
         });
         let source = self.value_source(id, key, theme, cx);
         let marks = (reset.is_some() || source.is_some()).then(|| {
-            let marks = div().flex().gap(px(6.));
+            let marks = div().flex().gap(dp(6.));
             marks.children(reset).children(source).into_any_element()
         });
         super::lock::Saved { marks, locked }
@@ -601,6 +749,19 @@ impl SettingsView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.switch_settings(id, description, key, theme, cx)
+            .render(theme)
+    }
+
+    /// [`Self::switch_row`] before it is drawn, for a row with others under it.
+    pub fn switch_settings(
+        &self,
+        id: &str,
+        description: impl IntoElement,
+        key: &'static str,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Row {
         // Off for all, when the machines in scope disagree: the next press turns it on for all.
         let mixed = self.mixed(key, cx);
         let checked = !mixed && self.bool(key, cx);
@@ -618,7 +779,6 @@ impl SettingsView {
             .description_element(description)
             .reset(self.reset_for(id, key, theme, cx))
             .control(control)
-            .render(theme)
     }
 
     pub fn switch(
@@ -652,7 +812,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let current = if self.mixed(key, cx) {
-            Value::from("Mixed")
+            Value::from(t("Mixed"))
         } else {
             self.value(key, cx)
         };
@@ -687,10 +847,10 @@ impl SettingsView {
         cx: &mut Context<Self>,
         on_pick: impl Fn(&mut Self, Value, &mut Context<Self>) + Clone + 'static,
     ) -> AnyElement {
-        self.select_as(id, current, options, width, false, theme, cx, on_pick)
+        let size = SelectSize::Small;
+        self.select_as(id, current, options, width, size, theme, cx, on_pick)
     }
 
-    /// `Select`, in the 32 px default size with `tall`, else in the 28 px `sm` size.
     #[allow(clippy::too_many_arguments)]
     pub fn select_as(
         &self,
@@ -698,7 +858,7 @@ impl SettingsView {
         current: &Value,
         options: Vec<Choice>,
         width: f32,
-        tall: bool,
+        size: SelectSize,
         theme: &Theme,
         cx: &mut Context<Self>,
         on_pick: impl Fn(&mut Self, Value, &mut Context<Self>) + Clone + 'static,
@@ -723,12 +883,26 @@ impl SettingsView {
             Some(swatch_row(&swatches).into_any_element())
         } else {
             picked_icon.map(|name| {
-                crate::ui::icon(name, px(14.), theme.muted_foreground).into_any_element()
+                crate::ui::icon(name, dp(14.), theme.muted_foreground).into_any_element()
             })
         };
-        let placeholder = picked.is_some_and(|choice| choice.disabled);
+        // Base UI takes an empty value for none.
+        let placeholder = current == "" || picked.is_some_and(|choice| choice.disabled);
+        let fits = width == FIT;
+        let width = if fits { 160. } else { width };
         let trigger = widgets::select_trigger(menu_id.clone(), lead, label, width, theme)
-            .when(tall, |trigger| trigger.h(px(32.)).pl(px(11.)).pr(px(7.)))
+            .when(fits, |trigger| trigger.w_auto().min_w(dp(width)))
+            .map(|trigger| match size {
+                SelectSize::Tiny => trigger
+                    .h(dp(24.))
+                    .pl(dp(7.))
+                    .pr(dp(5.))
+                    .rounded(dp(6.))
+                    .text_xs()
+                    .line_height(dp(16.)),
+                SelectSize::Small => trigger,
+                SelectSize::Default => trigger.h(dp(32.)).pl(dp(11.)).pr(dp(7.)),
+            })
             .when(placeholder, |trigger| {
                 trigger.text_color(theme.muted_foreground)
             })
@@ -783,31 +957,31 @@ impl SettingsView {
                             .id(SharedString::from(format!("{id}-option-{index}")))
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
-                            .min_w(px(256.))
+                            .gap(dp(2.))
+                            .min_w(dp(256.))
                             .px_2()
-                            .py(px(6.))
-                            .rounded(px(6.))
+                            .py(dp(6.))
+                            .rounded(dp(6.))
                             .cursor_pointer()
                             .hover(move |style| style.bg(hover))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.))
+                                    .gap(dp(6.))
                                     .text_sm()
-                                    .line_height(px(20.))
+                                    .line_height(dp(20.))
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
                                     .children(choice.icon.map(|name| {
-                                        crate::ui::icon(name, px(14.), theme.muted_foreground)
+                                        crate::ui::icon(name, dp(14.), theme.muted_foreground)
                                     }))
                                     .child(choice.label.clone()),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .text_color(theme.muted_foreground)
                                     .child(description),
                             )
@@ -816,7 +990,7 @@ impl SettingsView {
                             SharedString::from(format!("{id}-option-{index}")),
                             lead.or_else(|| {
                                 choice.icon.map(|name| {
-                                    crate::ui::icon(name, px(14.), theme.muted_foreground)
+                                    crate::ui::icon(name, dp(14.), theme.muted_foreground)
                                         .into_any_element()
                                 })
                             }),
@@ -845,28 +1019,32 @@ impl SettingsView {
                 .collect();
             let list = crate::ui::popup(theme)
                 .id(SharedString::from(format!("{id}-popup")))
-                .min_w(px(width))
+                .min_w(dp(width))
                 .p_1()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                 .children(rows);
             // Above the trigger where there is no room below it.
-            let trigger = gpui_kit::size(px(width), px(if tall { 32. } else { 28. }));
+            let trigger = gpui_kit::size(dp(width), dp(size.height()));
             let trigger = gpui_kit::Bounds::new(gpui_kit::Point::default(), trigger);
             // `align="end"` in a settings row, else `align="start"`.
-            let (anchor, corner) = match tall {
-                true => (gpui_kit::Anchor::TopLeft, gpui_kit::Anchor::BottomLeft),
-                false => (gpui_kit::Anchor::TopRight, gpui_kit::Anchor::BottomRight),
+            let (anchor, corner) = match size {
+                SelectSize::Default => (gpui_kit::Anchor::TopLeft, gpui_kit::Anchor::BottomLeft),
+                _ => (gpui_kit::Anchor::TopRight, gpui_kit::Anchor::BottomRight),
             };
             deferred(
-                div().absolute().inset_0().child(
-                    gpui_kit::anchored()
-                        .position_mode(gpui_kit::AnchoredPositionMode::Local)
-                        .anchor(anchor)
-                        .attach(trigger, corner)
-                        .offset(gpui_kit::point(px(0.), px(4.)))
-                        .snap_to_window_with_margin(px(4.))
-                        .child(list),
-                ),
+                div()
+                    .absolute()
+                    .inset_0()
+                    .when(fits, |place| place.left_auto().w(dp(width)))
+                    .child(
+                        gpui_kit::anchored()
+                            .position_mode(gpui_kit::AnchoredPositionMode::Local)
+                            .anchor(anchor)
+                            .attach(trigger, corner)
+                            .offset(gpui_kit::point(px(0.), dp(4.)))
+                            .snap_to_window_with_margin(dp(4.))
+                            .child(list),
+                    ),
             )
             .with_priority(1)
         });
@@ -891,6 +1069,24 @@ impl SettingsView {
         cx.emit(super::SettingsEvent::Confirm {
             title: title.into(),
             description: description.into(),
+            answer: None,
+            action: super::ConfirmAction::Run(std::rc::Rc::new(then)),
+        });
+    }
+
+    /// [`Self::confirm`] with the answer's own words, for a step that destroys nothing.
+    pub fn confirm_as(
+        &mut self,
+        title: impl Into<SharedString>,
+        description: impl Into<SharedString>,
+        answer: &'static str,
+        then: impl Fn(&mut SettingsView, &mut Context<SettingsView>) + 'static,
+        cx: &mut Context<SettingsView>,
+    ) {
+        cx.emit(super::SettingsEvent::Confirm {
+            title: title.into(),
+            description: description.into(),
+            answer: Some(answer),
             action: super::ConfirmAction::Run(std::rc::Rc::new(then)),
         });
     }
@@ -938,7 +1134,7 @@ impl SettingsView {
         commit: impl Fn(&mut Self, i64, &mut Context<Self>) + Clone + 'static,
     ) -> AnyElement {
         let theme = theme_of(cx).clone();
-        let field = self.bare_text_field(id, &value.to_string(), "", window, cx, {
+        let field = self.unframed_field(id, &value.to_string(), "", window, cx, {
             let commit = commit.clone();
             move |this, text, cx| match text.trim().parse::<i64>() {
                 Ok(next) => commit(this, next.max(min), cx),
@@ -952,7 +1148,7 @@ impl SettingsView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .w(px(34.))
+                .w(dp(34.))
                 .h_full()
                 .when(disabled, |button| button.opacity(0.64))
                 .when(!disabled, |button| {
@@ -960,7 +1156,7 @@ impl SettingsView {
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| commit(this, next, cx)))
                 })
-                .child(crate::ui::icon(name, px(16.), theme.foreground))
+                .child(crate::ui::icon(name, dp(16.), theme.foreground))
         };
         let minus = button("minus", "minus", (value - step).max(min), value <= min);
         let plus = button("plus", "plus", value + step, false);
@@ -968,21 +1164,14 @@ impl SettingsView {
             .flex()
             .flex_none()
             .items_center()
-            .w(px(128.))
-            .h(px(28.))
-            .rounded(px(8.))
+            .w(dp(128.))
+            .h(dp(28.))
+            .rounded(dp(8.))
             .border_1()
             .border_color(theme.input)
             .bg(widgets::field_bg(&theme))
             .child(minus)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .justify_center()
-                    .child(field),
-            )
+            .child(div().flex_1().min_w_0().flex().child(field.text_center()))
             .child(plus)
             .into_any_element()
     }

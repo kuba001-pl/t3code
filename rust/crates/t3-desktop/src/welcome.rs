@@ -6,14 +6,16 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, Div, EventEmitter, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, px,
+    div,
 };
 use serde_json::Value;
 use t3_client::t3_protocol::config::ServerProvider;
 
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::settings::widgets::{fade, outline_button};
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::{driver_icon, icon, theme};
 
 const PRIVACY_POLICY_URL: &str = "https://t3.codes/privacy-policy";
@@ -219,14 +221,14 @@ fn xs_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .h(px(24.))
-        .px(px(8.))
-        .rounded(RADIUS)
+        .h(dp(24.))
+        .px(dp(8.))
+        .rounded(radius())
         .border_1()
         .border_color(theme.primary)
         .bg(theme.primary)
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.primary_foreground)
         .cursor_pointer()
@@ -241,7 +243,7 @@ fn row_icon(child: impl IntoElement) -> Div {
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(20.))
+        .size(dp(20.))
         .child(child)
 }
 
@@ -250,13 +252,13 @@ fn ready_mark(theme: &Theme) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(dp(6.))
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.success_foreground)
-        .child(icon("check", px(14.), theme.success_foreground))
-        .child("Ready")
+        .child(icon("check", dp(14.), theme.success_foreground))
+        .child(t("Ready"))
 }
 
 impl WelcomeView {
@@ -292,11 +294,11 @@ impl WelcomeView {
             .flex()
             .items_center()
             .gap_3()
-            .when(compact, |row| row.min_h(px(36.)))
-            .when(!compact, |row| row.min_h(px(40.)).py_1())
+            .when(compact, |row| row.min_h(dp(36.)))
+            .when(!compact, |row| row.min_h(dp(40.)).py_1())
             .child(row_icon(driver_icon(
                 &provider.driver,
-                px(if compact { 16. } else { 18. }),
+                dp(if compact { 16. } else { 18. }),
                 theme,
             )))
             .child(
@@ -306,7 +308,7 @@ impl WelcomeView {
                     .child(
                         div()
                             .text_sm()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .text_color(theme.foreground)
                             .when(!compact, |name| name.font_weight(FontWeight::MEDIUM))
                             .overflow_hidden()
@@ -317,9 +319,10 @@ impl WelcomeView {
                     .children(detail.map(|detail| {
                         div()
                             .text_xs()
-                            .line_height(px(19.5))
+                            .line_height(dp(19.5))
                             .text_color(theme.muted_foreground)
                             .line_clamp(2)
+                            .text_ellipsis()
                             .child(detail)
                     })),
             )
@@ -337,7 +340,7 @@ impl WelcomeView {
         match state {
             AgentState::Disabled => xs_button(
                 format!("welcome-turn-on-{}", provider.instance_id.as_str()),
-                "Turn on",
+                t("Turn on"),
                 false,
                 theme,
             )
@@ -345,9 +348,15 @@ impl WelcomeView {
                 cx.emit(WelcomeEvent::OpenSettings("/settings/providers"));
             }))
             .into_any_element(),
-            AgentState::SignIn => self.settings_action(provider, "Sign in", false, theme, cx),
-            AgentState::Attention => self.settings_action(provider, "Details", false, theme, cx),
-            _ => self.settings_action(provider, "Set up", false, theme, cx),
+            AgentState::SignIn => self.settings_action(
+                provider,
+                crate::i18n::meaning(0xd2c6_0c72_dce5_6502, "Sign in"),
+                false,
+                theme,
+                cx,
+            ),
+            AgentState::Attention => self.settings_action(provider, t("Details"), false, theme, cx),
+            _ => self.settings_action(provider, t("Set up"), false, theme, cx),
         }
     }
 }
@@ -380,17 +389,13 @@ impl Render for WelcomeView {
 
         let (bright, muted) = if agent_ready {
             (
-                "You're set.".to_owned(),
-                if groups.ready_count == 1 {
-                    "1 agent ready.".to_owned()
-                } else {
-                    format!("{} agents ready.", groups.ready_count)
-                },
+                t("You're set.").to_owned(),
+                tr!("{count} agents ready.", count = groups.ready_count),
             )
         } else {
             (
-                "Set up your agents.".to_owned(),
-                "Install, sign in, paste a code.".to_owned(),
+                t("Set up your agents.").to_owned(),
+                t("Install, sign in, paste a code.").to_owned(),
             )
         };
         let headline = div()
@@ -403,16 +408,17 @@ impl Render for WelcomeView {
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap(px(6.))
-                    .text_size(px(24.))
-                    .line_height(px(32.))
+                    .gap(dp(6.))
+                    .text_size(dp(24.))
+                    .font_features(crate::prefs::tight())
+                    .line_height(dp(32.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(div().text_color(theme.foreground).child(bright))
                     .child(div().text_color(theme.muted_foreground).child(muted)),
             )
             .when(to_set_up.len() > 1, |row| {
                 row.child(
-                    outline_button("welcome-set-up-all", None, "Set up all", false, &theme)
+                    outline_button("welcome-set-up-all", None, t("Set up all"), false, &theme)
                         .on_click(cx.listener(|_, _, _, cx| {
                             cx.emit(WelcomeEvent::OpenSettings("/settings/providers"));
                         })),
@@ -443,17 +449,19 @@ impl Render for WelcomeView {
                     ),
                     None,
                 ),
-                AgentState::Checking => (Some(div().child("Checking…").into_any_element()), None),
+                AgentState::Checking => {
+                    (Some(div().child(t("Checking…")).into_any_element()), None)
+                }
                 AgentState::Attention => (
                     provider
                         .message
                         .clone()
                         .map(|message| div().child(message).into_any_element()),
-                    Some(self.settings_action(provider, "Details", false, &theme, cx)),
+                    Some(self.settings_action(provider, t("Details"), false, &theme, cx)),
                 ),
                 _ => (
-                    Some(div().child("Not set up").into_any_element()),
-                    Some(self.settings_action(provider, "Set up", primary, &theme, cx)),
+                    Some(div().child(t("Not set up")).into_any_element()),
+                    Some(self.settings_action(provider, t("Set up"), primary, &theme, cx)),
                 ),
             };
             rows.push(
@@ -461,9 +469,9 @@ impl Render for WelcomeView {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .min_h(px(40.))
+                    .min_h(dp(40.))
                     .py_1()
-                    .child(row_icon(driver_icon(&provider.driver, px(18.), &theme)))
+                    .child(row_icon(driver_icon(&provider.driver, dp(18.), &theme)))
                     .child(
                         div()
                             .flex_1()
@@ -471,7 +479,7 @@ impl Render for WelcomeView {
                             .child(
                                 div()
                                     .text_sm()
-                                    .line_height(px(20.))
+                                    .line_height(dp(20.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
                                     .child(agent_name(provider)),
@@ -479,7 +487,7 @@ impl Render for WelcomeView {
                             .children(detail.map(|detail| {
                                 div()
                                     .text_xs()
-                                    .line_height(px(19.5))
+                                    .line_height(dp(19.5))
                                     .text_color(theme.muted_foreground)
                                     .child(detail)
                             })),
@@ -506,9 +514,9 @@ impl Render for WelcomeView {
             rows.push(
                 div()
                     .text_sm()
-                    .line_height(px(40.))
+                    .line_height(dp(40.))
                     .text_color(theme.muted_foreground)
-                    .child(format!("Checking {environment_label}…"))
+                    .child(tr!("Checking {}…", _ = environment_label))
                     .into_any_element(),
             );
         }
@@ -521,19 +529,19 @@ impl Render for WelcomeView {
                 .flex()
                 .items_center()
                 .gap_3()
-                .min_h(px(40.))
+                .min_h(dp(40.))
                 .w_full()
-                .rounded(px(6.))
+                .rounded(dp(6.))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.more_open = Some(!more_open);
                     cx.notify();
                 }))
-                .child(row_icon(icon("plus", px(16.), theme.muted_foreground)))
+                .child(row_icon(icon("plus", dp(16.), theme.muted_foreground)))
                 .child(
                     div()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .text_color(if lists_agents {
                             theme.muted_foreground
                         } else {
@@ -541,9 +549,9 @@ impl Render for WelcomeView {
                         })
                         .group_hover("welcome-more", move |style| style.text_color(trigger_hover))
                         .child(if lists_agents {
-                            "Add more agents"
+                            t("Add more agents")
                         } else {
-                            "Set up an agent"
+                            t("Set up an agent")
                         }),
                 )
                 .when(!more_open, |trigger| {
@@ -556,10 +564,10 @@ impl Render for WelcomeView {
                             .opacity(0.6)
                             .children(
                                 groups.available.iter().take(6).map(|p| {
-                                    crate::ui::driver_icon_gray(&p.driver, px(14.), &theme)
+                                    crate::ui::driver_icon_gray(&p.driver, dp(14.), &theme)
                                 }),
                             )
-                            .child(crate::ui::driver_icon_gray("acpRegistry", px(14.), &theme)),
+                            .child(crate::ui::driver_icon_gray("acpRegistry", dp(14.), &theme)),
                     )
                 })
                 .child(div().flex_1())
@@ -570,7 +578,7 @@ impl Render for WelcomeView {
                         } else {
                             "chevron-down"
                         },
-                        px(16.),
+                        dp(16.),
                         theme.muted_foreground,
                     )
                     .flex_none(),
@@ -587,7 +595,7 @@ impl Render for WelcomeView {
                         AgentState::Checking => div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("Checking…")
+                            .child(t("Checking…"))
                             .into_any_element(),
                         _ => self.action_for(provider, state, &theme, cx),
                     };
@@ -614,18 +622,18 @@ impl Render for WelcomeView {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .min_h(px(36.))
-                    .child(row_icon(driver_icon("acpRegistry", px(16.), &theme)))
+                    .min_h(dp(36.))
+                    .child(row_icon(driver_icon("acpRegistry", dp(16.), &theme)))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .text_sm()
                             .text_color(theme.muted_foreground)
-                            .child("More agents in the ACP Registry"),
+                            .child(t("More agents in the ACP Registry")),
                     )
                     .child(
-                        xs_button("welcome-acp-browse", "Browse", false, &theme).on_click(
+                        xs_button("welcome-acp-browse", t("Browse"), false, &theme).on_click(
                             cx.listener(|_, _, _, cx| {
                                 cx.emit(WelcomeEvent::OpenSettings("/settings/providers"));
                             }),
@@ -644,12 +652,12 @@ impl Render for WelcomeView {
                 .border_color(border)
                 .child(
                     div()
-                        .w(px(96.))
+                        .w(dp(96.))
                         .flex_none()
                         .text_sm()
-                        .line_height(px(40.))
+                        .line_height(dp(40.))
                         .text_color(theme.muted_foreground)
-                        .child("Agents"),
+                        .child(t("Agents")),
                 )
                 .child(div().flex_1().min_w_0().flex().flex_col().children(rows)),
         );
@@ -665,10 +673,10 @@ impl Render for WelcomeView {
             .child(
                 div()
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .text_color(fade(theme.muted_foreground, 0.6))
                     .when(agent_ready, Styled::invisible)
-                    .child("Projects · after your first agent is ready"),
+                    .child(t("Projects · after your first agent is ready")),
             )
             .child(
                 div()
@@ -680,13 +688,13 @@ impl Render for WelcomeView {
                             div()
                                 .id("welcome-start-without")
                                 .text_base()
-                                .line_height(px(24.))
+                                .line_height(dp(24.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.muted_foreground)
                                 .cursor_pointer()
                                 .hover(move |style| style.text_color(start_hover))
                                 .on_click(cx.listener(|_, _, _, cx| cx.emit(WelcomeEvent::Done)))
-                                .child("Start without an agent"),
+                                .child(t("Start without an agent")),
                         )
                     })
                     .child({
@@ -696,14 +704,14 @@ impl Render for WelcomeView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .h(px(32.))
-                            .px(px(12.))
-                            .rounded(RADIUS)
+                            .h(dp(32.))
+                            .px(dp(12.))
+                            .rounded(radius())
                             .border_1()
                             .border_color(theme.primary)
                             .bg(theme.primary)
                             .text_sm()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.primary_foreground)
                             .when(!agent_ready, |button| button.opacity(0.64))
@@ -715,32 +723,32 @@ impl Render for WelcomeView {
                                         cx.listener(|_, _, _, cx| cx.emit(WelcomeEvent::Done)),
                                     )
                             })
-                            .child("Start")
+                            .child(crate::i18n::meaning(0xac91_67d5_a510_730a, "Start"))
                     }),
             );
 
         let link_color = fade(theme.muted_foreground, 0.7);
+        let [privacy_before, privacy_link, privacy_after] = crate::i18n::around(tr_pieces!(
+            "T3 Code collects pseudonymous product usage data to improve the app. To opt out, see the privacy policy."
+        ));
         let telemetry = div()
             .mt_auto()
             .pt_12()
             .flex()
             .flex_wrap()
-            .text_size(px(11.))
-            .line_height(px(17.875))
+            .text_size(dp(11.))
+            .line_height(dp(17.875))
             .text_color(link_color)
-            .child(
-                "T3 Code collects pseudonymous product usage data to improve the app. To opt out, \
-                 see the\u{a0}",
-            )
+            .child(privacy_before.trim_end().to_owned() + "\u{a0}")
             .child(
                 div()
                     .id("welcome-privacy")
                     .underline()
                     .cursor_pointer()
                     .on_click(|_, _, cx| cx.open_url(PRIVACY_POLICY_URL))
-                    .child("privacy policy"),
+                    .child(privacy_link),
             )
-            .child(".");
+            .child(privacy_after);
 
         div()
             .id("welcome-scroll")
@@ -756,7 +764,7 @@ impl Render for WelcomeView {
                     .flex_col()
                     .min_h_full()
                     .w_full()
-                    .max_w(px(768.))
+                    .max_w(dp(768.))
                     .px_6()
                     .pt_20()
                     .pb_8()

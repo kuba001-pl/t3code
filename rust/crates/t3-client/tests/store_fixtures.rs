@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
+use t3_client::status::ThreadIndicator;
 use t3_client::store::{
-    DraftAnswer, NeedsResync, RowsChange, ShellState, ThreadDetail, ThreadIndicator, build_answers,
+    DraftAnswer, NeedsResync, RowsChange, ShellState, ThreadDetail, build_answers,
     is_option_selected, resolve_answer, set_custom_answer, toggle_option,
 };
 use t3_client::t3_protocol::common::RunStatus;
@@ -142,7 +143,7 @@ fn shell_deltas_track_a_running_thread() {
             "a delta at or below the cursor is dropped"
         );
         for thread in shell.threads.values() {
-            let indicator = ThreadIndicator::of(thread);
+            let indicator = shell.family.indicator(thread);
             let seen = indicators.entry(thread.id.clone()).or_default();
             if seen.last() != Some(&indicator) {
                 seen.push(indicator);

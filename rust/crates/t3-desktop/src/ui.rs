@@ -4,12 +4,14 @@ use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Div, ElementId, FontWeight, Hsla, InteractiveElement, ParentElement, Pixels, SharedString,
-    Stateful, Styled, Svg, div, px, svg,
+    App, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
+    SharedString, Stateful, Styled, Svg, div, px, svg,
 };
-use t3_client::store::ThreadIndicator;
+use t3_client::status::ThreadIndicator;
 
-use crate::theme::{RADIUS, Theme};
+use crate::i18n::t;
+use crate::prefs::dp;
+use crate::theme::{Theme, radius};
 
 pub fn theme(cx: &App) -> &Theme {
     cx.global::<Theme>()
@@ -22,6 +24,14 @@ pub fn icon(name: &str, size: Pixels, color: Hsla) -> Svg {
         .size(size)
         .flex_none()
         .text_color(color)
+}
+
+/// The icon of a `SidebarMenuButton`, which lights up while its row, the group `row`, is under the
+/// pointer or open.
+pub fn nav_icon(name: &str, row: impl Into<SharedString>, lit: bool, theme: &Theme) -> Svg {
+    let bright = theme.sidebar_foreground;
+    let rest = if lit { bright } else { theme.sidebar_icon };
+    icon(name, dp(16.), rest).group_hover(row, move |style| style.text_color(bright))
 }
 
 /// The mark of a git host or issue tracker (`sourceControlIcon`, `issueTrackerPresentation`):
@@ -110,7 +120,7 @@ pub fn link(id: impl Into<SharedString>, label: &str, muted: bool, theme: &Theme
         .text_color(if muted { ink } else { hover })
         .tab_index(0)
         .hover(move |style| style.underline().text_color(hover))
-        .focus_visible(move |style| style.rounded(px(2.)).shadow(vec![ring]))
+        .focus_visible(move |style| style.rounded(dp(2.)).shadow(vec![ring]))
         .child(label.to_owned())
 }
 
@@ -133,13 +143,13 @@ pub fn icon_button(
         .items_center()
         .justify_center()
         .gap_1p5()
-        .h(px(28.))
-        .px(px(if kind == ButtonKind::Outline { 9. } else { 10. }))
-        .rounded(RADIUS)
+        .h(dp(28.))
+        .px(dp(if kind == ButtonKind::Outline { 9. } else { 10. }))
+        .rounded(radius())
         .text_sm()
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .children(glyph.map(|glyph| icon(glyph, px(16.), ink)))
+        .children(glyph.map(|glyph| icon(glyph, dp(16.), ink)))
         .child(label.into());
     match kind {
         ButtonKind::Primary => {
@@ -184,12 +194,12 @@ pub fn pin_button(
     theme: &Theme,
     cx: &App,
 ) -> Stateful<Div> {
-    let verb = if pinned { "Unpin" } else { "Pin" };
+    let verb = if pinned { t("Unpin") } else { t("Pin") };
     let shortcut = crate::keybindings::shortcut("thread.pin", "mod+shift+p", cx)
         .map(|spec| format!(" ({})", crate::keybindings::label(&spec)));
     let ink = theme.foreground;
     let accent = theme.accent;
-    let glyph = |name| icon(name, px(14.), theme.muted_foreground);
+    let glyph = |name| icon(name, dp(14.), theme.muted_foreground);
     div()
         .id(id)
         .group("pin")
@@ -197,10 +207,10 @@ pub fn pin_button(
         .flex()
         .flex_none()
         .ml_auto()
-        .size(px(24.))
+        .size(dp(24.))
         .items_center()
         .justify_center()
-        .rounded(RADIUS)
+        .rounded(radius())
         .when(!pinned && !active, |button| {
             button
                 .opacity(0.)
@@ -214,7 +224,7 @@ pub fn pin_button(
             }
             let off = glyph("pin-off")
                 .absolute()
-                .inset(px(5.))
+                .inset(dp(5.))
                 .opacity(0.)
                 .group_hover("pin", move |style| style.opacity(1.).text_color(ink));
             button
@@ -230,10 +240,10 @@ pub fn runtime_mode_label(
 ) -> (&'static str, &'static str) {
     use t3_client::t3_protocol::common::RuntimeMode;
     match mode {
-        RuntimeMode::ApprovalRequired => ("Supervised", "lock"),
-        RuntimeMode::AutoAcceptEdits => ("Auto-accept edits", "pen-line"),
-        RuntimeMode::Auto => ("Auto", "shield-check"),
-        RuntimeMode::FullAccess => ("Full access", "shield-off"),
+        RuntimeMode::ApprovalRequired => (t("Supervised"), "lock"),
+        RuntimeMode::AutoAcceptEdits => (t("Auto-accept edits"), "pen-line"),
+        RuntimeMode::Auto => (t("Auto"), "shield-check"),
+        RuntimeMode::FullAccess => (t("Full access"), "shield-off"),
     }
 }
 
@@ -243,17 +253,39 @@ pub fn indicator_style(
     theme: &Theme,
 ) -> Option<(&'static str, &'static str, Hsla)> {
     Some(match indicator {
-        ThreadIndicator::Approval => ("Approval", "shield-question-mark", theme.warning_foreground),
+        ThreadIndicator::Approval => (
+            t("Approval"),
+            "shield-question-mark",
+            theme.warning_foreground,
+        ),
         ThreadIndicator::Input => (
-            "Input",
+            crate::i18n::meaning(0x853f_8ef3_cf7e_ddc8, "Input"),
             "message-circle-question",
             theme.question_foreground,
         ),
-        ThreadIndicator::Request => ("Request", "user-round", crate::guest_share::ink(theme)),
-        ThreadIndicator::Preparing => ("Setting up", "circle-dashed", theme.info_foreground),
-        ThreadIndicator::Working => ("Working", "circle-dashed", theme.info_foreground),
-        ThreadIndicator::Failed => ("Failed", "circle-alert", theme.error_foreground),
-        ThreadIndicator::Done => ("Done", "circle-check", theme.success_foreground),
+        ThreadIndicator::Request => (t("Request"), "user-round", crate::guest_share::ink(theme)),
+        ThreadIndicator::Preparing => (t("Setting up"), "circle-dashed", theme.info_foreground),
+        ThreadIndicator::Working => (
+            crate::i18n::meaning(0xa64b_f8a4_9e0b_84ca, "Working"),
+            "circle-dashed",
+            theme.info_foreground,
+        ),
+        ThreadIndicator::Waiting => (
+            crate::i18n::meaning(0x9842_8804_93c5_d4b3, "Waiting"),
+            "circle-dot-dashed",
+            theme.muted_foreground,
+        ),
+        ThreadIndicator::Limited => (t("Limited"), "circle-alert", theme.warning_foreground),
+        ThreadIndicator::Failed => (
+            crate::i18n::meaning(0xf2c2_d925_38d1_21a6, "Failed"),
+            "circle-alert",
+            theme.error_foreground,
+        ),
+        ThreadIndicator::Done => (
+            crate::i18n::meaning(0x3289_313a_9cc9_2802, "Done"),
+            "circle-check",
+            theme.success_foreground,
+        ),
         ThreadIndicator::Idle => return None,
     })
 }
@@ -275,15 +307,125 @@ pub fn provider_icon(
     driver_icon(driver, size, theme)
 }
 
+/// Where an account's initials sit on its provider mark, and what they are cut out of.
+#[derive(Clone, Copy)]
+pub struct Badge {
+    /// How far they reach over the mark's right bottom corner.
+    pub reach: f32,
+    pub height: f32,
+    pub edge: Hsla,
+}
+
+/// Whether an account needs its own sign (`shouldShowInstanceBadge`): it has a colour, or another
+/// one of the same provider is on.
+fn is_badged(machine: &crate::session::Machine, instance_id: &str) -> bool {
+    let mut all = machine.providers.iter();
+    let Some(provider) = all.find(|provider| provider.instance_id == instance_id) else {
+        return false;
+    };
+    let agent = |id: &str| {
+        machine.server_settings["providerInstances"][id]["config"]["agentId"]
+            .as_str()
+            .map(str::trim)
+    };
+    let mut same = machine.providers.iter().filter(|other| {
+        other.driver == provider.driver
+            && (other.enabled || !provider.enabled)
+            && (provider.driver != "acpRegistry" || agent(&other.instance_id) == agent(instance_id))
+    });
+    accent_of(provider).is_some() || same.nth(1).is_some()
+}
+
+fn accent_of(provider: &t3_client::t3_protocol::config::ServerProvider) -> Option<Hsla> {
+    let accent = provider.extra.get("accentColor")?.as_str()?;
+    crate::settings::pages::providers::parse_hex(accent)
+}
+
+/// `resolveProviderInstanceDisplayName`.
+fn instance_name(provider: &t3_client::t3_protocol::config::ServerProvider) -> String {
+    let kind = crate::settings::pages::providers::driver_label(&provider.driver);
+    let name = provider.display_name.as_deref().map(str::trim);
+    let name = name.filter(|name| !name.is_empty());
+    match name {
+        Some(name) if name != kind => name.to_owned(),
+        _ if provider.instance_id != provider.driver => {
+            provider.instance_id.replace(['_', '-'], " ")
+        }
+        _ => kind,
+    }
+}
+
+/// The account's name, where several could be meant.
+pub fn account_name(machine: &crate::session::Machine, instance_id: &str) -> Option<String> {
+    let mut all = machine.providers.iter();
+    let provider = all.find(|provider| provider.instance_id == instance_id)?;
+    is_badged(machine, instance_id).then(|| instance_name(provider))
+}
+
+/// An account's provider mark at `opacity`, with its initials where several could be meant.
+pub fn account_icon(
+    instance_id: &str,
+    machine: &crate::session::Machine,
+    size: Pixels,
+    opacity: f32,
+    badge: Badge,
+    theme: &Theme,
+) -> Div {
+    use crate::settings::pages::providers::{accent_foreground, initials};
+    let provider = (machine.providers.iter())
+        .find(|provider| provider.instance_id == instance_id)
+        .filter(|_| is_badged(machine, instance_id));
+    div()
+        .relative()
+        .flex_none()
+        .child(
+            div()
+                .opacity(opacity)
+                .child(provider_icon(instance_id, machine, size, theme)),
+        )
+        .children(provider.map(|provider| {
+            let accent = accent_of(provider);
+            div()
+                .absolute()
+                .right(dp(-badge.reach))
+                .bottom(dp(-badge.reach))
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(dp(badge.height))
+                .min_w(dp(badge.height))
+                .px(dp(2.))
+                .rounded_full()
+                .border_1()
+                .border_color(badge.edge)
+                .bg(accent.unwrap_or(theme.card))
+                .text_size(dp(if badge.height > 12. { 8. } else { 7. }))
+                .line_height(dp(if badge.height > 12. { 8. } else { 7. }))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(accent.map_or(theme.muted_foreground, accent_foreground))
+                .child(initials(&instance_name(provider)))
+        }))
+}
+
 /// `ProviderInstanceIcon` by driver: the bundled marks, then the provider packages' own icons
 /// (`ProviderPackageIcon`, drawn in their colours per theme), else a bot.
 pub fn driver_icon(driver: &str, size: Pixels, theme: &Theme) -> gpui_kit::AnyElement {
-    driver_icon_with(driver, size, theme, false)
+    driver_icon_with(driver, size, theme, None, false)
+}
+
+/// `driver_icon` with the logos that are drawn in the text colour in `ink`.
+pub fn driver_icon_in(
+    driver: &str,
+    size: Pixels,
+    theme: &Theme,
+    ink: Hsla,
+) -> gpui_kit::AnyElement {
+    driver_icon_with(driver, size, theme, Some(ink), false)
 }
 
 /// `driver_icon` under CSS `grayscale` (the Welcome page's agent strip).
 pub fn driver_icon_gray(driver: &str, size: Pixels, theme: &Theme) -> gpui_kit::AnyElement {
-    driver_icon_with(driver, size, theme, true)
+    driver_icon_with(driver, size, theme, None, true)
 }
 
 /// `providerTextColor`: a provider's name in its own colour. The package icons' colours are in
@@ -313,14 +455,32 @@ pub fn grayscale(color: Hsla) -> Hsla {
     .into()
 }
 
-fn driver_icon_with(driver: &str, size: Pixels, theme: &Theme, gray: bool) -> gpui_kit::AnyElement {
+fn driver_icon_with(
+    driver: &str,
+    size: Pixels,
+    theme: &Theme,
+    ink: Option<Hsla>,
+    gray: bool,
+) -> gpui_kit::AnyElement {
     use gpui_kit::IntoElement as _;
     use gpui_kit::StyledImage as _;
     let tone = |color: Hsla| if gray { grayscale(color) } else { color };
     match driver {
-        "codex" | "openai" => {
-            icon("provider-openai", size, tone(theme.foreground)).into_any_element()
-        }
+        // `fill-current`: without its own `ink` it takes the colour of the text it stands in.
+        "codex" | "openai" => gpui_kit::canvas(
+            |_, _, _| (),
+            move |bounds, (), window, cx| {
+                let ink = ink.unwrap_or_else(|| window.text_style().color);
+                let ink = if gray { grayscale(ink) } else { ink };
+                let path = "icons/provider-openai.svg".into();
+                let still = gpui_kit::TransformationMatrix::unit();
+                // An icon that cannot be painted leaves its room empty.
+                let _ = window.paint_svg(bounds, path, None, still, ink, cx);
+            },
+        )
+        .size(size)
+        .flex_none()
+        .into_any_element(),
         "claudeAgent" => icon(
             "provider-claude",
             size,
@@ -354,7 +514,7 @@ fn driver_icon_with(driver: &str, size: Pixels, theme: &Theme, gray: bool) -> gp
                     .path("icons/provider-replay.svg")
                     .w(size)
                     .h(size * (220. / 576.))
-                    .text_color(tone(theme.foreground)),
+                    .text_color(tone(ink.unwrap_or(theme.foreground))),
             )
             .into_any_element(),
         _ => icon("bot", size, tone(theme.muted_foreground)).into_any_element(),
@@ -376,6 +536,8 @@ struct TipContent {
     details: Rc<[SharedString]>,
     /// `side="left"`, this far from the control, instead of above it.
     left: Option<f32>,
+    /// `variant="code"`.
+    code: bool,
 }
 
 thread_local! {
@@ -392,7 +554,7 @@ impl gpui_kit::Render for Tip {
         &mut self,
         _: &mut gpui_kit::Window,
         cx: &mut gpui_kit::Context<Self>,
-    ) -> impl gpui_kit::IntoElement {
+    ) -> impl IntoElement {
         // `side="top"`, centred, and below the control where there is no room above it.
         let (at, corner, offset) = match self.content.as_ref().and_then(|content| content.left) {
             Some(gap) => (
@@ -403,7 +565,7 @@ impl gpui_kit::Render for Tip {
             None => (
                 gpui_kit::Anchor::TopCenter,
                 gpui_kit::Anchor::BottomCenter,
-                gpui_kit::point(px(0.), px(-4.)),
+                gpui_kit::point(px(0.), dp(-4.)),
             ),
         };
         gpui_kit::anchored()
@@ -412,7 +574,16 @@ impl gpui_kit::Render for Tip {
             .offset(offset)
             .children(self.content.clone().map(|content| {
                 let theme = theme(cx);
-                tip_box(content.text, theme).max_w(px(320.)).children(
+                let tip = tip_box(content.text, theme);
+                let tip = if content.code {
+                    tip.max_w(dp(480.))
+                        .font_family(crate::prefs::mono_font())
+                        .text_size(dp(11.))
+                        .line_height(dp(17.875))
+                } else {
+                    tip.max_w(dp(320.))
+                };
+                tip.children(
                     content
                         .details
                         .iter()
@@ -428,18 +599,18 @@ pub fn outline(theme: &Theme) -> gpui_kit::BoxShadow {
         color: theme.ring,
         offset: gpui_kit::point(px(0.), px(0.)),
         blur_radius: px(0.),
-        spread_radius: px(2.),
+        spread_radius: dp(2.),
         inset: false,
     }
 }
 
 /// The tooltip surface, for popovers placed by their owner (`side="bottom"` and the like).
 pub fn tip_box(text: impl Into<SharedString>, theme: &Theme) -> Div {
-    div()
+    crate::assets::base_text(div())
         .font_family(crate::prefs::ui_font())
         .px_2()
         .py_1()
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .border_1()
         .border_color(theme.border)
         .bg(theme.popover)
@@ -453,18 +624,18 @@ pub fn tip_box(text: impl Into<SharedString>, theme: &Theme) -> Div {
 /// `ThreadHoverCard`: a thread's title over a few lines about it.
 pub fn thread_card(title: String, lines: Vec<gpui_kit::AnyElement>, theme: &Theme) -> Div {
     popup(theme)
-        .max_w(px(320.))
+        .max_w(dp(320.))
         .p_3()
         .flex()
         .flex_col()
         .gap_2()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .child(
             div()
                 .min_w_0()
                 .truncate()
-                .line_height(px(15.))
+                .line_height(dp(15.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .child(title),
@@ -473,14 +644,14 @@ pub fn thread_card(title: String, lines: Vec<gpui_kit::AnyElement>, theme: &Them
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
-                .pl(px(2.))
+                .gap(dp(6.))
+                .pl(dp(2.))
                 .text_color(theme.muted_foreground)
                 .children(lines),
         )
 }
 
-pub fn thread_card_line(mark: impl gpui_kit::IntoElement, text: impl gpui_kit::IntoElement) -> Div {
+pub fn thread_card_line(mark: impl IntoElement, text: impl IntoElement) -> Div {
     div()
         .flex()
         .min_w_0()
@@ -502,6 +673,33 @@ pub trait Tipped: gpui_kit::StatefulInteractiveElement + ParentElement {
                 text: text.into(),
                 details: Rc::default(),
                 left: None,
+                code: false,
+            },
+        )
+    }
+
+    /// `variant="code"`: a tooltip that names a piece of code.
+    fn tip_code(self, text: impl Into<SharedString>) -> Self {
+        with_tip(
+            self,
+            TipContent {
+                text: text.into(),
+                details: Rc::default(),
+                left: None,
+                code: true,
+            },
+        )
+    }
+
+    /// The same with quieter lines under its first.
+    fn tip_lines(self, text: impl Into<SharedString>, details: Vec<String>) -> Self {
+        with_tip(
+            self,
+            TipContent {
+                text: text.into(),
+                details: details.into_iter().map(Into::into).collect(),
+                left: None,
+                code: false,
             },
         )
     }
@@ -514,6 +712,7 @@ pub trait Tipped: gpui_kit::StatefulInteractiveElement + ParentElement {
                 text: text.into(),
                 details: details.into_iter().map(Into::into).collect(),
                 left: Some(gap),
+                code: false,
             },
         )
     }
@@ -542,7 +741,7 @@ fn with_tip<E: gpui_kit::StatefulInteractiveElement + ParentElement>(
 /// CSS mask's curve, as two straight pieces.
 pub fn top_fade(background: Hsla) -> Div {
     let piece = |from: f32, to: f32, height: f32| {
-        div().h(px(height)).bg(gpui_kit::linear_gradient(
+        div().h(dp(height)).bg(gpui_kit::linear_gradient(
             180.,
             gpui_kit::linear_color_stop(background.opacity(from), 0.),
             gpui_kit::linear_color_stop(background.opacity(to), 1.),
@@ -552,7 +751,7 @@ pub fn top_fade(background: Hsla) -> Div {
         .absolute()
         .top_0()
         .left_0()
-        .right(px(8.))
+        .right(dp(8.))
         .child(piece(1., 0.4, 10.))
         .child(piece(0.4, 0., 12.))
 }
@@ -587,13 +786,44 @@ pub fn popup(theme: &Theme) -> Div {
         )
     };
     div()
-        .rounded(RADIUS)
+        .rounded(radius())
         .border_1()
         .border_color(border)
-        .bg(theme.popover)
+        .bg(theme.glass)
+        // The web's popups are portaled: the trigger's weight does not reach them.
+        .font_weight(FontWeight::NORMAL)
         .shadow(vec![shadow])
         .overflow_hidden()
         .occlude()
+}
+
+/// `scrollIntoView({ block: "nearest" })`, once: laid over the element to be shown while `owed`.
+pub fn reveal(
+    scroll: &gpui_kit::ScrollHandle,
+    owed: Rc<std::cell::Cell<bool>>,
+) -> impl IntoElement {
+    let scroll = scroll.clone();
+    gpui_kit::canvas(
+        move |place, window, cx| {
+            let view = scroll.bounds();
+            if view.size.height <= px(0.) || !owed.replace(false) {
+                return;
+            }
+            let by = if place.top() < view.top() {
+                view.top() - place.top()
+            } else {
+                (view.bottom() - place.bottom()).min(px(0.))
+            };
+            if by != px(0.) {
+                let offset = scroll.offset();
+                scroll.set_offset(gpui_kit::point(offset.x, offset.y + by));
+                window.defer(cx, |window, _| window.refresh());
+            }
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// `scrollFade`: rows fade over `size` at each edge the area can still scroll past, painted in the
@@ -603,7 +833,7 @@ pub fn scroll_fades(
     handle: &gpui_kit::ScrollHandle,
     size: f32,
     background: Hsla,
-) -> impl gpui_kit::IntoElement {
+) -> impl IntoElement {
     let handle = handle.clone();
     let edges = move || (-handle.offset().y, handle.max_offset().y);
     edge_fades(edges, size, background)
@@ -614,7 +844,7 @@ pub fn edge_fades(
     edges: impl Fn() -> (Pixels, Pixels) + 'static,
     size: f32,
     background: Hsla,
-) -> impl gpui_kit::IntoElement {
+) -> impl IntoElement {
     gpui_kit::canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
@@ -635,8 +865,8 @@ pub fn edge_fades(
                     ));
                 }
             };
-            paint(0., bounds.top(), scrolled.min(px(size)));
-            let below = (max - scrolled).min(px(size));
+            paint(0., bounds.top(), scrolled.min(dp(size)));
+            let below = (max - scrolled).min(dp(size));
             paint(180., bounds.bottom() - below, below);
         },
     )
@@ -649,7 +879,12 @@ pub fn edge_fades(
 /// for a `relative` parent of the scrolled element. The thumb is painted from the scroll handle at
 /// paint time, so scrolling moves it without a re-render, and nothing animates or keeps a timer
 /// (gpui-base's scrollbar kept the window repainting after each scroll).
-pub fn scrollbar(handle: &gpui_kit::ScrollHandle, group: &'static str, theme: &Theme) -> Div {
+pub fn scrollbar(
+    handle: &gpui_kit::ScrollHandle,
+    group: impl Into<SharedString>,
+    theme: &Theme,
+) -> Div {
+    let group = group.into();
     let thumb: Hsla = if theme.is_dark() {
         gpui_kit::white().opacity(0.36)
     } else {
@@ -658,10 +893,10 @@ pub fn scrollbar(handle: &gpui_kit::ScrollHandle, group: &'static str, theme: &T
     let handle = handle.clone();
     div()
         .absolute()
-        .top(px(4.))
-        .bottom(px(4.))
+        .top(dp(4.))
+        .bottom(dp(4.))
         .right(px(1.))
-        .w(px(6.))
+        .w(dp(6.))
         .opacity(0.)
         .group_hover(group, |style| style.opacity(1.))
         .child(
@@ -675,7 +910,7 @@ pub fn scrollbar(handle: &gpui_kit::ScrollHandle, group: &'static str, theme: &T
                     }
                     let track = bounds.size.height;
                     let length = (track * (viewport / (viewport + max)))
-                        .max(px(24.))
+                        .max(dp(24.))
                         .min(track);
                     let scrolled = (-handle.offset().y).clamp(px(0.), max);
                     let top = (track - length) * (scrolled / max);
@@ -687,7 +922,7 @@ pub fn scrollbar(handle: &gpui_kit::ScrollHandle, group: &'static str, theme: &T
                             },
                             thumb,
                         )
-                        .corner_radii(px(3.)),
+                        .corner_radii(dp(3.)),
                     );
                 },
             )
@@ -749,21 +984,36 @@ pub fn split_for_middle_truncate(value: &str) -> Option<(String, String)> {
 
 /// The width of one line of Inter at `size`.
 pub fn text_width(text: &str, size: Pixels, window: &gpui_kit::Window) -> Pixels {
-    font_width(text, crate::prefs::ui_font(), size, window)
+    font_width(
+        text,
+        crate::prefs::font(crate::prefs::ui_font()),
+        size,
+        window,
+    )
 }
 
 /// The width of one line of the code font at `size`.
 pub fn mono_width(text: &str, size: Pixels, window: &gpui_kit::Window) -> Pixels {
-    font_width(text, crate::prefs::mono_font(), size, window)
+    font_width(
+        text,
+        crate::prefs::font(crate::prefs::mono_font()),
+        size,
+        window,
+    )
 }
 
-fn font_width(text: &str, font: SharedString, size: Pixels, window: &gpui_kit::Window) -> Pixels {
+pub fn font_width(
+    text: &str,
+    font: gpui_kit::Font,
+    size: Pixels,
+    window: &gpui_kit::Window,
+) -> Pixels {
     if text.is_empty() {
         return px(0.);
     }
     let run = gpui_kit::TextRun {
         len: text.len(),
-        font: gpui_kit::font(font),
+        font,
         color: gpui_kit::black(),
         background_color: None,
         underline: None,
@@ -897,7 +1147,7 @@ pub fn resizable(
 
 type SizedField = Box<dyn FnOnce(Option<Pixels>) -> gpui_kit::AnyElement>;
 
-#[derive(gpui_kit::IntoElement)]
+#[derive(IntoElement)]
 pub struct Resizable {
     id: &'static str,
     limits: (f32, f32),
@@ -905,7 +1155,7 @@ pub struct Resizable {
 }
 
 impl gpui_kit::RenderOnce for Resizable {
-    fn render(self, window: &mut gpui_kit::Window, cx: &mut App) -> impl gpui_kit::IntoElement {
+    fn render(self, window: &mut gpui_kit::Window, cx: &mut App) -> impl IntoElement {
         let Self {
             id,
             limits: (min, max),
@@ -1045,7 +1295,7 @@ pub fn empty_media(glyph: &str, theme: &Theme) -> Div {
     )
     .absolute()
     .size_full();
-    div().relative().mb_6().size(px(SIZE)).child(copies).child(
+    div().relative().size(px(SIZE)).child(copies).child(
         div()
             .relative()
             .flex()

@@ -16,7 +16,9 @@ use super::git_logic::{self, Action, Quick, Status};
 use super::{Menu, Request, ThreadDetails, rows};
 use crate::bridge::{self, Pump};
 use crate::diff::view::{addition_foreground, compact_count, deletion_foreground};
+use crate::i18n::t;
 use crate::menu;
+use crate::prefs::dp;
 use crate::session::request;
 use crate::theme::Theme;
 use crate::toast::{Kind, Toast};
@@ -75,10 +77,10 @@ struct Progress {
 impl Progress {
     fn status(&self) -> String {
         match (&self.hook, &self.phase) {
-            (Some(hook), _) => format!("Running {hook}..."),
+            (Some(hook), _) => tr!("Running {hook}...", hook),
             (None, Some(phase)) => phase.clone(),
-            (None, None) if self.pull => "Pulling latest changes...".into(),
-            (None, None) => "Starting source control action...".into(),
+            (None, None) if self.pull => t("Pulling latest changes...").into(),
+            (None, None) => t("Starting source control action...").into(),
         }
     }
 
@@ -225,7 +227,7 @@ impl ThreadDetails {
         }
         let stream = match client.stream_once::<Value>("git.runStackedAction", input) {
             Ok(stream) => stream,
-            Err(error) => return failed("Action failed", error.to_string(), cx),
+            Err(error) => return failed(t("Action failed"), error.to_string(), cx),
         };
         self.runner.success = None;
         let terms = self.git_status(&folder, cx).unwrap_or_default().terms();
@@ -311,7 +313,7 @@ impl ThreadDetails {
                     self.runner.draft_in(&folder);
                     self.runner.message = run.message;
                 }
-                return failed("Action failed", error, cx);
+                return failed(t("Action failed"), error, cx);
             }
         };
         if result["commit"]["status"] == "created" && self.runner.drafted_in == folder {
@@ -327,7 +329,7 @@ impl ThreadDetails {
         }
         let text = |key: &str| result["toast"][key].as_str().map(str::to_owned);
         if result["pr"]["status"] == "created" {
-            self.succeed(folder, format!("Created {}", terms.short), None, cx);
+            self.succeed(folder, tr!("Created PR", term = terms.term), None, cx);
         } else {
             let title = text("title").unwrap_or_default();
             self.succeed(folder, title, text("description"), cx);
@@ -388,15 +390,18 @@ impl ThreadDetails {
                 cx.notify();
                 let reply = match result {
                     Ok(reply) => reply,
-                    Err(error) => return failed("Pull failed", error, cx),
+                    Err(error) => return failed(t("Pull failed"), error, cx),
                 };
                 let branch = reply["refName"].as_str().unwrap_or_default();
                 let (title, detail) = if reply["status"] == "pulled" {
                     let from = reply["upstreamRef"].as_str().unwrap_or("upstream");
-                    ("Pulled", format!("Updated {branch} from {from}"))
+                    (
+                        t("Pulled"),
+                        tr!("Updated {ref} from {upstream}", ref = branch, upstream = from),
+                    )
                 } else {
-                    let detail = format!("{branch} is already synchronized.");
-                    ("Already up to date", detail)
+                    let detail = tr!("{ref} is already synchronized.", ref = branch);
+                    (t("Already up to date"), detail)
                 };
                 this.succeed(folder, title.into(), Some(detail), cx);
             },
@@ -419,7 +424,7 @@ impl ThreadDetails {
                 this.refresh_status(&folder, cx);
                 cx.notify();
                 if let Err(error) = result {
-                    failed("Git initialization failed", error, cx);
+                    failed(t("Git initialization failed"), error, cx);
                 }
             },
         );
@@ -549,7 +554,7 @@ impl ThreadDetails {
         let mut quick = git_logic::quick_action(status, false);
         if self.source_control_denied(cx) {
             quick.kind = Quick::Hint;
-            quick.hint = Some("This connection cannot change source control.".into());
+            quick.hint = Some(t("This connection cannot change source control.").into());
         }
         let success = self.runner.success.as_ref().filter(|s| s.folder == folder);
         let success = success.map(|s| (s.title.clone(), s.detail.clone()));
@@ -584,11 +589,11 @@ impl ThreadDetails {
         let pending = self.runner.initializing.contains(&folder);
         let denied = self.source_control_denied(cx);
         rows::row("details-init-git", theme)
-            .child(icon("git-branch-plus", px(14.), theme.muted_foreground))
+            .child(icon("git-branch-plus", dp(14.), theme.muted_foreground))
             .child(rows::label(if pending {
-                "Initializing..."
+                t("Initializing...")
             } else {
-                "Initialize Git"
+                t("Initialize Git")
             }))
             .when_else(
                 pending || denied,
@@ -619,21 +624,21 @@ impl ThreadDetails {
                 .opacity(0.64)
                 .child(icon(
                     "check",
-                    px(14.),
+                    dp(14.),
                     crate::pr_detail::render::emerald(theme),
                 ))
                 .child(two_lines(title, detail, theme)),
             None => {
                 let glyph = match (quick.kind, quick.label.as_str()) {
                     (Quick::Run(Action::Commit), _) | (Quick::Hint, "Commit") => {
-                        icon("git-commit-horizontal", px(16.), ink).into_any_element()
+                        icon("git-commit-horizontal", dp(16.), ink).into_any_element()
                     }
                     (Quick::Publish | Quick::Run(Action::Push | Action::CommitPush), _)
                     | (Quick::Hint, "Push") => {
-                        icon("cloud-upload", px(16.), ink).into_any_element()
+                        icon("cloud-upload", dp(16.), ink).into_any_element()
                     }
-                    (Quick::Pull, _) => icon("cloud-download", px(16.), ink).into_any_element(),
-                    (Quick::Hint, _) => icon("info", px(16.), ink).into_any_element(),
+                    (Quick::Pull, _) => icon("cloud-download", dp(16.), ink).into_any_element(),
+                    (Quick::Hint, _) => icon("info", dp(16.), ink).into_any_element(),
                     (Quick::Run(_), _) => pr_mark(host, theme),
                 };
                 let kind = quick.kind;
@@ -668,7 +673,7 @@ impl ThreadDetails {
             publish || detached || behind || items.iter().any(|item| item.disabled.is_none());
         let open = self.menu == Some(own_menu) && usable;
         let refreshed = folder.to_owned();
-        self.split(half, own_menu, "Git action options", usable, theme, cx)
+        self.split(half, own_menu, t("Git action options"), usable, theme, cx)
             .id("details-git-row")
             // A disabled menu can't refresh on open, and edits elsewhere publish no status.
             .when(!usable, |row| {
@@ -681,7 +686,10 @@ impl ThreadDetails {
             .when(open, |anchor| {
                 let body = Self::git_menu(&items, status, folder, publish, detached, theme, cx)
                     .when(behind, |body| {
-                        body.child(notice("Behind upstream. Pull/rebase first.".into(), theme))
+                        body.child(notice(
+                            t("Behind upstream. Pull/rebase first.").into(),
+                            theme,
+                        ))
                     });
                 anchor.child(self.row_menu(body, theme, cx))
             })
@@ -717,7 +725,7 @@ impl ThreadDetails {
             };
             body = body.child(
                 menu::row(("details-git-item", index), theme)
-                    .child(div().mx(px(-2.)).child(mark))
+                    .child(div().mx(dp(-2.)).child(mark))
                     .child(menu::Name(item.label.clone().into()))
                     .map(|row| match item.disabled.clone() {
                         Some(reason) => row.opacity(0.64).cursor_not_allowed().tip(reason),
@@ -739,8 +747,8 @@ impl ThreadDetails {
             let folder = folder.to_owned();
             body = body.child(
                 menu::row("details-git-publish", theme)
-                    .child(div().mx(px(-2.)).child(glyph("cloud-upload")))
-                    .child(menu::Name("Publish repository...".into()))
+                    .child(div().mx(dp(-2.)).child(glyph("cloud-upload")))
+                    .child(menu::Name(t("Publish repository...").into()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_menu(cx);
                         cx.emit(Request::Publish(folder.clone()));
@@ -748,9 +756,10 @@ impl ThreadDetails {
             );
         }
         body.when(detached, |body| {
-            let long = status.map_or("pull request", |status| status.terms().long);
-            let text = format!(
-                "Detached HEAD: create and check out a branch to enable push and {long} actions."
+            let term = status.map_or("pr", |status| status.terms().term);
+            let text = tr!(
+                "Detached HEAD: create and check out a branch to enable push and pull request actions.",
+                term
             );
             body.child(notice(text, theme))
         })
@@ -760,9 +769,9 @@ impl ThreadDetails {
 fn notice(text: String, theme: &Theme) -> gpui_kit::Div {
     div()
         .px_2()
-        .py(px(6.))
+        .py(dp(6.))
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(theme.warning)
         .child(text)
 }
@@ -770,8 +779,8 @@ fn notice(text: String, theme: &Theme) -> gpui_kit::Div {
 /// The host's mark, or a pull request glyph before the host is known.
 fn pr_mark(host: Option<&str>, theme: &Theme) -> AnyElement {
     match host {
-        Some(kind) if kind != "unknown" => host_mark(kind, px(16.), theme.muted_foreground),
-        _ => icon("git-pull-request", px(16.), theme.muted_foreground).into_any_element(),
+        Some(kind) if kind != "unknown" => host_mark(kind, dp(16.), theme.muted_foreground),
+        _ => icon("git-pull-request", dp(16.), theme.muted_foreground).into_any_element(),
     }
 }
 
@@ -781,9 +790,9 @@ fn multiline(id: &'static str, theme: &Theme) -> gpui_kit::Stateful<gpui_kit::Di
         .flex_1()
         .min_w_0()
         .h_auto()
-        .min_h(px(32.))
-        .py(px(6.))
-        .gap(px(12.))
+        .min_h(dp(32.))
+        .py(dp(6.))
+        .gap(dp(12.))
         .items_start()
 }
 
@@ -799,10 +808,10 @@ fn two_lines(
         .child(div().truncate().child(title))
         .children(detail.clone().map(|detail| {
             div()
-                .pt(px(2.))
+                .pt(dp(2.))
                 .truncate()
-                .text_size(px(11.))
-                .line_height(px(16.))
+                .text_size(dp(11.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(theme.muted_foreground)
                 .child(detail)
@@ -822,12 +831,12 @@ fn progress_row(progress: &Progress, theme: &Theme) -> AnyElement {
         .map(|started| git_logic::elapsed(started.elapsed().as_secs()));
     multiline("details-git-progress", theme)
         .bg(fill)
-        .child(icon("loader-circle", px(16.), theme.muted_foreground).mx(px(-2.)))
+        .child(icon("loader-circle", dp(16.), theme.muted_foreground).mx(dp(-2.)))
         .child(two_lines(progress.status(), output, theme))
         .children(elapsed.map(|elapsed| {
             div()
                 .flex_none()
-                .text_size(px(11.))
+                .text_size(dp(11.))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(theme.muted_foreground)
                 .child(elapsed)
@@ -842,8 +851,8 @@ fn changes_row(
 ) -> AnyElement {
     let muted = theme.muted_foreground;
     let against = match &totals.base {
-        Some(base) => format!("vs {base}"),
-        None => "Uncommitted".to_owned(),
+        Some(base) => tr!("vs {ref}", ref = base),
+        None => t("Uncommitted").to_owned(),
     };
     let count = |sign: &str, value: u64, ink| {
         div()
@@ -854,15 +863,15 @@ fn changes_row(
             ))
     };
     rows::row("details-changes", theme)
-        .child(icon("file-diff", px(16.), muted))
+        .child(icon("file-diff", dp(16.), muted))
         .child(
             div()
                 .flex()
                 .flex_1()
                 .min_w_0()
                 .items_baseline()
-                .gap(px(6.))
-                .child(div().flex_none().child("Changes"))
+                .gap(dp(6.))
+                .child(div().flex_none().child(t("Changes")))
                 .child(
                     div()
                         .id("against")
@@ -882,7 +891,7 @@ fn changes_row(
                         .gap_2()
                         // The mono face sits higher in the same line box.
                         .relative()
-                        .top(px(2.))
+                        .top(dp(2.))
                         .font_family(crate::prefs::mono_font())
                         .child(count("+", totals.insertions, addition_foreground(theme)))
                         .child(count("-", totals.deletions, deletion_foreground(theme))),

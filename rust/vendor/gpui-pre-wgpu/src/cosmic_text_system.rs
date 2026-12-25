@@ -17,7 +17,7 @@ use smallvec::SmallVec;
 use std::{borrow::Cow, ops::Range, sync::Arc};
 use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith},
-    zeno::{Format, Vector},
+    zeno::{Format, Transform, Vector},
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -61,10 +61,28 @@ struct CosmicTextSystemState {
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
 
+/// T3 patch: a feature tag no font has. A font that sets it is laid out as Chromium lays out text
+/// on a display with a scale of 1, where each letter advances by a whole number of pixels, except
+/// in a fixed-width font of the system.
+const WHOLE_PIXELS: &str = "wpix";
+
+/// T3 patch: another such tag, with the space after each letter in thousandths of an em, an `i32`
+/// read as a `u32` (CSS's `letter-spacing`).
+const LETTER_SPACING: &str = "trak";
+
+/// T3 patch: how far browsers lean the upright face of a family without an italic one.
+const SLANT: f32 = 0.25;
+
 struct LoadedFont {
     font: Arc<CosmicTextFont>,
     features: CosmicFontFeatures,
     has_color_glyphs: bool,
+    /// T3 patch: letters advance by whole pixels ([`WHOLE_PIXELS`]).
+    whole_pixels: bool,
+    /// T3 patch: in ems ([`LETTER_SPACING`]).
+    letter_spacing: f32,
+    /// T3 patch: the upright font this one is drawn from, leaning ([`SLANT`]).
+    slanted_from: Option<FontId>,
     /// resolved at load time so `layout_line` shares one chain across faces.
     /// `Arc` keeps clone cheap on the per-run hot path.
     user_fallback_chain: Arc<[(FontId, SharedString)]>,
@@ -204,8 +222,12 @@ impl PlatformTextSystem for CosmicTextSystem {
         };
 
         let ix = find_best_match(font, candidates, &state)?;
+        let font_id = candidates[ix];
 
-        Ok(candidates[ix])
+        if font.style == gpui::FontStyle::Normal {
+            return Ok(font_id);
+        }
+        Ok(state.slanted(font_id))
     }
 
     fn prewarm_fonts(&self, font_ids: &[FontId]) {
@@ -286,6 +308,30 @@ impl PlatformTextSystem for CosmicTextSystem {
 impl CosmicTextSystemState {
     fn loaded_font(&self, font_id: FontId) -> &LoadedFont {
         &self.loaded_fonts[font_id.0]
+    }
+
+    /// T3 patch: the font itself if it is an italic one, else its slanted twin.
+    fn slanted(&mut self, font_id: FontId) -> FontId {
+        let base = self.loaded_font(font_id);
+        let face = self.font_system.db().face(base.font.id());
+        if face.is_none_or(|face| face.style != cosmic_text::Style::Normal) {
+            return font_id;
+        }
+        let known = (self.loaded_fonts.iter()).position(|font| font.slanted_from == Some(font_id));
+        if let Some(ix) = known {
+            return FontId(ix);
+        }
+        let twin = LoadedFont {
+            font: Arc::clone(&base.font),
+            features: base.features.clone(),
+            has_color_glyphs: base.has_color_glyphs,
+            whole_pixels: base.whole_pixels,
+            letter_spacing: base.letter_spacing,
+            slanted_from: Some(font_id),
+            user_fallback_chain: Arc::clone(&base.user_fallback_chain),
+        };
+        self.loaded_fonts.push(twin);
+        FontId(self.loaded_fonts.len() - 1)
     }
 
     fn font_match_properties(&self, font_id: FontId) -> Option<FontMatchProperties> {
@@ -440,6 +486,11 @@ impl CosmicTextSystemState {
                 font,
                 features: cosmic_features.clone(),
                 has_color_glyphs: has_color_glyphs(self.font_system.db(), database_id),
+                whole_pixels: features.0.iter().any(|(tag, _)| tag == WHOLE_PIXELS)
+                    && !(self.font_system.db().face(database_id)).is_some_and(|face| face.monospaced),
+                letter_spacing: (features.0.iter().find(|(tag, _)| tag == LETTER_SPACING))
+                    .map_or(0., |(_, value)| *value as i32 as f32 / 1000.),
+                slanted_from: None,
                 user_fallback_chain: Arc::clone(&user_fallback_chain),
             });
             self.loaded_font_ids_by_key.insert(key, font_id);
@@ -547,6 +598,9 @@ impl CosmicTextSystemState {
         };
 
         let mut renderer = Render::new(sources);
+        if loaded_font.slanted_from.is_some() && !params.is_emoji {
+            renderer.transform(Some(Transform::new(1., 0., SLANT, 1., 0., 0.)));
+        }
         if params.subpixel_rendering {
             // There seems to be a bug in Swash where the B and R values are swapped.
             renderer
@@ -585,6 +639,9 @@ impl CosmicTextSystemState {
                 font,
                 features: CosmicFontFeatures::new(),
                 has_color_glyphs: has_color_glyphs(self.font_system.db(), id),
+                whole_pixels: false,
+                letter_spacing: 0.,
+                slanted_from: None,
                 user_fallback_chain: Arc::from(Vec::new()),
             });
 
@@ -779,8 +836,14 @@ impl CosmicTextSystemState {
             )
         });
 
+        let spaced = font_runs.iter().any(|run| {
+            let font = self.loaded_font(run.font_id);
+            font.whole_pixels || font.letter_spacing != 0.
+        });
+        let whole = spaced.then(|| self.spaced_advances(&layout.glyphs, font_size));
         let mut runs: Vec<ShapedRun> = Vec::new();
-        for glyph in &layout.glyphs {
+        for (index, glyph) in layout.glyphs.iter().enumerate() {
+            let at = whole.as_ref().map_or(glyph.x, |(places, _)| places[index]);
             let mut font_id = FontId(glyph.metadata);
             let mut loaded_font = self.loaded_font(font_id);
             if loaded_font.font.id() != glyph.font_id {
@@ -801,7 +864,7 @@ impl CosmicTextSystemState {
             let shaped_glyph = ShapedGlyph {
                 id: GlyphId(glyph.glyph_id as u32),
                 position: point(
-                    (glyph.x + glyph.x_offset * f32::from(font_size)).into(),
+                    (at + glyph.x_offset * f32::from(font_size)).into(),
                     (glyph.y - glyph.y_offset * f32::from(font_size)).into(),
                 ),
                 index: glyph.start,
@@ -827,12 +890,51 @@ impl CosmicTextSystemState {
 
         LineLayout {
             font_size,
-            width: layout.w.into(),
+            width: whole.map_or(layout.w, |(_, width)| width).into(),
             ascent: layout.max_ascent.into(),
             descent: layout.max_descent.into(),
             runs,
             len: text.len(),
         }
+    }
+
+    /// T3 patch: where each glyph goes, and the line's width, with letter spacing and, in a font
+    /// that asks for it, a letter's own advance and its kerning each rounded, as Chromium does
+    /// without subpixel positioning.
+    fn spaced_advances(
+        &self,
+        glyphs: &[cosmic_text::LayoutGlyph],
+        font_size: Pixels,
+    ) -> (Vec<f32>, f32) {
+        let mut order: Vec<usize> = (0..glyphs.len()).collect();
+        order.sort_by(|a, b| glyphs[*a].x.total_cmp(&glyphs[*b].x));
+        let mut places = vec![0.; glyphs.len()];
+        let mut metrics = None;
+        let mut at: f32 = 0.;
+        for index in order {
+            let glyph = &glyphs[index];
+            if metrics.as_ref().is_none_or(|(font, _)| *font != glyph.font_id) {
+                let font = self.loaded_fonts.iter().find(|font| font.font.id() == glyph.font_id);
+                metrics = font.map(|font| {
+                    let metrics = font.font.as_swash().glyph_metrics(&[]);
+                    (glyph.font_id, metrics.scale(f32::from(font_size)))
+                });
+            }
+            let own = (metrics.as_ref())
+                .map_or(glyph.w, |(_, metrics)| metrics.advance_width(glyph.glyph_id));
+            // The run's font, which a fallback face stands in for.
+            let run = self.loaded_font(FontId(glyph.metadata));
+            places[index] = if run.whole_pixels { at.round() } else { at };
+            // A glyph the shaper gave no width, such as an accent, takes none.
+            if glyph.w == 0. {
+                continue;
+            }
+            at += match run.whole_pixels {
+                true => own.round() + (glyph.w - own).round(),
+                false => glyph.w,
+            } + run.letter_spacing * f32::from(font_size);
+        }
+        (places, at)
     }
 
     fn missing_glyphs(
@@ -1134,7 +1236,8 @@ fn charmap_covers(loaded_fonts: &[LoadedFont], id: FontId, ch: char) -> bool {
 
 fn cosmic_font_features(features: &FontFeatures) -> Result<CosmicFontFeatures> {
     let mut result = CosmicFontFeatures::new();
-    for feature in features.0.iter() {
+    let made_up = |tag: &str| tag == WHOLE_PIXELS || tag == LETTER_SPACING;
+    for feature in features.0.iter().filter(|(tag, _)| !made_up(tag)) {
         let name_bytes: [u8; 4] = feature
             .0
             .as_bytes()

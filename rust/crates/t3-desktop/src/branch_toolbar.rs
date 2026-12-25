@@ -24,10 +24,12 @@ use t3_client::t3_protocol::shell::ServerKey;
 
 use crate::bridge::{self, Pump};
 use crate::composer::Composer;
+use crate::i18n::t;
 use crate::permissions::{Closed, PermissionsMenu};
+use crate::prefs::dp;
 use crate::session::picks::Workspace;
 use crate::session::{Selection, Session};
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::{icon, middle_truncate, popup, theme};
 
 /// `VCS_REF_LIST_LIMIT`.
@@ -102,12 +104,12 @@ fn branch_trigger_label(
     is_remote: Option<bool>,
 ) -> String {
     match branch {
-        None => "Select ref".into(),
+        None => t("Select ref").into(),
         Some(branch) if new_worktree => {
             if start_from_origin && is_remote == Some(false) {
-                format!("From {branch} (remote)")
+                tr!("From {branch} (remote)", branch)
             } else {
-                format!("From {branch}")
+                tr!("From {branch}", branch)
             }
         }
         Some(branch) => branch.to_owned(),
@@ -218,6 +220,8 @@ pub struct BranchToolbar {
     picked: Option<String>,
     /// "New worktree" instead of the current checkout.
     new_worktree: bool,
+    /// The open thread's worktree is still being made.
+    preparing: bool,
     /// The worktree base (or, on the checkout, the branch an existing worktree holds).
     chosen: Option<String>,
     /// A ref checked out in another worktree was picked: the thread runs there.
@@ -275,8 +279,9 @@ impl BranchToolbar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search refs..."));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search refs...")));
         let permissions = cx.new(|cx| PermissionsMenu::new(session.clone(), cx));
+        let thread = session.read(cx).thread.clone();
         let subscriptions = vec![
             cx.observe(&permissions, |_, _, cx| cx.notify()),
             cx.subscribe_in(&permissions, window, |this, _, _: &Closed, window, cx| {
@@ -285,6 +290,8 @@ impl BranchToolbar {
                     .update(cx, |composer, cx| composer.focus(window, cx));
             }),
             cx.observe(&session, |this, _, cx| this.sync(cx)),
+            cx.observe(&thread, |this, _, cx| this.follow_setup(cx)),
+            cx.observe_global::<crate::settings::store::ClientSettings>(BranchToolbar::sync),
             cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.highlight = (!this.query(cx).is_empty()).then_some(0);
@@ -309,6 +316,7 @@ impl BranchToolbar {
             status_stream: None,
             picked: None,
             new_worktree: false,
+            preparing: false,
             chosen: None,
             worktree_path: None,
             start_from_origin: false,
@@ -337,6 +345,7 @@ impl BranchToolbar {
 
     /// Follows the open draft or thread: another one resets the strip and resubscribes.
     fn sync(&mut self, cx: &mut Context<Self>) {
+        self.session.update(cx, Session::follow_balance);
         let session = self.session.read(cx);
         let connected = session.client().is_some();
         let (cwd, thread) = match &session.selection {
@@ -371,6 +380,7 @@ impl BranchToolbar {
         } else {
             Workspace::default()
         });
+        self.preparing = false;
         self.switching = None;
         self.refs = RefList::default();
         self.refs_task = None;
@@ -383,6 +393,22 @@ impl BranchToolbar {
         self.follow_status(cx);
         self.publish(cx);
         cx.notify();
+    }
+
+    /// `resolveEffectiveEnvMode`: a thread is in its new worktree while that is still being made.
+    fn follow_setup(&mut self, cx: &mut Context<Self>) {
+        let preparing = self.thread.is_some() && self.worktree_path.is_none() && {
+            let model = self.session.read(cx).thread.read(cx);
+            model.thread_id == self.thread && model.prepares_worktree()
+        };
+        if self.preparing != preparing {
+            self.preparing = preparing;
+            self.new_worktree = preparing;
+            self.start_from_origin = false;
+            self.follow_status(cx);
+            self.publish(cx);
+            cx.notify();
+        }
     }
 
     /// A thread keeps its own branch and worktree on the server.
@@ -401,6 +427,7 @@ impl BranchToolbar {
             self.follow_status(cx);
             cx.notify();
         }
+        self.follow_setup(cx);
     }
 
     /// `branchCwd`: the worktree the thread runs in, else the project root.
@@ -458,11 +485,24 @@ impl BranchToolbar {
         self.status.branch().flatten()
     }
 
+    /// `resolveLocalCheckoutBranchMismatch`: the branch the open thread last ran on, the one the
+    /// project's checkout is on now, and that checkout.
+    pub fn mismatch(&self) -> Option<(&ThreadId, String, String, String)> {
+        let thread = self.thread.as_ref()?;
+        if self.new_worktree || self.worktree_path.is_some() || self.switching.is_some() {
+            return None;
+        }
+        let ran_on = self.picked.clone().filter(|branch| !branch.is_empty())?;
+        let current = self.current().filter(|branch| *branch != ran_on)?;
+        Some((thread, ran_on, current, self.cwd.clone()?))
+    }
+
     /// The draft's branch (`activeThreadBranch`): the worktree base, the existing worktree's
     /// branch, or what a pick on the checkout set.
     fn thread_branch(&self) -> Option<String> {
         if self.new_worktree {
-            return self.chosen.clone().or_else(|| self.default_base());
+            let base = || self.default_base().filter(|_| !self.preparing);
+            return self.chosen.clone().or_else(base);
         }
         if self.worktree_path.is_some() {
             return self.chosen.clone();
@@ -555,7 +595,7 @@ impl BranchToolbar {
             return self
                 .chosen
                 .clone()
-                .or_else(|| self.default_base())
+                .or_else(|| self.default_base().filter(|_| !self.preparing))
                 .or_else(|| self.current());
         }
         self.switching
@@ -752,6 +792,46 @@ impl BranchToolbar {
         cx.notify();
     }
 
+    /// The branch and folder of the project's last worktree (`resolvePreviousWorktreeSeed`).
+    fn previous_worktree(&self, cx: &App) -> Option<(Option<String>, String)> {
+        if self.started(cx) || !self.offers_workspaces(cx) {
+            return None;
+        }
+        let session = self.session.read(cx);
+        let project = session.current_project(cx)?;
+        let threads = session.shell.threads.values();
+        let latest = threads
+            .filter(|thread| thread.project_id == project && thread.archived_at.is_none())
+            .filter_map(|thread| {
+                let path = thread
+                    .worktree_path
+                    .clone()
+                    .filter(|path| !path.is_empty())?;
+                let at = crate::time::parse_iso_ms(&thread.updated_at)?;
+                (Some(&path) != self.worktree_path.as_ref())
+                    .then(|| (at, thread.branch.clone(), path))
+            })
+            .max_by_key(|(at, _, _)| *at)?;
+        Some((latest.1, latest.2))
+    }
+
+    /// Starts the draft in it; false when there is none.
+    pub fn use_previous_worktree(&mut self, cx: &mut Context<Self>) -> bool {
+        self.menu_open = false;
+        let Some((branch, path)) = self.previous_worktree(cx) else {
+            return false;
+        };
+        self.new_worktree = false;
+        self.chosen = branch;
+        self.worktree_path = Some(path);
+        self.explicit = true;
+        self.start_from_origin = false;
+        self.follow_status(cx);
+        self.publish(cx);
+        cx.notify();
+        true
+    }
+
     /// Closes every menu but the machine one, which opens instead.
     fn close_menus(&mut self, cx: &mut Context<Self>) {
         self.menu_open = false;
@@ -806,11 +886,11 @@ impl BranchToolbar {
     /// The workspace's glyph and name (`resolveCurrentWorkspaceLabel`).
     pub fn workspace(&self) -> (&'static str, &'static str) {
         if self.new_worktree {
-            ("folder-git-2", "New worktree")
+            ("folder-git-2", t("New worktree"))
         } else if self.worktree_path.is_some() {
-            ("folder-git", "Current worktree")
+            ("folder-git", t("Current worktree"))
         } else {
-            ("folder", "Current checkout")
+            ("folder", t("Current checkout"))
         }
     }
 
@@ -831,8 +911,11 @@ impl BranchToolbar {
 
     /// `isGitRepo`: assumed until the status says otherwise.
     pub fn is_repo(&self) -> bool {
-        let local = self.status.local.as_ref();
-        local.is_none_or(|local| local["isRepo"].as_bool() != Some(false))
+        self.known_repo() != Some(false)
+    }
+
+    pub fn known_repo(&self) -> Option<bool> {
+        self.status.local.as_ref()?["isRepo"].as_bool()
     }
 
     /// "No project" runs in the shared scratch folder, which never gets git.
@@ -1012,7 +1095,7 @@ impl BranchToolbar {
         let request =
             bridge::spawn(async move { client.call::<Value>("vcs.switchRef", input).await });
         let worktree = target.worktree;
-        self.finish_switch(request, worktree, "Failed to switch ref.", cx);
+        self.finish_switch(request, worktree, t("Failed to switch ref."), cx);
     }
 
     /// Shows the branch Git landed on until the status stream reports it, then records it.
@@ -1060,7 +1143,7 @@ impl BranchToolbar {
         let request =
             bridge::spawn(async move { client.call::<Value>("vcs.createRef", input).await });
         let worktree = self.worktree_path.clone();
-        self.finish_switch(request, worktree, "Failed to create and switch ref.", cx);
+        self.finish_switch(request, worktree, t("Failed to create and switch ref."), cx);
     }
 
     /// An error toast, as `BranchToolbarBranchSelector` raises (`stackedThreadToast`).
@@ -1112,16 +1195,28 @@ impl BranchToolbar {
         }
     }
 
+    fn choose_workspace(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index == 2 {
+            self.use_previous_worktree(cx);
+        } else {
+            self.set_new_worktree(index == 1, cx);
+        }
+    }
+
     fn on_menu_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
             "down" | "up" => {
-                let at = self.menu_highlight.unwrap_or(0);
-                self.menu_highlight = Some(1 - at.min(1));
+                let count = 2 + usize::from(self.previous_worktree(cx).is_some());
+                let step = if event.keystroke.key == "down" {
+                    1
+                } else {
+                    count - 1
+                };
+                self.menu_highlight = Some((self.menu_highlight.unwrap_or(0) + step) % count);
                 cx.notify();
             }
             "enter" | "space" => {
-                let new_worktree = self.menu_highlight == Some(1);
-                self.set_new_worktree(new_worktree, cx);
+                self.choose_workspace(self.menu_highlight.unwrap_or(0), cx);
             }
             "escape" => {
                 self.menu_open = false;
@@ -1148,10 +1243,10 @@ impl BranchToolbar {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(6.))
-            .h(px(24.))
-            .px(px(7.))
-            .rounded(RADIUS)
+            .gap(dp(6.))
+            .h(dp(24.))
+            .px(dp(7.))
+            .rounded(radius())
             .border_1()
             .border_color(gpui_kit::transparent_black())
             .cursor_pointer()
@@ -1159,14 +1254,14 @@ impl BranchToolbar {
             .text_color(color)
             .when(open, |control| control.bg(hover))
             .hover(move |style| style.bg(hover))
-            .child(icon(icon_name, px(12.), color))
+            .child(icon(icon_name, dp(12.), color))
             // `ComposerContextLabel`: at most 240px; the branch's `MiddleTruncate`.
             .when(!compact, |control| {
                 control.child(
                     div()
                         .flex()
                         .min_w_0()
-                        .max_w(px(240.))
+                        .max_w(dp(240.))
                         .child(middle_truncate(label)),
                 )
             })
@@ -1188,7 +1283,7 @@ impl BranchToolbar {
             let card = popup(theme)
                 .id("branch-badge-list")
                 .font_family(crate::prefs::ui_font())
-                .w(px(320.))
+                .w(dp(320.))
                 .px_1()
                 .py_1()
                 .text_xs()
@@ -1208,7 +1303,7 @@ impl BranchToolbar {
                     deferred(
                         gpui_kit::anchored()
                             .anchor(gpui_kit::Anchor::BottomCenter)
-                            .snap_to_window_with_margin(px(5.))
+                            .snap_to_window_with_margin(dp(5.))
                             .child(card),
                     )
                     .with_priority(3),
@@ -1219,21 +1314,21 @@ impl BranchToolbar {
             .relative()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .h(px(24.))
-            .px(px(7.))
-            .rounded(RADIUS)
+            .gap(dp(6.))
+            .h(dp(24.))
+            .px(dp(7.))
+            .rounded(radius())
             .border_1()
             .border_color(gpui_kit::transparent_black())
             .cursor_pointer()
             .text_xs()
             .text_color(tone)
             .hover(move |style| style.bg(hover))
-            .child(icon(glyph, px(12.), tone))
+            .child(icon(glyph, dp(12.), tone))
             .child(
                 div()
                     .min_w_0()
-                    .when(kind == Badge::PullRequest, |text| text.max_w(px(64.)))
+                    .when(kind == Badge::PullRequest, |text| text.max_w(dp(64.)))
                     .truncate()
                     .child(text),
             )
@@ -1360,7 +1455,7 @@ impl BranchToolbar {
         Some(
             control
                 .min_w_0()
-                .max_w(px(112.))
+                .max_w(dp(112.))
                 .on_click(cx.listener(move |this, _, _, cx| this.open_list(id.clone(), cx)))
                 .into_any_element(),
         )
@@ -1422,34 +1517,46 @@ impl BranchToolbar {
     }
 
     fn workspace_menu(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let option = |index: usize, icon_name: &'static str, label: &'static str| {
-            let selected = usize::from(self.new_worktree) == index;
-            let highlighted = self.menu_highlight == Some(index);
-            div()
-                .id(("workspace-option", index))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .h(px(29.))
-                .px_2()
-                .rounded(px(4.))
-                .cursor_pointer()
-                .text_sm()
-                .text_color(theme.foreground)
-                .when(selected, |row| row.bg(theme.foreground.opacity(0.08)))
-                .when(highlighted, |row| row.bg(theme.accent))
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    if *hovered {
-                        this.menu_highlight = Some(index);
-                        cx.notify();
-                    }
-                }))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_new_worktree(index == 1, cx);
-                }))
-                .child(icon(icon_name, px(12.), theme.muted_foreground))
-                .child(label)
-        };
+        let previous = self.previous_worktree(cx);
+        let option =
+            |index: usize, icon_name: &'static str, label: &'static str, branch: Option<String>| {
+                let selected = usize::from(self.new_worktree) == index;
+                let highlighted = self.menu_highlight == Some(index);
+                div()
+                    .id(("workspace-option", index))
+                    .flex()
+                    .items_center()
+                    .gap(dp(6.))
+                    .h(dp(29.))
+                    .px_2()
+                    .rounded(dp(4.))
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(theme.foreground)
+                    // `SelectItem`: the picked one keeps its fill when it is highlighted.
+                    .when(highlighted, |row| row.bg(theme.accent))
+                    .when(selected, |row| row.bg(theme.foreground.opacity(0.08)))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.menu_highlight = Some(index);
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.choose_workspace(index, cx);
+                    }))
+                    .child(icon(icon_name, dp(12.), theme.muted_foreground))
+                    .child(match branch {
+                        Some(branch) => div().flex().flex_col().min_w_0().child(label).child(
+                            div()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(middle_truncate(branch)),
+                        ),
+                        None => div().child(label),
+                    })
+            };
         popup(theme)
             .id("workspace-menu")
             .track_focus(&self.menu_focus)
@@ -1466,15 +1573,19 @@ impl BranchToolbar {
             .child(
                 div()
                     .px_2()
-                    .py(px(6.))
+                    .py(dp(6.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
-                    .child("Workspace"),
+                    .child(t("Workspace")),
             )
-            .child(option(0, "folder", "Current checkout"))
-            .child(option(1, "folder-git-2", "New worktree"))
+            .child(option(0, "folder", t("Current checkout"), None))
+            .child(option(1, "folder-git-2", t("New worktree"), None))
+            .children(previous.map(|(branch, _)| {
+                let height = if branch.is_some() { 45. } else { 29. };
+                option(2, "history", t("Previous worktree"), branch).h(dp(height))
+            }))
             .into_any_element()
     }
 
@@ -1506,13 +1617,13 @@ impl BranchToolbar {
                         // The row's label column, less the badge and its gap.
                         let room = px(width - 36.)
                             - badge.map_or(px(0.), |badge| {
-                                crate::ui::text_width(badge, px(10.), window) + px(8.)
+                                crate::ui::text_width(badge, dp(10.), window) + dp(8.)
                             });
                         (
                             div().whitespace_nowrap().child(crate::ui::fit_middle(
                                 &entry.name,
                                 room,
-                                px(14.),
+                                dp(14.),
                                 window,
                             )),
                             badge,
@@ -1522,7 +1633,7 @@ impl BranchToolbar {
                     Item::Create(raw) => (
                         div()
                             .truncate()
-                            .child(format!("Create new ref \"{}\"", sanitize_new_ref_name(raw))),
+                            .child(tr!("Create new ref \"{}\"", _ = sanitize_new_ref_name(raw))),
                         None,
                         false,
                     ),
@@ -1538,9 +1649,9 @@ impl BranchToolbar {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .h(px(28.))
+                    .h(dp(28.))
                     .px_2()
-                    .rounded(px(4.))
+                    .rounded(dp(4.))
                     .map(|row| {
                         if blocked || denied {
                             row.opacity(0.64)
@@ -1563,8 +1674,8 @@ impl BranchToolbar {
                     .children(badge.map(|badge| {
                         div()
                             .flex_none()
-                            .text_size(px(10.))
-                            .line_height(px(14.))
+                            .text_size(dp(10.))
+                            .line_height(dp(14.))
                             .text_color(theme.muted_foreground.opacity(0.45))
                             .child(badge)
                     }))
@@ -1581,15 +1692,15 @@ impl BranchToolbar {
                 .child(text)
         };
         let status_text: Option<SharedString> = if self.refs.loading && !self.refs.loaded {
-            Some("Loading refs...".into())
+            Some(t("Loading refs...").into())
         } else if self.refs.loading_more {
-            Some("Loading more refs...".into())
+            Some(t("Loading more refs...").into())
         } else if self.refs.cursor.is_some() {
             Some(
-                format!(
-                    "Showing {} of {} refs",
-                    self.refs.refs.len(),
-                    self.refs.total
+                tr!(
+                    "Showing {shown} of {total} refs",
+                    shown = self.refs.refs.len(),
+                    total = self.refs.total
                 )
                 .into(),
             )
@@ -1600,7 +1711,7 @@ impl BranchToolbar {
         popup(theme)
             .id("ref-picker")
             .w(px(width))
-            .max_h(px(368.))
+            .max_h(dp(368.))
             .flex()
             .flex_col()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -1613,25 +1724,25 @@ impl BranchToolbar {
                 }
             }))
             .child(
-                div().flex_none().px_3().pt(px(10.)).child(
+                div().flex_none().px_3().pt(dp(10.)).child(
                     // `-translate-y-px`: drawn 1px up without moving the list.
                     div()
                         .relative()
                         .top(px(-1.))
-                        .pb(px(6.))
+                        .pb(dp(6.))
                         .border_b_1()
                         .border_color(underline)
-                        .child(div().absolute().top(px(6.)).left_0().child(icon(
+                        .child(div().absolute().top(dp(6.)).left_0().child(icon(
                             "search",
-                            px(16.),
+                            dp(16.),
                             theme.muted_foreground.opacity(0.55),
                         )))
                         .child(
-                            div().flex().items_center().h(px(26.)).child(
+                            div().flex().items_center().h(dp(26.)).child(
                                 Input::new(&self.search)
                                     .appearance(false)
                                     .xsmall()
-                                    .pl(px(20.))
+                                    .pl(dp(20.))
                                     .pr_0()
                                     .text_sm(),
                             ),
@@ -1645,7 +1756,7 @@ impl BranchToolbar {
                         .text_center()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child("No refs found."),
+                        .child(t("No refs found.")),
                 )
             })
             .when(!items.is_empty(), |popup| {
@@ -1654,7 +1765,9 @@ impl BranchToolbar {
             .when(self.new_worktree, |popup| {
                 popup.child(self.origin_control(theme, cx))
             })
-            .children(notice.then(|| status("Stop the current turn to switch worktrees.".into())))
+            .children(
+                notice.then(|| status(t("Stop the current turn to switch worktrees.").into())),
+            )
             .children(status_text.map(status))
             .into_any_element()
     }
@@ -1667,7 +1780,7 @@ impl BranchToolbar {
             .child(
                 div()
                     .id("ref-list")
-                    .max_h(px(216.))
+                    .max_h(dp(216.))
                     .overflow_y_scroll()
                     .track_scroll(&self.list_scroll)
                     .on_scroll(cx.listener(|this, _, _, cx| {
@@ -1675,17 +1788,13 @@ impl BranchToolbar {
                         cx.notify();
                     }))
                     .pl_1()
-                    .pr(px(6.))
+                    .pr(dp(6.))
                     .py_2()
                     .flex()
                     .flex_col()
                     .children(rows),
             )
-            .child(crate::ui::scroll_fades(
-                &self.list_scroll,
-                24.,
-                theme.popover,
-            ))
+            .child(crate::ui::scroll_fades(&self.list_scroll, 24., theme.glass))
             .into_any_element()
     }
 
@@ -1720,24 +1829,27 @@ impl BranchToolbar {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
-                    .child(icon("refresh-cw", px(12.), theme.muted_foreground))
-                    .child("Start from remote"),
+                    .child(icon("refresh-cw", dp(12.), theme.muted_foreground))
+                    .child(crate::i18n::meaning(
+                        0x24f2_07ab_3dee_1a15,
+                        "Start from remote",
+                    )),
             )
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
-                    .w(px(26.))
-                    .h(px(16.))
-                    .p(px(2.))
+                    .w(dp(26.))
+                    .h(dp(16.))
+                    .p(dp(2.))
                     .rounded_full()
                     .bg(track)
                     .when(checked, Styled::justify_end)
-                    .child(div().size(px(12.)).rounded_full().bg(thumb)),
+                    .child(div().size(dp(12.)).rounded_full().bg(thumb)),
             )
             .into_any_element()
     }
@@ -1778,7 +1890,7 @@ fn pr_line(
         .id(("badge-pr", index))
         .px_1()
         .py_1()
-        .rounded(px(4.))
+        .rounded(dp(4.))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .child(row)
@@ -1799,7 +1911,7 @@ fn more_in_list(
     theme: &Theme,
     cx: &mut Context<BranchToolbar>,
 ) -> Option<gpui_kit::Stateful<gpui_kit::Div>> {
-    let label = format!("+{hidden} more in Linked items");
+    let label = tr!("+{} more in Linked items", _ = hidden);
     (hidden > 0).then(|| {
         crate::settings::widgets::ghost_button("badge-more", None, Some(label.into()), 24., theme)
             .mt_1()
@@ -1842,10 +1954,10 @@ impl Render for BranchToolbar {
         let locked_label = match folder {
             Some(folder) => folder.to_owned(),
             None if self.new_worktree => workspace_label.to_owned(),
-            None => "Local checkout".to_owned(),
+            None => t("Local checkout").to_owned(),
         };
         // `ComposerContextLabel` caps it at 240px; `MiddleTruncate` keeps the last segment.
-        let branch_label = crate::ui::fit_middle(&self.trigger_label(), px(240.), px(12.), window);
+        let branch_label = crate::ui::fit_middle(&self.trigger_label(), dp(240.), dp(12.), window);
         let track_trigger = |this: &mut Self, hovered: &bool, cx: &mut Context<Self>| {
             this.over_trigger = *hovered;
             cx.notify();
@@ -1857,7 +1969,7 @@ impl Render for BranchToolbar {
         let issue_badge = self.issue_badge(&theme, cx);
         // `labelsOverflow`: every label hides (icons only) when the strip can't hold them all,
         // and comes back only with 16px to spare.
-        let label_width = |label: &str| f32::from(crate::ui::text_width(label, px(12.), window));
+        let label_width = |label: &str| f32::from(crate::ui::text_width(label, dp(12.), window));
         let mut needed = Vec::new();
         if let Some((label, ..)) = self.run_on_label(cx) {
             needed.push(label_width(&label));
@@ -1907,9 +2019,9 @@ impl Render for BranchToolbar {
                 deferred(
                     div()
                         .absolute()
-                        .top(px(28.))
+                        .top(dp(28.))
                         .left_0()
-                        .min_w(px(133.))
+                        .min_w(dp(133.))
                         .child(self.workspace_menu(&theme, cx)),
                 )
                 .with_priority(1)
@@ -1933,7 +2045,7 @@ impl Render for BranchToolbar {
                 deferred(
                     div()
                         .absolute()
-                        .bottom(px(28.))
+                        .bottom(dp(28.))
                         .right_0()
                         .child(self.picker(320., &theme, window, cx)),
                 )
@@ -1962,7 +2074,7 @@ impl Render for BranchToolbar {
                 deferred(
                     div()
                         .absolute()
-                        .bottom(px(28.))
+                        .bottom(dp(28.))
                         .right_0()
                         .child(self.permissions.clone()),
                 )
@@ -1971,7 +2083,7 @@ impl Render for BranchToolbar {
         let run_on = self.run_on_control(compact, &theme, cx);
         // `Separator`: `h-3.5 mx-0.5`.
         let divider = (run_on.is_some() && offers_workspaces)
-            .then(|| div().mx(px(2.)).h(px(14.)).w(px(1.)).bg(theme.border));
+            .then(|| div().mx(dp(2.)).h(dp(14.)).w(px(1.)).bg(theme.border));
         let wide = self.strip_width.get() >= XL_SURFACE;
         let measured = self.strip_width.clone();
         let toolbar = cx.entity().downgrade();

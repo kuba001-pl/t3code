@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+build = "build/main.rs"
 
 [features]
 # The FIFO automation driver and frame log in a release build, for release-mode measurements.
@@ -32,6 +33,10 @@ icu_normalizer = { version = "2", default-features = false, features = ["compile
 regex = "1"
 # The text a quoted response shows, from the parser the chat's text views use.
 markdown = "1"
+# TeX formulas: a port of KaTeX's parser and layout, drawn by `math.rs`.
+ratex-layout = { version = "0.1.16", default-features = false }
+ratex-parser = { version = "0.1.16", default-features = false }
+ratex-types = "0.1.16"
 reqwest = { workspace = true, features = ["stream"] }
 serde.workspace = true
 # Results of workflow steps list their fields in the order the workflow wrote them.
@@ -45,10 +50,16 @@ t3-highlights = { path = "../t3-highlights" }
 t3-device3d = { path = "../t3-device3d" }
 # Decoders of previewed files, run in a child process (`preview`).
 t3-preview = { path = "../t3-preview" }
-tokio = { workspace = true, features = ["fs", "io-util", "process"] }
+tokio = { workspace = true, features = ["fs", "io-util", "process", "time"] }
 tokio-tungstenite.workspace = true
 url.workspace = true
 uuid.workspace = true
+cpal = { version = "0.18.2", default-features = false }
+accesskit = "0.25.2"
+
+[build-dependencies]
+flate2 = "1"
+serde_json.workspace = true
 
 [lints]
 workspace = true

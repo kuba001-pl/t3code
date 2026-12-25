@@ -4,11 +4,14 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, deferred, div, px,
+    StatefulInteractiveElement, Styled, Window, deferred, div,
 };
 use serde_json::{Value, json};
 
-use super::{Choice, choices};
+use super::{Choice, FIT, choices};
+use crate::i18n::t;
+use crate::prefs::dp;
+use crate::settings::lock::only_locked;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section, title};
 use crate::theme::Theme;
@@ -20,26 +23,26 @@ pub fn permission_choices() -> Vec<Choice> {
     [
         (
             "approval-required",
-            "Supervised",
-            "Ask before commands and file changes.",
+            t("Supervised"),
+            t("Ask before commands and file changes."),
             "lock",
         ),
         (
             "auto-accept-edits",
-            "Auto-accept edits",
-            "Auto-approve edits, ask before other actions.",
+            t("Auto-accept edits"),
+            t("Auto-approve edits, ask before other actions."),
             "pen-line",
         ),
         (
             "auto",
-            "Auto",
-            "Supported providers approve routine actions; others still ask.",
+            t("Auto"),
+            t("Supported providers approve routine actions; others still ask."),
             "shield-check",
         ),
         (
             "full-access",
-            "Full access",
-            "Allow commands and edits without prompts.",
+            t("Full access"),
+            t("Allow commands and edits without prompts."),
             "shield-off",
         ),
     ]
@@ -70,7 +73,9 @@ pub fn render(
     );
     let new_projects = vec![
         Row::new(title("add-project-starts-in"))
-            .description("Leave empty to use \"~/\" when the Add Project browser opens.")
+            .description(t(
+                "Leave empty to use \"~/\" when the Add Project browser opens.",
+            ))
             .reset(view.reset_for(
                 "add-project-starts-in",
                 "addProjectBaseDirectory",
@@ -81,37 +86,54 @@ pub fn render(
             .render(theme),
         view.switch_row(
             "ghq-clone-layout",
-            "Clones go to github.com/owner/repo under the folder above, like ghq.",
+            t("Clones go to github.com/owner/repo under the folder above, like ghq."),
             "ghqCloneLayout",
             theme,
             cx,
         ),
     ];
 
-    let new_threads = vec![
-        Row::new("Model")
-            .description(
-                "Default model for new threads, selected automatically. Projects can override it.",
-            )
+    let project = view.in_project();
+    let saved_model = view.value("defaultModelSelection", cx);
+    let mut new_threads = vec![
+        Row::new(t("Model"))
+            .description(if project {
+                t("Model for new threads in this project.")
+            } else if saved_model.is_null() {
+                t("Default model for new threads, selected automatically. Projects can override it.")
+            } else {
+                t("Default model for new threads. Projects can override it.")
+            })
+            .status_when(provider_note(view.session.read(cx), &saved_model))
             .reset(view.reset_for("default-model", "defaultModelSelection", theme, cx))
             .control(view.model_picker("default-model", "defaultModelSelection", false, theme, cx))
             .render(theme),
         Row::new(title("fallback-model"))
-            .description("Used for new threads when the default model's provider is out of usage.")
+            .description(t(
+                "Used for new threads when the default model's provider is out of usage.",
+            ))
             .reset(view.reset_for("fallback-model", "fallbackModelSelection", theme, cx))
             .control(view.model_picker("fallback-model", "fallbackModelSelection", true, theme, cx))
             .render(theme),
         view.select_row(
             "default-permissions",
-            "Default permissions for new threads. Projects can override them.",
+            if project {
+                t("Permissions for new threads in this project.")
+            } else {
+                t("Default permissions for new threads. Projects can override them.")
+            },
             "defaultRuntimeMode",
             permission_choices(),
-            160.,
+            FIT,
             theme,
             cx,
         ),
-        Row::new("Workspace")
-            .description("Where new threads start. Projects and their t3.json can override it.")
+        Row::new(t("Workspace"))
+            .description(if project {
+                t("Where new threads in this project start.")
+            } else {
+                t("Where new threads start. Projects and their t3.json can override it.")
+            })
             .reset(view.reset_for("new-threads", "defaultThreadEnvMode", theme, cx))
             .control(view.select(
                 "new-threads",
@@ -119,8 +141,11 @@ pub fn render(
                     Value::Null => Value::from("local"),
                     mode => mode,
                 },
-                choices(&[("local", "Current checkout"), ("worktree", "New worktree")]),
-                160.,
+                choices(&[
+                    ("local", t("Current checkout")),
+                    ("worktree", t("New worktree")),
+                ]),
+                FIT,
                 theme,
                 cx,
                 |this, value, cx| this.update(vec![("defaultThreadEnvMode", value)], cx),
@@ -128,19 +153,23 @@ pub fn render(
             .render(theme),
     ];
 
-    let snooze = vec![snooze_presets(view, theme, window, cx)];
+    if project {
+        // The fallback applies to every project of a machine.
+        new_threads.remove(1);
+    }
+    let snooze = (!project).then(|| vec![snooze_presets(view, theme, window, cx)]);
 
     let usage_limits = vec![
         view.switch_row(
             "auto-resume-limited-threads",
-            "Automatically resume threads when their usage limits reset. You can cancel auto-resume in each thread.",
+            t("Automatically resume threads when their usage limits reset. You can cancel auto-resume in each thread."),
             "autoResumeLimitedThreads",
             theme,
             cx,
         ),
         view.switch_row(
             "snooze-limited-threads",
-            "Snooze threads until their usage limits reset. Enable auto-resume to continue the agent after the reset.",
+            t("Snooze threads until their usage limits reset. Enable auto-resume to continue the agent after the reset."),
             "snoozeLimitedThreads",
             theme,
             cx,
@@ -152,13 +181,13 @@ pub fn render(
     let mut auto_settle = vec![
         view.switch_row(
             "auto-settle-merged-threads",
-            "Settle a thread when its pull request merges. Closed pull requests still settle automatically.",
+            t("Settle a thread when its pull request merges. Closed pull requests still settle automatically."),
             "sidebarAutoSettleOnMerge",
             theme,
             cx,
         ),
         Row::new(title("auto-settle-inactive-threads"))
-            .description("Sidebar threads with no activity for this long settle automatically.")
+            .description(t("Sidebar threads with no activity for this long settle automatically."))
             .reset(view.reset_for(
                 "auto-settle-inactive-threads",
                 "sidebarAutoSettleAfterDays",
@@ -197,7 +226,8 @@ pub fn render(
         );
         auto_settle.push(
             Row::new(title("days-before-auto-settle"))
-                .description("Any new activity un-settles a thread automatically.")
+                .description(t("Any new activity un-settles a thread automatically."))
+                .reset(only_locked(view.lock("sidebarAutoSettleAfterDays", cx)))
                 .control(field)
                 .render(theme),
         );
@@ -210,10 +240,16 @@ pub fn render(
             .is_some_and(|value| value["threadAutoSettlementScope"].as_bool() == Some(true));
         if scoped {
             auto_settle.push(
-                Row::new("Keep threads with a PR")
+                Row::new(t("Keep threads with a PR"))
                     .description(
-                        "Inactivity does not settle threads with a pull request. Merge and close still do.",
+                        t("Inactivity does not settle threads with a pull request. Merge and close still do."),
                     )
+                    .reset(view.reset_for(
+                        "keep-threads-with-pr",
+                        "sidebarAutoSettleKeepPullRequests",
+                        theme,
+                        cx,
+                    ))
                     .control({
                         let keep = view.bool("sidebarAutoSettleKeepPullRequests", cx);
                         view.switch(
@@ -235,40 +271,48 @@ pub fn render(
     }
 
     let instructions = view.str("threadTitleInstructions", cx);
-    let instructions_field = view.text_field(
+    let instructions_field = view.text_area(
         "thread-title-instructions",
         &instructions,
-        "Keep titles to a few words. Lead with the main subject.",
-        None,
+        t("Keep titles to a few words. Lead with the main subject."),
         window,
         cx,
         |this, text, cx| this.update(vec![("threadTitleInstructions", Value::from(text))], cx),
     );
+    let streaming = if view.mixed("responseStreamingMode", cx) {
+        t("The selected targets use different streaming modes.")
+    } else if view.str("responseStreamingMode", cx) == "paragraph" {
+        t("Each paragraph or code block appears as soon as it is complete.")
+    } else {
+        t("Text appears once the agent finishes its turn.")
+    };
     let advanced = vec![
         Row::new(title("thread-title-instructions"))
-            .description("Appended to the prompt for new and regenerated thread titles.")
+            .description(t(
+                "Appended to the prompt for new and regenerated thread titles.",
+            ))
             .reset(view.reset_for(
                 "thread-title-instructions",
                 "threadTitleInstructions",
                 theme,
                 cx,
             ))
-            .children(div().pt_3().pb_2().child(instructions_field))
+            .children(instructions_field)
             .render(theme),
         view.select_row(
             "response-streaming",
-            "Text appears once the agent finishes its turn, or one paragraph at a time.",
+            streaming,
             "responseStreamingMode",
             vec![
                 Choice {
-                    description: Some("Text appears once the agent finishes its turn.".into()),
-                    ..Choice::new("turn", "Wait for the full response")
+                    description: Some(t("Text appears once the agent finishes its turn.").into()),
+                    ..Choice::new("turn", t("Wait for the full response"))
                 },
                 Choice {
                     description: Some(
-                        "Each paragraph or code block appears as soon as it is complete.".into(),
+                        t("Each paragraph or code block appears as soon as it is complete.").into(),
                     ),
-                    ..Choice::new("paragraph", "Show finished paragraphs")
+                    ..Choice::new("paragraph", t("Show finished paragraphs"))
                 },
             ],
             192.,
@@ -279,7 +323,7 @@ pub fn render(
     let text_generation = vec![
         Row::new(title("text-generation-model"))
             .description(
-                "For thread titles and other generated text. Source control has its own setting. Text generators from Providers also appear here.",
+                t("For thread titles and other generated text. Source control has its own setting. Text generators from Providers also appear here."),
             )
             .reset(view.reset_for(
                 "text-generation-model",
@@ -297,7 +341,7 @@ pub fn render(
             .render(theme),
         view.switch_row(
             "prompt-suggestions",
-            "Show a predicted next message in the empty composer after a Claude or Codex turn. Tab uses it. Each is an extra cached request on your plan. Needs Codex 0.165+. Claude threads update on restart.",
+            t("Show a predicted next message in the empty composer after a Claude or Codex turn. Tab uses it. Each is an extra cached request on your plan. Needs Codex 0.165+. Claude threads update on restart."),
             "promptSuggestionsEnabled",
             theme,
             cx,
@@ -305,14 +349,22 @@ pub fn render(
         view.advanced("text-generation", advanced, theme, cx),
     ];
 
-    vec![
-        page_section("new-projects", "New projects", new_projects, theme),
-        page_section("project-defaults", "New threads", new_threads, theme),
-        page_section("snooze", "Snooze", snooze, theme),
-        page_section("usage-limits", "Usage limits", usage_limits, theme),
-        page_section("auto-settle", "Auto-settle", auto_settle, theme),
-        page_section("text-generation", "Text generation", text_generation, theme),
-    ]
+    let mut sections = vec![
+        page_section("new-projects", t("New projects"), new_projects, theme),
+        page_section("project-defaults", t("New threads"), new_threads, theme),
+    ];
+    sections.extend(snooze.map(|rows| page_section("snooze", t("Snooze"), rows, theme)));
+    sections.extend([
+        page_section("usage-limits", t("Usage limits"), usage_limits, theme),
+        page_section("auto-settle", t("Auto-settle"), auto_settle, theme),
+        page_section(
+            "text-generation",
+            t("Text generation"),
+            text_generation,
+            theme,
+        ),
+    ]);
+    sections
 }
 
 /// Snooze presets as the editor holds them.
@@ -459,7 +511,7 @@ fn snooze_presets(
                 }
             },
         );
-        let mut line = div().flex().items_center().gap_2().h(px(28.)).child(when);
+        let mut line = div().flex().items_center().gap_2().h(dp(28.)).child(when);
         match preset {
             Preset::After(minutes) => {
                 let (amount, unit) = split(*minutes);
@@ -474,7 +526,7 @@ fn snooze_presets(
                 };
                 let minus = step(-1);
                 let plus = step(1);
-                let amount_field = view.bare_text_field(
+                let amount_field = view.unframed_field(
                     &format!("snooze-amount-{index}"),
                     &amount.to_string(),
                     "",
@@ -501,20 +553,20 @@ fn snooze_presets(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .w(px(34.))
+                        .w(dp(34.))
                         .h_full()
                         .when(disabled, |button| button.opacity(0.64))
                         .when(!disabled, Styled::cursor_pointer)
-                        .child(icon(name, px(16.), theme.foreground))
+                        .child(icon(name, dp(16.), theme.foreground))
                 };
                 line = line
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .w(px(128.))
-                            .h(px(28.))
-                            .rounded(px(8.))
+                            .w(dp(128.))
+                            .h(dp(28.))
+                            .rounded(dp(8.))
                             .border_1()
                             .border_color(theme.input)
                             .bg(widgets::field_bg(theme))
@@ -527,8 +579,7 @@ fn snooze_presets(
                                     .flex_1()
                                     .min_w_0()
                                     .flex()
-                                    .justify_center()
-                                    .child(amount_field),
+                                    .child(amount_field.text_center()),
                             )
                             .child(
                                 stepper(format!("snooze-plus-{index}"), "plus", false)
@@ -590,14 +641,14 @@ fn snooze_presets(
                     .child(
                         div()
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .text_color(theme.muted_foreground)
                             .child("at"),
                     )
                     .child(div().relative().child(time_field).child(
-                        div().absolute().right(px(10.)).top(px(7.)).child(icon(
+                        div().absolute().right(dp(10.)).top(dp(7.)).child(icon(
                             "clock",
-                            px(14.),
+                            dp(14.),
                             theme.foreground,
                         )),
                     ));
@@ -618,7 +669,7 @@ fn snooze_presets(
                     .flex()
                     .items_baseline()
                     .text_xs()
-                    .line_height(px(15.))
+                    .line_height(dp(15.))
                     .child(div().text_color(theme.foreground).child(preview.label))
                     .child(
                         div()
@@ -635,8 +686,8 @@ fn snooze_presets(
                     28.,
                     theme,
                 )
-                .child(icon("x", px(16.), theme.muted_foreground))
-                .tip("Remove")
+                .child(icon("x", dp(16.), theme.muted_foreground))
+                .tip(t("Remove"))
                 .on_click(cx.listener(move |this, _, _, cx| remove(this, cx))),
             );
         rows.push(line.into_any_element());
@@ -654,41 +705,41 @@ fn snooze_presets(
     let hover = theme.accent;
     Row::new(title("snooze-options"))
         .description(
-            "Choices in every snooze menu, listed soonest first. Weekdays mean the next one after today.",
+            t("Choices in every snooze menu, listed soonest first. Weekdays mean the next one after today."),
         )
         .reset(view.reset_for("snooze-options", "snoozePresets", theme, cx))
         .children(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .pt_3()
                 .pb_3()
                 .children(rows)
                 .child(
                     div()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
-                        .child(format!("Menu now: {}", menu.join(" · "))),
+                        .child(tr!("Menu now: {options}", options = menu.join(" · "))),
                 )
                 .child(
                     div()
                         .id("snooze-add")
                         .flex()
                         .items_center()
-                        .gap(px(6.))
-                        .w(px(108.))
-                        .h(px(28.))
-                        .px(px(6.))
-                        .rounded(px(6.))
+                        .gap(dp(6.))
+                        .w(dp(108.))
+                        .h(dp(28.))
+                        .px(dp(6.))
+                        .rounded(dp(6.))
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
                         .cursor_pointer()
                         .hover(move |style| style.bg(hover).text_color(foreground))
-                        .child(icon("plus", px(16.), theme.muted_foreground))
-                        .child("Add option")
+                        .child(icon("plus", dp(16.), theme.muted_foreground))
+                        .child(t("Add option"))
                         .on_click(cx.listener(move |this, _, _, cx| add(this, cx))),
                 ),
         )
@@ -710,7 +761,12 @@ impl SettingsView {
         let session = self.session.read(cx);
         let generators = text_generators(&session.server_settings);
         let mut entries: Vec<(Value, String, AnyElement)> = Vec::new();
-        if key == "textGenerationModelSelection" {
+        // Text generators write titles and source control text, but never review guides.
+        let generates = matches!(
+            key,
+            "textGenerationModelSelection" | "sourceControlWriterModelSelection"
+        );
+        if generates {
             for (instance, label, model) in &generators {
                 entries.push((
                     json!({ "instanceId": instance, "model": model }),
@@ -727,7 +783,7 @@ impl SettingsView {
                     crate::ui::provider_icon(
                         provider.instance_id.as_ref(),
                         session,
-                        px(16.),
+                        dp(16.),
                         theme,
                     ),
                 ));
@@ -736,20 +792,9 @@ impl SettingsView {
         let matches = |entry: &Value, selection: &Value| {
             entry["instanceId"] == selection["instanceId"] && entry["model"] == selection["model"]
         };
-        // An unset default resolves to the first usable provider's default model.
         let shown = if selection.is_null() && !none {
-            session
-                .usable_providers()
-                .next()
-                .and_then(|provider| {
-                    provider
-                        .models
-                        .iter()
-                        .find(|model| model.is_default == Some(true))
-                        .or(provider.models.first())
-                        .map(|model| json!({ "instanceId": provider.instance_id, "model": model.slug }))
-                })
-                .unwrap_or(Value::Null)
+            let project = self.project_scope(cx).into_iter().next();
+            json!(session.automatic_model(project.map(|(_, project)| project).as_ref()))
         } else {
             selection.clone()
         };
@@ -760,12 +805,17 @@ impl SettingsView {
         let open = self.open_menu.as_ref() == Some(&menu_id);
         let label = match current {
             Some(at) => entries[at].1.clone(),
-            None if shown.is_null() => "None".to_owned(),
-            None => shown["model"].as_str().unwrap_or("None").to_owned(),
+            None if shown.is_null() => {
+                crate::i18n::meaning(0x3677_31ba_52fe_87d8, "None").to_owned()
+            }
+            None => shown["model"]
+                .as_str()
+                .unwrap_or(crate::i18n::meaning(0x3677_31ba_52fe_87d8, "None"))
+                .to_owned(),
         };
         let lead = current.map(|at| {
             let (value, _, _) = &entries[at];
-            if key == "textGenerationModelSelection"
+            if generates
                 && let Some((_, label, _)) = generators
                     .iter()
                     .find(|(instance, _, _)| value["instanceId"] == **instance)
@@ -775,18 +825,18 @@ impl SettingsView {
                 crate::ui::provider_icon(
                     value["instanceId"].as_str().unwrap_or_default(),
                     session,
-                    px(16.),
+                    dp(16.),
                     theme,
                 )
             }
         });
         let trigger = widgets::field(theme, None)
             .id(menu_id.clone())
-            .gap(px(6.))
-            .px(px(8.))
+            .gap(dp(6.))
+            .px(dp(8.))
             .cursor_pointer()
             .children(lead)
-            .child(div().line_height(px(22.)).child(label))
+            .child(div().line_height(dp(22.)).child(label))
             .on_click(cx.listener({
                 let menu_id = menu_id.clone();
                 move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
@@ -795,7 +845,11 @@ impl SettingsView {
         if open {
             let mut options: Vec<(Value, String, Option<AnyElement>)> = Vec::new();
             if none {
-                options.push((Value::Null, "None".into(), None));
+                options.push((
+                    Value::Null,
+                    crate::i18n::meaning(0x3677_31ba_52fe_87d8, "None").into(),
+                    None,
+                ));
             }
             for (value, label, mark) in entries {
                 options.push((value, label, Some(mark)));
@@ -823,11 +877,11 @@ impl SettingsView {
         }
         let popup = open.then(|| {
             deferred(
-                div().absolute().top(px(32.)).right_0().child(
+                div().absolute().top(dp(32.)).right_0().child(
                     crate::menu::surface(theme)
                         .id(SharedString::from(format!("{id}-model-popup")))
-                        .min_w(px(224.))
-                        .max_h(px(320.))
+                        .min_w(dp(224.))
+                        .max_h(dp(320.))
                         .overflow_y_scroll()
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                         .children(rows),
@@ -842,6 +896,45 @@ impl SettingsView {
             .children(popup)
             .into_any_element()
     }
+}
+
+/// Why the saved default model cannot run now (`providerNote`).
+fn provider_note(session: &crate::session::Session, saved: &Value) -> Option<String> {
+    let instance = saved["instanceId"].as_str()?;
+    let Some(provider) = (session.providers.iter()).find(|entry| entry.instance_id == instance)
+    else {
+        return Some(t("This provider is not available on this environment.").to_owned());
+    };
+    let name = crate::composer::model_picker::provider_name(provider);
+    if !session.has_on(provider, None) {
+        return Some(tr!("{provider} is turned off.", provider = name));
+    }
+    (provider.availability.as_deref() == Some("unavailable"))
+        .then(|| tr!("{provider} is unavailable.", provider = name))
+}
+
+/// The model a role of its own starts from: the first of `held` that can be used now.
+pub(super) fn usable_model<'a>(
+    session: &crate::session::Session,
+    held: impl IntoIterator<Item = &'a Value>,
+    generators: bool,
+) -> Value {
+    let generators = if generators {
+        text_generators(&session.server_settings)
+    } else {
+        Vec::new()
+    };
+    held.into_iter()
+        .find(|held| {
+            held["instanceId"].as_str().is_some_and(|instance| {
+                generators.iter().any(|(id, ..)| id == instance)
+                    || session
+                        .usable_providers()
+                        .any(|provider| provider.instance_id.as_str() == instance)
+            })
+        })
+        .cloned()
+        .unwrap_or_else(|| json!(session.automatic_model(None)))
 }
 
 /// `textGenerators` entries that are on: id, label, and the model they answer with.
@@ -877,12 +970,12 @@ fn letter_badge(label: &str, theme: &Theme) -> impl IntoElement {
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(16.))
-        .rounded(px(6.))
+        .size(dp(16.))
+        .rounded(dp(6.))
         .border_1()
         .border_color(theme.border)
         .bg(theme.card)
-        .text_size(px(8.))
+        .text_size(dp(8.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.foreground)
         .child(

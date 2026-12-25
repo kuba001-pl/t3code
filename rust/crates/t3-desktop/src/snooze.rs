@@ -4,6 +4,7 @@
 use serde_json::Value;
 use t3_client::t3_protocol::shell::{ThreadShell, ThreadStatus};
 
+use crate::i18n::t;
 use crate::time;
 
 const DAY: i64 = 86_400;
@@ -37,7 +38,7 @@ pub fn effective(thread: &ThreadShell, now_ms: i64) -> bool {
             _ => return false,
         }
     }
-    if t3_client::store::guest_waiting(thread) {
+    if t3_client::status::guest_waiting(thread) {
         return false;
     }
     if matches!(thread.status, ThreadStatus::Failed) {
@@ -52,6 +53,37 @@ pub fn effective(thread: &ThreadShell, now_ms: i64) -> bool {
     true
 }
 
+/// `threadWokeAt`: when the thread's snooze ended, by its timer or by something new.
+pub fn woke_at(thread: &ThreadShell, now_ms: i64) -> Option<String> {
+    let until = snoozed_until(thread)?;
+    let wakes = time::parse_iso_ms(until)?;
+    if effective(thread, now_ms) {
+        return None;
+    }
+    let snoozed = field(thread, "snoozedAt").and_then(time::parse_iso_ms);
+    let since = |at: &str| {
+        let at = time::parse_iso_ms(at);
+        at.is_some_and(|at| snoozed.is_none_or(|snoozed| at > snoozed))
+    };
+    let failed = matches!(thread.status, ThreadStatus::Failed)
+        .then(|| field(thread, "latestRunCompletedAt"))
+        .flatten()
+        .filter(|at| since(at));
+    let question = thread.pending_runtime_request.as_ref();
+    let question = question
+        .filter(|request| request.kind == "user_input")
+        .map(|request| request.created_at.as_str())
+        .filter(|at| since(at));
+    let raised = failed.max(question).or_else(|| {
+        let asks = thread.pending_runtime_request.is_some();
+        (asks || t3_client::status::guest_waiting(thread)).then_some(thread.updated_at.as_str())
+    });
+    match raised {
+        Some(at) => Some(at.to_owned()),
+        None => (wakes <= now_ms).then(|| until.to_owned()),
+    }
+}
+
 /// `canSnooze`: nothing waiting on the user but a question, and no turn about to start.
 pub fn can_snooze(thread: &ThreadShell) -> bool {
     if thread
@@ -62,7 +94,7 @@ pub fn can_snooze(thread: &ThreadShell) -> bool {
         return false;
     }
     // A waiting guest message would wake it at once.
-    !t3_client::store::guest_waiting(thread)
+    !t3_client::status::guest_waiting(thread)
         && !matches!(
             thread.status,
             ThreadStatus::Preparing | ThreadStatus::Queued | ThreadStatus::Starting
@@ -71,22 +103,28 @@ pub fn can_snooze(thread: &ThreadShell) -> bool {
 
 /// `snoozeWakeLabel`: "∞", "now", "45m", "3h", "2d".
 pub fn wake_label(until: &str, now_ms: i64) -> String {
+    let now = || crate::i18n::meaning(0x2f6c_81d7_5732_1d23, "now").to_owned();
     let Some(wake) = time::parse_iso_ms(until) else {
-        return "now".into();
+        return now();
     };
     if wake >= time::parse_iso_ms(INDEFINITE).unwrap_or(i64::MAX) {
         return "∞".into();
     }
     if wake <= now_ms {
-        return "now".into();
+        return now();
     }
     let minutes = (wake / 60_000 - now_ms / 60_000).max(1);
     if minutes < 60 {
-        format!("{minutes}m")
+        meant!(0x8d96_2e28_492f_3fd6, "{minutes}m", minutes)
     } else if minutes < 24 * 60 {
-        format!("{}h", (minutes + 59) / 60)
+        meant!(
+            0x410d_2daf_a1c2_4692,
+            "{hours}h",
+            hours = (minutes + 59) / 60
+        )
     } else {
-        format!("{}d", (minutes + 24 * 60 - 1) / (24 * 60))
+        let days = (minutes + 24 * 60 - 1) / (24 * 60);
+        meant!(0x82e0_6f1c_9780_e8ed, "{days}d", days)
     }
 }
 
@@ -118,15 +156,6 @@ const WEEKDAYS: [&str; 7] = [
     "thursday",
     "friday",
     "saturday",
-];
-const WEEKDAY_NAMES: [&str; 7] = [
-    "Sunday",
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
 ];
 
 /// `DEFAULT_SNOOZE_PRESETS`.
@@ -162,11 +191,8 @@ fn parse_settings(value: Option<&Value>) -> Vec<Setting> {
 }
 
 fn plural(count: i64, unit: &str) -> String {
-    if count == 1 {
-        format!("In 1 {unit}")
-    } else {
-        format!("In {count} {unit}s")
-    }
+    let one = format!("In {{n}} {unit}");
+    crate::i18n::counted(count as usize, &one, &format!("{one}s"))
 }
 
 /// Seconds since the epoch, in local wall-clock time.
@@ -180,7 +206,7 @@ fn weekday(local_secs: i64) -> i64 {
 }
 
 fn short_weekday(local_secs: i64) -> &'static str {
-    &WEEKDAY_NAMES[weekday(local_secs) as usize][..3]
+    crate::i18n::short_weekday(weekday(local_secs) as usize)
 }
 
 /// `resolveSnoozePresets`: soonest first, one per wake minute, then Indefinitely.
@@ -220,13 +246,22 @@ pub fn presets(settings: Option<&Value>, now_ms: i64) -> Vec<Preset> {
                     continue;
                 }
                 let label = match (ahead, day) {
-                    (0, _) if hour < 12 => "This morning".to_owned(),
-                    (0, _) if hour < 17 => "This afternoon".to_owned(),
-                    (0, _) => "This evening".to_owned(),
-                    (1, _) => "Tomorrow".to_owned(),
-                    (_, Day::Weekday(1)) => "Next week".to_owned(),
-                    (7, Day::Weekday(index)) => format!("Next {}", WEEKDAY_NAMES[index as usize]),
-                    (_, Day::Weekday(index)) => WEEKDAY_NAMES[index as usize].to_owned(),
+                    (0, _) if hour < 12 => t("This morning").to_owned(),
+                    (0, _) if hour < 17 => t("This afternoon").to_owned(),
+                    (0, _) => t("This evening").to_owned(),
+                    (1, _) => t("Tomorrow").to_owned(),
+                    (_, Day::Weekday(1)) => t("Next week").to_owned(),
+                    (7, Day::Weekday(index)) => [
+                        t("Next Sunday"),
+                        t("Next Monday"),
+                        t("Next Tuesday"),
+                        t("Next Wednesday"),
+                        t("Next Thursday"),
+                        t("Next Friday"),
+                        t("Next Saturday"),
+                    ][index as usize % 7]
+                        .to_owned(),
+                    (_, Day::Weekday(index)) => crate::i18n::weekday(index as usize).to_owned(),
                     _ => String::new(),
                 };
                 let names_day = !(ahead > 1 && matches!(day, Day::Weekday(1)));
@@ -269,7 +304,7 @@ pub fn presets(settings: Option<&Value>, now_ms: i64) -> Vec<Preset> {
         .map(|(_, preset)| preset)
         .chain(std::iter::once(Preset {
             id: "indefinite".into(),
-            label: "Indefinitely".into(),
+            label: t("Indefinitely").into(),
             when: String::new(),
             until: INDEFINITE.into(),
         }))

@@ -6,9 +6,12 @@ use std::collections::HashMap;
 use gpui_kit::{App, Context, Global};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use t3_client::t3_protocol::common::{ModelSelection, ProjectId, RuntimeMode, ThreadId};
+use t3_client::t3_protocol::common::{
+    ModelSelection, OptionSelection, ProjectId, RuntimeMode, ThreadId,
+};
 
 use super::{Selection, Session};
+use crate::i18n::t;
 use crate::settings::store;
 use crate::toast::{self, Kind, Toast};
 
@@ -23,10 +26,16 @@ pub struct Picks {
     pub runtime_mode: Option<RuntimeMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<Workspace>,
+    /// How a new thread's machine was chosen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<super::balance::Placement>,
 }
 
 /// `stickyModelSelection`: the model picked last on this device, in any thread.
 const LAST_MODEL: &str = "stickyModelSelection";
+
+/// `stickyOptionsByModelByProvider`: the options last used with each model of each provider.
+const LAST_OPTIONS: &str = "stickyOptionsByModelByProvider";
 
 fn last_model(cx: &mut App) -> Option<ModelSelection> {
     serde_json::from_value(store::client_value(LAST_MODEL, cx)).ok()
@@ -95,7 +104,16 @@ impl Session {
     /// The composer's model pick. A started thread takes it right away, unless it would replace
     /// the live session, which may hold an open question (`useApplyThreadModelPick`).
     pub fn pick_model(&mut self, model: ModelSelection, cx: &mut Context<Self>) {
-        store::set_client(vec![(LAST_MODEL.into(), json!(model))], cx);
+        let mut remembered = store::client_value(LAST_OPTIONS, cx);
+        if !remembered.is_object() {
+            remembered = json!({});
+        }
+        remembered[&model.instance_id][&model.model] = json!(model.options);
+        let changes = vec![
+            (LAST_MODEL.into(), json!(model)),
+            (LAST_OPTIONS.into(), remembered),
+        ];
+        store::set_client(changes, cx);
         self.edit_picks(cx, |picks| {
             picks.model = Some(model.clone());
             picks.explicit = true;
@@ -112,8 +130,8 @@ impl Session {
         let kind = "thread.model-selection.set";
         self.thread_command(kind, &id.clone(), fields, cx, move |_, error, cx| {
             if let Some(error) = error {
-                let detail = format!("This model pick was not saved. {error}");
-                let title = "Could not apply model selection";
+                let detail = tr!("This model pick was not saved. {detail}", detail = error);
+                let title = t("Could not apply model selection");
                 toast::show(Toast::new(Kind::Error, title).description(detail), cx);
                 return;
             }
@@ -126,6 +144,32 @@ impl Session {
             });
             cx.notify();
         });
+    }
+
+    /// Another model with the options it was last used with, else those the thread has for it.
+    pub fn with_last_options(&self, provider: &str, model: &str, cx: &mut App) -> ModelSelection {
+        let remembered = store::client_value(LAST_OPTIONS, cx)[provider][model].take();
+        let options: Option<Vec<OptionSelection>> = serde_json::from_value(remembered).ok();
+        let own = || {
+            let Selection::Thread(id) = &self.selection else {
+                return None;
+            };
+            let own = &self.shell.threads.get(id)?.model_selection;
+            (own.instance_id == provider && own.model == model).then(|| own.options.clone())?
+        };
+        let options = options.filter(|options| !options.is_empty()).or_else(own);
+        let mut selection = ModelSelection::new(provider, model);
+        selection.options = options;
+        selection
+    }
+
+    /// Asks the server for newly released models, without probing every provider.
+    pub fn refresh_model_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.supports("modelCatalogRefresh") {
+            let input = json!({"modelCatalogOnly": true});
+            let server = self.current;
+            self.rpc_on(server, "server.refreshProviders", input, cx, |_, _, _| {});
+        }
     }
 
     /// Drops the picks the open thread has taken on.
@@ -174,7 +218,7 @@ impl Session {
     /// What a new draft in `project` starts with (`useNewThreadHandler`).
     pub(super) fn seed_draft(&self, draft: &str, project: &ProjectId, cx: &mut Context<Self>) {
         let model = self
-            .default_model(project)
+            .starting_model(project)
             .or_else(|| self.carried_model(cx))
             .or_else(|| last_model(cx));
         let workspace = self.default_workspace(project, None);
@@ -188,15 +232,18 @@ impl Session {
     /// A draft that moves takes what was picked for it, and the new project's defaults for the
     /// rest (`seedDraftModelSelection`, `retargetDraftWorkspace`).
     pub(super) fn retarget_draft(&self, draft: &str, project: &ProjectId, cx: &mut Context<Self>) {
-        let model = self.default_model(project).or_else(|| last_model(cx));
+        let model = self.starting_model(project).or_else(|| last_model(cx));
         let default = self.default_workspace(project, None);
         let mut consult = false;
+        let mut base = None;
         edit(draft, cx, |picks| {
             if !picks.explicit {
                 picks.model = model;
             }
             let held = picks.workspace.take().unwrap_or_default();
             consult = !held.explicit && held.worktree_path.is_none();
+            base =
+                (held.chosen.clone()).filter(|_| held.new_worktree && held.worktree_path.is_none());
             picks.workspace = Some(if consult {
                 default
             } else {
@@ -211,6 +258,58 @@ impl Session {
         if consult {
             self.consult_project_file(draft.to_owned(), project.clone(), cx);
         }
+        if let Some(base) = base {
+            self.keep_base(draft.to_owned(), project, base, cx);
+        }
+    }
+
+    /// The branch a new worktree starts from follows the draft to a machine that has it too
+    /// (`readWorktreeBase`).
+    fn keep_base(
+        &self,
+        draft: ThreadId,
+        project: &ProjectId,
+        base: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.project_root(project) else {
+            return;
+        };
+        let server = self.machine_of_project(project).key;
+        let query: String = base.chars().take(256).collect();
+        let input = json!({
+            "cwd": root,
+            "query": query,
+            "includeMatchingRemoteRefs": true,
+            "refresh": true,
+        });
+        let read = self.call_on(server, "vcs.listRefs", input);
+        let project = project.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(page) = read.await else { return };
+            let mut refs = page["refs"].as_array().into_iter().flatten();
+            if !refs.any(|entry| entry["name"] == base.as_str()) {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                let home = this.open_draft_home();
+                if !home.is_some_and(|(id, home)| id == draft && home.project == project) {
+                    return;
+                }
+                let kept = edit(&draft, cx, |picks| {
+                    if let Some(workspace) = &mut picks.workspace
+                        && workspace.new_worktree
+                        && workspace.chosen.is_none()
+                    {
+                        workspace.chosen = Some(base);
+                    }
+                });
+                if kept {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// The project's own value of a server setting, and the machine's.
@@ -220,16 +319,26 @@ impl Session {
         (own.clone(), settings[key].clone())
     }
 
-    fn default_model(&self, project: &ProjectId) -> Option<ModelSelection> {
+    /// The project's default model, or the one chosen for when that is out of usage.
+    fn starting_model(&self, project: &ProjectId) -> Option<ModelSelection> {
+        let default = self.default_model(project)?;
+        let fallback = self.fallback_for(project, default.clone());
+        Some(fallback.map_or(default, |fallback| fallback.selection))
+    }
+
+    pub(super) fn default_model(&self, project: &ProjectId) -> Option<ModelSelection> {
         let machine = self.machine_of_project(project);
         let (own, general) = self.project_setting(project, "defaultModelSelection");
         [own, general]
             .into_iter()
             .filter_map(|value| serde_json::from_value::<ModelSelection>(value).ok())
             .find(|model| {
-                machine
-                    .usable_providers()
-                    .any(|provider| provider.instance_id == model.instance_id)
+                machine.providers.iter().any(|provider| {
+                    provider.instance_id == model.instance_id
+                        && machine.has_on(provider, Some(project))
+                        && provider.installed
+                        && !provider.models.is_empty()
+                })
             })
     }
 

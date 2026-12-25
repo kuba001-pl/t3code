@@ -1,9 +1,7 @@
 //! Inline code that names a file (`src/module0.ts`, `./run.sh:12`) renders as the web's file
 //! chip (`MarkdownFileLink`): the file's icon and its name in the mention accent, the full path
 //! in a tooltip. Detection is the shared `INLINE_CODE_FILE_LINK_REGEX` the native clients use.
-//!
-//! The web opens the file in its preview panel on click; this client has no file preview yet,
-//! so the chip shows the path but takes no click.
+//! A click opens the file in the right panel, or outside the workspace in the editor.
 
 use std::sync::LazyLock;
 
@@ -12,11 +10,14 @@ use gpui_kit::component::text::{
     markdown_ast,
 };
 use gpui_kit::{
-    App, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Window, div, px, rgb,
+    App, ClickEvent, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 
+use crate::prefs::dp;
+use crate::session::SessionHandle;
 use crate::ui::Tipped as _;
-use crate::ui::{icon, theme};
+use crate::ui::theme;
 
 const NODE: &str = "t3-file-link";
 
@@ -44,8 +45,15 @@ static POSITION: LazyLock<regex::Regex> = LazyLock::new(|| {
         .expect("position pattern")
 });
 
+/// Asks the workspace to show a file a message names.
+pub struct OpenFileLink {
+    pub path: String,
+    pub line: Option<usize>,
+}
+
 struct FileRef {
     path: SharedString,
+    line: Option<usize>,
     label: SharedString,
 }
 
@@ -56,10 +64,17 @@ fn candidate(code: &str) -> Option<FileRef> {
     if code.contains("://") || code.starts_with("~\\$") || !FILE_LINK.is_match(code) {
         return None;
     }
+    Some(reference(code))
+}
+
+/// A path with an optional position, and how its chip names it.
+fn reference(code: &str) -> FileRef {
+    let mut at = None;
     let (path, line) = match POSITION.captures(code) {
         Some(found) => {
             let number = |index: usize| found.get(index).map(|m| m.as_str());
             let line = number(1).or(number(4));
+            at = line.and_then(|line| line.parse().ok());
             let column = number(2).or(number(5));
             let end = number(3).or(number(6));
             let suffix = line.map(|line| match (end, column) {
@@ -85,13 +100,89 @@ fn candidate(code: &str) -> Option<FileRef> {
         Some(line) => format!("{base} · {line}"),
         None => base.to_owned(),
     };
-    Some(FileRef {
+    FileRef {
         path: path.to_owned().into(),
+        line: at,
         label: label.into(),
-    })
+    }
 }
 
-pub struct FileLinks;
+/// Shows `path` in the right panel.
+pub fn open(path: &str, line: Option<usize>, cx: &mut App) {
+    let session = cx.global::<SessionHandle>().0.clone();
+    session.update(cx, |session, cx| {
+        let root = session.workspace_folder().unwrap_or_default();
+        let inside = path
+            .strip_prefix(root.trim_end_matches('/'))
+            .and_then(|rest| rest.strip_prefix('/'))
+            .filter(|_| !root.is_empty());
+        let path = inside.unwrap_or(path);
+        let path = path.strip_prefix("./").unwrap_or(path).to_owned();
+        cx.emit(OpenFileLink { path, line });
+    });
+}
+
+/// A click on a link in a message: a file opens in the panel, anything else as a page.
+pub fn follow(url: &str, _: &ClickEvent, cx: &mut App) {
+    let file = if url
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file://"))
+    {
+        url::Url::parse(url)
+            .ok()
+            .and_then(|url| url.to_file_path().ok())
+            .map(|path| path.to_string_lossy().into_owned())
+    } else {
+        crate::chips::link_file(url).filter(|path| !path.starts_with(['#', '?']))
+    };
+    let Some(file) = file else {
+        if url.contains(':') {
+            cx.open_url(url);
+        }
+        return;
+    };
+    let (path, line) = match POSITION.captures(&file) {
+        Some(found) => {
+            let line = found.get(1).or_else(|| found.get(4));
+            let start = found.get(0).map_or(file.len(), |of| of.start());
+            (
+                &file[..start],
+                line.and_then(|line| line.as_str().parse().ok()),
+            )
+        }
+        None => (file.as_str(), None),
+    };
+    open(path, line, cx);
+}
+
+/// `isMarkdownFileLinkLabel` with the chip it makes: a link whose words are the file it leads to.
+fn labelled(label: &str, url: &str) -> Option<FileRef> {
+    let path = crate::chips::link_file(url).filter(|path| !path.starts_with(['#', '?']))?;
+    let normal = |path: &str| {
+        let path = path.replace('\\', "/");
+        let path = path.strip_prefix("./").unwrap_or(&path);
+        path.trim_end_matches('/').to_owned()
+    };
+    let split = |text: &str| {
+        let at = POSITION.captures(text).and_then(|found| found.get(0));
+        let at = at.map_or(text.len(), |found| found.start());
+        (normal(&text[..at]), text[at..].to_owned())
+    };
+    let ((file, at), (named, said)) = (split(&path), split(label.trim()));
+    let same = named.is_empty() || file == named || file.ends_with(&format!("/{named}"));
+    let lines = said.is_empty() || line_of(&said) == line_of(&at);
+    (same && lines).then(|| reference(&path))
+}
+
+fn line_of(position: &str) -> Option<usize> {
+    let found = POSITION.captures(position)?;
+    let line = found.get(1).or_else(|| found.get(4))?;
+    line.as_str().parse().ok()
+}
+
+pub struct FileLinks {
+    pub links: bool,
+}
 
 impl MarkdownPlugin for FileLinks {
     fn name(&self) -> &str {
@@ -103,37 +194,49 @@ impl MarkdownPlugin for FileLinks {
         node: &markdown_ast::Node,
         _: &MarkdownParseContext<'_>,
     ) -> Option<MarkdownNode> {
-        let markdown_ast::Node::InlineCode(code) = node else {
-            return None;
+        let file = match node {
+            markdown_ast::Node::InlineCode(code) => candidate(&code.value)?,
+            markdown_ast::Node::Link(link) if self.links => {
+                let mut label = String::new();
+                for child in &link.children {
+                    match child {
+                        markdown_ast::Node::Text(text) => label.push_str(&text.value),
+                        markdown_ast::Node::InlineCode(code) => label.push_str(&code.value),
+                        _ => return None,
+                    }
+                }
+                labelled(&label, &link.url)?
+            }
+            _ => return None,
         };
-        let file = candidate(&code.value)?;
         let text = file.label.clone();
         Some(MarkdownNode::new(NODE, file).text(text))
     }
 
     fn render(&self, node: &MarkdownNode, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = theme(cx);
-        let dark = theme.is_dark();
-        // `--context-chip-mention`, contrast-solved per theme by `themePalette.ts`.
-        let ink = rgb(if dark { 0x0d_9a_b4 } else { 0x00_6d_80 });
         let Some(file) = node.data::<FileRef>() else {
             return div().child(node.as_text().to_owned()).into_any_element();
         };
-        let (glyph, light, dark_color) = crate::file_icons::file_icon(&file.path);
+        let ink = crate::chips::ink_of(&file.path, theme);
         let path = file.path.clone();
         div()
             .id(SharedString::from(format!("file-link-{path}")))
             .flex()
             .items_center()
-            .gap(px(2.8))
+            .gap(dp(2.8))
             .font_weight(gpui_kit::FontWeight::MEDIUM)
             .text_color(ink)
-            .child(icon(
-                glyph,
-                px(14.),
-                rgb(if dark { dark_color } else { light }).into(),
-            ))
+            .child(crate::chips::file_glyph(&file.path, dp(14.), theme))
             .child(file.label.clone())
+            .cursor_pointer()
+            .on_click({
+                let (path, line) = (path.clone(), file.line);
+                move |_, _, cx| {
+                    cx.stop_propagation();
+                    open(&path, line, cx);
+                }
+            })
             .tip(path)
             .into_any_element()
     }

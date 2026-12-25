@@ -10,7 +10,9 @@ use t3_client::t3_protocol::thread::{
     ConversationMessage, ItemStatus, Run, RuntimeRequestStatus, TurnItemBody,
 };
 
-use super::{Outgoing, Session};
+use super::{Outgoing, Selection, Session};
+use crate::composer::Intent;
+use crate::i18n::t;
 
 /// How a message reaches a thread that may be at work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -72,7 +74,7 @@ impl Queued<'_> {
         let guest = self.guest().and_then(|guest| guest["text"].as_str());
         guest
             .or_else(|| self.message.map(|message| message.text.as_str()))
-            .unwrap_or("Queued message")
+            .unwrap_or(t("Queued message"))
     }
 
     pub fn moves_first(&self) -> bool {
@@ -232,6 +234,21 @@ fn provider_session(detail: &ThreadDetail) -> Option<&Value> {
         None => sessions
             .iter()
             .rfind(|session| session["status"] != "stopped" && session["status"] != "error"),
+    }
+}
+
+impl Session {
+    /// `getStartedThreadModelChangeBlockReason`: the open thread cannot move to `provider`.
+    pub fn keeps_provider(&self, provider: &str, cx: &App) -> bool {
+        let Selection::Thread(_) = self.selection else {
+            return false;
+        };
+        let detail = &self.thread.read(cx).detail;
+        let Some(session) = detail.as_ref().and_then(provider_session) else {
+            return false;
+        };
+        session["providerInstanceId"] != provider
+            && session["capabilities"]["sessions"]["supportsProviderSwitchingViaHandoff"] != true
     }
 }
 
@@ -499,7 +516,7 @@ impl Session {
         let Some((thread, kind, fields)) = command else {
             return done(cx);
         };
-        let failure = Some("Could not send queued message");
+        let failure = Some(t("Could not send queued message"));
         self.queue_command(kind, &thread, fields, failure, cx, done);
     }
 
@@ -631,9 +648,10 @@ impl Session {
             attachments: Vec::new(),
             reply: None,
             fresh: false,
+            compact: false,
             delivery: Delivery::Auto,
         };
-        self.send(message, None, cx);
+        self.send(message, None, Intent::Foreground, cx);
     }
 
     /// `interruptThreadTurn` with nothing running: ends the last run's background work, or the
@@ -703,7 +721,7 @@ impl Session {
             fields,
             cx,
             move |this, error, cx| {
-                let failure = "Could not save the edited queued message.";
+                let failure = t("Could not save the edited queued message.");
                 done(this, error.map(|_| failure.into()), cx);
             },
         );

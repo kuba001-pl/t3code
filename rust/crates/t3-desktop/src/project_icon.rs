@@ -14,9 +14,9 @@ use gpui_kit::{
 use serde_json::Value;
 use t3_client::t3_protocol::shell::ProjectShell;
 
-use crate::prefs::mono_font;
+use crate::i18n::t;
+use crate::prefs::{dp, font_features, letter_spacing, mono_font};
 use crate::theme::Theme;
-use crate::ui::icon;
 
 thread_local! {
     /// Loaded favicons by `getProjectFaviconResourceKey` (root and chosen path); `None` once the
@@ -49,6 +49,11 @@ pub fn favicon_known(key: &str) -> bool {
     FAVICONS.with(|cache| cache.borrow().contains_key(key))
 }
 
+/// A picture kept under its own key (`ProjectFaviconThumbnail`).
+pub fn picture(key: &str) -> Option<Arc<gpui_kit::Image>> {
+    FAVICONS.with(|cache| Some(cache.borrow().get(key)?.as_ref()?.image.clone()))
+}
+
 pub fn set_favicon(key: String, image: Option<Favicon>) {
     FAVICONS.with(|cache| cache.borrow_mut().insert(key, image));
 }
@@ -79,6 +84,33 @@ const COLORS: &[(&str, u32, u32)] = &[
     ("rose", 0xec_00_3f, 0xff_63_7e),
 ];
 
+/// `PROJECT_ICON_COLORS`: each colour's name and its swatch (`-500`).
+pub const SWATCHES: [(&str, u32); 18] = [
+    ("gray", 0x6a_72_82),
+    ("red", 0xfb_2c_36),
+    ("orange", 0xff_69_00),
+    ("amber", 0xfe_9a_00),
+    ("yellow", 0xf0_b1_00),
+    ("lime", 0x7c_cf_00),
+    ("green", 0x00_c9_50),
+    ("emerald", 0x00_bc_7d),
+    ("teal", 0x00_bb_a7),
+    ("cyan", 0x00_b8_db),
+    ("sky", 0x00_a6_f4),
+    ("blue", 0x2b_7f_ff),
+    ("indigo", 0x61_5f_ff),
+    ("violet", 0x8e_51_ff),
+    ("purple", 0xad_46_ff),
+    ("fuchsia", 0xe1_2a_fb),
+    ("pink", 0xf6_33_9a),
+    ("rose", 0xff_20_56),
+];
+
+/// The colour a name stands for (`deriveProjectIdentity`).
+pub fn color_name(title: &str) -> &'static str {
+    COLORS[color_index(title)].0
+}
+
 /// `projectColor`: a 31-multiplier hash of the lowercased name over the palette.
 pub fn color_index(name: &str) -> usize {
     let seed = name.trim().to_lowercase();
@@ -100,7 +132,7 @@ pub fn monogram(name: &str) -> String {
         .map(|word| word.chars().collect())
         .collect();
     let Some(first_word) = words.first() else {
-        return "PR".into();
+        return t("PR").into();
     };
     let first = first_word[0];
     let second = first_word[1..]
@@ -112,7 +144,7 @@ pub fn monogram(name: &str) -> String {
     first.to_uppercase().chain(second.to_uppercase()).collect()
 }
 
-fn palette(name: &str, theme: &Theme) -> Hsla {
+pub fn palette(name: &str, theme: &Theme) -> Hsla {
     let (_, light, dark) = COLORS
         .iter()
         .find(|(color, _, _)| *color == name)
@@ -146,18 +178,32 @@ pub fn project_icon_with(
         }
     };
     let chosen = project.and_then(|project| project.extra.get("projectIcon"));
-    if let Some(Value::Object(chosen)) = chosen
-        && chosen.get("kind").and_then(Value::as_str) == Some("lucide")
-        && let Some(name) = chosen.get("name").and_then(Value::as_str)
-    {
-        let color = palette(
-            chosen
-                .get("color")
-                .and_then(Value::as_str)
-                .unwrap_or("gray"),
-            theme,
-        );
-        return icon(name, size, tone(color)).into_any_element();
+    let text = |key: &str| chosen.and_then(|chosen| chosen[key].as_str());
+    let color = || palette(text("color").unwrap_or("gray"), theme);
+    match text("kind") {
+        Some("lucide") => {
+            let name = text("name").filter(|name| crate::lucide::exists(name));
+            return lucide(name.unwrap_or("folder-code"), size, tone(color()));
+        }
+        Some("emoji") => {
+            // `text-[length:80cqh]`.
+            return div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(size)
+                .text_size(size * 0.8)
+                .line_height(size)
+                .when(dimmed, |mark| mark.opacity(0.4))
+                .child(text("emoji").unwrap_or_default().to_owned())
+                .into_any_element();
+        }
+        Some("monogram") => {
+            let letters = text("text").unwrap_or_default().to_owned();
+            return tile(letters, color(), size, dimmed);
+        }
+        _ => {}
     }
     // `ProjectFaviconImage`: `size-3.5 rounded-[25%] object-contain`.
     if let Some(favicon) = project.and_then(favicon) {
@@ -174,12 +220,29 @@ pub fn project_icon_with(
             .into_any_element();
     }
     let color = palette(COLORS[color_index(title)].0, theme);
+    tile(monogram(title), color, size, dimmed)
+}
+
+pub fn lucide(name: &str, size: Pixels, color: Hsla) -> AnyElement {
+    gpui_kit::svg()
+        .path(format!("{}{name}", crate::lucide::PREFIX))
+        .size(size)
+        .flex_none()
+        .text_color(color)
+        .into_any_element()
+}
+
+/// `ProjectMonogram`.
+pub fn tile(text: String, color: Hsla, size: Pixels, dimmed: bool) -> AnyElement {
     let (tile, color) = if dimmed {
-        (tone(color.opacity(0.14)), tone(color))
+        let gray = Hsla { s: 0., ..color };
+        (gray.opacity(0.14 * 0.4), gray.opacity(0.4))
     } else {
         (color.opacity(0.14), color)
     };
-    let text = monogram(title);
+    // The web stretches two letters over 12 of the tile's 16 units (`textLength`); here the rest
+    // of that width goes between them, and before the first what the last one has behind it.
+    let two = text.chars().nth(1).is_some();
     div()
         .flex()
         .flex_none()
@@ -193,12 +256,18 @@ pub fn project_icon_with(
         .font_weight(FontWeight::BOLD)
         .text_size(size * (8.25 / 16.))
         .line_height(size)
+        .when(two, |tile| {
+            tile.pl(size * (1.05 / 16.))
+                .font_features(font_features(&[letter_spacing(1.05 / 8.25)]))
+        })
         .child(text)
         .into_any_element()
 }
 
 /// `px(16.)` re-exported for callers that only need the default size.
-pub const ICON_SIZE: Pixels = px(16.);
+pub fn icon_size() -> Pixels {
+    dp(16.)
+}
 
 #[cfg(test)]
 mod tests {

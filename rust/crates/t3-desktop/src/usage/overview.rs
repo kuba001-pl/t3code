@@ -14,6 +14,8 @@ use super::{
     provider_mark, tabular,
 };
 use crate::dialog;
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::theme_palette::mix_oklab;
 use crate::ui::{Tipped as _, icon, text_width};
@@ -30,12 +32,12 @@ fn ink(percent: f64, theme: &Theme) -> Hsla {
 
 fn cost_types([input, read, write, output, other]: [f64; 5], theme: &Theme) -> Vec<Segment> {
     vec![
-        ("Input", input, ink(60., theme)),
-        ("Cache read", read, ink(30., theme)),
-        ("Cache write", write, ink(72., theme)),
-        ("Output", output, ink(100., theme)),
+        (t("Input"), input, ink(60., theme)),
+        (t("Cache read"), read, ink(30., theme)),
+        (t("Cache write"), write, ink(72., theme)),
+        (t("Output"), output, ink(100., theme)),
         (
-            "Other",
+            t("Other"),
             if other >= 0.005 { other } else { 0. },
             ink(44., theme),
         ),
@@ -44,10 +46,10 @@ fn cost_types([input, read, write, output, other]: [f64; 5], theme: &Theme) -> V
 
 fn token_types(tokens: Tokens, theme: &Theme) -> Vec<Segment> {
     vec![
-        ("Input", tokens.input, ink(60., theme)),
-        ("Cache read", tokens.cached, ink(30., theme)),
-        ("Cache write", tokens.written, ink(72., theme)),
-        ("Output", tokens.output, ink(100., theme)),
+        (t("Input"), tokens.input, ink(60., theme)),
+        (t("Cache read"), tokens.cached, ink(30., theme)),
+        (t("Cache write"), tokens.written, ink(72., theme)),
+        (t("Output"), tokens.output, ink(100., theme)),
     ]
 }
 
@@ -77,9 +79,9 @@ fn share_bar(
                 .h_full()
                 .min_w_1()
                 .flex_basis(px(0.))
-                .rounded(px(2.))
-                .when(index == 0, |part| part.rounded_l(px(4.)))
-                .when(index == last, |part| part.rounded_r(px(4.)))
+                .rounded(dp(2.))
+                .when(index == 0, |part| part.rounded_l(dp(4.)))
+                .when(index == last, |part| part.rounded_r(dp(4.)))
                 .bg(*color)
                 .tip(format!(
                     "{name} · {} · {}",
@@ -93,8 +95,8 @@ fn share_bar(
         div()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .child(div().size_2().rounded(px(2.)).bg(*color))
+            .gap(dp(6.))
+            .child(div().size_2().rounded(dp(2.)).bg(*color))
             .child(div().text_color(theme.muted_foreground).child(*name))
             .child(
                 tabular(div())
@@ -114,9 +116,9 @@ fn share_bar(
             .flex()
             .flex_col()
             .min_w_0()
-            .gap(px(10.))
+            .gap(dp(10.))
             .child(head)
-            .child(div().flex().h_2().gap(px(2.)).children(parts))
+            .child(div().flex().h_2().gap(dp(2.)).children(parts))
             .child(
                 div()
                     .flex()
@@ -124,7 +126,7 @@ fn share_bar(
                     .gap_x_4()
                     .gap_y_1()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .children(legend),
             ),
     )
@@ -137,23 +139,33 @@ fn speed_bar(usage: &Usage, theme: &Theme) -> Option<Div> {
         return None;
     }
     let segments = vec![
-        ("Standard", standard, ink(34., theme)),
-        ("Fast", fast, ink(66., theme)),
-        ("Ultrafast", ultrafast, ink(100., theme)),
+        (t("Standard"), standard, ink(34., theme)),
+        (t("Fast"), fast, ink(66., theme)),
+        (t("Ultrafast"), ultrafast, ink(100., theme)),
     ];
     let premium = div()
         .flex()
-        .gap(px(3.))
+        .gap(dp(3.))
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(theme.muted_foreground)
-        .child("Premium")
+        .child(
+            crate::i18n::around(tr_pieces!("Premium {}", _ = ""))[0]
+                .trim_end()
+                .to_owned(),
+        )
         .child(
             tabular(div())
                 .text_color(theme.foreground)
                 .child(format::usd(usage.speed_premium)),
         );
-    share_bar("Cost by speed", segments, format::usd, Some(premium), theme)
+    share_bar(
+        t("Cost by speed"),
+        segments,
+        format::usd,
+        Some(premium),
+        theme,
+    )
 }
 
 /// `columns` equal columns, `gap` apart, over as many rows as it takes.
@@ -178,8 +190,12 @@ fn grid(cells: Vec<AnyElement>, columns: usize, gap: (f32, f32)) -> Div {
 }
 
 fn counted(count: f64, one: &str) -> String {
-    let plural = if count.round() == 1. { "" } else { "s" };
-    format!("{} {one}{plural}", format::count(count))
+    crate::i18n::counted_as(
+        count.round() as usize,
+        &format::count(count),
+        &format!("{{n}} {one}"),
+        &format!("{{n}} {one}s"),
+    )
 }
 
 /// `figureClass`.
@@ -190,7 +206,7 @@ fn dimmed<E: Styled>(element: E, dim: bool) -> E {
 /// The widest of `texts` in `text-sm`, as a table column has it.
 fn column<'a>(texts: impl Iterator<Item = &'a str>, window: &Window) -> f32 {
     texts
-        .map(|text| f32::from(text_width(text, px(14.), window)).ceil())
+        .map(|text| f32::from(text_width(text, dp(14.), window)).ceil())
         .fold(0., f32::max)
 }
 
@@ -219,7 +235,7 @@ impl UsageView {
             div()
                 .mb_4()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(message)
         });
@@ -237,10 +253,10 @@ impl UsageView {
         }
         .render(self.hover.as_ref(), theme, window, cx);
         let title = match (shown.range.hourly(), cost) {
-            (true, false) => "Hourly processed tokens",
-            (true, true) => "Hourly cost",
-            (false, false) => "Daily processed tokens",
-            (false, true) => "Daily cost",
+            (true, false) => t("Hourly processed tokens"),
+            (true, true) => t("Hourly cost"),
+            (false, false) => t("Daily processed tokens"),
+            (false, true) => t("Daily cost"),
         };
         let chart = div()
             .flex()
@@ -255,7 +271,7 @@ impl UsageView {
             div()
                 .flex()
                 .gap_6()
-                .child(figures.flex_none().w(px(288.)))
+                .child(figures.flex_none().w(dp(288.)))
                 .child(chart)
         } else {
             div()
@@ -268,13 +284,13 @@ impl UsageView {
         let partial = loading.partial();
         let shares: Vec<AnyElement> = if cost {
             let types = cost_types(usage.cost_by_type, theme);
-            let types = share_bar("Cost by type", types, format::usd, None, theme);
+            let types = share_bar(t("Cost by type"), types, format::usd, None, theme);
             (types.into_iter().chain(speed_bar(usage, theme)))
                 .map(IntoElement::into_any_element)
                 .collect()
         } else {
             let types = token_types(usage.tokens, theme);
-            (share_bar("Tokens by type", types, format::tokens, None, theme).into_iter())
+            (share_bar(t("Tokens by type"), types, format::tokens, None, theme).into_iter())
                 .map(IntoElement::into_any_element)
                 .collect()
         };
@@ -305,10 +321,14 @@ impl UsageView {
         let Some(shown) = &self.shown else {
             return div();
         };
-        let period = if shown.range.hourly() { "Hour" } else { "Day" };
+        let period = if shown.range.hourly() {
+            t("Hour")
+        } else {
+            t("Day")
+        };
         let toggle = segmented(
             [
-                ("usage-by-model", "Model", false),
+                ("usage-by-model", t("Model"), false),
                 ("usage-by-time", period, true),
             ]
             .into_iter()
@@ -349,7 +369,7 @@ impl UsageView {
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .child(heading("Breakdown"))
+                    .child(heading(t("Breakdown")))
                     .child(toggle),
             )
             .child(table)
@@ -378,7 +398,7 @@ impl UsageView {
                 let unknown = model.cost_unknown();
                 [
                     if unknown {
-                        "Unpriced".to_owned()
+                        t("Unpriced").to_owned()
                     } else {
                         format::usd(model.sum.cost)
                     },
@@ -392,16 +412,20 @@ impl UsageView {
             })
             .collect();
         let wide = f32::from(window.viewport_size().width) >= 640.;
-        let heads = ["Cost", "Share", "Tokens"];
+        let heads = [
+            t("Cost"),
+            crate::i18n::meaning(0xfc41_173b_cd74_95a4, "Share"),
+            t("Tokens"),
+        ];
         let widths: [f32; 3] = std::array::from_fn(|at| {
-            let head = f32::from(text_width(heads[at], px(12.), window)).ceil();
+            let head = f32::from(text_width(heads[at], dp(12.), window)).ceil();
             let end = if at == 2 { 8. } else { 0. };
             let cells = column(cells.iter().map(|cells| &*cells[at]), window);
             24. + head.max(cells) + end
         });
         let count = models.len().to_string();
         let number = 20.
-            + f32::from(text_width(&count, px(12.), window))
+            + f32::from(text_width(&count, dp(12.), window))
                 .ceil()
                 .max(8.);
         let end = |at: usize| {
@@ -419,10 +443,10 @@ impl UsageView {
             .border_b_1()
             .border_color(theme.border)
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .text_color(muted)
             .child(div().flex_none().w(px(number)).pl_2().child("#"))
-            .child(div().flex_1().child("Model"))
+            .child(div().flex_1().child(t("Model")))
             .children(
                 (0..3)
                     .filter(|at| shows(*at))
@@ -436,7 +460,7 @@ impl UsageView {
         let rows = rows.map(|(index, (model, cells))| {
             let value = model.sum.of(cost);
             let bar = (value > 0. && peak > 0.).then(|| {
-                div().mt(px(6.)).h(px(2.)).max_w(px(192.)).child(
+                div().mt(dp(6.)).h(dp(2.)).max_w(dp(192.)).child(
                     div()
                         .h_full()
                         .rounded_full()
@@ -455,7 +479,7 @@ impl UsageView {
                 .border_b_1()
                 .border_color(theme.border.opacity(0.5))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(muted)
                 .cursor_pointer()
                 .tab_index(0)
@@ -473,7 +497,7 @@ impl UsageView {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .py(px(10.))
+                        .py(dp(10.))
                         .child(
                             div()
                                 .flex()
@@ -535,33 +559,33 @@ impl UsageView {
         let unknown = model.cost_unknown();
         let mut stats = vec![
             (
-                "Cost",
+                t("Cost"),
                 if unknown {
-                    "Unpriced".to_owned()
+                    t("Unpriced").to_owned()
                 } else {
                     format::usd(model.sum.cost)
                 },
             ),
-            ("Tokens", format::tokens(model.sum.tokens)),
+            (t("Tokens"), format::tokens(model.sum.tokens)),
         ];
-        stats.extend((model.per_million()).map(|price| ("Per 1M tokens", format::usd(price))));
-        stats.extend((model.cache_hits()).map(|share| ("Cache hit", format::percent(share))));
+        stats.extend((model.per_million()).map(|price| (t("Per 1M tokens"), format::usd(price))));
+        stats.extend((model.cache_hits()).map(|share| (t("Cache hit"), format::percent(share))));
         let stats = stats.into_iter().map(|(label, value)| {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.))
+                .gap(dp(2.))
                 .child(
                     div()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(muted)
                         .child(label),
                 )
                 .child(
                     div()
-                        .text_size(px(24.))
-                        .line_height(px(32.))
+                        .text_size(dp(24.))
+                        .line_height(dp(32.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(value),
                 )
@@ -581,10 +605,10 @@ impl UsageView {
         let types = cost_types(open.usage.cost_by_type, theme);
         let bars = [
             (!unknown)
-                .then(|| share_bar("Cost by type", types, format::usd, None, theme))
+                .then(|| share_bar(t("Cost by type"), types, format::usd, None, theme))
                 .flatten(),
             share_bar(
-                "Tokens by type",
+                t("Tokens by type"),
                 token_types(model.tokens, theme),
                 format::tokens,
                 None,
@@ -613,14 +637,13 @@ impl UsageView {
             label.to_owned()
         } else {
             let share = format::percent(shown.usage.share(model.sum, true));
-            format!("{label} · {share} of cost")
+            format!("{label} · {}", tr!("{share} of cost", share))
         };
         let footer = (model.unpriced_tokens > 0.).then(|| {
-            let one = model.unpriced_tokens.round() == 1.;
-            let note = format!(
-                "{} {} no known price",
-                format::tokens(model.unpriced_tokens),
-                if one { "token has" } else { "tokens have" }
+            let note = tr!(
+                "{tokens} tokens have no known price",
+                n = model.unpriced_tokens.round(),
+                tokens = format::tokens(model.unpriced_tokens)
             );
             let name = open.name.clone();
             dialog::bare_footer()
@@ -628,15 +651,21 @@ impl UsageView {
                     div()
                         .flex_1()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(muted)
                         .child(note),
                 )
                 .child(
-                    dialog::submit_button(false, "Set price", false, &self.limits.stops[0], theme)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_prices(Some(name.clone()), window, cx);
-                        })),
+                    dialog::submit_button(
+                        false,
+                        t("Set price"),
+                        false,
+                        &self.limits.stops[0],
+                        theme,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_prices(Some(name.clone()), window, cx);
+                    })),
                 )
         });
         let view = cx.weak_entity();
@@ -693,8 +722,8 @@ fn figures(usage: &Usage, active: &[String], loading: &Loading, cost: bool, them
         let share = format::percent(usage.unpriced_share);
         div()
             .id("usage-unpriced")
-            .child(icon("info", px(12.), muted))
-            .tip(format!("API estimate excludes {share} unpriced records."))
+            .child(icon("info", dp(12.), muted))
+            .tip(tr!("API estimate excludes {} unpriced records.", _ = share))
     });
     let mut ranked: Vec<(&String, Sum, f64)> = (active.iter())
         .map(|kind| {
@@ -710,14 +739,18 @@ fn figures(usage: &Usage, active: &[String], loading: &Loading, cost: bool, them
         let awaits = dim && sum.tokens <= 0. && sum.cost <= 0.;
         let share = format::percent(usage.share(sum, cost));
         let line = if cost {
-            let one = sum.tokens.round() == 1.;
-            format!(
-                "{share} of cost · {} token{}",
-                format::tokens(sum.tokens),
-                if one { "" } else { "s" }
+            tr!(
+                "{share} of cost · {tokens} tokens",
+                share,
+                n = sum.tokens.round(),
+                tokens = format::tokens(sum.tokens)
             )
         } else {
-            format!("{share} of tokens · {}", format::usd(sum.cost))
+            tr!(
+                "{share} of tokens · {cost}",
+                share,
+                cost = format::usd(sum.cost)
+            )
         };
         let quiet = |text: Div| dimmed(text, dim).when(awaits, Styled::invisible);
         div()
@@ -731,9 +764,9 @@ fn figures(usage: &Usage, active: &[String], loading: &Loading, cost: bool, them
                     .justify_between()
                     .gap_4()
                     // The smaller session count hangs below the name's line.
-                    .h(px(21.))
+                    .h(dp(21.))
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .child(
                         div()
                             .flex()
@@ -753,13 +786,13 @@ fn figures(usage: &Usage, active: &[String], loading: &Loading, cost: bool, them
                                     .flex()
                                     .min_w_0()
                                     .items_baseline()
-                                    .gap(px(6.))
+                                    .gap(dp(6.))
                                     .child(div().min_w_0().truncate().child(provider(kind).0))
                                     .child(quiet(
                                         tabular(div())
                                             .flex_none()
-                                            .text_size(px(11.))
-                                            .line_height(px(16.))
+                                            .text_size(dp(11.))
+                                            .line_height(dp(16.))
                                             .text_color(muted)
                                             .child(counted(sessions, "session")),
                                     )),
@@ -775,7 +808,7 @@ fn figures(usage: &Usage, active: &[String], loading: &Loading, cost: bool, them
             .child(quiet(
                 div()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(muted)
                     .child(line),
             ))
@@ -792,8 +825,8 @@ fn figures(usage: &Usage, active: &[String], loading: &Loading, cost: bool, them
                 .gap_1()
                 .child(
                     dimmed(tabular(div()), partial)
-                        .text_size(px(36.))
-                        .line_height(px(40.))
+                        .text_size(dp(36.))
+                        .line_height(dp(40.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(value(usage.sum)),
                 )
@@ -802,7 +835,7 @@ fn figures(usage: &Usage, active: &[String], loading: &Loading, cost: bool, them
                         .flex()
                         .items_center()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(muted)
                         .child(dimmed(div(), partial).child(counted(usage.sessions, "session")))
                         .when(cost, |line| line.child("\u{a0}· API estimate"))
@@ -815,16 +848,16 @@ fn figures(usage: &Usage, active: &[String], loading: &Loading, cost: bool, them
 fn totals(usage: &Usage, partial: bool, viewport: f32, theme: &Theme) -> Div {
     let tokens = usage.tokens;
     let cells = [
-        ("Processed tokens", format::tokens(usage.sum.tokens)),
-        ("Cached input", format::tokens(tokens.cached)),
-        ("Uncached input", format::tokens(tokens.input)),
-        ("Output", format::tokens(tokens.output)),
-        ("Cache savings", format::usd(usage.cache_savings)),
+        (t("Processed tokens"), format::tokens(usage.sum.tokens)),
+        (t("Cached input"), format::tokens(tokens.cached)),
+        (t("Uncached input"), format::tokens(tokens.input)),
+        (t("Output"), format::tokens(tokens.output)),
+        (t("Cache savings"), format::usd(usage.cache_savings)),
     ];
     let cells = cells.into_iter().map(|(label, value)| {
         let value = dimmed(tabular(div()), partial)
             .text_base()
-            .line_height(px(24.))
+            .line_height(dp(24.))
             .font_weight(FontWeight::MEDIUM)
             .child(value);
         figure(label, value, theme)
@@ -836,11 +869,11 @@ fn figure(label: &'static str, value: impl IntoElement, theme: &Theme) -> AnyEle
     div()
         .flex()
         .flex_col()
-        .gap(px(2.))
+        .gap(dp(2.))
         .child(
             div()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .child(label),
         )
@@ -854,7 +887,7 @@ fn total_section(cells: Vec<AnyElement>, viewport: f32) -> Div {
         .flex()
         .flex_col()
         .gap_2()
-        .child(heading("Totals"))
+        .child(heading(t("Totals")))
         .child(grid(cells, columns, (24., 16.)).py_1())
 }
 
@@ -887,11 +920,11 @@ fn time_table(
         })
         .collect();
     let mut heads: Vec<&str> = active.iter().map(|kind| provider(kind).0).collect();
-    heads.extend(["Total", "Tokens"]);
+    heads.extend([t("Total"), t("Tokens")]);
     let last = heads.len() - 1;
     let natural: Vec<f32> = (heads.iter().enumerate())
         .map(|(at, head)| {
-            let head = f32::from(text_width(head, px(12.), window)).ceil();
+            let head = f32::from(text_width(head, dp(12.), window)).ceil();
             let cells = column(rows.iter().map(|(_, cells)| &*cells[at]), window);
             16. + head.max(cells) + if at == last { 8. } else { 0. }
         })
@@ -912,15 +945,13 @@ fn time_table(
     let head = line()
         .border_color(theme.border)
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(muted)
-        .child(
-            div()
-                .flex_none()
-                .w(px(first))
-                .pl_2()
-                .child(if hourly { "Hour" } else { "Day" }),
-        )
+        .child(div().flex_none().w(px(first)).pl_2().child(if hourly {
+            t("Hour")
+        } else {
+            t("Day")
+        }))
         .children(
             heads
                 .iter()
@@ -945,7 +976,7 @@ fn time_table(
         tabular(line())
             .border_color(theme.border.opacity(0.5))
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .hover(move |style| style.bg(hover))
             .child(div().flex_none().w(px(first)).pl_2().child(name))
             .children(cells)
@@ -969,9 +1000,9 @@ fn empty_row(theme: &Theme) -> Div {
         .justify_center()
         .py_6()
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(theme.muted_foreground)
-        .child("No activity in this window.")
+        .child(t("No activity in this window."))
 }
 
 /// `UsageSkeleton`.
@@ -982,7 +1013,7 @@ pub(super) fn skeleton(theme: &Theme) -> AnyElement {
             .flex_none()
             .w(px(width))
             .h(px(height))
-            .rounded(px(4.))
+            .rounded(dp(4.))
             .bg(fill)
     };
     let rows = PROVIDERS.iter().map(|_| {
@@ -993,7 +1024,7 @@ pub(super) fn skeleton(theme: &Theme) -> AnyElement {
             .child(
                 div()
                     .flex()
-                    .h(px(20.))
+                    .h(dp(20.))
                     .items_center()
                     .justify_between()
                     .child(
@@ -1010,11 +1041,11 @@ pub(super) fn skeleton(theme: &Theme) -> AnyElement {
             .child(bone(144., 16.))
     });
     let labels = [
-        "Processed tokens",
-        "Cached input",
-        "Uncached input",
-        "Output",
-        "Cache savings",
+        t("Processed tokens"),
+        t("Cached input"),
+        t("Uncached input"),
+        t("Output"),
+        t("Cache savings"),
     ];
     let cells = labels.map(|label| figure(label, bone(64., 24.), theme));
     div()
@@ -1030,7 +1061,7 @@ pub(super) fn skeleton(theme: &Theme) -> AnyElement {
                         .flex()
                         .flex_none()
                         .flex_col()
-                        .w(px(288.))
+                        .w(dp(288.))
                         .gap_5()
                         .child(
                             div()
@@ -1054,9 +1085,9 @@ pub(super) fn skeleton(theme: &Theme) -> AnyElement {
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .pl(px(64.))
-                                .child(div().h(px(224.)).rounded(px(4.)).bg(fill))
-                                .child(div().h_4().rounded(px(4.)).bg(fill)),
+                                .pl(dp(64.))
+                                .child(div().h(dp(224.)).rounded(dp(4.)).bg(fill))
+                                .child(div().h_4().rounded(dp(4.)).bg(fill)),
                         ),
                 ),
         )
@@ -1065,9 +1096,9 @@ pub(super) fn skeleton(theme: &Theme) -> AnyElement {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(10.))
+                .gap(dp(10.))
                 .child(bone(112., 20.))
-                .child(div().w(relative(0.475)).h_2().rounded(px(4.)).bg(fill))
+                .child(div().w(relative(0.475)).h_2().rounded(dp(4.)).bg(fill))
                 .child(bone(288., 16.)),
         )
         .child(
@@ -1080,10 +1111,10 @@ pub(super) fn skeleton(theme: &Theme) -> AnyElement {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(heading("Breakdown"))
-                        .child(bone(112., 28.).rounded(px(8.))),
+                        .child(heading(t("Breakdown")))
+                        .child(bone(112., 28.).rounded(dp(8.))),
                 )
-                .child(div().h(px(176.)).rounded(px(4.)).bg(fill)),
+                .child(div().h(dp(176.)).rounded(dp(4.)).bg(fill)),
         )
         .into_any_element()
 }

@@ -8,6 +8,8 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, Page, SettingsView, page_section, title};
 use crate::theme::Theme;
@@ -37,16 +39,15 @@ fn skipped_runs(
     let mixed = view.mixed(KEY, cx);
     let kept = view.value(KEY, cx).as_u64().unwrap_or_default();
     let (shown, placeholder) = if mixed {
-        (String::new(), "Mixed")
+        (String::new(), t("Mixed"))
     } else {
         (kept.to_string(), "")
     };
     let id = "workflow-skipped-runs";
-    let field = view.text_field(
+    let field = view.unframed_field(
         id,
         &shown,
         placeholder,
-        Some(96.),
         window,
         cx,
         move |this, text, cx| match text.trim().parse::<u64>() {
@@ -57,10 +58,59 @@ fn skipped_runs(
         },
     );
     Row::new(title(id))
-        .description("How many skipped runs each workflow keeps in its history. Older skipped runs are deleted; runs that did something are always kept.")
+        .description(t("How many skipped runs each workflow keeps in its history. Older skipped runs are deleted; runs that did something are always kept."))
         .reset(view.reset_for(id, KEY, theme, cx))
-        .control(field)
+        .control(
+            widgets::field(theme, Some(96.))
+                .child(div().flex_1().min_w_0().child(field.text_center())),
+        )
         .render(theme)
+}
+
+/// `AgentFeedbackRow`: only where every machine in scope honors it.
+fn agent_feedback(
+    view: &SettingsView,
+    theme: &Theme,
+    cx: &mut Context<SettingsView>,
+) -> Option<AnyElement> {
+    const ID: &str = "agent-feedback";
+    const KEY: &str = "agentFeedback";
+    if view.targets(cx).is_empty()
+        || !view.project_scope(cx).is_empty()
+        || !super::storage::supported(view, KEY, cx)
+    {
+        return None;
+    }
+    let mixed = view.mixed(KEY, cx);
+    let mode = view.value(KEY, cx)["mode"].clone();
+    let about = if mixed {
+        t("The selected machines use different agent feedback modes.")
+    } else {
+        match mode.as_str() {
+            Some("on-request") => t(
+                "When you ask, agents show you a short report about T3 Code and send it to the T3 team if you approve.",
+            ),
+            Some("auto") => t(
+                "Agents also report T3 Code problems they hit on their own, such as a T3 tool that failed.",
+            ),
+            _ => t("Agents send no feedback to the T3 team."),
+        }
+    };
+    let current = if mixed { t("Mixed").into() } else { mode };
+    let modes = super::choices(&[
+        ("off", "Off"),
+        ("on-request", "When I ask"),
+        ("auto", "Automatic"),
+    ]);
+    let select = view.select(ID, &current, modes, 160., theme, cx, |this, mode, cx| {
+        this.update(vec![(KEY, serde_json::json!({ "mode": mode }))], cx);
+    });
+    let row = Row::new(title(ID))
+        .description(about)
+        .reset(view.reset_for(ID, KEY, theme, cx))
+        .control(select)
+        .render(theme);
+    Some(row)
 }
 
 pub fn labs(
@@ -69,34 +119,58 @@ pub fn labs(
     window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
-    let access = link("labs-access-link", "Sharing & access", theme)
+    let access = link("labs-access-link", t("Sharing & access"), theme)
         .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Access, cx)));
-    let guest = widgets::with_link(
-        "Share a thread with a guest who watches it live in a browser and sends messages you approve. Needs T3 Connect: sign in and link this machine in ",
-        access,
-        ". Turning it off stops every guest link.",
-    );
-    let devices = link("labs-devices-link", "Devices", theme)
+    let [guest_before, _, guest_after] = crate::i18n::around(tr_pieces!(
+        "Share a thread with a guest who watches it live in a browser and sends messages you approve. Needs T3 Connect: sign in and link this machine in Sharing & access. Turning it off stops every guest link."
+    ));
+    let guest = widgets::with_link(&guest_before, access, &guest_after);
+    let devices = link("labs-devices-link", t("Devices"), theme)
         .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Devices, cx)));
-    let simlock = widgets::with_link(
-        "Let the Device panel lease simulators and emulators from your own pool, added in ",
-        devices,
-        ". An alpha that may change or break. T3 Code never installs Simlock.",
+    let pool = link("labs-simlock-link", "Simlock", theme)
+        .on_click(|_, _, cx| cx.open_url("https://incubator.callstack.com/simlock/"));
+    let (mut pool, mut devices) = (Some(pool), Some(devices));
+    let simlock = tr_pieces!(
+        "Let the Device panel lease simulators and emulators from your own Simlock pool, added in Devices. An alpha that may change or break. T3 Code never installs Simlock."
     );
+    let simlock = widgets::with_links(simlock.into_iter().map(|piece| {
+        let link = match piece.mark {
+            Some(1) => pool.take(),
+            Some(2) => devices.take(),
+            _ => None,
+        };
+        link.map_or(widgets::Part::Words(piece.text), |link| {
+            widgets::Part::Link(link.into_any_element())
+        })
+    }));
     let skipped_runs = view
         .bool("workflowsEnabled", cx)
         .then(|| skipped_runs(view, theme, window, cx));
-    let mut beta = vec![
-        view.switch_row(
-            "boring-sidebar",
-            "Group sidebar threads into project folders. Pinned threads stay on top, and Snoozed and Settled stay below the folders.",
-            "boringSidebarEnabled",
+    let folders = view.bool("boringSidebarEnabled", cx).then(|| {
+        view.switch_settings(
+            "boring-sidebar-multiline",
+            t("Show folder threads on two lines: the title, then the items you place on the sidebar thread card in Appearance."),
+            "boringSidebarMultilineRows",
             theme,
             cx,
-        ),
+        )
+    });
+    let sidebar = view.switch_settings(
+        "boring-sidebar",
+        t("Group sidebar threads into project folders. Pinned threads stay on top, and Snoozed and Settled stay below the folders."),
+        "boringSidebarEnabled",
+        theme,
+        cx,
+    );
+    let sidebar = match folders {
+        Some(folders) => sidebar.with_nested(folders, theme),
+        None => sidebar,
+    };
+    let mut beta = vec![
+        sidebar.render(theme),
         view.switch_row(
             "thread-groups",
-            "Keep this machine's related threads together in the sidebar, with threads from other projects and machines. Its agents can read and change groups. Turn it on for each machine. While off, its threads keep their groups but nothing shows them.",
+            t("Keep this machine's related threads together in the sidebar, with threads from other projects and machines. Its agents can read and change groups. Turn it on for each machine. While off, its threads keep their groups but nothing shows them."),
             "threadGroupsEnabled",
             theme,
             cx,
@@ -104,7 +178,7 @@ pub fn labs(
         view.switch_row("guest-links", guest, "guestSharingEnabled", theme, cx),
         view.switch_row(
             "workflows-beta",
-            "Run multi-step workflows from files in the workflows folder of this server's T3 home. Open them from the command palette. While off, nothing in that folder runs; runs wait until it is on again.",
+            t("Run multi-step workflows from files in the workflows folder of this server's T3 home. Open them from the command palette. While off, nothing in that folder runs; runs wait until it is on again."),
             "workflowsEnabled",
             theme,
             cx,
@@ -114,14 +188,14 @@ pub fn labs(
     beta.extend([
         view.switch_row(
             "background-compaction-beta",
-            "Prepare context while the agent works with Codex, Claude, Pi, OpenCode 1.x. In Codex tests, pauses fell from 7–8 seconds to about 20 ms. Codex requires remote compaction v2 and applies changes on the next turn.",
+            tr!("Prepare context while the agent works with {providers}. In Codex tests, pauses fell from 7–8 seconds to about 20 ms. Codex requires remote compaction v2 and applies changes on the next turn.", providers = "Codex, Claude, Pi, OpenCode 1.x"),
             "backgroundCompactionEnabled",
             theme,
             cx,
         ),
         view.switch_row(
             "mcp-gateway-beta",
-            "Agents reach HTTP MCP servers through T3 Code, which signs them in and keeps the sign-in out of the agent's config. Servers signed in elsewhere sign in again here. Open threads switch over when their agent restarts.",
+            t("Agents reach HTTP MCP servers through T3 Code, which signs them in and keeps the sign-in out of the agent's config. Servers signed in elsewhere sign in again here. Open threads switch over when their agent restarts."),
             "mcpGatewayEnabled",
             theme,
             cx,
@@ -135,7 +209,8 @@ pub fn labs(
             cx,
         ),
     ]);
-    vec![page_section("beta", "Beta", beta, theme)]
+    beta.extend(agent_feedback(view, theme, cx));
+    vec![page_section("beta", t("Beta"), beta, theme)]
 }
 
 pub fn about(
@@ -145,37 +220,36 @@ pub fn about(
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     let version = env!("CARGO_PKG_VERSION");
-    let version_title = div().flex().items_center().gap_2().child("Version").child(
-        div()
-            .id("app-version-copy")
-            .px_1()
-            .rounded(px(4.))
-            .text_size(px(11.))
-            .line_height(px(16.))
-            .font_family(crate::prefs::mono_font())
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.muted_foreground)
-            .cursor_pointer()
-            .child(version)
-            .tip("Copy version")
-            .on_click(move |_, _, cx| {
-                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(version.to_owned()));
-                crate::toast::show(
-                    crate::toast::Toast::new(crate::toast::Kind::Success, "Version copied"),
-                    cx,
-                );
-            }),
-    );
+    let version_title = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(t("Version"))
+        .child(
+            div()
+                .id("app-version-copy")
+                .text_size(dp(11.))
+                .line_height(dp(16.))
+                .font_family(crate::prefs::mono_font())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .cursor_pointer()
+                .child(version)
+                .tip(t("Copy version"))
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(version.to_owned()));
+                }),
+        );
     let open_url = |url: &'static str| {
         move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| cx.open_url(url)
     };
     let app = vec![
         Row::new("")
             .title_element(version_title)
-            .description("Current version of the application.")
+            .description(t("Current version of the application."))
             .render(theme),
         Row::new(title("mobile-app"))
-            .description("Connect to your server from your phone or tablet.")
+            .description(t("Connect to your server from your phone or tablet."))
             .control(
                 div()
                     .flex()
@@ -184,7 +258,7 @@ pub fn about(
                         view,
                         "ios",
                         "apple",
-                        "iPhone and iPad",
+                        t("iPhone and iPad"),
                         "App Store",
                         "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824",
                         theme,
@@ -203,9 +277,18 @@ pub fn about(
             )
             .render(theme),
         Row::new(title("welcome-page"))
-            .description("See your agents, import projects, and set up your phone.")
+            .description(t(
+                "See your agents, import projects, and set up your phone.",
+            ))
             .control(
-                widgets::outline_button("welcome-open", None, "Open", false, theme).on_click(
+                widgets::outline_button(
+                    "welcome-open",
+                    None,
+                    crate::i18n::meaning(0x115c_69de_3202_f664, "Open"),
+                    false,
+                    theme,
+                )
+                .on_click(
                     cx.listener(|_, _, _, cx| cx.emit(super::super::SettingsEvent::OpenWelcome)),
                 ),
             )
@@ -214,25 +297,25 @@ pub fn about(
     let legal = vec![
         Row::new(title("privacy-policy"))
             .description(
-                "How we handle your data, including the pseudonymous product usage data T3 Code collects.",
+                t("How we handle your data, including the pseudonymous product usage data T3 Code collects."),
             )
             .control(
-                widgets::outline_button("privacy-policy", None, "View policy", false, theme)
+                widgets::outline_button("privacy-policy", None, t("View policy"), false, theme)
                     .on_click(open_url("https://t3.codes/privacy-policy")),
             )
             .render(theme),
         Row::new(title("open-source-licenses"))
-            .description("Notices for dependencies, assets, and optional tools used by T3 Code.")
+            .description(t("Notices for dependencies, assets, and optional tools used by T3 Code."))
             .control(
-                widgets::outline_button("view-licenses", None, "View licenses", false, theme)
+                widgets::outline_button("view-licenses", None, t("View licenses"), false, theme)
                     .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Licenses, cx))),
             )
             .render(theme),
     ];
     let _ = view;
     vec![
-        page_section("about", "App", app, theme),
-        page_section("legal", "Legal", legal, theme),
+        page_section("about", t("App"), app, theme),
+        page_section("legal", t("Legal"), legal, theme),
     ]
 }
 
@@ -242,9 +325,9 @@ fn tile(icon_name: &'static str, heading: &str, description: &str, theme: &Theme
         .flex()
         .flex_col()
         .gap_1()
-        .w(px(204.))
-        .p(px(12.))
-        .rounded(px(12.))
+        .w(dp(204.))
+        .p(dp(12.))
+        .rounded(dp(12.))
         .border_1()
         .border_color(widgets::fade(theme.border, 0.6))
         .bg(if theme.is_dark() {
@@ -258,15 +341,15 @@ fn tile(icon_name: &'static str, heading: &str, description: &str, theme: &Theme
                 .items_center()
                 .gap_2()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.foreground)
-                .child(icon(icon_name, px(14.), theme.muted_foreground))
+                .child(icon(icon_name, dp(14.), theme.muted_foreground))
                 .child(heading.to_owned()),
         )
         .child(
             div()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .child(description.to_owned()),
         )
@@ -281,61 +364,32 @@ fn page_empty(
     tiles: Vec<AnyElement>,
     theme: &Theme,
 ) -> AnyElement {
-    let card = |offset: f32, rotate: bool| {
-        div()
-            .absolute()
-            .left(px(offset))
-            .top_0()
-            .size(px(35.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.card)
-            .when(rotate, |card| card.opacity(0.8))
-    };
     div()
         .flex()
         .flex_col()
+        .flex_1()
         .items_center()
-        .pt(px(207.))
+        .justify_center()
+        .pt(dp(80.))
+        .child(crate::ui::empty_media(icon_name, theme))
         .child(
             div()
-                .relative()
-                .size(px(36.))
-                .child(card(-7., true))
-                .child(card(8., true))
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.card)
-                        .child(icon(icon_name, px(18.), theme.foreground)),
-                ),
-        )
-        .child(
-            div()
-                .mt(px(28.))
+                .mt(dp(28.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
                 .child(heading.to_owned()),
         )
         .child(
             div()
-                .mt(px(6.))
+                .mt(dp(6.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(description.to_owned()),
         )
-        .child(div().mt(px(28.)).flex().gap_3().children(tiles))
+        .child(div().mt(dp(28.)).flex().gap_3().children(tiles))
         .into_any_element()
 }
 
@@ -348,42 +402,47 @@ pub fn archived(
     match view.loaded("archived").cloned() {
         None | Some(Load::Loading) => vec![page_section(
             "archive",
-            "Archive",
+            crate::i18n::meaning(0x3da7_3251_e71a_30f9, "Archive"),
             vec![
-                Row::new("Loading archived threads")
-                    .description("Checking connected environments.")
+                Row::new(t("Loading archived threads"))
+                    .description(t("Checking connected environments."))
                     .render(theme),
             ],
             theme,
         )],
         Some(Load::Failed(error)) => vec![page_section(
             "archive",
-            "Archive",
+            crate::i18n::meaning(0x3da7_3251_e71a_30f9, "Archive"),
             vec![
-                Row::new("Could not load archived threads")
+                Row::new(t("Could not load archived threads"))
                     .description(error)
                     .render(theme),
             ],
             theme,
         )],
         Some(Load::Ready(snapshot)) => {
-            let threads = snapshot["threads"].as_array().cloned().unwrap_or_default();
+            let mut threads = snapshot["threads"].as_array().cloned().unwrap_or_default();
+            let server = view.session.read(cx).key;
+            threads.retain(|thread| {
+                let project = thread["projectId"].as_str().unwrap_or_default();
+                view.shows_project(server, project, cx)
+            });
             if threads.is_empty() {
                 return vec![page_empty(
                     "archive",
-                    "No archived threads",
-                    "Threads you archive stay here and can be restored at any time.",
+                    t("No archived threads"),
+                    t("Threads you archive stay here and can be restored at any time."),
                     vec![
                         tile(
                             "archive",
-                            "Archive a thread",
-                            "From its menu in the sidebar.",
+                            t("Archive a thread"),
+                            t("From its menu in the sidebar."),
                             theme,
                         ),
                         tile(
                             "check-check",
-                            "Settled threads",
-                            "Cleared from Settled.",
+                            t("Settled threads"),
+                            t("Cleared from Settled."),
                             theme,
                         ),
                     ],
@@ -405,7 +464,7 @@ pub fn archived(
                     .iter()
                     .find(|project| project["id"].as_str() == Some(&project_id))
                     .and_then(|project| project["title"].as_str())
-                    .unwrap_or("Project")
+                    .unwrap_or(t("Project"))
                     .to_owned();
                 let rows = threads
                     .iter()
@@ -432,10 +491,10 @@ fn archived_row(
         .or(thread["createdAt"].as_str())
         .unwrap_or_default();
     let created_at = thread["createdAt"].as_str().unwrap_or_default();
-    let description = format!(
+    let description = tr!(
         "Archived {} · Created {}",
-        crate::time::relative_ago(archived_at, now),
-        crate::time::relative_ago(created_at, now)
+        _ = crate::time::relative_ago(archived_at, now),
+        _ = crate::time::relative_ago(created_at, now)
     );
     let action =
         |kind: &'static str, icon_name: &'static str, label: &'static str, destructive: bool| {
@@ -446,8 +505,8 @@ fn archived_row(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(28.))
-                .rounded(px(8.))
+                .size(dp(28.))
+                .rounded(dp(8.))
                 .border_1()
                 .border_color(if destructive {
                     widgets::fade(theme.destructive, 0.32)
@@ -459,7 +518,7 @@ fn archived_row(
                 .hover(move |style| style.bg(hover))
                 .child(icon(
                     icon_name,
-                    px(14.),
+                    dp(14.),
                     if destructive {
                         theme.error_foreground
                     } else {
@@ -485,9 +544,9 @@ fn archived_row(
                                         crate::toast::Toast::new(
                                             crate::toast::Kind::Error,
                                             if kind == "thread.delete" {
-                                                "Failed to delete thread"
+                                                t("Failed to delete thread")
                                             } else {
-                                                "Failed to unarchive thread"
+                                                t("Failed to unarchive thread")
                                             },
                                         )
                                         .description(error),
@@ -513,8 +572,18 @@ fn archived_row(
             div()
                 .flex()
                 .gap_2()
-                .child(action("thread.unarchive", "archive-x", "Unarchive", false))
-                .child(action("thread.delete", "trash-2", "Delete", true)),
+                .child(action(
+                    "thread.unarchive",
+                    "archive-x",
+                    t("Unarchive"),
+                    false,
+                ))
+                .child(action(
+                    "thread.delete",
+                    "trash-2",
+                    crate::i18n::meaning(0xd632_71c7_d563_fbea, "Delete"),
+                    true,
+                )),
         )
         .render(theme)
 }
@@ -523,13 +592,13 @@ fn archived_row(
 fn license_bundles(entry: &Value) -> String {
     let label = |bundle: &str| match bundle {
         "android" => "Android".to_owned(),
-        "assets" => "Assets".to_owned(),
-        "desktop" => "Desktop".to_owned(),
-        "device-tools" => "Device tools".to_owned(),
+        "assets" => t("Assets").to_owned(),
+        "desktop" => t("Desktop").to_owned(),
+        "device-tools" => t("Device tools").to_owned(),
         "ios" => "iOS".to_owned(),
-        "mobile" => "Mobile".to_owned(),
-        "server" => "Server".to_owned(),
-        "web" => "Web".to_owned(),
+        "mobile" => crate::i18n::meaning(0xe7de_4d22_21b8_10ec, "Mobile").to_owned(),
+        "server" => t("Server").to_owned(),
+        "web" => t("Web").to_owned(),
         other => other.to_owned(),
     };
     entry["bundles"]
@@ -576,11 +645,11 @@ fn micro_icon_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(20.))
-        .rounded(px(4.))
+        .size(dp(20.))
+        .rounded(dp(4.))
         .cursor_pointer()
         .hover(move |style| style.bg(accent))
-        .child(icon(name, px(12.), theme.muted_foreground))
+        .child(icon(name, dp(12.), theme.muted_foreground))
 }
 
 const LICENSES_SEARCH: &str = "licenses-search";
@@ -614,7 +683,7 @@ fn license_row(
             div()
                 .flex()
                 .items_center()
-                .min_h(px(36.))
+                .min_h(dp(36.))
                 .hover(move |style| style.bg(hover))
                 .child(
                     div()
@@ -623,8 +692,8 @@ fn license_row(
                         .flex_1()
                         .min_w_0()
                         .items_center()
-                        .gap(px(10.))
-                        .min_h(px(36.))
+                        .gap(dp(10.))
+                        .min_h(dp(36.))
                         .px_4()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -641,7 +710,7 @@ fn license_row(
                             } else {
                                 "chevron-right"
                             },
-                            px(14.),
+                            dp(14.),
                             muted,
                         ))
                         .child(
@@ -687,11 +756,11 @@ fn license_row(
         )
         .when(open, |row| {
             row.child(
-                div().px(px(40.)).pt_1().pb_4().child(
+                div().px(dp(40.)).pt_1().pb_4().child(
                     div()
-                        .max_w(px(76. * 7.2))
+                        .max_w(dp(76. * 7.2))
                         .text_xs()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_family(crate::prefs::mono_font())
                         .text_color(widgets::fade(foreground, 0.8))
                         .child(entry["noticeText"].as_str().unwrap_or_default().to_owned()),
@@ -712,7 +781,7 @@ pub fn licenses(
         view.bare_text_field(
             LICENSES_SEARCH,
             "",
-            "Search licenses",
+            t("Search licenses"),
             window,
             cx,
             |_, _, cx| cx.notify(),
@@ -765,9 +834,9 @@ pub fn licenses(
             .px_4()
             .py_5()
             .text_sm()
-            .line_height(px(24.))
+            .line_height(dp(24.))
             .text_color(theme.muted_foreground)
-            .child("Loading open-source notices…")
+            .child(t("Loading open-source notices…"))
             .into_any_element(),
         Some(Load::Failed(error)) => div()
             .flex()
@@ -786,7 +855,7 @@ pub fn licenses(
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child("Open-source notices are unavailable"),
+                            .child(t("Open-source notices are unavailable")),
                     )
                     .child(
                         div()
@@ -796,8 +865,8 @@ pub fn licenses(
                     ),
             )
             .child(
-                widgets::outline_button("licenses-retry", None, "Try again", false, theme)
-                    .w(px(96.))
+                widgets::outline_button("licenses-retry", None, t("Try again"), false, theme)
+                    .w(dp(96.))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.data.remove("licenses");
                         super::opened(this, cx);
@@ -824,9 +893,9 @@ pub fn licenses(
                     .py_8()
                     .text_center()
                     .text_sm()
-                    .line_height(px(24.))
+                    .line_height(dp(24.))
                     .text_color(theme.muted_foreground)
-                    .child("No licenses match that search.")
+                    .child(t("No licenses match that search."))
                     .into_any_element()
             } else {
                 div().flex().flex_col().children(rows).into_any_element()
@@ -841,15 +910,15 @@ pub fn licenses(
         .text_xs()
         .text_color(theme.muted_foreground)
         .child(if shown == total {
-            format!("{total} notices")
+            tr!("{count} notices", count = total)
         } else {
-            format!("{shown} of {total}")
+            tr!("{selected} of {total}", selected = shown, total)
         });
     let action = (total > 0).then(|| match search {
         None => div()
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(dp(6.))
             .child(count)
             .child(
                 micro_icon_button("licenses-search-button", "search", theme).on_click(cx.listener(
@@ -868,9 +937,9 @@ pub fn licenses(
             .child(count)
             .child(
                 widgets::field(theme, Some(176.))
-                    .h(px(26.))
-                    .px(px(9.))
-                    .gap(px(5.))
+                    .h(dp(26.))
+                    .px(dp(9.))
+                    .gap(dp(5.))
                     // `has-focus-visible:border-ring ring-[3px] ring-inset ring-ring/24`.
                     .when(search_focused, |field| {
                         field
@@ -879,13 +948,13 @@ pub fn licenses(
                                 color: theme.ring.opacity(0.24),
                                 offset: gpui_kit::point(px(0.), px(0.)),
                                 blur_radius: px(0.),
-                                spread_radius: px(4.),
+                                spread_radius: dp(4.),
                                 inset: true,
                             }])
                     })
                     .child(icon(
                         "search",
-                        px(12.),
+                        dp(12.),
                         widgets::fade(theme.muted_foreground, 0.8),
                     ))
                     .child(div().flex_1().min_w_0().child(search)),
@@ -895,7 +964,7 @@ pub fn licenses(
     vec![
         widgets::section(
             "open-source-licenses",
-            "Third-party notices",
+            t("Third-party notices"),
             action,
             None,
             widgets::group(vec![body], theme),
@@ -921,7 +990,7 @@ fn store_button(
     let open = view.open_menu.as_ref() == Some(&menu_id);
     let popover = open.then(|| {
         gpui_kit::deferred(
-            div().absolute().top(px(32.)).right_0().child(
+            div().absolute().top(dp(32.)).right_0().child(
                 crate::menu::popover(theme)
                     .id(SharedString::from(format!("mobile-{key}-popover")))
                     .p_4()
@@ -936,7 +1005,7 @@ fn store_button(
                             .child(
                                 div()
                                     .text_sm()
-                                    .line_height(px(14.))
+                                    .line_height(dp(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
                                     .child(store),
@@ -944,14 +1013,14 @@ fn store_button(
                             .child(
                                 div()
                                     .text_xs()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .text_color(theme.muted_foreground)
-                                    .child("Scan with your phone camera."),
+                                    .child(t("Scan with your phone camera.")),
                             )
                             .child(
                                 div()
-                                    .p(px(6.))
-                                    .rounded(px(10.))
+                                    .p(dp(6.))
+                                    .rounded(dp(10.))
                                     .bg(gpui_kit::white())
                                     .children(
                                         crate::qr::encode_text(url, crate::qr::Ecc::Medium).map(
@@ -965,7 +1034,7 @@ fn store_button(
                                 widgets::outline_button(
                                     SharedString::from(format!("mobile-{key}-open")),
                                     None,
-                                    format!("Open {store}"),
+                                    tr!("Open {}", _ = store),
                                     false,
                                     theme,
                                 )

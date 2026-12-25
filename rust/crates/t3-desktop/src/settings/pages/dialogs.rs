@@ -4,11 +4,13 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::{Value, json};
 
 use super::wizard;
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::SettingsView;
 use crate::settings::widgets;
 use crate::theme::Theme;
@@ -28,16 +30,37 @@ pub fn render(
         "text-generator-models" => generator_models(view, theme, window, cx),
         "device-host-ssh" => Some(super::device_host_editor::ssh(view, theme, window, cx)),
         "device-host-eas" => Some(super::device_host_editor::eas(view, theme, window, cx)),
+        "mcp-in-another-app" => Some(another_app(view, theme, cx)),
         "create-pairing-link" => Some(super::pairing_link::render(view, theme, window, cx)),
         "scheduled-editor" => Some(super::scheduled_editor::render(view, theme, window, cx)),
         "scheduled-deliveries" => {
             Some(super::scheduled_deliveries::render(view, theme, window, cx))
         }
+        super::project::FOLDER_DIALOG => super::project::folder_dialog(view, theme, window, cx),
+        super::project::ICON_DIALOG => Some(super::project::icon_dialog(view, theme, window, cx)),
         "add-environment" => Some(super::environments::add_dialog(view, theme, window, cx)),
         "link-environments" => super::links::dialog(view, theme, window, cx),
         "rename-environment" => Some(super::environments::rename_dialog(view, theme, window, cx)),
         _ => None,
     }
+}
+
+/// `UseInAnotherAppDialog` where the build has no T3 Connect.
+fn another_app(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) -> AnyElement {
+    let session = view.session.read(cx);
+    let label = session.machine(session.key).saved.label.clone();
+    let title = format!("{} · {label}", t("Use T3 Code in another app (MCP)"));
+    let message = div()
+        .text_size(dp(16.))
+        .line_height(dp(24.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.foreground)
+        .child(t("T3 Connect is not available in this build."));
+    let content = vec![
+        wizard::header(&title, None, None, theme),
+        wizard::panel("another-app", message, theme),
+    ];
+    wizard::card("another-app", 576., content, theme, cx)
 }
 
 pub(super) fn text(view: &SettingsView, key: &str) -> String {
@@ -57,11 +80,11 @@ pub(super) fn labeled(label: &str, control: AnyElement, theme: &Theme) -> AnyEle
     div()
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(dp(6.))
         .child(
             div()
                 .text_sm()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .child(label.to_owned()),
@@ -127,8 +150,8 @@ pub(super) fn input(
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
     framed_input(view, key, placeholder, masked, disabled, theme, window, cx)
-        .h(px(32.))
-        .px(px(11.))
+        .h(dp(32.))
+        .px(dp(11.))
         .into_any_element()
 }
 
@@ -157,8 +180,8 @@ pub(super) fn button(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     if primary {
         wizard::primary_button(id.to_owned(), label.to_owned(), disabled, theme)
-            .h(px(32.))
-            .px(px(11.))
+            .h(dp(32.))
+            .px(dp(11.))
     } else {
         widgets::outline_button(
             SharedString::from(id.to_owned()),
@@ -167,8 +190,8 @@ pub(super) fn button(
             false,
             theme,
         )
-        .h(px(32.))
-        .px(px(11.))
+        .h(dp(32.))
+        .px(dp(11.))
         .when(disabled, |button| button.opacity(0.64))
     }
 }
@@ -262,7 +285,7 @@ fn usage_source(
     let key_field = input(
         view,
         "dialog-key",
-        "Not set",
+        t("Not set"),
         true,
         false,
         theme,
@@ -272,7 +295,7 @@ fn usage_source(
     let label_field = input(
         view,
         "dialog-label",
-        "Defaults to the hub's host name",
+        t("Defaults to the hub's host name"),
         false,
         false,
         theme,
@@ -299,20 +322,21 @@ fn usage_source(
             Value::from(text(this, "dialog-key").trim()),
         );
         entry.insert("enabled".into(), Value::Bool(true));
-        this.update_server(json!({ "usageLimitSources": { id: entry } }), cx);
+        this.update_machines(json!({ "usageLimitSources": { id: entry } }), cx);
         wizard::close(this, cx);
     };
     let header = wizard::header(
         if http {
-            "Add an HTTP quota source"
+            t("Add an HTTP quota source")
         } else {
-            "Add a CLIProxyAPI hub"
+            t("Add a CLIProxyAPI hub")
         },
         Some(description(if http {
-            format!("Read quotas from an endpoint on {environment}.")
+            tr!("Read quotas from an endpoint on {}.", _ = environment)
         } else {
-            format!(
-                "Show the quota of every Codex, Claude, and Grok account the hub pools, next to the providers on {environment}. The key stays on that server."
+            tr!(
+                "Show the quota of every Codex, Claude, and Grok account the hub pools, next to the providers on {}. The key stays on that server.",
+                _ = environment
             )
         })),
         None,
@@ -324,28 +348,32 @@ fn usage_source(
             .flex_col()
             .gap_4()
             .child(labeled(
-                if http { "Endpoint URL" } else { "Hub URL" },
+                if http {
+                    t("Endpoint URL")
+                } else {
+                    t("Hub URL")
+                },
                 url_field,
                 theme,
             ))
             .child(labeled(
                 if http {
-                    "Bearer token (optional)"
+                    t("Bearer token (optional)")
                 } else {
-                    "Management key"
+                    t("Management key")
                 },
                 key_field,
                 theme,
             ))
-            .child(labeled("Label (optional)", label_field, theme)),
+            .child(labeled(t("Label (optional)"), label_field, theme)),
     );
     let footer = wizard::footer(vec![
-        button("usage-source-cancel", "Cancel", false, false, theme)
+        button("usage-source-cancel", t("Cancel"), false, false, theme)
             .on_click(cx.listener(|this, _, _, cx| wizard::close(this, cx)))
             .into_any_element(),
         button(
             "usage-source-save",
-            if http { "Add source" } else { "Add hub" },
+            if http { t("Add source") } else { t("Add hub") },
             true,
             !can_save,
             theme,
@@ -403,7 +431,7 @@ pub fn generator_name(config: &Value) -> String {
         .iter()
         .find(|(_, _, preset_kind, url)| *url == base_url && *preset_kind == kind)
     {
-        return (*label).to_owned();
+        return t(label).to_owned();
     }
     url::Url::parse(base_url)
         .ok()
@@ -442,9 +470,9 @@ pub fn generator_brand(kind: &str, base_url: &str) -> &'static str {
 /// `ProviderInstanceIcon` for a text generator brand's mark (`size-5`).
 pub fn brand_mark(brand: &str, theme: &Theme) -> Option<AnyElement> {
     match brand {
-        "openai" => Some(crate::ui::driver_icon("openai", px(20.), theme)),
+        "openai" => Some(crate::ui::driver_icon("openai", dp(20.), theme)),
         "anthropic" | "openrouter" | "ollama" => {
-            Some(icon(&format!("brand-{brand}"), px(20.), theme.foreground).into_any_element())
+            Some(icon(&format!("brand-{brand}"), dp(20.), theme.foreground).into_any_element())
         }
         _ => None,
     }
@@ -595,8 +623,8 @@ fn generator_wizard(
     };
 
     let title = match &existing_config {
-        Some(config) => format!("Edit {}", generator_name(config)),
-        None => "Add a text generator".to_owned(),
+        Some(config) => tr!("Edit {name}", name = generator_name(config)),
+        None => t("Add a text generator").to_owned(),
     };
     let on_step: wizard::OnStep = std::rc::Rc::new(|this, index, cx| {
         let current = this
@@ -612,11 +640,11 @@ fn generator_wizard(
     let header = wizard::header(
         &title,
         Some(description(
-            "Writes thread titles, commit messages, and other short text without starting a coding agent. Your API key is stored on this environment.".to_owned(),
+            t("Writes thread titles, commit messages, and other short text without starting a coding agent. Your API key is stored on this environment.").to_owned(),
         )),
         Some(wizard::steps(
             "text-generator",
-            &["Connect", "Use it"],
+            &[crate::i18n::meaning(0x5469_6ff0_d5fe_1b8e, "Connect"), t("Use it")],
             step,
             Some(on_step),
             theme,
@@ -633,7 +661,7 @@ fn generator_wizard(
                 let hover = widgets::fade(theme.accent, 0.5);
                 let foreground = theme.foreground;
                 let mark = if candidate.0 == "custom" {
-                    icon("server", px(20.), theme.foreground).into_any_element()
+                    icon("server", dp(20.), theme.foreground).into_any_element()
                 } else {
                     brand_mark(candidate.0, theme).unwrap_or_else(|| div().into_any_element())
                 };
@@ -650,10 +678,10 @@ fn generator_wizard(
                     .gap_2()
                     .px_2()
                     .py_3()
-                    .rounded(px(8.))
+                    .rounded(dp(8.))
                     .border_1()
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .map(|option| {
                         if selected {
                             option
@@ -682,7 +710,7 @@ fn generator_wizard(
                     })
                     .child(mark)
                     .child(if candidate.0 == "custom" {
-                        "Custom".to_owned()
+                        crate::i18n::meaning(0x7d8f_fe28_5915_5d11, "Custom").to_owned()
                     } else {
                         candidate.1.to_owned()
                     })
@@ -691,13 +719,13 @@ fn generator_wizard(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child("Service"),
+                            .child(t("Service")),
                     )
                     .child(div().flex().gap_2().children(options)),
             );
@@ -713,15 +741,15 @@ fn generator_wizard(
                 window,
                 cx,
             );
-            form = form.child(labeled("Base URL", field, theme));
+            form = form.child(labeled(t("Base URL"), field, theme));
         }
         let key_field = input(
             view,
             "dialog-key",
             if stored_key.is_empty() {
-                "Not set"
+                t("Not set")
             } else {
-                "Stored secret, enter a new value to replace"
+                t("Stored secret, enter a new value to replace")
             },
             true,
             checking,
@@ -731,16 +759,16 @@ fn generator_wizard(
         );
         form = form.child(labeled(
             if key_required {
-                "API key"
+                t("API key")
             } else {
-                "API key (optional)"
+                t("API key (optional)")
             },
             key_field,
             theme,
         ));
         let name_placeholder = match &existing_config {
             Some(config) => generator_name(config),
-            None if preset.0 == "custom" => "e.g. My local model".to_owned(),
+            None if preset.0 == "custom" => t("e.g. My local model").to_owned(),
             None => preset.1.to_owned(),
         };
         let name_field = input(
@@ -753,16 +781,16 @@ fn generator_wizard(
             window,
             cx,
         );
-        form = form.child(labeled("Name (optional)", name_field, theme));
+        form = form.child(labeled(t("Name (optional)"), name_field, theme));
         let alert = |message: String| {
             div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.error_foreground)
                 .child(message)
         };
         if removed {
-            form = form.child(alert("This text generator no longer exists.".to_owned()));
+            form = form.child(alert(t("This text generator no longer exists.").to_owned()));
         }
         if let Some(error) = view.scratch.get("dialog-error").and_then(Value::as_str) {
             form = form.child(alert(error.to_owned()));
@@ -776,7 +804,7 @@ fn generator_wizard(
             .unwrap_or(0);
         let mut rows = div().flex().flex_col().gap_4();
         for (key, label) in TASKS {
-            rows = rows.child(task_picker(view, key, label, &settings, theme, cx));
+            rows = rows.child(task_picker(view, key, t(label), &settings, theme, cx));
         }
         div()
             .flex()
@@ -785,12 +813,13 @@ fn generator_wizard(
             .child(
                 div()
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .text_color(theme.muted_foreground)
-                    .child(format!(
-                        "{name} is connected and lists {count} {}. Switch any of these to it, or keep what they use now.",
-                        if count == 1 { "model" } else { "models" }
-                    )),
+                    .child(tr!(
+                "{name} is connected and lists {count} models. Switch any of these to it, or keep what they use now.",
+                name,
+                count
+            )),
             )
             .child(rows)
             .into_any_element()
@@ -845,7 +874,7 @@ fn generator_wizard(
                                         } else {
                                             config
                                         };
-                                        this.update_server(
+                                        this.update_machines(
                                             json!({ "textGenerators": { id.clone(): entry } }),
                                             cx,
                                         );
@@ -874,9 +903,9 @@ fn generator_wizard(
     let mut leading = div();
     if step > 0 {
         leading = leading.child(
-            wizard::muted_button("text-generator-back", "Back", theme)
-                .h(px(32.))
-                .px(px(11.))
+            wizard::muted_button("text-generator-back", t("Back"), theme)
+                .h(dp(32.))
+                .px(dp(11.))
                 .text_color(theme.foreground)
                 .on_click(cx.listener(|this, _, _, cx| {
                     put(this, "dialog-step", 0u64);
@@ -886,24 +915,24 @@ fn generator_wizard(
     }
     let buttons: Vec<AnyElement> = if step == 0 {
         vec![
-            button("text-generator-cancel", "Cancel", false, false, theme)
+            button("text-generator-cancel", t("Cancel"), false, false, theme)
                 .on_click(cx.listener(|this, _, _, cx| wizard::close(this, cx)))
                 .into_any_element(),
             button(
                 "text-generator-connect",
                 if checking {
-                    "Connecting"
+                    t("Connecting")
                 } else if existing_config.is_some() {
-                    "Save and continue"
+                    t("Save and continue")
                 } else {
-                    "Connect"
+                    crate::i18n::meaning(0x5469_6ff0_d5fe_1b8e, "Connect")
                 },
                 true,
                 !enabled,
                 theme,
             )
             .when(checking, |button| {
-                button.child(icon("loader-circle", px(16.), theme.primary_foreground))
+                button.child(icon("loader-circle", dp(16.), theme.primary_foreground))
             })
             .when(enabled, |button| {
                 button.on_click(cx.listener(move |this, _, _, cx| connect(this, cx)))
@@ -912,7 +941,7 @@ fn generator_wizard(
         ]
     } else {
         vec![
-            button("text-generator-done", "Done", true, false, theme)
+            button("text-generator-done", t("Done"), true, false, theme)
                 .on_click(cx.listener(|this, _, _, cx| wizard::close(this, cx)))
                 .into_any_element(),
         ]
@@ -975,14 +1004,14 @@ fn task_picker(
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(format!("{model} answered. It works."))
+                .child(tr!("{} answered. It works.", _ = model))
                 .into_any_element(),
         ),
         None if !own.is_object() => Some(
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("Follows the text generation model")
+                .child(t("Follows the text generation model"))
                 .into_any_element(),
         ),
         None => None,
@@ -995,15 +1024,19 @@ fn task_picker(
         widgets::outline_button(
             SharedString::from(format!("dialog-task-{key}-test")),
             None,
-            if testing { "" } else { "Test" },
+            if testing {
+                ""
+            } else {
+                crate::i18n::meaning(0xf7c3_ae7a_79ed_e728, "Test")
+            },
             true,
             theme,
         )
-        .min_w(px(46.))
+        .min_w(dp(46.))
         .when(testing, |button| {
             button
                 .opacity(0.64)
-                .child(icon("loader-circle", px(14.), theme.foreground))
+                .child(icon("loader-circle", dp(14.), theme.foreground))
         })
         .when(!testing, |button| {
             button.on_click(cx.listener(move |this, _, _, cx| {
@@ -1047,19 +1080,19 @@ fn task_picker(
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .gap(px(2.))
+                .gap(dp(2.))
                 .pr_2()
                 .child(
                     div()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .text_color(theme.foreground)
                         .child(label.to_owned()),
                 )
                 .children(status),
         )
         .child(picker)
-        .child(div().min_w(px(46.)).children(test))
+        .child(div().min_w(dp(46.)).children(test))
         .into_any_element()
 }
 
@@ -1084,13 +1117,12 @@ fn generator_models(
         _ => (None, None),
     };
     let description_text = match (&models, &error) {
-        (Some(models), _) => format!(
-            "{} {} available. Pick one in a text generation model picker.",
-            models.len(),
-            if models.len() == 1 { "model" } else { "models" }
+        (Some(models), _) => tr!(
+            "{count} models available. Pick one in a text generation model picker.",
+            count = models.len()
         ),
-        (None, Some(_)) => "The model list couldn't load.".to_owned(),
-        (None, None) => "Loading the model list.".to_owned(),
+        (None, Some(_)) => t("The model list couldn't load.").to_owned(),
+        (None, None) => t("Loading the model list.").to_owned(),
     };
     let body: AnyElement = match (&models, &error) {
         (_, Some(error)) => div()
@@ -1099,7 +1131,7 @@ fn generator_models(
             .child(error.clone())
             .into_any_element(),
         (Some(models), _) => model_list(view, models, theme, window, cx),
-        _ => icon("loader-circle", px(16.), theme.muted_foreground).into_any_element(),
+        _ => icon("loader-circle", dp(16.), theme.muted_foreground).into_any_element(),
     };
     let refreshing = view.scratch.contains_key("dialog-refreshing");
     let refresh = {
@@ -1122,7 +1154,7 @@ fn generator_models(
                                 crate::toast::show(
                                     crate::toast::Toast::new(
                                         crate::toast::Kind::Error,
-                                        format!("Couldn't load {name} models"),
+                                        tr!("Couldn't load {name} models", name),
                                     )
                                     .description(error),
                                     cx,
@@ -1138,27 +1170,25 @@ fn generator_models(
         }
     };
     let header = wizard::header(
-        &format!("{name} models"),
+        &tr!("{name} models", name),
         Some(description(description_text)),
         None,
         theme,
     );
     let footer = wizard::footer(vec![
-        widgets::outline_button(
+        widgets::full_size(widgets::outline_button(
             "text-generator-models-refresh",
             Some("refresh-cw"),
-            "Refresh",
+            t("Refresh"),
             false,
             theme,
-        )
-        .h(px(32.))
-        .px(px(11.))
+        ))
         .when(refreshing, |button| button.opacity(0.64))
         .when(!refreshing, |button| {
             button.on_click(cx.listener(move |this, _, _, cx| refresh(this, cx)))
         })
         .into_any_element(),
-        button("text-generator-models-done", "Done", true, false, theme)
+        button("text-generator-models-done", t("Done"), true, false, theme)
             .on_click(cx.listener(|this, _, _, cx| wizard::close(this, cx)))
             .into_any_element(),
     ]);
@@ -1184,7 +1214,7 @@ fn model_list(
         column = column.child(input(
             view,
             "dialog-model-search",
-            "Search models",
+            t("Search models"),
             false,
             false,
             theme,
@@ -1214,9 +1244,9 @@ fn model_list(
         .id("dialog-model-list")
         .flex()
         .flex_col()
-        .max_h(px(320.))
+        .max_h(dp(320.))
         .overflow_y_scroll()
-        .rounded(px(8.))
+        .rounded(dp(8.))
         .border_1()
         .border_color(theme.border)
         .when(shown.is_empty(), |list| {
@@ -1226,7 +1256,7 @@ fn model_list(
                     .py_2()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("No models match."),
+                    .child(t("No models match.")),
             )
         })
         .children(shown.into_iter().enumerate().map(|(index, model)| {

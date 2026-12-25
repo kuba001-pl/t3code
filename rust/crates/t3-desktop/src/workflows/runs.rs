@@ -18,12 +18,14 @@ use t3_client::t3_protocol::shell::ServerKey;
 
 use super::model::{self, Ask, Choice, Detail, InboxRow, Node, Snapshot, Subject, Tone};
 use super::{WorkflowsEvent, WorkflowsView};
+use crate::i18n::t;
 use crate::issues::IssuesView;
 use crate::pr_detail::PrDetail;
+use crate::prefs::dp;
 use crate::settings::widgets::{
     fade, field, field_bg, focus_ring, ghost_button, kbd, outline_button, select_trigger, shadow_xs,
 };
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::thread_pane::ThreadPane;
 use crate::time;
 use crate::ui::Tipped as _;
@@ -171,12 +173,12 @@ pub(super) fn prose(id: String, text: &str, theme: &Theme) -> AnyElement {
 
 /// Text at `text-xs`.
 pub(super) fn xs(color: Hsla) -> gpui_kit::Div {
-    div().text_xs().line_height(px(16.)).text_color(color)
+    div().text_xs().line_height(dp(16.)).text_color(color)
 }
 
 /// Text at `text-sm`.
 pub(super) fn sm(color: Hsla) -> gpui_kit::Div {
-    div().text_sm().line_height(px(20.)).text_color(color)
+    div().text_sm().line_height(dp(20.)).text_color(color)
 }
 
 /// `Button size="compact" variant="ghost"` with an optional glyph and key.
@@ -193,17 +195,17 @@ pub(super) fn compact_ghost(
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(6.))
-        .h(px(28.))
+        .gap(dp(6.))
+        .h(dp(28.))
         .px_2()
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .children(glyph.map(|glyph| icon(glyph, px(14.), theme.muted_foreground).mx(px(-2.))))
+        .children(glyph.map(|glyph| icon(glyph, dp(14.), theme.muted_foreground).mx(dp(-2.))))
         .child(label.into())
         .children(key.map(|key| kbd(key, theme)))
 }
@@ -218,14 +220,14 @@ fn external_link(index: usize, label: &str, url: &str, theme: &Theme) -> AnyElem
         .items_center()
         .gap_1()
         .px_1()
-        .rounded(px(4.))
+        .rounded(dp(4.))
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(theme.muted_foreground)
         .cursor_pointer()
         .hover(move |style| style.text_color(hover))
         .child(label.to_owned())
-        .child(icon("external-link", px(12.), theme.muted_foreground))
+        .child(icon("external-link", dp(12.), theme.muted_foreground))
         .on_click(move |_, _, cx| cx.open_url(&url))
         .into_any_element()
 }
@@ -246,12 +248,12 @@ fn run_track(node: &Node, theme: &Theme) -> AnyElement {
         .flex_none()
         .items_center()
         .justify_between()
-        .w(px(56.))
+        .w(dp(56.))
         .child(
             div()
                 .absolute()
-                .left(px(2.))
-                .right(px(2.))
+                .left(dp(2.))
+                .right(dp(2.))
                 .top_1_2()
                 .h(px(1.))
                 .bg(theme.border),
@@ -261,12 +263,12 @@ fn run_track(node: &Node, theme: &Theme) -> AnyElement {
             if !ended && index == filled {
                 // `size-2 bg-clip-content p-px ring-2`: a filled 4px core in a 1px ring, with the
                 // text colour's 2px ring around it.
-                dot.size(px(8.)).child(
+                dot.size(dp(8.)).child(
                     div()
                         .absolute()
-                        .left(px(-2.))
-                        .top(px(-2.))
-                        .size(px(12.))
+                        .left(dp(-2.))
+                        .top(dp(-2.))
+                        .size(dp(12.))
                         .rounded_full()
                         .bg(theme.foreground)
                         .flex()
@@ -277,12 +279,12 @@ fn run_track(node: &Node, theme: &Theme) -> AnyElement {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(8.))
+                                .size(dp(8.))
                                 .rounded_full()
                                 .border_1()
                                 .border_color(tone)
                                 .bg(theme.background)
-                                .child(div().size(px(4.)).rounded_full().bg(tone)),
+                                .child(div().size(dp(4.)).rounded_full().bg(tone)),
                         ),
                 )
             } else if index < filled {
@@ -291,9 +293,9 @@ fn run_track(node: &Node, theme: &Theme) -> AnyElement {
                 } else {
                     theme.foreground.opacity(0.7)
                 };
-                dot.size(px(6.)).bg(ink)
+                dot.size(dp(6.)).bg(ink)
             } else {
-                dot.size(px(6.))
+                dot.size(dp(6.))
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.background)
@@ -321,7 +323,11 @@ fn run_phase(node: &Node, now_ms: i64) -> (String, Tone, String) {
     let at = |iso: &str| time::parse_iso_ms(iso).unwrap_or(0);
     let changed = at(&run.updated_at).max(step.map_or(0, |step| at(&step.started_at)));
     if working && now_ms - changed > QUIET_MS {
-        return (format!("{text} · may be stalled"), Tone::Input, since);
+        return (
+            format!("{text} · {}", t("may be stalled")),
+            Tone::Input,
+            since,
+        );
     }
     (text, tone, since)
 }
@@ -579,7 +585,7 @@ impl Runs {
             .flat_map(|snapshot| &snapshot.workflows)
             .flat_map(|workflow| &workflow.asks)
             .find(|ask| ask.kind == kind)
-            .map_or_else(|| "Other".into(), |ask| ask.label.clone())
+            .map_or_else(|| t("Other").into(), |ask| ask.label.clone())
     }
 
     fn area(&self, window: &Window, cx: &App) -> Area {
@@ -1151,7 +1157,7 @@ impl WorkflowsView {
     /// The filter field and the open question's reason, made on first show.
     fn prepare_fields(&mut self, ask: Option<&Ask>, window: &mut Window, cx: &mut Context<Self>) {
         if self.runs.filter.is_none() {
-            let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
+            let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t("Filter")));
             cx.subscribe(&filter, |this, _, event: &InputEvent, cx| match event {
                 InputEvent::Change => this.runs_changed(cx),
                 InputEvent::Focus | InputEvent::Blur => cx.notify(),
@@ -1198,7 +1204,7 @@ impl WorkflowsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(shown) = self.runs.shown(self.queue, cx) else {
-            return super::loading("Loading workflow runs…", theme);
+            return super::loading(t("Loading workflow runs…"), theme);
         };
         let ask = shown.selected.as_ref().and_then(|row| row.ask.clone());
         self.prepare_fields(ask.as_ref(), window, cx);
@@ -1221,13 +1227,9 @@ impl WorkflowsView {
                 .and_then(|row| row.run.as_ref())
                 .is_some_and(|run| run.ended_at.is_none());
         self.arm_tick(live, cx);
-        let sidebar = if self.sidebar_open {
-            crate::theme::sidebar_width(window)
-        } else {
-            px(0.)
-        };
+        let sidebar = crate::theme::sidebar_room(window);
         let page = window.viewport_size().width - sidebar;
-        let list_width = (page * 0.42).clamp(px(340.), px(620.));
+        let list_width = (page * 0.42).clamp(dp(340.), dp(620.));
         let missing = self
             .runs
             .named
@@ -1277,32 +1279,38 @@ impl WorkflowsView {
         let Some(result) = self.runs.details.get(id) else {
             return div()
                 .p_4()
-                .child(xs(theme.muted_foreground).child("Loading the run…"))
+                .child(xs(theme.muted_foreground).child(t("Loading the run…")))
                 .into_any_element();
         };
-        let reason = match result {
-            Err(error) if !error.contains("not") => error.clone(),
-            _ => "This environment has no run with that link.".into(),
+        let [reason, back, _] = match result {
+            Err(error) if !error.contains("not") => [
+                error.clone(),
+                t("Back to the list").to_owned(),
+                String::new(),
+            ],
+            _ => crate::i18n::around(tr_pieces!(
+                "This environment has no run with that link. Back to the runs"
+            )),
         };
         let description = div()
             .flex()
             .flex_wrap()
             .justify_center()
             .gap_1()
-            .child(reason)
+            .child(reason.trim_end().to_owned())
             .child(
                 div()
                     .id("workflow-leave-run")
                     .underline()
                     .cursor_pointer()
-                    .child("Back to the runs")
+                    .child(back)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.runs.named = None;
                         this.runs_changed(cx);
                     })),
             )
             .into_any_element();
-        super::empty("This run is not here", description, theme)
+        super::empty(t("This run is not here"), description, theme)
     }
 
     fn queue_clear(&self, shown: &Shown, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -1310,12 +1318,12 @@ impl WorkflowsView {
         let hidden = shown.waiting;
         let mut line = String::new();
         if answered > 0 {
-            line.push_str(&format!("{answered} answered in this session. "));
+            line.push_str(&tr!("{count} answered in this session. ", count = answered));
         }
         if hidden > 0 {
-            line.push_str(&format!(
-                "{hidden} more {} outside this filter.",
-                if hidden == 1 { "waits" } else { "wait" }
+            line.push_str(&tr!(
+                "{count} more wait outside this filter.",
+                count = hidden
             ));
         }
         div()
@@ -1326,28 +1334,27 @@ impl WorkflowsView {
             .justify_center()
             .gap_2()
             .p_6()
-            .child(icon("check", px(24.), success()))
+            .child(icon("check", dp(24.), success()))
             .child(
                 sm(theme.foreground)
                     .font_weight(FontWeight::MEDIUM)
                     .child(if answered == 0 {
-                        "Nothing here waits on you."
+                        t("Nothing here waits on you.")
                     } else {
-                        "Queue clear."
+                        t("Queue clear.")
                     }),
             )
             .child(xs(theme.muted_foreground).child(line))
             .when(hidden > 0, |page| {
                 page.child(
-                    outline_button("workflow-show-all", None, "Show all", false, theme).on_click(
-                        cx.listener(|this, _, window, cx| {
+                    outline_button("workflow-show-all", None, t("Show all"), false, theme)
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.runs.kind = None;
                             if let Some(filter) = &this.runs.filter {
                                 filter.update(cx, |filter, cx| filter.set_value("", window, cx));
                             }
                             this.runs_changed(cx);
-                        }),
-                    ),
+                        })),
                 )
             })
             .into_any_element()
@@ -1383,9 +1390,9 @@ impl WorkflowsView {
             deferred(
                 crate::menu::surface(theme)
                     .absolute()
-                    .left(px(-3.))
-                    .top(px(-5. - 28. * at as f32))
-                    .min_w(px(174.))
+                    .left(dp(-3.))
+                    .top(dp(-5. - 28. * at as f32))
+                    .min_w(dp(174.))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.runs.picker = None;
                         cx.notify();
@@ -1398,9 +1405,9 @@ impl WorkflowsView {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .min_h(px(28.))
+                                .min_h(dp(28.))
                                 .px_2()
-                                .rounded(px(4.))
+                                .rounded(dp(4.))
                                 .whitespace_nowrap()
                                 .cursor_pointer()
                                 .when(on, |row| row.bg(theme.foreground.opacity(0.08)))
@@ -1444,15 +1451,15 @@ impl WorkflowsView {
             let empty = state.value().is_empty();
             field(theme, None)
                 .flex_1()
-                .min_w(px(144.))
-                .pr(px(5.))
+                .min_w(dp(144.))
+                .pr(dp(5.))
                 .when(focused, |field| focus_ring(field, theme))
                 .child(
                     div().flex_1().min_w_0().child(
                         Input::new(filter)
                             .appearance(false)
                             .px_0()
-                            .h(px(26.))
+                            .h(dp(26.))
                             .text_sm(),
                     ),
                 )
@@ -1462,14 +1469,19 @@ impl WorkflowsView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(6.))
+            .gap(dp(6.))
             .border_b_1()
             .border_color(theme.border)
             .px_2()
-            .py(px(6.))
+            .py(dp(6.))
             .children(filter);
         if self.queue {
-            let mut kinds = vec![(None, "All kinds".to_owned(), None, self.runs.kind.is_none())];
+            let mut kinds = vec![(
+                None,
+                t("All kinds").to_owned(),
+                None,
+                self.runs.kind.is_none(),
+            )];
             let mut values = vec![None];
             for (kind, count) in &shown.kinds {
                 kinds.push((
@@ -1484,12 +1496,12 @@ impl WorkflowsView {
                 .runs
                 .kind
                 .as_ref()
-                .map_or_else(|| "All kinds".into(), |kind| self.runs.kind_label(kind));
+                .map_or_else(|| t("All kinds").into(), |kind| self.runs.kind_label(kind));
             let newest = self.runs.newest_first;
             let order = if newest {
-                "Newest first"
+                t("Newest first")
             } else {
-                "Oldest first"
+                t("Oldest first")
             };
             return bar
                 .child(self.picker(
@@ -1506,8 +1518,8 @@ impl WorkflowsView {
                     order.into(),
                     false,
                     vec![
-                        (None, "Oldest first".into(), None, !newest),
-                        (None, "Newest first".into(), None, newest),
+                        (None, t("Oldest first").into(), None, !newest),
+                        (None, t("Newest first").into(), None, newest),
                     ],
                     |this, at| this.runs.newest_first = at == 1,
                     theme,
@@ -1519,7 +1531,7 @@ impl WorkflowsView {
             return bar.into_any_element();
         }
         let picked = &self.runs.workflow;
-        let mut names = vec![(None, "All workflows".to_owned(), None, picked.is_none())];
+        let mut names = vec![(None, t("All workflows").to_owned(), None, picked.is_none())];
         names.extend(shown.workflows.iter().map(|name| {
             (
                 Some(super::feed::workflow_chip(name, theme)),
@@ -1531,7 +1543,7 @@ impl WorkflowsView {
         let values = shown.workflows.clone();
         bar.child(self.picker(
             Picker::Workflow,
-            picked.clone().unwrap_or_else(|| "All workflows".into()),
+            picked.clone().unwrap_or_else(|| t("All workflows").into()),
             picked.is_none(),
             names,
             move |this, at| {
@@ -1553,11 +1565,11 @@ impl WorkflowsView {
     ) -> AnyElement {
         let empty = shown.rows.is_empty().then_some({
             if !self.queue {
-                "No run matches the filter."
+                t("No run matches the filter.")
             } else if shown.open.is_empty() {
-                "Nothing waits on you."
+                t("Nothing waits on you.")
             } else {
-                "No question matches the filter."
+                t("No question matches the filter.")
             }
         });
         let body = match empty {
@@ -1625,23 +1637,23 @@ impl WorkflowsView {
                 .iter()
                 .filter(|row| self.runs.ask_open(&shown.open, row.ask.as_ref()))
                 .count();
-            format!("{waiting} waiting")
+            tr!("{count} waiting", count = waiting)
         } else {
             format!(
-                "{} {} · {} waiting on you",
-                shown.rows.len(),
-                if shown.rows.len() == 1 { "run" } else { "runs" },
-                shown.waiting
+                "{} · {}",
+                crate::i18n::counted(shown.rows.len(), "{n} run", "{n} runs"),
+                tr!("{count} waiting on you", count = shown.waiting)
             )
         };
         if answered > 0 {
-            count.push_str(&format!(" · {answered} answered"));
+            count.push_str(" · ");
+            count.push_str(&tr!("{count} answered", count = answered));
         }
         let skipped = (!self.queue && shown.skipped > 0).then(|| {
             let label = if self.runs.show_skipped {
-                "Hide skipped".to_owned()
+                t("Hide skipped").to_owned()
             } else {
-                format!("Show {} skipped", shown.skipped)
+                tr!("Show {count} skipped", count = shown.skipped)
             };
             ghost_button("workflow-skipped", None, Some(label.into()), 24., theme).on_click(
                 cx.listener(|this, _, _, cx| {
@@ -1678,7 +1690,7 @@ impl WorkflowsView {
                     .border_t_1()
                     .border_color(theme.border)
                     .px_3()
-                    .py(px(6.))
+                    .py(dp(6.))
                     .child(
                         xs(theme.muted_foreground)
                             .flex_1()
@@ -1695,7 +1707,7 @@ impl WorkflowsView {
         let key = row.ask.as_ref().map_or("", |ask| ask.key.as_str());
         RowState {
             answered: self.runs.answer_to(key).map(str::to_owned).or_else(|| {
-                (shown.closed.as_ref() == Some(&row.key)).then(|| "Closed elsewhere".into())
+                (shown.closed.as_ref() == Some(&row.key)).then(|| t("Closed elsewhere").into())
             }),
             pending: self.runs.pending.get(key).cloned(),
             failed: self.runs.errors.contains_key(key),
@@ -1739,7 +1751,7 @@ impl WorkflowsView {
         let feed = run_shown.then(|| match node {
             None => div()
                 .p_4()
-                .child(xs(theme.muted_foreground).child("Loading the run…"))
+                .child(xs(theme.muted_foreground).child(t("Loading the run…")))
                 .into_any_element(),
             Some(node) => {
                 let context = row
@@ -1791,7 +1803,7 @@ impl WorkflowsView {
             .child(
                 div()
                     // `max-w-[72ch]` of the 16px body font.
-                    .max_w(px(733.))
+                    .max_w(dp(733.))
                     .px_4()
                     .py_3()
                     .child(
@@ -1800,7 +1812,7 @@ impl WorkflowsView {
                             .child(ask.view.title.clone()),
                     )
                     .children(ask.view.body.as_ref().map(|body| {
-                        div().mt(px(6.)).child(prose(
+                        div().mt(dp(6.)).child(prose(
                             format!("workflow-body-{}", ask.key),
                             body,
                             theme,
@@ -1841,11 +1853,11 @@ impl WorkflowsView {
         let muted = theme.muted_foreground;
         let links = (!in_app.is_empty() || !external.is_empty()).then(|| {
             div()
-                .mt(px(6.))
+                .mt(dp(6.))
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .children(in_app.iter().enumerate().map(|(index, reference)| {
                     div()
                         .flex()
@@ -1869,7 +1881,7 @@ impl WorkflowsView {
             .border_b_1()
             .border_color(theme.border)
             .px_4()
-            .py(px(10.))
+            .py(dp(10.))
             .child(
                 div()
                     .flex_1()
@@ -1881,7 +1893,7 @@ impl WorkflowsView {
                     )
                     .child(
                         div()
-                            .mt(px(2.))
+                            .mt(dp(2.))
                             .flex()
                             .flex_wrap()
                             .items_center()
@@ -1897,7 +1909,7 @@ impl WorkflowsView {
                                     .map(|run| xs(muted).child(run.workflow.clone())),
                             )
                             .child(
-                                xs(muted).child(format!("asked {}", ago(&ask.question.asked_at))),
+                                xs(muted).child(tr!("asked {}", _ = ago(&ask.question.asked_at))),
                             ),
                     )
                     .children(links),
@@ -1906,7 +1918,7 @@ impl WorkflowsView {
                 compact_ghost(
                     "workflow-open-run",
                     Some("panels-top-left"),
-                    "Open run",
+                    t("Open run"),
                     Some("O"),
                     theme,
                 )
@@ -1926,16 +1938,16 @@ impl WorkflowsView {
         let muted = theme.muted_foreground;
         let asks = (ask.view.title.trim() != node.run.title.trim()).then(|| ask.view.title.clone());
         div()
-            .mb(px(8.))
+            .mb(dp(8.))
             .flex()
             .flex_col()
-            .gap(px(2.))
+            .gap(dp(2.))
             .child(
-                div().ml(px(-10.)).flex().child(
+                div().ml(dp(-10.)).flex().child(
                     compact_ghost(
                         "workflow-back",
                         Some("arrow-left"),
-                        "Back to decision",
+                        t("Back to decision"),
                         Some("Esc"),
                         theme,
                     )
@@ -1947,7 +1959,7 @@ impl WorkflowsView {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_x(px(6.))
+                    .gap_x(dp(6.))
                     .child(
                         xs(theme.warning_foreground)
                             .font_weight(FontWeight::MEDIUM)
@@ -1955,7 +1967,7 @@ impl WorkflowsView {
                     )
                     .children(asks.map(|asks| xs(theme.foreground.opacity(0.8)).child(asks)))
                     .child(xs(muted).child("·"))
-                    .child(xs(muted).child(format!("asked {}", ago(&ask.question.asked_at)))),
+                    .child(xs(muted).child(tr!("asked {}", _ = ago(&ask.question.asked_at)))),
             )
             .into_any_element()
     }
@@ -1969,9 +1981,9 @@ impl WorkflowsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let back = if self.runs.run_open || row.ask.is_none() {
-            "Back to run"
+            t("Back to run")
         } else {
-            "Back to question"
+            t("Back to question")
         };
         let page = linked.reference.clone().filter(Subject::has_page);
         let url = linked
@@ -1998,7 +2010,7 @@ impl WorkflowsView {
                     .flex_none()
                     .items_center()
                     .gap_1()
-                    .h(px(36.))
+                    .h(dp(36.))
                     .border_b_1()
                     .border_color(theme.border)
                     .px_2()
@@ -2015,7 +2027,7 @@ impl WorkflowsView {
                     .child(div().flex_1())
                     .children(page.map(|reference| {
                         ghost_button("workflow-linked-page", Some("maximize-2"), None, 24., theme)
-                            .tip("Open on its own page")
+                            .tip(t("Open on its own page"))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(WorkflowsEvent::OpenPage(reference.clone()));
                             }))
@@ -2062,15 +2074,15 @@ impl WorkflowsView {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(icon("check", px(16.), success()))
-                        .child(format!("Answered {answer}. The run goes on without you.")),
+                        .child(icon("check", dp(16.), success()))
+                        .child(tr!("Answered {}. The run goes on without you.", _ = answer)),
                 )
                 .into_any_element();
         }
         if !shown.open.contains(&ask.key) {
             return panel
                 .child(sm(muted).child(
-                    "This question was closed somewhere else, so nothing here can answer it. Press J for the next one.",
+                    t("This question was closed somewhere else, so nothing here can answer it. Press J for the next one."),
                 ))
                 .into_any_element();
         }
@@ -2100,10 +2112,10 @@ impl WorkflowsView {
                 .flex()
                 .flex_col()
                 .items_start()
-                .gap(px(2.))
-                .rounded(RADIUS)
+                .gap(dp(2.))
+                .rounded(radius())
                 .border_1()
-                .px(px(10.))
+                .px(dp(10.))
                 .py_2()
                 .map(|button| {
                     if on {
@@ -2113,8 +2125,8 @@ impl WorkflowsView {
                             .child(
                                 div()
                                     .absolute()
-                                    .inset(px(-2.))
-                                    .rounded(px(9.))
+                                    .inset(dp(-2.))
+                                    .rounded(dp(9.))
                                     .border_1()
                                     .border_color(theme.primary),
                             )
@@ -2146,10 +2158,10 @@ impl WorkflowsView {
                                 .flex_none()
                                 .items_center()
                                 .justify_center()
-                                .h(px(20.))
-                                .min_w(px(20.))
-                                .px(px(5.))
-                                .rounded(px(4.))
+                                .h(dp(20.))
+                                .min_w(dp(20.))
+                                .px(dp(5.))
+                                .rounded(dp(4.))
                                 .border_1()
                                 .border_b_2()
                                 .border_color(theme.foreground.opacity(0.15))
@@ -2167,14 +2179,14 @@ impl WorkflowsView {
                                 .child(choice.value.clone()),
                         )
                         .when(pending == Some(&choice.value), |line| {
-                            line.child(icon("loader-circle", px(14.), muted))
+                            line.child(icon("loader-circle", dp(14.), muted))
                         }),
                 )
                 .children(
                     choice
                         .description
                         .as_ref()
-                        .map(|text| xs(muted).line_clamp(2).child(text.clone())),
+                        .map(|text| xs(muted).line_clamp(2).text_ellipsis().child(text.clone())),
                 )
         });
         let reason = self.runs.reason.as_ref().map(|(_, input)| {
@@ -2182,19 +2194,19 @@ impl WorkflowsView {
             let input = input.clone();
             div()
                 .mt_2()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_color(theme.input)
                 .bg(field_bg(theme))
                 .shadow(shadow_xs(theme))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .when(pending.is_some(), |field| field.opacity(0.64))
                 .when(focused, |field| focus_ring(field, theme))
                 .relative()
                 .when(input.read(cx).value().is_empty(), |field| {
                     field.child(crate::ui::textarea_hint(
-                        "Reason (r). Goes with whichever answer you pick.",
+                        t("Reason (r). Goes with whichever answer you pick."),
                         9.,
                         3.,
                         theme,
@@ -2219,12 +2231,13 @@ impl WorkflowsView {
             .reason
             .as_ref()
             .is_some_and(|(_, input)| input.focus_handle(cx).is_focused(window));
-        let hint = div().mt_2().flex().min_h(px(20.)).items_center().gap_2();
+        let hint = div().mt_2().flex().min_h(dp(20.)).items_center().gap_2();
         let hint = if let Some(choice) = pending {
-            hint.child(xs(muted).child(format!("Sending {choice}…")))
+            hint.child(xs(muted).child(tr!("Sending {}…", _ = choice)))
         } else if let Some(error) = self.runs.errors.get(&ask.key) {
-            hint.child(xs(theme.error_foreground).child(format!(
-                "Not answered: {error}. Nothing changed; try again."
+            hint.child(xs(theme.error_foreground).child(tr!(
+                "Not answered: {}. Nothing changed; try again.",
+                _ = error
             )))
         } else if let Some(choice) = armed {
             let written = self
@@ -2234,9 +2247,9 @@ impl WorkflowsView {
                 .is_some_and(|reason| !reason.trim().is_empty());
             let needs = choice.require_reason && !written;
             hint.child(xs(theme.foreground).child(if needs {
-                format!("{} needs a reason. Write it, then press", choice.value)
+                tr!("{} needs a reason. Write it, then press", _ = choice.value)
             } else {
-                format!("Answer {}? Press", choice.value)
+                tr!("Answer {}? Press", _ = choice.value)
             }))
             .child(kbd(
                 match (needs || typing, cfg!(target_os = "macos")) {
@@ -2247,20 +2260,26 @@ impl WorkflowsView {
                 theme,
             ))
             .child(
-                ghost_button("workflow-disarm", None, Some("Cancel".into()), 24., theme)
-                    .gap(px(6.))
-                    .child(kbd("Esc", theme))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.runs.armed = None;
-                        cx.notify();
-                    })),
+                ghost_button(
+                    "workflow-disarm",
+                    None,
+                    Some(t("Cancel").into()),
+                    24.,
+                    theme,
+                )
+                .gap(dp(6.))
+                .child(kbd("Esc", theme))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.runs.armed = None;
+                    cx.notify();
+                })),
             )
         } else if self.runs.area(window, cx) == Area::Field {
-            hint.child(xs(muted).child("Click a choice, or press Esc and pick with a number."))
+            hint.child(xs(muted).child(t("Click a choice, or press Esc and pick with a number.")))
         } else {
-            hint.child(
-                xs(muted).child("Pick with a number, then confirm with Enter, or click a choice."),
-            )
+            hint.child(xs(muted).child(t(
+                "Pick with a number, then confirm with Enter, or click a choice.",
+            )))
         };
         panel
             .child(div().grid().grid_cols(columns).gap_2().children(choices))
@@ -2282,11 +2301,11 @@ impl WorkflowsView {
         match area {
             Area::Layer => {
                 let back = if self.runs.linked.is_some() && (self.runs.run_open || !asks) {
-                    "back to the run"
+                    t("back to the run")
                 } else if self.runs.run_open && asks {
-                    "back to the decision"
+                    t("back to the decision")
                 } else {
-                    "back to the list"
+                    t("back to the list")
                 };
                 hints.extend([
                     (&["↑", "↓"][..], "scroll"),
@@ -2294,25 +2313,32 @@ impl WorkflowsView {
                     (&["Esc"][..], back),
                 ]);
             }
-            Area::Field => hints.push((&["Esc"], "back to the list")),
+            Area::Field => hints.push((&["Esc"], t("back to the list"))),
             Area::Widget => {}
             Area::Page => hints.push((&["J", "K"], "move")),
             Area::List => {
                 hints.push((&["J", "K"], "move"));
                 if deciding {
                     hints.extend([
-                        (&["1–9"][..], "pick a choice"),
+                        (&["1–9"][..], t("pick a choice")),
                         (&["Enter"][..], "confirm"),
                         (&["Esc"][..], "cancel"),
                     ]);
                 }
                 if has_links {
-                    hints.push((&["L"], "open linked item"));
+                    hints.push((&["L"], t("open linked item")));
                 }
                 if deciding {
                     hints.push((&["R"], "reason"));
                 }
-                hints.push((&["O"], if deciding { "open run" } else { "read the run" }));
+                hints.push((
+                    &["O"],
+                    if deciding {
+                        t("open run")
+                    } else {
+                        t("read the run")
+                    },
+                ));
                 hints.push((&["/"], "filter"));
             }
         }
@@ -2326,9 +2352,9 @@ impl WorkflowsView {
             .border_t_1()
             .border_color(theme.border)
             .px_3()
-            .py(px(6.))
+            .py(dp(6.))
             // One row of `Kbd`s, kept while no key applies so the page above does not jump.
-            .min_h(px(33.))
+            .min_h(dp(33.))
             .children(hints.into_iter().map(|(keys, label)| {
                 div()
                     .flex()
@@ -2341,9 +2367,13 @@ impl WorkflowsView {
     }
 
     pub(super) fn stop_run(&mut self, run_id: &str, title: &str, cx: &mut Context<Self>) {
+        let (title, description) = crate::i18n::question(&tr!(
+            "Cancel {title}? Its agents stop and the run cannot be resumed.",
+            title
+        ));
         cx.emit(WorkflowsEvent::Confirm {
-            title: format!("Cancel {title}?").into(),
-            description: "Its agents stop and the run cannot be resumed.".into(),
+            title: title.into(),
+            description: description.into(),
             action: super::Pending::Cancel(run_id.to_owned()),
         });
     }
@@ -2381,8 +2411,8 @@ fn scroll_by_key(handle: &ScrollHandle, key: &str, shift: bool) {
     let max = handle.max_offset().y;
     let mut offset = handle.offset();
     let by = match key {
-        "down" => px(40.),
-        "up" => px(-40.),
+        "down" => dp(40.),
+        "up" => dp(-40.),
         "pageup" => -page,
         "space" if shift => -page,
         "home" => -max,
@@ -2415,11 +2445,11 @@ fn row_item(
     let hover = fade(theme.accent, 0.5);
     let done = state.answered.is_some();
     let mark = if done {
-        icon("check", px(14.), success())
+        icon("check", dp(14.), success())
     } else if state.pending.is_some() {
-        icon("loader-circle", px(14.), muted)
+        icon("loader-circle", dp(14.), muted)
     } else {
-        icon(row.glyph(), px(14.), muted)
+        icon(row.glyph(), dp(14.), muted)
     };
     let (phase, ink, since) = match node {
         Some(node) if !done && state.pending.is_none() && !state.asks => {
@@ -2453,11 +2483,11 @@ fn row_item(
         .relative()
         .flex()
         .w_full()
-        .h(px(ROW))
+        .h(dp(ROW))
         .items_center()
         .gap_2()
         .border_l_2()
-        .pl(px(10.))
+        .pl(dp(10.))
         .pr_3()
         .cursor_pointer()
         .map(|item| {
@@ -2487,10 +2517,10 @@ fn row_item(
                 .child(row.title()),
         )
         .children(node.map(|node| run_track(node, theme)))
-        .child(xs(ink).w(px(112.)).flex_none().truncate().child(phase))
+        .child(xs(ink).w(dp(112.)).flex_none().truncate().child(phase))
         .child(
             xs(muted)
-                .w(px(64.))
+                .w(dp(64.))
                 .flex_none()
                 .text_right()
                 .whitespace_nowrap()
@@ -2514,11 +2544,11 @@ fn evidence(steps: &[model::Step], theme: &Theme) -> Option<AnyElement> {
             .child(
                 xs(muted)
                     .font_weight(FontWeight::MEDIUM)
-                    .child("What the run did"),
+                    .child(t("What the run did")),
             )
             .child(
                 div()
-                    .mt(px(6.))
+                    .mt(dp(6.))
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -2546,7 +2576,7 @@ fn evidence(steps: &[model::Step], theme: &Theme) -> Option<AnyElement> {
                             .gap_2()
                             .child(
                                 xs(ink)
-                                    .w(px(96.))
+                                    .w(dp(96.))
                                     .flex_none()
                                     .truncate()
                                     .font_weight(FontWeight::MEDIUM)

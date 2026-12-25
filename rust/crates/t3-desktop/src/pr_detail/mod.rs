@@ -5,7 +5,7 @@
 //! when it belongs to a thread).
 //!
 //! Not ported: the agent handoffs (Ask a question, Explain, Fix findings, Fix on a check or a
-//! comment, Add to chat, Check out into a worktree), stacks, auto-merge and merge queues, editing
+//! comment, Add to chat), stacks, auto-merge and merge queues, editing
 //! the title/description/comments, label and reviewer pickers, the condensed header on scroll,
 //! and inline review comments on the diff.
 
@@ -21,6 +21,9 @@ use serde_json::{Value, json};
 use t3_client::t3_protocol::shell::ThreadShell;
 
 use crate::bridge;
+use crate::i18n::t;
+use crate::session::checkout::Why;
+use crate::session::pull_routing::PullClient;
 use crate::session::{Machine, Session};
 
 /// A pull request the panel reads (`PullRequestRef`).
@@ -123,10 +126,10 @@ pub enum Tab {
 impl Tab {
     fn label(self) -> &'static str {
         match self {
-            Tab::Summary => "Summary",
-            Tab::Guide => "Guide",
-            Tab::Timeline => "Timeline",
-            Tab::Code => "Code",
+            Tab::Summary => crate::i18n::meaning(0x3cd3_193f_5c54_5013, "Summary"),
+            Tab::Guide => t("Guide"),
+            Tab::Timeline => t("Timeline"),
+            Tab::Code => t("Code"),
         }
     }
 }
@@ -155,6 +158,7 @@ pub struct PrDetail {
     pub reference: PrRef,
     /// The thread the panel was opened from (a badge or a thread link), for watch and link.
     thread_id: Option<String>,
+    checking_out: bool,
     /// The list row, standing in until the detail answers (`listEntry`).
     seed: Option<Value>,
     detail: Option<Value>,
@@ -190,6 +194,8 @@ pub struct PrDetail {
     over_trigger: bool,
     /// `useInlineActionConfirm`: the action whose second click confirms.
     armed: Option<&'static str>,
+    /// Which code of the header reads "Copied", and what ends that.
+    copied: Option<(&'static str, Task<()>)>,
     pending: Option<&'static str>,
     merge_method: Option<String>,
     composer_open: bool,
@@ -243,6 +249,41 @@ impl PrDetail {
             })
     }
 
+    /// Shown beside a thread, whose composer takes the tasks (`composerDraftTarget`).
+    fn beside_thread(&self) -> bool {
+        self.embedded && self.thread_id.is_some()
+    }
+
+    fn may_resolve(&self, cx: &App) -> bool {
+        let locks = &self.machine(cx).grants;
+        self.beside_thread()
+            || !locks.deny("source-control:write") && !locks.deny("orchestration:operate")
+    }
+
+    /// `startCheckout`, `startHandoff`.
+    fn check_out(&self, why: Why, task: Option<String>, cx: &mut Context<Self>) {
+        if let Some(detail) = &self.detail {
+            self.session.update(cx, |session, cx| {
+                session.check_out_pull(detail, why, task, cx);
+            });
+        }
+    }
+
+    /// `startResolveConflicts`.
+    fn resolve_conflicts(&self, cx: &mut Context<Self>) {
+        let Some(detail) = &self.detail else {
+            return;
+        };
+        let here = self.beside_thread();
+        let task = crate::thread_details::pull_requests::resolve_prompt(detail, here);
+        if here {
+            self.session
+                .update(cx, |session, cx| session.compose_task(task, cx));
+        } else {
+            self.check_out(Why::Conflicts, Some(task), cx);
+        }
+    }
+
     /// Whether the detail has answered (a tab shows its state glyph from then on).
     pub fn is_read(&self) -> bool {
         self.detail.is_some()
@@ -259,6 +300,12 @@ impl PrDetail {
         let comment = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 9));
         let review = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 9));
         let subscriptions = vec![
+            cx.observe(&session, |this, session, cx| {
+                let checkout = session.read(cx).pull_checkout.is_some();
+                if std::mem::replace(&mut this.checking_out, checkout) != checkout {
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&comment, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -292,6 +339,7 @@ impl PrDetail {
             tab: Tab::Summary,
             maximized: false,
             embedded: false,
+            checking_out: false,
             condensed: false,
             reacting: None,
             resolving: None,
@@ -307,6 +355,7 @@ impl PrDetail {
             menu: None,
             over_trigger: false,
             armed: None,
+            copied: None,
             pending: None,
             merge_method: None,
             composer_open: false,
@@ -332,8 +381,9 @@ impl PrDetail {
         (self.session.read(cx)).machine_of_project(&self.reference.project_id)
     }
 
-    fn client(&self, cx: &App) -> Option<t3_client::Client> {
-        self.machine(cx).client().cloned()
+    fn client(&self, cx: &App) -> Option<PullClient> {
+        let session = self.session.read(cx);
+        session.pull_client(self.machine(cx).key)
     }
 
     /// `pullRequests.detail`, `.activity` and `.linkedThreads` (and `.reviewGuide` with guides on).
@@ -348,24 +398,18 @@ impl PrDetail {
         let request = bridge::spawn(async move {
             if refresh {
                 let _ = client
-                    .call::<Value>("pullRequests.invalidate", reference.clone())
+                    .call("pullRequests.invalidate", json!({ "reference": reference }))
                     .await;
             }
-            let detail = client
-                .call::<Value>("pullRequests.detail", detail_input)
-                .await;
+            let detail = client.call("pullRequests.detail", detail_input).await;
             let activity = client
-                .call::<Value>("pullRequests.activity", reference.clone())
+                .call("pullRequests.activity", reference.clone())
                 .await;
             let threads = client
-                .call::<Value>("pullRequests.linkedThreads", reference.clone())
+                .call("pullRequests.linkedThreads", reference.clone())
                 .await;
             let guide = if guides {
-                Some(
-                    client
-                        .call::<Value>("pullRequests.reviewGuide", reference)
-                        .await,
-                )
+                Some(client.call("pullRequests.reviewGuide", reference).await)
             } else {
                 None
             };
@@ -490,9 +534,7 @@ impl PrDetail {
         }
         self.pending = Some(action);
         let request =
-            bridge::spawn(
-                async move { client.call::<Value>("pullRequests.runAction", input).await },
-            );
+            bridge::spawn(async move { client.call("pullRequests.runAction", input).await });
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| {
@@ -552,12 +594,12 @@ impl PrDetail {
         });
         self.sending = true;
         let request = bridge::spawn(async move {
-            let sent = client.call::<Value>(method, input).await;
+            let sent = client.call(method, input).await;
             if sent.is_ok()
                 && let Some(close) = close_input
             {
                 client
-                    .call::<Value>("pullRequests.runAction", close)
+                    .call("pullRequests.runAction", close)
                     .await
                     .map(|_| Value::Null)
             } else {
@@ -579,12 +621,12 @@ impl PrDetail {
                         if review {
                             "Could not submit the review"
                         } else {
-                            "Could not post the comment"
+                            t("Could not post the comment")
                         },
                         error.to_string(),
                         cx,
                     ),
-                    None => toast_error("Could not post the comment", String::new(), cx),
+                    None => toast_error(t("Could not post the comment"), String::new(), cx),
                 }
                 cx.notify();
             });
@@ -606,11 +648,8 @@ impl PrDetail {
             input["expectedHeadSha"] = json!(sha);
         }
         self.pending = Some("approve");
-        let request = bridge::spawn(async move {
-            client
-                .call::<Value>("pullRequests.submitReview", input)
-                .await
-        });
+        let request =
+            bridge::spawn(async move { client.call("pullRequests.submitReview", input).await });
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| {
@@ -631,14 +670,31 @@ impl PrDetail {
             .unwrap_or("open")
     }
 
-    fn copy(&mut self, text: String, title: &str, cx: &mut Context<Self>) {
+    fn copy(&mut self, text: String, cx: &mut Context<Self>) {
         self.menu = None;
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
-        crate::toast::show(
-            crate::toast::Toast::new(crate::toast::Kind::Success, title.to_owned()),
-            cx,
-        );
         cx.notify();
+    }
+
+    /// `PullRequestCopyableCode`: the code reads "Copied" for a moment.
+    fn copy_code(&mut self, id: &'static str, code: String, cx: &mut Context<Self>) {
+        self.copy(code, cx);
+        let end = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1600))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.copied = None;
+                cx.notify();
+            });
+        });
+        self.copied = Some((id, end));
+    }
+
+    /// `pullRequest.copyNumber`.
+    pub fn copy_number(&mut self, cx: &mut Context<Self>) {
+        let number = format!("#{}", self.reference.number);
+        self.copy(number, cx);
     }
 
     fn open_url(&mut self, url: &str, cx: &mut Context<Self>) {
@@ -649,8 +705,8 @@ impl PrDetail {
 
     fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search threads or projects..."));
+        let input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(t("Search threads or projects...")));
         let handle = gpui_kit::Focusable::focus_handle(input.read(cx), cx);
         window.focus(&handle, cx);
         cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
@@ -687,18 +743,17 @@ impl PrDetail {
         command["url"] = json!(url);
         command["source"] = json!("manual");
         self.picker = None;
-        self.dispatch(command, "Could not link the pull request", cx);
+        self.dispatch(command, t("Could not link the pull request"), cx);
     }
 
     fn dispatch(&mut self, command: Value, failure: &'static str, cx: &mut Context<Self>) {
         let Some(client) = self.client(cx) else {
             return;
         };
-        let request = bridge::spawn(async move {
-            client
-                .call::<Value>("orchestration.dispatchCommand", command)
-                .await
-        });
+        let request =
+            bridge::spawn(
+                async move { client.call("orchestration.dispatchCommand", command).await },
+            );
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| match result {
@@ -715,16 +770,15 @@ impl PrDetail {
         let thread_id = self.thread_id.as_deref()?;
         let session = self.session.read(cx);
         let thread = session.shell.threads.get(thread_id)?;
-        thread
-            .extra
-            .get("pullRequests")?
-            .as_array()?
-            .iter()
-            .find(|link| {
-                link["number"].as_u64() == Some(self.reference.number)
-                    && link["repository"].as_str() == Some(self.reference.repository.as_str())
-            })
-            .cloned()
+        self.link_in(thread).cloned()
+    }
+
+    fn link_in<'a>(&self, thread: &'a ThreadShell) -> Option<&'a Value> {
+        let mut links = thread.extra.get("pullRequests")?.as_array()?.iter();
+        links.find(|link| {
+            link["number"].as_u64() == Some(self.reference.number)
+                && link["repository"].as_str() == Some(self.reference.repository.as_str())
+        })
     }
 
     /// `thread.pull-request.watch`: Watch for changes / Stop watching.
@@ -766,17 +820,14 @@ impl PrDetail {
         }
         input["content"] = json!(content);
         input["reacted"] = json!(reacted);
-        let request = bridge::spawn(async move {
-            client
-                .call::<Value>("pullRequests.setReaction", input)
-                .await
-        });
+        let request =
+            bridge::spawn(async move { client.call("pullRequests.setReaction", input).await });
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = request.await;
             // `ReactionBar` reports a failure without the reason.
             let _ = this.update(cx, |this, cx| match result {
                 Some(Ok(_)) => this.load(false, cx),
-                _ => toast_error("The reaction could not be saved", String::new(), cx),
+                _ => toast_error(t("The reaction could not be saved"), String::new(), cx),
             });
         }));
     }
@@ -793,11 +844,10 @@ impl PrDetail {
         input["threadId"] = json!(thread_id);
         input["resolved"] = json!(resolved);
         self.resolving = Some(thread_id);
-        let request = bridge::spawn(async move {
-            client
-                .call::<Value>("pullRequests.setThreadResolution", input)
-                .await
-        });
+        let request =
+            bridge::spawn(
+                async move { client.call("pullRequests.setThreadResolution", input).await },
+            );
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| {
@@ -829,11 +879,10 @@ impl PrDetail {
         self.guide_running = true;
         self.guide_error = None;
         let input = self.reference.input();
-        let request = bridge::spawn(async move {
-            client
-                .call::<Value>("pullRequests.generateReviewGuide", input)
-                .await
-        });
+        let request =
+            bridge::spawn(
+                async move { client.call("pullRequests.generateReviewGuide", input).await },
+            );
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| {
@@ -965,11 +1014,11 @@ impl PrDetail {
 
 pub fn action_failure(action: &str) -> &'static str {
     match action {
-        "merge" => "Could not merge this pull request",
-        "close" => "Could not close this pull request",
-        "reopen" => "Could not reopen this pull request",
-        "ready" => "Could not mark this pull request ready for review",
-        "draft" => "Could not convert this pull request to a draft",
+        "merge" => t("Could not merge this pull request"),
+        "close" => t("Could not close this pull request"),
+        "reopen" => t("Could not reopen this pull request"),
+        "ready" => t("Could not mark this ready for review"),
+        "draft" => t("Could not convert this to a draft"),
         _ => "Could not update this pull request",
     }
 }

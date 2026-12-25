@@ -19,8 +19,10 @@ use super::document::{
 };
 use super::notebook::html_style;
 use super::worker::{REQUEST_TIME, Worker};
-use super::{border, loading, no_preview, picker, scroll_list, stopped_text, tool};
+use super::{border, explained, loading, no_preview, picker, scroll_list, stopped_text, tool};
 use crate::attachments::size_label;
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::ui::theme;
 
@@ -68,7 +70,7 @@ impl BookView {
                 places.push(BookPlace {
                     index,
                     anchor: None,
-                    title: format!("Chapter {}", index + 1),
+                    title: tr!("Chapter {number}", number = index + 1),
                 });
             }
         }
@@ -85,7 +87,7 @@ impl BookView {
             picking: false,
             pictures: Arc::default(),
             worker,
-            list: ListState::new(0, ListAlignment::Top, px(400.)),
+            list: ListState::new(0, ListAlignment::Top, dp(400.)),
             room: Rc::default(),
             serif: installed(&SERIFS, cx),
             focus: cx.focus_handle(),
@@ -114,8 +116,8 @@ impl BookView {
             let answer = worker.ask(request, Arc::default(), REQUEST_TIME).await;
             let page = match answer {
                 Ok((Reply::Chapter(page), _)) => Ok(page),
-                Ok((Reply::Error { failure }, _)) => Err(failure.text()),
-                Ok(_) => Err(t3_preview::protocol::Failure::PreviewFailed.text()),
+                Ok((Reply::Error { failure }, _)) => Err(explained(&failure)),
+                Ok(_) => Err(explained(&t3_preview::protocol::Failure::PreviewFailed)),
                 Err(stopped) => Err(stopped_text(stopped, t3_preview::protocol::Kind::Epub)),
             };
             let mut wanted = Vec::new();
@@ -243,20 +245,25 @@ impl BookView {
             .flex_none()
             .items_center()
             .gap_2()
-            .min_h(px(40.))
+            .min_h(dp(40.))
             .px_3()
             .border_b_1()
             .border_color(border(theme))
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .child(turn(
                 "chapter-back",
                 back,
-                "Previous chapter",
+                t("Previous chapter"),
                 self.beside(false),
             ))
             .child(div().flex_1().min_w_0().flex().child(select))
-            .child(turn("chapter-next", on, "Next chapter", self.beside(true)))
+            .child(turn(
+                "chapter-next",
+                on,
+                t("Next chapter"),
+                self.beside(true),
+            ))
             .into_any_element()
     }
 
@@ -299,11 +306,11 @@ impl BookView {
                 .image_source(picture_source(pictures.clone()));
             div()
                 .w_full()
-                .px(px(8. * zoom))
-                .pt(px(if index == 0 { 16. } else { 16. * zoom }))
-                .when(last, |piece| piece.pb(px(16. * zoom)))
-                .text_size(px(16. * zoom))
-                .line_height(px(18.4 * zoom))
+                .px(dp(8. * zoom))
+                .pt(dp(if index == 0 { 16. } else { 16. * zoom }))
+                .when(last, |piece| piece.pb(dp(16. * zoom)))
+                .text_size(dp(16. * zoom))
+                .line_height(dp(18.4 * zoom))
                 .child(text)
                 .into_any_element()
         });
@@ -315,7 +322,7 @@ impl BookView {
             .font_family(self.serif.clone())
             .text_color(ink)
             // The reading frame keeps a scrollbar's room free on both sides.
-            .mx(px(6.))
+            .mx(dp(6.))
             .when(!paper.is_dark(), |page| page.bg(gpui_kit::white()))
             .child(body.flex_1().min_h_0())
             .into_any_element()
@@ -351,7 +358,7 @@ impl BookView {
             .flex()
             .flex_1()
             .min_h_0()
-            .mx(px(6.))
+            .mx(dp(6.))
             .child(measured(&self.room, cx))
             .child(
                 div()
@@ -388,9 +395,12 @@ impl Render for BookView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         let details = format!(
-            "Chapter {} of {} · {}",
-            self.chapter + 1,
-            self.book.chapters.len(),
+            "{} · {}",
+            tr!(
+                "Chapter {page} of {count}",
+                page = self.chapter + 1,
+                count = self.book.chapters.len()
+            ),
             size_label(self.size)
         );
         let many = self.places.len() > 1;

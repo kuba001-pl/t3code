@@ -19,8 +19,10 @@ use t3_preview::protocol::{Failure, Kind, Reply, Request};
 use super::texture;
 use super::worker::{Answered, OPEN_TIME, REQUEST_TIME, Stopped, Worker};
 use crate::attachment_view::{Item, OpenAttachments};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::prefs::mono_font;
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::theme;
 
 const IDLE_TIME: Duration = Duration::from_secs(60);
@@ -124,7 +126,7 @@ async fn draw(request: Request, cx: &mut AsyncApp) -> Answered {
 }
 
 fn drawing(answer: Answered) -> Drawing {
-    let failed = || SharedString::from("The diagram could not be rendered.");
+    let failed = || SharedString::from(t("The diagram could not be rendered."));
     match answer {
         Ok((
             Reply::Picture {
@@ -260,7 +262,7 @@ impl DiagramView {
                 return;
             };
             let _ = this.update(cx, |_, cx| {
-                let item = Item::shown("Mermaid diagram".into(), drawn.image, natural);
+                let item = Item::shown(t("Mermaid diagram").into(), drawn.image, natural);
                 let session = cx.global::<crate::session::SessionHandle>().0.clone();
                 session.update(cx, |_, cx| {
                     cx.emit(OpenAttachments {
@@ -301,9 +303,9 @@ impl Render for DiagramView {
             // The source keeps the place until the drawing is there.
             None => div()
                 .invisible()
-                .py(px(12.8))
-                .text_size(px(13.))
-                .line_height(px(17.875))
+                .py(dp(12.8))
+                .text_size(dp(13.))
+                .line_height(dp(17.875))
                 .font_family(mono_font())
                 .child(self.source.clone())
                 .into_any_element(),
@@ -321,7 +323,7 @@ impl Render for DiagramView {
                     .tab_index(0)
                     .flex()
                     .w_full()
-                    .rounded(px(6.))
+                    .rounded(dp(6.))
                     .cursor(gpui_kit::CursorStyle::PointingHand)
                     .focus_visible(move |style| style.shadow(vec![ring]))
                     .child(
@@ -349,18 +351,18 @@ impl Render for DiagramView {
 fn failure(message: &SharedString, source: &SharedString, theme: &Theme) -> gpui_kit::Div {
     div()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .child(
             div()
                 .text_color(theme.destructive)
-                .child(format!("Unable to render diagram: {message}")),
+                .child(tr!("Unable to render diagram: {}", _ = message)),
         )
         .child(
             div()
                 .mt_2()
-                .px(px(14.4))
-                .py(px(12.8))
-                .rounded(RADIUS)
+                .px(dp(14.4))
+                .py(dp(12.8))
+                .rounded(radius())
                 .border_1()
                 .border_color(theme.code_block_border)
                 .bg(theme.code_block)
@@ -380,12 +382,12 @@ pub fn file_view(
         return div()
             .p_6()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .text_color(theme.muted_foreground)
-            .child(
+            .child(t(
                 "This diagram contains resource URLs, markup, node metadata, or custom \
                  configuration. Show Mermaid source to inspect it safely.",
-            )
+            ))
             .into_any_element();
     }
     let mut hasher = DefaultHasher::new();
@@ -400,7 +402,7 @@ pub fn file_view(
         .min_h_0()
         .overflow_y_scroll()
         // The web keeps room for a scroll bar on both sides.
-        .px(px(30.))
+        .px(dp(30.))
         .py_6()
         .child(view)
         .into_any_element()

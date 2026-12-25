@@ -45,6 +45,17 @@ sha1 = "0.10"
 sha2 = "0.10"
 serde.workspace = true
 serde_json.workspace = true
+# Word, Excel and PowerPoint files: the engine the web runs as WebAssembly.
+betteroffice-fonts = { version = "=0.6.0", default-features = false, features = ["manager", "fonts-latin", "fonts-intl"] }
+betteroffice-pptx = { version = "=0.6.0", default-features = false, features = ["raster", "fonts", "fonts-latin", "fonts-intl"] }
+betteroffice-xlsx = { version = "=0.6.0", default-features = false, features = ["raster", "fonts", "fonts-latin", "fonts-intl"] }
+docx-edit = { package = "betteroffice-docx-edit", version = "=0.6.0" }
+docx-layout = { package = "betteroffice-docx-layout", version = "=0.6.0", features = ["base-latin", "font-registration"] }
+docx-parse = { package = "betteroffice-docx-parse", version = "=0.6.0" }
+docx-raster = { package = "betteroffice-docx-raster", version = "=0.6.0" }
+ooxml-text = { package = "betteroffice-ooxml-text", version = "=0.6.0" }
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "wav", "pcm", "aac", "isomp4", "ogg", "vorbis", "flac", "opt-simd", "adpcm", "mkv"] }
+opus-decoder = "0.1.1"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }

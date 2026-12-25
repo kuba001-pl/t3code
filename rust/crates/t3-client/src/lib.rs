@@ -9,6 +9,7 @@
 mod attempt;
 mod connection;
 pub mod http;
+pub mod status;
 pub mod store;
 
 use std::collections::VecDeque;

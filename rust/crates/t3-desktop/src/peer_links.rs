@@ -1,6 +1,7 @@
 //! Links from one paired server to another (`packages/contracts/src/peerLink.ts`): the server signs
 //! in to the other one so its agents can work there.
 
+use crate::i18n::t;
 use serde::Deserialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
@@ -41,28 +42,28 @@ impl Access {
     pub fn about(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::ReadOnly => (
-                "Read only",
-                "Read projects and threads. Cannot start, message or change anything.",
+                t("Read only"),
+                t("Read projects and threads. Cannot start, message or change anything."),
                 "eye",
             ),
             Self::ApprovalRequired => (
-                "Supervised",
-                "Ask before commands and file changes.",
+                t("Supervised"),
+                t("Ask before commands and file changes."),
                 "lock",
             ),
             Self::AutoAcceptEdits => (
-                "Auto-accept edits",
-                "Auto-approve edits, ask before other actions.",
+                t("Auto-accept edits"),
+                t("Auto-approve edits, ask before other actions."),
                 "pen-line",
             ),
             Self::Auto => (
-                "Auto",
-                "Supported providers approve routine actions; others still ask.",
+                t("Auto"),
+                t("Supported providers approve routine actions; others still ask."),
                 "shield-check",
             ),
             Self::Full => (
-                "Full access",
-                "Allow commands and edits without prompts.",
+                t("Full access"),
+                t("Allow commands and edits without prompts."),
                 "shield-off",
             ),
         }
@@ -146,34 +147,28 @@ impl Health {
     /// `healthLabel`.
     pub fn label(&self) -> String {
         match self {
-            Self::Expired => "Expired".into(),
-            Self::Failing(_) => "Failing".into(),
-            Self::Unreachable(_) => "Not answering".into(),
-            Self::Reachable {
-                expires_in_days: Some(1),
-            } => "Expires in 1 day".into(),
+            Self::Expired => crate::i18n::meaning(0xb3f7_5956_c038_3b83, "Expired").into(),
+            Self::Failing(_) => crate::i18n::meaning(0x64cb_46f7_2002_c126, "Failing").into(),
+            Self::Unreachable(_) => t("Not answering").into(),
             Self::Reachable {
                 expires_in_days: Some(days),
-            } => format!("Expires in {days} days"),
-            Self::Reachable { .. } => "Reachable".into(),
+            } => tr!("Expires in {days} days", days),
+            Self::Reachable { .. } => t("Reachable").into(),
         }
     }
 
     /// `peerLinkStatusText`.
     pub fn text(&self) -> String {
         match self {
-            Self::Expired => "Expired. Link it again with a new pairing code.".into(),
+            Self::Expired => t("Expired. Link it again with a new pairing code.").into(),
             Self::Unreachable(detail) => detail
                 .clone()
-                .unwrap_or_else(|| "Not answering right now.".into()),
+                .unwrap_or_else(|| t("Not answering right now.").into()),
             Self::Failing(detail) => detail.clone(),
             Self::Reachable {
                 expires_in_days: Some(days),
-            } => {
-                let unit = if *days == 1 { "day" } else { "days" };
-                format!("Expires in {days} {unit}. Link it again to renew.")
-            }
-            Self::Reachable { .. } => "Reachable".into(),
+            } => tr!("Expires in {days} days. Link it again to renew.", days),
+            Self::Reachable { .. } => t("Reachable").into(),
         }
     }
 }

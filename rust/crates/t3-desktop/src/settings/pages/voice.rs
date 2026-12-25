@@ -5,11 +5,13 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::Value;
 
 use super::Choice;
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section, title};
 use crate::theme::Theme;
@@ -21,7 +23,7 @@ fn inert_select(icon_name: &'static str, label: &str, theme: &Theme) -> AnyEleme
         .child(widgets::select_trigger(
             SharedString::from(format!("voice-{label}")),
             Some(
-                icon(icon_name, px(16.), theme.foreground)
+                icon(icon_name, dp(16.), theme.foreground)
                     .opacity(0.8)
                     .into_any_element(),
             ),
@@ -59,7 +61,7 @@ fn dictionary_editor(
     let input = view.bare_text_field(
         &field_id,
         "",
-        "Add words, separated by commas",
+        t("Add words, separated by commas"),
         window,
         cx,
         |_, _, cx| cx.notify(),
@@ -112,14 +114,14 @@ fn dictionary_editor(
                 .flex()
                 .items_center()
                 .gap_1()
-                .h(px(24.))
+                .h(dp(24.))
                 .px_2()
-                .rounded(px(6.))
+                .rounded(dp(6.))
                 .bg(theme.foreground.opacity(0.04))
                 .text_xs()
                 .text_color(theme.foreground)
                 .child(word.clone())
-                .child(icon("x", px(12.), theme.muted_foreground))
+                .child(icon("x", dp(12.), theme.muted_foreground))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.update(vec![(key, Value::Array(remaining.clone()))], cx);
@@ -137,19 +139,17 @@ fn dictionary_editor(
                 .child(
                     widgets::field(theme, None)
                         .flex_1()
-                        .h(px(32.))
+                        .h(dp(32.))
                         .child(div().flex_1().child(input)),
                 )
                 .child(
-                    widgets::outline_button(
+                    widgets::full_size(widgets::outline_button(
                         SharedString::from(format!("{id}-add")),
                         Some("plus"),
-                        "Add",
+                        t("Add"),
                         false,
                         theme,
-                    )
-                    .h(px(32.))
-                    .w(px(72.))
+                    ))
                     .when(can_add, |button| {
                         button.on_click(cx.listener(move |this, _, window, cx| {
                             add_words(this, window, cx);
@@ -174,7 +174,7 @@ fn group(heading: &'static str, rows: Vec<AnyElement>, theme: &Theme) -> AnyElem
                 .pt_4()
                 .pb_1()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.muted_foreground)
                 .child(heading),
@@ -197,14 +197,14 @@ fn microphone_list(theme: &Theme) -> AnyElement {
                 .flex()
                 .items_center()
                 .gap_3()
-                .h(px(38.))
+                .h(dp(38.))
                 .px_3()
-                .rounded(px(8.))
+                .rounded(dp(8.))
                 .border_1()
                 .border_color(widgets::fade(theme.border, 0.6))
                 .child(
                     div()
-                        .w(px(12.))
+                        .w(dp(12.))
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child("1"),
@@ -213,17 +213,17 @@ fn microphone_list(theme: &Theme) -> AnyElement {
                     div()
                         .text_sm()
                         .text_color(theme.foreground)
-                        .child("System default"),
+                        .child(t("System default")),
                 )
                 .child(
                     div()
                         .px_1()
-                        .rounded(px(4.))
+                        .rounded(dp(4.))
                         .bg(success.opacity(0.12))
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(success)
-                        .child("In use"),
+                        .child(t("In use")),
                 )
                 .child(div().flex_1())
                 // The drag handle, then the move buttons and the (empty) remove slot, `icon-xs`.
@@ -231,22 +231,22 @@ fn microphone_list(theme: &Theme) -> AnyElement {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(2.))
+                        .gap(dp(2.))
                         .opacity(0.64)
-                        .child(div().mr(px(10.)).child(icon(
+                        .child(div().mr(dp(10.)).child(icon(
                             "grip-vertical",
-                            px(14.),
+                            dp(14.),
                             theme.muted_foreground,
                         )))
                         .children(["arrow-up", "arrow-down"].map(|name| {
                             div()
                                 .flex()
-                                .size(px(24.))
+                                .size(dp(24.))
                                 .items_center()
                                 .justify_center()
-                                .child(icon(name, px(14.), theme.muted_foreground))
+                                .child(icon(name, dp(14.), theme.muted_foreground))
                         }))
-                        .child(div().size(px(24.))),
+                        .child(div().size(dp(24.))),
                 ),
         )
         .into_any_element()
@@ -266,8 +266,10 @@ pub fn render(
         window,
         cx,
     );
-    let dictionary = Row::new("Your dictionary")
-        .description("Names and terms to spell your way, saved on this device.")
+    let dictionary = Row::new(t("Your dictionary"))
+        .description(t(
+            "Names and terms to spell your way, saved on this device.",
+        ))
         .children(div().pb_2().child(dictionary_field))
         .render(theme);
     let shared_field = dictionary_editor(
@@ -278,16 +280,35 @@ pub fn render(
         window,
         cx,
     );
+    // `ResolvedSettingsScope`'s label: the project and the checkouts in scope.
+    let project = view.in_project().then(|| {
+        let choices = view.project_choices(cx);
+        let name = choices.into_iter().find(|choice| choice.picked);
+        let name = name.map(|choice| choice.label).unwrap_or_default();
+        let session = view.session.read(cx);
+        match view.scope {
+            Some(_) => format!("{name} / {}", session.environment_label()),
+            None => format!("{name} / {}", t("All checkouts")),
+        }
+    });
     let shortcut_modes = [
-        ("auto", "Auto", "Tap to toggle, hold to talk"),
-        ("hold", "Hold", "Record while held"),
-        ("toggle", "Toggle", "Tap to start, tap to stop"),
+        ("auto", t("Auto"), t("Tap to toggle, hold to talk")),
+        (
+            "hold",
+            crate::i18n::meaning(0xcd68_c586_80f1_bf16, "Hold"),
+            t("Record while held"),
+        ),
+        (
+            "toggle",
+            crate::i18n::meaning(0x7189_1fc6_045c_cfaf, "Toggle"),
+            t("Tap to start, tap to stop"),
+        ),
     ];
     let mode = view.value("voiceShortcutMode", cx);
     let hint = shortcut_modes
         .iter()
         .find(|(value, _, _)| mode == *value)
-        .map_or("Tap to toggle, hold to talk", |(_, _, hint)| hint);
+        .map_or(t("Tap to toggle, hold to talk"), |(_, _, hint)| hint);
     let shortcut = view.select(
         "dictation-shortcut-mode",
         &mode,
@@ -310,10 +331,10 @@ pub fn render(
             group(
                 "Microphone",
                 vec![
-                    Row::new("Microphone")
-                        .description(
+                    Row::new(t("Microphone"))
+                        .description(t(
                             "Voice input uses the first connected microphone in this list.",
-                        )
+                        ))
                         .control(
                             widgets::outline_button(
                                 "voice-refresh-microphones",
@@ -322,22 +343,22 @@ pub fn render(
                                 false,
                                 theme,
                             )
-                            .w(px(28.))
+                            .w(dp(28.))
                             .opacity(0.64)
-                            .child(icon("refresh-cw", px(14.), theme.foreground))
+                            .child(icon("refresh-cw", dp(14.), theme.foreground))
                             .into_any_element(),
                         )
                         .children(div().pb_2().child(microphone_list(theme)))
                         .render(theme),
-                    Row::new("Test microphone")
-                        .description(
+                    Row::new(t("Test microphone"))
+                        .description(t(
                             "Record ten seconds and play it back. The audio stays on this device.",
-                        )
+                        ))
                         .control(
                             widgets::outline_button(
                                 "voice-test-microphone",
                                 Some("mic"),
-                                "Record",
+                                t("Record"),
                                 false,
                                 theme,
                             )
@@ -345,7 +366,7 @@ pub fn render(
                             .into_any_element(),
                         )
                         .render(theme),
-                    Row::new("Dictation shortcut")
+                    Row::new(t("Dictation shortcut"))
                         .description(format!("{hint}."))
                         .control(shortcut)
                         .render(theme),
@@ -357,14 +378,14 @@ pub fn render(
                 vec![
                     view.switch_row(
                         "speech-silence-filtering",
-                        "Skip silence and background noise before transcribing.",
+                        t("Skip silence and background noise before transcribing."),
                         "speechSilenceFiltering",
                         theme,
                         cx,
                     ),
                     view.switch_row(
                         "remove-filler-words",
-                        "Drop \u{201c}um\u{201d} and \u{201c}uh\u{201d} from transcripts.",
+                        t("Drop “um” and “uh” from transcripts."),
                         "speechRemoveFillerWords",
                         theme,
                         cx,
@@ -375,10 +396,23 @@ pub fn render(
             group(
                 "Dictionary",
                 vec![
-                    Row::new("Shared dictionary")
-                        .description("Used by everyone who dictates on this environment.")
-                        .children(div().pb_2().child(shared_field))
-                        .render(theme),
+                    Row::new(if project.is_some() {
+                        t("Project dictionary")
+                    } else {
+                        t("Shared dictionary")
+                    })
+                    .description(match project {
+                        Some(label) => tr!("Used by everyone who dictates in {label}.", label),
+                        None => t("Used by everyone who dictates on this environment.").into(),
+                    })
+                    .reset(view.reset_for(
+                        "speech-project-dictionary",
+                        "speechProjectCustomWords",
+                        theme,
+                        cx,
+                    ))
+                    .children(div().pb_2().child(shared_field))
+                    .render(theme),
                 ],
                 theme,
             ),
@@ -388,28 +422,33 @@ pub fn render(
     );
     let transcription = vec![
         Row::new(title("voice-transcription-destination"))
-            .description("Where your speech is turned into text.")
-            .control(inert_select("mic-off", "Not set", theme))
+            .description(t("Where your speech is turned into text."))
+            .control(inert_select("mic-off", t("Not set"), theme))
             .render(theme),
         dictionary,
-        Row::new("Clean up transcripts")
+        Row::new(t("Clean up transcripts"))
             .description(
-                "Off by default. Sends the transcript and nearby draft text, never audio, to the cleanup model.",
+                t("Off by default. Sends the transcript and nearby draft text, never audio, to the cleanup model."),
             )
             .control(widgets::switch("speech-cleanup", false, true, theme))
             .render(theme),
         advanced,
     ];
     let read_aloud = vec![
-        Row::new("Speech provider")
+        Row::new(t("Speech provider"))
             .description(
-                "Read completed replies with the play button beside Copy. Hosted providers receive the response text through the selected environment; a local model runs on it.",
+                t("Read completed replies with the play button beside Copy. Hosted providers receive the response text through the selected environment; a local model runs on it."),
             )
-            .control(inert_select("volume-x", "Off", theme))
+            .control(inert_select("volume-x", t("Off"), theme))
             .render(theme),
     ];
     vec![
-        page_section("voice-transcription", "Transcription", transcription, theme),
-        page_section("read-aloud-section", "Read aloud", read_aloud, theme),
+        page_section(
+            "voice-transcription",
+            t("Transcription"),
+            transcription,
+            theme,
+        ),
+        page_section("read-aloud-section", t("Read aloud"), read_aloud, theme),
     ]
 }

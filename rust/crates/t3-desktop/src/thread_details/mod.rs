@@ -6,7 +6,7 @@
 pub mod commit;
 pub mod default_branch;
 mod feeds;
-mod gauges;
+pub mod gauges;
 pub mod git;
 pub mod git_logic;
 pub mod items;
@@ -17,7 +17,7 @@ pub mod pull_requests;
 mod repositories;
 pub mod rows;
 pub mod script_editor;
-mod scripts;
+pub mod scripts;
 mod tasks;
 
 use std::cell::Cell;
@@ -35,12 +35,14 @@ use t3_client::t3_protocol::common::ThreadId;
 
 use crate::branch_toolbar::BranchToolbar;
 use crate::device_float::CardSpan;
+use crate::i18n::t;
 use crate::menu;
 use crate::pr_detail::PrRef;
+use crate::prefs::{dp, scaled};
 use crate::session::{Page, Selection, Session};
 use crate::settings::store::ClientSettings;
 use crate::subagents::Intent;
-use crate::theme::{RADIUS_2XL, Theme};
+use crate::theme::{Theme, radius_2xl};
 use crate::ui::{Tipped, icon, popup, theme};
 
 use git::Runner;
@@ -83,8 +85,6 @@ pub enum Request {
     Usage,
     /// "Set up" of an agent's limits, which need its sign-in read.
     UsageAccess(crate::usage::access::Prompt),
-    /// Text for the composer (Fix and Resolve).
-    Compose(String),
 }
 
 impl EventEmitter<Placed> for ThreadDetails {}
@@ -267,7 +267,7 @@ impl ThreadDetails {
     /// The canvas has room for the card next to the narrowest chat.
     fn beside_chat(&self) -> bool {
         let width = f32::from(self.container.get().size.width);
-        width - WIDTH - GAP - CLEARANCE - LANE_PADDING >= MIN_CHAT
+        width - GAP - CLEARANCE >= scaled(WIDTH + LANE_PADDING + MIN_CHAT)
     }
 
     /// `resolveThreadDetailsCardLayout`: the card's height beside the chat, if it fits there.
@@ -277,14 +277,15 @@ impl ThreadDetails {
         }
         let size = self.container.get().size;
         let (width, height) = (f32::from(size.width), f32::from(size.height));
-        let left = width - WIDTH - GAP;
+        let (card, gap) = (scaled(WIDTH), GAP);
+        let left = width - card - gap;
         let bottom = match self.obstacle {
-            Some((start, end, top)) if end > left - GAP && start < left + WIDTH + GAP => {
+            Some((start, end, top)) if end > left - gap && start < left + card + gap => {
                 height.min(top)
             }
             _ => height,
         };
-        let room = bottom - GAP * 2. - self.above;
+        let room = bottom - gap * 2. - self.above;
         (room >= 160.).then_some(room)
     }
 
@@ -351,13 +352,14 @@ impl ThreadDetails {
             return;
         }
         let size = self.container.get().size;
-        let left = f32::from(size.width) - WIDTH - GAP;
+        let (card, gap) = (scaled(WIDTH), GAP);
+        let left = f32::from(size.width) - card - gap;
         let span = CardSpan {
             left,
-            right: left + WIDTH,
-            bottom: GAP
+            right: left + card,
+            bottom: gap
                 + self.above
-                + self.heights.get()[0].min(f32::from(size.height) - GAP * 2. - self.above),
+                + self.heights.get()[0].min(f32::from(size.height) - gap * 2. - self.above),
         };
         let placed = (self.beside_chat() && self.selection(cx).is_some())
             .then(|| (span, self.inline_height().is_some() && self.is_open(cx)));
@@ -442,7 +444,7 @@ impl ThreadDetails {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         gpui_kit::deferred(
-            div().absolute().top(px(36.)).left_0().right_0().child(
+            div().absolute().top(dp(36.)).left_0().right_0().child(
                 menu::surface(theme)
                     .id("details-menu")
                     .when(self.menu != Some(Menu::Repositories), Styled::w_full)
@@ -492,7 +494,7 @@ impl ThreadDetails {
             if group != Some(block.group()) || block.group().is_none() || section.is_none() {
                 sections.extend(section.take());
                 let first = !any;
-                section = Some(div().flex().flex_col().px_2().pt_2().pb(px(10.)).when(
+                section = Some(div().flex().flex_col().px_2().pt_2().pb(dp(10.)).when(
                     !first,
                     |section| {
                         section
@@ -512,8 +514,8 @@ impl ThreadDetails {
             content = content.child(
                 div().p_2().child(
                     rows::row("details-choose", theme)
-                        .child(icon("sliders-horizontal", px(16.), theme.muted_foreground))
-                        .child(rows::label("Choose what to show"))
+                        .child(icon("sliders-horizontal", dp(16.), theme.muted_foreground))
+                        .child(rows::label(t("Choose what to show")))
                         .on_click(
                             cx.listener(|this, event: &gpui_kit::ClickEvent, window, cx| {
                                 this.toggle_menu(Menu::Items(event.position()), window, cx);
@@ -572,9 +574,9 @@ impl ThreadDetails {
                 }))
             })
             .occlude()
-            .w(px(WIDTH))
+            .w(dp(WIDTH))
             .max_h(px(room))
-            .rounded(RADIUS_2XL)
+            .rounded(radius_2xl())
             .flex()
             .flex_col()
             .group("thread-details")
@@ -697,8 +699,14 @@ impl ThreadDetails {
     /// `RunContextSelector` in the panel: the machine, with the workspace at the end.
     fn run_context(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
-        let label = session.environment_label().to_owned();
-        let machine = session.icon();
+        let balance = session.balance_label(cx);
+        let offers_balance = session.offers_balance(cx);
+        let label = balance.unwrap_or(session.environment_label()).to_owned();
+        let machine = if balance.is_some() {
+            "scale"
+        } else {
+            session.icon()
+        };
         let path = session.workspace_folder();
         let toolbar = self.toolbar.read(cx);
         let draft = matches!(session.selection, Selection::Draft { .. });
@@ -707,19 +715,26 @@ impl ThreadDetails {
         let adds = toolbar.addable(cx);
         let locked = !offers_workspaces && machines.len() < 2 && adds.is_none();
         let (workspace, workspace_label) = toolbar.workspace();
+        // A started thread keeps the mark of the worktree made for it (`resolveEffectiveEnvMode`).
+        let workspace = match workspace {
+            "folder-git" if !draft => "folder-git-2",
+            other => other,
+        };
         let fresh = toolbar.is_new_worktree();
         let hint = (path.clone().filter(|_| !fresh)).unwrap_or_else(|| workspace_label.to_string());
         let ink = theme.muted_foreground;
         let content = |row: gpui_kit::Stateful<gpui_kit::Div>| {
-            row.child(
-                icon(machine, px(18.), ink).mx(px(-1.)), // `-mx-px size-4.5`
-            )
+            row.child(if balance.is_some() {
+                icon(machine, dp(16.), ink)
+            } else {
+                icon(machine, dp(18.), ink).mx(px(-1.)) // `-mx-px size-4.5`
+            })
             .child(rows::label(label.clone()))
             .child(
                 div()
                     .id("details-workspace")
                     .flex_none()
-                    .child(icon(workspace, px(16.), ink))
+                    .child(icon(workspace, dp(16.), ink))
                     .tip(hint.clone()),
             )
         };
@@ -754,10 +769,10 @@ impl ThreadDetails {
             .when(open, |anchor| {
                 // `gap-1.5` around a `size-3` glyph; only radio rows pull it out (`-mx-0.5`).
                 let content = |glyph: &'static str, pull: f32, label: gpui_kit::SharedString| {
-                    let glyph = icon(glyph, px(12.), theme.foreground).mx(px(-pull));
+                    let glyph = icon(glyph, dp(12.), theme.foreground).mx(px(-pull));
                     let label = div().flex_1().min_w_0().child(menu::Name(label));
                     let row = div().flex().flex_1().min_w_0().items_center();
-                    row.gap(px(6.)).child(glyph).child(label)
+                    row.gap(dp(6.)).child(glyph).child(label)
                 };
                 let leave_submenu = |this: &mut Self, hovered: &bool, cx: &mut Context<Self>| {
                     if *hovered && this.submenus.open.is_some() {
@@ -788,6 +803,19 @@ impl ThreadDetails {
                 let run_on = picks.then(|| {
                     let mut rows = Vec::new();
                     let mut above = false;
+                    if offers_balance {
+                        let label = balance.unwrap_or_else(|| t("Auto balance"));
+                        let label = content("scale", 2., label.into());
+                        let row = menu::radio_row("details-auto", label, balance.is_some(), theme)
+                            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                leave_submenu(this, hovered, cx);
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_menu(cx);
+                                this.session.update(cx, Session::balance_draft);
+                            }));
+                        rows.push(row.into_any_element());
+                    }
                     for (choice, glyph, label, pinned) in machines {
                         if above && !pinned {
                             rows.push(menu::separator(theme).into_any_element());
@@ -810,24 +838,29 @@ impl ThreadDetails {
                                 .update(cx, |toolbar, cx| toolbar.toggle_machine_pin(key, cx));
                         }));
                         let label = content(glyph, 2., label.into()).child(pin);
-                        let row = menu::radio_row(group.clone(), label, key == here, theme)
-                            .group(group)
-                            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                                leave_submenu(this, hovered, cx);
-                            }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.close_menu(cx);
-                                let choice = choice.clone();
-                                this.toolbar
-                                    .update(cx, |toolbar, cx| toolbar.run_on(choice, cx));
-                            }));
+                        let row = menu::radio_row(
+                            group.clone(),
+                            label,
+                            key == here && balance.is_none(),
+                            theme,
+                        )
+                        .group(group)
+                        .on_hover(cx.listener(move |this, hovered, _, cx| {
+                            leave_submenu(this, hovered, cx);
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_menu(cx);
+                            let choice = choice.clone();
+                            this.toolbar
+                                .update(cx, |toolbar, cx| toolbar.run_on(choice, cx));
+                        }));
                         rows.push(row.into_any_element());
                     }
                     let add = adds.map(|(project, targets)| {
                         const KEY: &str = "add-to-machine";
                         let faint = if self.submenus.is_open(KEY) { 1. } else { 0.55 };
                         let label =
-                            content("plus", 0., "Add to another machine".into()).opacity(faint);
+                            content("plus", 0., t("Add to another machine").into()).opacity(faint);
                         let rows = |cx: &mut Context<Self>| {
                             let targets = targets.into_iter().map(|target| {
                                 let machine = self.session.read(cx).machine(target);
@@ -851,15 +884,15 @@ impl ThreadDetails {
                         menu::sub(KEY, &self.submenus, None, label, None, theme, cx, rows)
                     });
                     div()
-                        .child(menu::group_label("Run on", theme))
+                        .child(menu::group_label(t("Run on"), theme))
                         .children(rows)
                         .children(add)
                 });
                 let workspaces = offers_workspaces.then(|| {
                     div()
-                        .child(menu::group_label("Workspace", theme))
-                        .child(option(0, "folder", "Current checkout", cx))
-                        .child(option(1, "folder-git-2", "New worktree", cx))
+                        .child(menu::group_label(t("Workspace"), theme))
+                        .child(option(0, "folder", t("Current checkout"), cx))
+                        .child(option(1, "folder-git-2", t("New worktree"), cx))
                 });
                 let both = run_on.is_some() && workspaces.is_some();
                 let body = div()
@@ -880,7 +913,7 @@ impl ThreadDetails {
         let open = self.menu == Some(Menu::Editors);
         let enabled = choice.can_open() && folder.is_some();
         let primary = rows::primary("details-open-in", theme)
-            .child(crate::editors::mark(choice.preferred, px(16.), theme))
+            .child(crate::editors::mark(choice.preferred, dp(16.), theme))
             .child(rows::label(label.clone()))
             .when(!enabled, |row| row.opacity(0.64).cursor_default())
             .when(enabled && !open, |row| row.tip(label))
@@ -893,7 +926,7 @@ impl ThreadDetails {
                     }
                 }))
             });
-        let split = self.split(primary, Menu::Editors, "Choose editor", true, theme, cx);
+        let split = self.split(primary, Menu::Editors, t("Choose editor"), true, theme, cx);
         split
             .when(open, |anchor| {
                 let body = crate::editors::rows(&choice, theme, cx, Self::close_menu);
@@ -919,7 +952,7 @@ impl ThreadDetails {
             return None;
         }
         let selector = selector.map(|(label, open)| {
-            let glyph = icon("git-branch", px(16.), theme.muted_foreground);
+            let glyph = icon("git-branch", dp(16.), theme.muted_foreground);
             let toolbar = self.toolbar.clone();
             div()
                 .relative()
@@ -956,7 +989,7 @@ impl ThreadDetails {
                         gpui_kit::deferred(
                             div()
                                 .absolute()
-                                .top(px(36.))
+                                .top(dp(36.))
                                 .left_0()
                                 .occlude()
                                 .child(picker),
@@ -1086,12 +1119,12 @@ impl Render for ThreadDetails {
             Some(Menu::Path(at)) => Some(self.path_menu(at, &theme, cx)),
             _ => None,
         };
-        let top = if inline.is_some() {
-            GAP + self.above
+        let (top, right) = if inline.is_some() {
+            (px(GAP + self.above), px(GAP))
         } else {
-            8.
+            (dp(8.), dp(GAP))
         };
-        root.child(div().absolute().top(px(top)).right(px(GAP)).child(card))
+        root.child(div().absolute().top(top).right(right).child(card))
             .children(menu)
     }
 }

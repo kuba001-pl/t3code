@@ -11,9 +11,11 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::SettingsView;
 use crate::settings::widgets;
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::Tipped as _;
 use crate::ui::icon;
 
@@ -434,11 +436,11 @@ fn compact_button(
     } else {
         theme.foreground
     };
-    base.h(px(28.))
-        .px(px(7.))
-        .gap(px(6.))
+    base.h(dp(28.))
+        .px(dp(7.))
+        .gap(dp(6.))
         .flex_row_reverse()
-        .child(icon("plus", px(14.), color))
+        .child(icon("plus", dp(14.), color))
 }
 
 fn remove_button(
@@ -447,7 +449,7 @@ fn remove_button(
     theme: &Theme,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     widgets::ghost_button(id, None, None, 28., theme)
-        .child(icon("minus", px(14.), theme.muted_foreground))
+        .child(icon("minus", dp(14.), theme.muted_foreground))
         .tip(label)
 }
 
@@ -459,10 +461,10 @@ fn not_toggle(id: SharedString, pressed: bool, theme: &Theme) -> gpui_kit::State
         .flex_none()
         .items_center()
         .justify_center()
-        .h(px(28.))
-        .min_w(px(40.))
-        .px(px(7.))
-        .rounded(RADIUS)
+        .h(dp(28.))
+        .min_w(dp(40.))
+        .px(dp(7.))
+        .rounded(radius())
         .border_1()
         .border_color(theme.input)
         .text_sm()
@@ -480,7 +482,7 @@ fn not_toggle(id: SharedString, pressed: bool, theme: &Theme) -> gpui_kit::State
                     .hover(move |style| style.bg(hover))
             }
         })
-        .child("Not")
+        .child(t("Not"))
 }
 
 /// `SelectTrigger size="compact"` and its list, which opens inside the popover.
@@ -513,9 +515,9 @@ fn select(
         .flex()
         .items_center()
         .gap_1()
-        .h(px(28.))
-        .px(px(7.))
-        .rounded(RADIUS)
+        .h(dp(28.))
+        .px(dp(7.))
+        .rounded(radius())
         .border_1()
         .border_color(theme.input)
         .bg(widgets::field_bg(theme))
@@ -552,20 +554,20 @@ fn select(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(18.))
-                .child(icon("triangle-alert", px(14.), theme.warning))
+                .size(dp(18.))
+                .child(icon("triangle-alert", dp(14.), theme.warning))
                 .tip(warning)
         }))
         .child(icon(
             "chevron-down",
-            px(14.),
+            dp(14.),
             widgets::fade(theme.muted_foreground, 0.8),
         ));
     let list = open.then(|| {
         deferred(
             // Kept inside the window, as the web's select positioner does.
-            anchored().snap_to_window_with_margin(px(8.)).child(
-                div().pt(px(32.)).child(
+            anchored().snap_to_window_with_margin(dp(8.)).child(
+                div().pt(dp(32.)).child(
                     crate::menu::panel(theme)
                         .on_escape(cx.listener(|this, (): &(), _, cx| {
                             this.scratch.remove("kb-submenu");
@@ -574,8 +576,8 @@ fn select(
                         .id(SharedString::from(format!("{id}-list")))
                         .flex()
                         .flex_col()
-                        .min_w(px(160.))
-                        .max_h(px(288.))
+                        .min_w(dp(160.))
+                        .max_h(dp(288.))
                         .overflow_y_scroll()
                         .p_1()
                         .children(options.into_iter().map(|(option, label)| {
@@ -643,11 +645,11 @@ fn node_editor(
     let element_id = |part: &str| SharedString::from(format!("kb-when-{eid}-{key}-{part}"));
     let remove = removal.map(|(parent, index)| {
         let label = if depth == 0 {
-            "Clear all conditions"
+            t("Clear all conditions")
         } else if condition(node).is_some() {
-            "Remove condition"
+            t("Remove condition")
         } else {
-            "Remove group and its conditions"
+            t("Remove group and its conditions")
         };
         let eid = eid.to_owned();
         remove_button(element_id("remove"), label, theme).on_click(cx.listener(
@@ -671,17 +673,17 @@ fn node_editor(
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left(px(6.))
+                    .left(dp(6.))
                     .w(px(1.))
                     .bg(line),
             )
             .child(
                 div()
                     .absolute()
-                    .top(px(16.))
-                    .left(px(6.))
+                    .top(dp(16.))
+                    .left(dp(6.))
                     .h(px(1.))
-                    .w(px(10.))
+                    .w(dp(10.))
                     .bg(line),
             )
             .child(child)
@@ -690,7 +692,7 @@ fn node_editor(
 
     if let Some((name, negated)) = condition(node) {
         let warning = (!is_known(&name)).then(|| {
-            "T3 Code does not recognize this condition yet. It can still be saved, but it may not match unless the runtime provides it.".to_owned()
+            t("T3 Code does not recognize this condition yet. It can still be saved, but it may not match unless the runtime provides it.").to_owned()
         });
         let mut options: Vec<(String, String)> = VARIABLES
             .iter()
@@ -720,7 +722,7 @@ fn node_editor(
             .gap_2()
             .px_2()
             .py_2()
-            .rounded(RADIUS)
+            .rounded(radius())
             .border_1()
             .border_color(widgets::fade(theme.border, 0.7))
             .bg(widgets::fade(theme.background, 0.6))
@@ -748,7 +750,7 @@ fn node_editor(
             .flex_col()
             .gap_2()
             .p_2()
-            .rounded(px(8.))
+            .rounded(dp(8.))
             .border_1()
             .map(|box_| {
                 if nested {
@@ -823,7 +825,7 @@ fn node_editor(
         .flex_col()
         .gap_2()
         .p_2()
-        .rounded(px(8.))
+        .rounded(dp(8.))
         .border_1()
         .map(|box_| {
             if nested {
@@ -844,7 +846,7 @@ fn node_editor(
                 .child(
                     compact_button(
                         element_id("add-condition"),
-                        "Condition",
+                        t("Condition"),
                         false,
                         false,
                         theme,
@@ -854,11 +856,10 @@ fn node_editor(
                     })),
                 )
                 .child(
-                    compact_button(element_id("add-group"), "Group", false, false, theme).on_click(
-                        cx.listener(move |this, _, _, cx| {
+                    compact_button(element_id("add-group"), t("Group"), false, false, theme)
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             edit(this, &group_eid, &group_path, &Edit::AddGroup, cx);
-                        }),
-                    ),
+                        })),
                 )
                 .child(div().flex_1())
                 .children(remove),
@@ -905,7 +906,7 @@ fn builder(
     let field = view.bare_text_field(
         &input_id(eid),
         &text,
-        "Always",
+        t("Always"),
         window,
         cx,
         move |this, next, cx| {
@@ -929,9 +930,9 @@ fn builder(
     );
     let warning = (!unknown_names.is_empty()).then(|| {
         let label = if unknown_names.len() == 1 {
-            format!("Unknown condition: {}", unknown_names[0])
+            tr!("Unknown condition: {condition}", condition = unknown_names[0])
         } else {
-            format!("Unknown conditions: {}", unknown_names.join(", "))
+            tr!("Unknown conditions: {conditions}", conditions = unknown_names.join(", "))
         };
         let _ = label;
         div()
@@ -939,16 +940,16 @@ fn builder(
             .flex()
             .items_center()
             .justify_center()
-            .size(px(18.))
-            .child(icon("triangle-alert", px(14.), theme.warning))
+            .size(dp(18.))
+            .child(icon("triangle-alert", dp(14.), theme.warning))
             .tip(
-                "T3 Code does not recognize this condition yet. It can still be saved, but it may not match unless the runtime provides it.",
+                t("T3 Code does not recognize this condition yet. It can still be saved, but it may not match unless the runtime provides it."),
             )
     });
     let input = widgets::field(theme, None)
         .w_full()
-        .h(px(30.))
-        .px(px(9.))
+        .h(dp(30.))
+        .px(dp(9.))
         .gap_1()
         .font_family(crate::prefs::mono_font())
         .text_xs()
@@ -969,7 +970,7 @@ fn builder(
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
-                .child("When"),
+                .child(crate::i18n::meaning(0xa871_9ef2_8bc7_0f35, "When")),
         )
         .child(
             div()
@@ -980,7 +981,7 @@ fn builder(
                 .child(
                     compact_button(
                         SharedString::from(format!("kb-when-{eid}-root-condition")),
-                        "Condition",
+                        t("Condition"),
                         false,
                         parse_error,
                         theme,
@@ -995,7 +996,7 @@ fn builder(
                     let eid = root_group_eid.clone();
                     compact_button(
                         SharedString::from(format!("kb-when-{eid}-root-group")),
-                        "Group",
+                        t("Group"),
                         false,
                         parse_error,
                         theme,
@@ -1022,7 +1023,7 @@ fn builder(
             let group_eid = eid.to_owned();
             div()
                 .p_3()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_color(widgets::fade(theme.border, 0.8))
                 .bg(widgets::fade(theme.muted, 0.15))
@@ -1034,7 +1035,7 @@ fn builder(
                         .child(
                             compact_button(
                                 SharedString::from(format!("kb-when-{eid}-empty-condition")),
-                                "Condition",
+                                t("Condition"),
                                 true,
                                 false,
                                 theme,
@@ -1046,7 +1047,7 @@ fn builder(
                         .child(
                             compact_button(
                                 SharedString::from(format!("kb-when-{eid}-empty-group")),
-                                "Group",
+                                t("Group"),
                                 false,
                                 false,
                                 theme,
@@ -1063,24 +1064,24 @@ fn builder(
         .flex()
         .flex_col()
         .gap_3()
-        .w(px(544.))
+        .w(dp(544.))
         .child(header)
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .child(input)
                 .when(parse_error, |block| {
                     block.child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
-                            .text_size(px(11.))
+                            .gap(dp(6.))
+                            .text_size(dp(11.))
                             .text_color(theme.error_foreground)
-                            .child(icon("circle-x", px(14.), theme.error_foreground))
-                            .child(PARSE_ERROR),
+                            .child(icon("circle-x", dp(14.), theme.error_foreground))
+                            .child(t(PARSE_ERROR)),
                     )
                 }),
         )
@@ -1094,14 +1095,14 @@ fn builder(
                     .items_center()
                     .justify_center()
                     .p_4()
-                    .rounded(px(8.))
+                    .rounded(dp(8.))
                     .border_1()
                     .border_color(widgets::fade(theme.destructive, 0.3))
                     .bg(widgets::fade(theme.background, 0.85))
                     .occlude()
                     .text_xs()
                     .text_color(theme.error_foreground)
-                    .child("Fix the expression above to continue editing visually."),
+                    .child(t("Fix the expression above to continue editing visually.")),
             )
         }))
         .into_any_element()
@@ -1131,10 +1132,10 @@ pub fn control(
         .min_w_0()
         .items_center()
         .gap_1()
-        .h(px(20.))
-        .px(px(6.))
-        .rounded(px(4.))
-        .text_size(px(11.))
+        .h(dp(20.))
+        .px(dp(6.))
+        .rounded(dp(4.))
+        .text_size(dp(11.))
         .font_family(crate::prefs::mono_font())
         .font_weight(FontWeight::MEDIUM)
         .text_color(if when_now.is_empty() {
@@ -1156,22 +1157,25 @@ pub fn control(
                 .text_ellipsis()
                 .whitespace_nowrap()
                 .child(if when_now.is_empty() {
-                    "Always".to_owned()
+                    t("Always").to_owned()
                 } else {
                     when_now.to_owned()
                 }),
         )
-        .child(icon(
-            "chevron-down",
-            px(14.),
-            widgets::fade(theme.foreground, 0.6),
-        ));
+        .child(
+            icon(
+                "chevron-down",
+                dp(14.),
+                widgets::fade(theme.muted_foreground, 0.6),
+            )
+            .mr(dp(widgets::ICON_INSET)),
+        );
     let popover = open.then(|| {
         let content = builder(view, eid, theme, window, cx);
         let close_eid = eid.to_owned();
         deferred(
-            anchored().snap_to_window_with_margin(px(8.)).child(
-                div().pt(px(26.)).child(
+            anchored().snap_to_window_with_margin(dp(8.)).child(
+                div().pt(dp(26.)).child(
                     crate::menu::popover(theme)
                         .id(SharedString::from(format!("{id}-popover")))
                         .p_4()

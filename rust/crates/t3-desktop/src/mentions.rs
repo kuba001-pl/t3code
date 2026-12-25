@@ -11,7 +11,9 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Task, div, point, px,
 };
 
-use crate::theme::{RADIUS, RADIUS_2XL, Theme};
+use crate::i18n::t;
+use crate::prefs::{dp, units};
+use crate::theme::{Theme, radius, radius_2xl};
 
 /// `PROJECT_PATH_SEARCH_DEBOUNCE_MS`.
 pub const SEARCH_DEBOUNCE_MS: u64 = 120;
@@ -364,7 +366,7 @@ impl Item {
                 thread_id, title, ..
             } => format!("{} ", thread_reference(thread_id, title)),
             ItemKind::Model { instance_id, model } => format!("model:{instance_id}/{model} "),
-            ItemKind::Command("model" | "clear") => return None,
+            ItemKind::Command("model" | "clear" | "usage-limits") => return None,
             ItemKind::Command(name) => format!("/{name} "),
             ItemKind::ProviderCommand(name) => format!("/{name} "),
             ItemKind::Skill { name, .. } => format!("${name} "),
@@ -587,7 +589,7 @@ pub fn rank_models(candidates: &[ModelCandidate], query: &str) -> Vec<usize> {
 }
 
 /// `scoreModelPickerSearch`.
-fn score_model(model: &ModelCandidate, query: &str) -> Option<i64> {
+pub fn score_model(model: &ModelCandidate, query: &str) -> Option<i64> {
     let norm = |s: &str| s.trim().to_lowercase();
     let tokens: Vec<&str> = query.split_whitespace().collect();
     if tokens.is_empty() {
@@ -796,15 +798,15 @@ impl Mentions {
     pub fn empty_text(&self, pull_requests_available: bool) -> &'static str {
         match self.kind() {
             Some(Kind::Path) if self.loading || self.answered.is_none() => {
-                "Searching workspace files..."
+                t("Searching workspace files...")
             }
-            Some(Kind::Path) => "No matching files or folders.",
-            Some(Kind::Skill) => "No skills found. Try / to browse provider commands.",
+            Some(Kind::Path) => t("No matching files or folders."),
+            Some(Kind::Skill) => t("No skills found. Try / to browse provider commands."),
             Some(Kind::PullRequest) if !pull_requests_available => {
-                "Pull requests are not available for this project."
+                t("Pull requests are not available for this project.")
             }
-            Some(Kind::PullRequest) => "No pull requests found in this repository.",
-            _ => "No matching command.",
+            Some(Kind::PullRequest) => t("No pull requests found in this repository."),
+            _ => t("No matching command."),
         }
     }
 }
@@ -830,7 +832,7 @@ const FADE: f32 = 24.;
 /// web's `scrollIntoView({ block: "nearest" })` does; rows are 28px under 8px of padding.
 pub fn reveal(list: &gpui_kit::ScrollHandle, index: usize, count: usize) {
     let overflow = (count as f32 * ROW + 2. * PAD - LIST_MAX).max(0.);
-    let scrolled = -f32::from(list.offset().y);
+    let scrolled = -units(list.offset().y);
     let top = PAD + index as f32 * ROW;
     let next = if top - FADE < scrolled {
         top - FADE
@@ -839,7 +841,7 @@ pub fn reveal(list: &gpui_kit::ScrollHandle, index: usize, count: usize) {
     } else {
         scrolled
     };
-    list.set_offset(point(px(0.), px(-next.clamp(0., overflow))));
+    list.set_offset(point(px(0.), dp(-next.clamp(0., overflow))));
 }
 
 const ROW: f32 = 28.;
@@ -881,9 +883,9 @@ pub fn drawer(
                 .items_center()
                 .gap_2()
                 // `min-h-7 py-1.5` around 16px of content.
-                .h(px(28.))
+                .h(dp(28.))
                 .px_2()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .cursor_pointer()
                 .text_sm()
                 .text_color(theme.foreground)
@@ -929,15 +931,15 @@ pub fn drawer(
     let status = mentions.items.is_empty().then_some(empty);
     div()
         .absolute()
-        .left(px(DRAWER_INSET))
-        .right(px(DRAWER_INSET))
-        .bottom(px(-DRAWER_OVERLAP))
+        .left(dp(DRAWER_INSET))
+        .right(dp(DRAWER_INSET))
+        .bottom(dp(-DRAWER_OVERLAP))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .pb(px(DRAWER_OVERLAP))
-                .rounded_t(RADIUS_2XL)
+                .pb(dp(DRAWER_OVERLAP))
+                .rounded_t(radius_2xl())
                 .border_1()
                 .border_b_0()
                 .border_color(border)
@@ -947,7 +949,7 @@ pub fn drawer(
                     drawer.child(
                         div()
                             .px_5()
-                            .pt(px(14.))
+                            .pt(dp(14.))
                             .pb_7()
                             .text_xs()
                             .text_color(secondary)
@@ -960,7 +962,7 @@ pub fn drawer(
                     // 8px-padded list, so the overflow is known before layout.
                     let content = mentions.items.len() as f32 * ROW + 2. * PAD;
                     let overflow = (content - LIST_MAX).max(0.);
-                    let scrolled = (-f32::from(list.offset().y)).clamp(0., overflow);
+                    let scrolled = (-units(list.offset().y)).clamp(0., overflow);
                     let top = scrolled.min(FADE);
                     let bottom = (overflow - scrolled).min(FADE);
                     let clear = bg.opacity(0.);
@@ -979,10 +981,12 @@ pub fn drawer(
                             .child(
                                 div()
                                     .id("mention-list")
-                                    .max_h(px(LIST_MAX))
+                                    .max_h(dp(LIST_MAX))
                                     .overflow_y_scroll()
                                     .track_scroll(list)
-                                    .p_2()
+                                    // The web's edge takes no room: 8px with this border.
+                                    .p(dp(7.))
+                                    .pb_2()
                                     .flex()
                                     .flex_col()
                                     .children(rows),
@@ -1003,14 +1007,14 @@ pub fn plain_icon(item: &Item, theme: &Theme) -> Option<AnyElement> {
     match &item.kind {
         ItemKind::Path {
             directory: true, ..
-        } => Some(icon("folder", px(16.), theme.icon_muted).into_any_element()),
+        } => Some(icon("folder", dp(16.), theme.icon_muted).into_any_element()),
         ItemKind::Path { path, .. } => {
             let (name, light, dark) = crate::file_icons::file_icon(path);
             let rgb = if theme.is_dark() { dark } else { light };
-            Some(icon(name, px(16.), gpui_kit::rgb(rgb).into()).into_any_element())
+            Some(icon(name, dp(16.), gpui_kit::rgb(rgb).into()).into_any_element())
         }
         ItemKind::Thread { .. } => {
-            Some(icon("messages-square", px(16.), theme.muted_foreground).into_any_element())
+            Some(icon("messages-square", dp(16.), theme.muted_foreground).into_any_element())
         }
         _ => None,
     }

@@ -11,12 +11,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Point,
-    Render, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, point, px, rgb,
+    Render, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, point, rgb,
 };
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ProjectShell;
 
 use crate::context_menu::{Item, KeyOutcome, MenuState};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::project_icon::project_icon;
 use crate::session::{OpenProjectSettings, Selection, Session};
 use crate::theme::Theme;
@@ -45,7 +47,7 @@ impl Crumbs {
         let project = |id: &str| {
             let project = session.shell.projects.iter().find(|p| p.id == id)?;
             let name = if session.is_scratch(project) {
-                "No project".to_owned()
+                t("No project").to_owned()
             } else {
                 crate::project_groups::shown_name(project, session, cx)
             };
@@ -59,8 +61,8 @@ impl Crumbs {
             origin: None,
         };
         let id = match &session.selection {
-            Selection::None => return plain(None, "No active thread"),
-            Selection::Draft { project: id, .. } => return plain(project(id), "New thread"),
+            Selection::None => return plain(None, t("No active thread")),
+            Selection::Draft { project: id, .. } => return plain(project(id), t("New thread")),
             Selection::Thread(id) => id,
         };
         let shell = session.shell.threads.get(id);
@@ -77,7 +79,7 @@ impl Crumbs {
             .and_then(|lineage| lineage.parent_thread_id.clone())
             .map(|parent| {
                 let known = session.shell.threads.get(&parent);
-                let title = known.map_or("Parent thread", |parent| parent.title.as_str());
+                let title = known.map_or(t("Parent thread"), |parent| parent.title.as_str());
                 let title = SharedString::from(title.to_owned());
                 (parent, title)
             });
@@ -94,17 +96,21 @@ impl Crumbs {
             thread: Some(id.clone()),
             project: project_id.and_then(|id| project(id)),
             parent,
-            title: title.map_or("New thread".into(), |title| title.clone().into()),
+            title: title.map_or(t("New thread").into(), |title| title.clone().into()),
             origin,
         }
     }
 
     /// The width every crumb takes in full.
     fn width(&self, window: &Window) -> f32 {
-        let text = |text: &str| f32::from(text_width(text, px(14.), window));
+        let text = |text: &str| f32::from(text_width(text, dp(14.), window));
         let slash = text("/") + 2. * GAP;
         let badge = |label: &SharedString| {
-            8. + f32::from(text_width(&format!("From {label}"), px(10.), window))
+            8. + f32::from(text_width(
+                &tr!("From {branch}", branch = label),
+                dp(10.),
+                window,
+            ))
         };
         (self.project.as_ref()).map_or(0., |(_, name)| 20. + text(name) + slash)
             + (self.parent.as_ref()).map_or(0., |(_, title)| text(title) + slash)
@@ -174,7 +180,7 @@ impl ChatHeader {
                 None => return,
             },
             None if self.crumbs.project.is_some() => {
-                let item = Item::new("project-settings", "Project settings").icon("settings");
+                let item = Item::new("project-settings", t("Project settings")).icon("settings");
                 (vec![item], Vec::new())
             }
             None => return,
@@ -279,8 +285,8 @@ impl ChatHeader {
             return div()
                 .flex_1()
                 .min_w_0()
-                .h(px(20.))
-                .rounded(px(4.))
+                .h(dp(20.))
+                .rounded(dp(4.))
                 .border_1()
                 .border_color(theme.ring)
                 .flex()
@@ -296,7 +302,7 @@ impl ChatHeader {
                     Input::new(&rename.input)
                         .appearance(false)
                         .px_0()
-                        .h(px(18.)),
+                        .h(dp(18.)),
                 )
                 .into_any_element();
         }
@@ -328,7 +334,7 @@ impl ChatHeader {
                     .flex_none()
                     .opacity(0.)
                     .group_hover("thread-title", |chevron| chevron.opacity(1.))
-                    .child(icon("chevron-down", px(14.), theme.muted_foreground)),
+                    .child(icon("chevron-down", dp(14.), theme.muted_foreground)),
             )
             .tip(title)
             .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
@@ -341,7 +347,7 @@ impl ChatHeader {
                     return;
                 }
                 let bounds = this.title_bounds.get();
-                let below = point(bounds.left(), bounds.bottom() + px(4.));
+                let below = point(bounds.left(), bounds.bottom() + dp(4.));
                 this.open_menu(below, window, cx);
             }))
             .into_any_element()
@@ -393,9 +399,9 @@ impl Render for ChatHeader {
                 .cursor_pointer()
                 .text_color(theme.muted_foreground)
                 .hover(move |crumb| crumb.text_color(ink))
-                .child(project_icon(Some(project), &project.title, px(14.), theme))
+                .child(project_icon(Some(project), &project.title, dp(14.), theme))
                 .child(middle_truncate(name.clone()))
-                .tip(format!("New thread in {name}"))
+                .tip(tr!("New thread in {project}", project = name))
                 .on_click(|_, window, cx| {
                     window.dispatch_action(Box::new(crate::NewLocalThread), cx);
                 })
@@ -443,20 +449,21 @@ impl Render for ChatHeader {
                 .flex_none()
                 .flex()
                 .items_center()
-                .h(px(16.))
-                .px(px(4.))
-                .rounded(px(4.))
+                .h(dp(16.))
+                .px(dp(4.))
+                .rounded(dp(4.))
                 .bg(gpui_kit::Hsla::from(rgb(INFO)).opacity(if theme.is_dark() {
                     0.16
                 } else {
                     0.08
                 }))
-                .text_size(px(10.))
-                .line_height(px(10.))
+                .text_size(dp(10.))
+                .line_height(dp(10.))
                 .text_color(theme.info_foreground)
-                .child(format!("From {origin}"))
-                .tip(format!(
-                    "Started by an agent on {origin} through a linked environment."
+                .child(tr!("From {branch}", branch = origin))
+                .tip(tr!(
+                    "Started by an agent on {} through a linked environment.",
+                    _ = origin
                 ))
         });
         div()
@@ -481,7 +488,7 @@ impl Render for ChatHeader {
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .gap(px(GAP))
+                    .gap(dp(GAP))
                     .when(self.crumbs.project.is_some(), |row| {
                         row.children(project).child(slash())
                     })
@@ -492,7 +499,7 @@ impl Render for ChatHeader {
                         div()
                             .flex()
                             .flex_1()
-                            .min_w(px(40.))
+                            .min_w(dp(40.))
                             .items_center()
                             .child(self.title(theme, cx))
                             .when(self.renaming.is_none(), |row| row.children(origin)),

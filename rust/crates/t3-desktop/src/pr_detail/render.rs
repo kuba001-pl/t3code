@@ -15,11 +15,14 @@ use serde_json::Value;
 
 use super::logic::{self, Outcome, Primary};
 use super::{ComposerMode, Menu, PrDetail, PrDetailEvent, Tab};
+use crate::i18n::t;
 use crate::issues::{actor, avatar, label_chip, markdown};
 use crate::menu;
+use crate::prefs::dp;
 use crate::prefs::{mono_font, ui_font};
+use crate::session::checkout::Why;
 use crate::settings::widgets::{fade, field_bg, shadow_xs};
-use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
+use crate::theme::{TOPBAR_HEIGHT, Theme, radius};
 use crate::ui::{Tipped, icon, popup, theme};
 
 /// The Summary scrolls this far past the header before it condenses (`foldHeight + 32`).
@@ -91,11 +94,11 @@ pub(super) fn xs_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .gap(px(6.))
-        .h(px(24.))
-        .when(label.is_some(), |b| b.px(px(7.)))
-        .when(label.is_none(), |b| b.w(px(24.)))
-        .rounded(RADIUS)
+        .gap(dp(6.))
+        .h(dp(24.))
+        .when(label.is_some(), |b| b.px(dp(7.)))
+        .when(label.is_none(), |b| b.w(dp(24.)))
+        .rounded(radius())
         .border_1()
         .border_color(border)
         .when_some(bg, Styled::bg)
@@ -104,13 +107,13 @@ pub(super) fn xs_button(
             |b| b.shadow(shadow_xs(theme)),
         )
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .whitespace_nowrap()
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .children(icon_name.map(|name| icon(name, px(14.), icon_color).mx(px(-2.))))
+        .children(icon_name.map(|name| icon(name, dp(14.), icon_color).mx(dp(-2.))))
         .children(label)
 }
 
@@ -166,9 +169,9 @@ fn outcome_badge(outcome: Outcome, theme: &Theme) -> gpui_kit::Div {
         .flex_none()
         .items_center()
         .gap_1()
-        .h(px(16.))
-        .px(px(3.))
-        .rounded(px(4.))
+        .h(dp(16.))
+        .px(dp(3.))
+        .rounded(dp(4.))
         .border_1()
         .border_color(if outcome == Outcome::Dismissed {
             theme.border
@@ -176,17 +179,17 @@ fn outcome_badge(outcome: Outcome, theme: &Theme) -> gpui_kit::Div {
             gpui_kit::transparent_black()
         })
         .bg(bg.opacity(if dark { 0.16 } else { 0.08 }))
-        .text_size(px(10.))
-        .line_height(px(10.))
+        .text_size(dp(10.))
+        .line_height(dp(10.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
-        .child(icon(glyph, px(12.), fg))
+        .child(icon(glyph, dp(12.), fg))
         .child(outcome.label())
 }
 
 /// `PullRequestMetaLine`: segments split by a faded middle dot.
 pub(super) fn meta_line(segments: Vec<AnyElement>, theme: &Theme) -> gpui_kit::Div {
-    let mut line = div().flex().min_w_0().items_center().gap(px(6.));
+    let mut line = div().flex().min_w_0().items_center().gap(dp(6.));
     for (index, segment) in segments.into_iter().enumerate() {
         if index > 0 {
             line = line.child(
@@ -211,13 +214,13 @@ impl PrDetail {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(28.))
-                .rounded(RADIUS)
+                .size(dp(28.))
+                .rounded(radius())
                 .cursor_pointer()
                 .when(on, |b| b.bg(theme.accent))
                 .hover(move |style| style.bg(hover))
                 .tip(label)
-                .child(icon(name, px(16.), theme.muted_foreground))
+                .child(icon(name, dp(16.), theme.muted_foreground))
         };
         div()
             .flex()
@@ -226,20 +229,20 @@ impl PrDetail {
             .gap_1()
             .h(TOPBAR_HEIGHT)
             .pl_2()
-            .pr(px(12.))
+            .pr(dp(12.))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .h(px(24.))
-                    .px(px(6.))
-                    .rounded(px(6.))
+                    .h(dp(24.))
+                    .px(dp(6.))
+                    .rounded(dp(6.))
                     .bg(theme.accent)
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.foreground)
-                    .child(div().p(px(2.)).child(icon(glyph, px(12.), ink)))
+                    .child(div().p(dp(2.)).child(icon(glyph, dp(12.), ink)))
                     .child(format!("#{}", self.reference.number)),
             )
             .child(div().flex_1())
@@ -252,16 +255,16 @@ impl PrDetail {
                         "maximize-2"
                     },
                     if self.maximized {
-                        "Restore panel"
+                        t("Restore panel size")
                     } else {
-                        "Maximize panel"
+                        t("Maximize panel")
                     },
                     false,
                 )
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(PrDetailEvent::ToggleMaximized))),
             )
             .child(
-                control("pr-close", "panel-right", "Toggle right panel", true)
+                control("pr-close", "panel-right", t("Toggle right panel"), true)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(PrDetailEvent::Close))),
             )
     }
@@ -292,15 +295,15 @@ impl PrDetail {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(2.))
+            .gap(dp(2.))
             .cursor_pointer()
             .font_weight(FontWeight::MEDIUM)
             .text_color(ink)
             .hover(Styled::underline)
-            .tip("Open on GitHub")
+            .tip(tr!("Open on {provider}", provider = "GitHub"))
             .on_click(move |_, _, cx| cx.open_url(&url))
             .child(format!("#{}", self.reference.number))
-            .child(icon("external-link", px(10.), ink))
+            .child(icon("external-link", dp(10.), ink))
     }
 
     /// The crumbs row (`PullRequestDetailCrumbs`) with the header's actions on its right.
@@ -317,7 +320,7 @@ impl PrDetail {
             .items_center()
             .gap_1()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .when(!self.condensed, |row| {
                 row.child(
                     div()
@@ -344,7 +347,7 @@ impl PrDetail {
             .flex_none()
             .items_center()
             .gap_2()
-            .h(px(28.))
+            .h(dp(28.))
             .pl_4()
             .pr_4()
             .child(crumbs)
@@ -412,9 +415,9 @@ impl PrDetail {
                     .flex_none()
                     .items_center()
                     .gap_1()
-                    .h(px(24.))
-                    .px(px(7.))
-                    .rounded(RADIUS)
+                    .h(dp(24.))
+                    .px(dp(7.))
+                    .rounded(radius())
                     .bg(
                         Hsla::from(gpui_kit::rgb(0x00bc7d)).opacity(if theme.is_dark() {
                             0.16
@@ -425,17 +428,17 @@ impl PrDetail {
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(tone)
-                    .child(icon("check", px(14.), tone))
-                    .child("Approved")
+                    .child(icon("check", dp(14.), tone))
+                    .child(crate::i18n::meaning(0x4440_97f1_4feb_63c5, "Approved"))
                     .into_any_element()
             } else {
                 let armed = self.armed == Some("approve");
                 let label = if pending == Some("approve") {
-                    "Approving..."
+                    t("Approving...")
                 } else if armed {
-                    "Confirm approve?"
+                    t("Confirm approve?")
                 } else {
-                    "Approve"
+                    crate::i18n::meaning(0x1549_a5d9_6bbb_3b25, "Approve")
                 };
                 xs_button(
                     "pr-approve",
@@ -464,9 +467,9 @@ impl PrDetail {
             Primary::Merge => {
                 let armed = self.armed == Some("merge");
                 let label = if pending == Some("merge") {
-                    "Merging...".to_owned()
+                    t("Merging...").to_owned()
                 } else if armed {
-                    "Confirm merge?".to_owned()
+                    t("Confirm merge?").to_owned()
                 } else {
                     logic::merge_method_label(&method).to_owned()
                 };
@@ -483,9 +486,9 @@ impl PrDetail {
             Primary::EnableAutoMerge => {
                 let armed = self.armed == Some("enable-auto-merge");
                 let label = if pending == Some("enable-auto-merge") {
-                    "Enabling...".to_owned()
+                    t("Enabling...").to_owned()
                 } else if armed {
-                    "Confirm auto-merge?".to_owned()
+                    t("Confirm auto-merge?").to_owned()
                 } else {
                     logic::auto_merge_label(&method).to_owned()
                 };
@@ -504,7 +507,7 @@ impl PrDetail {
             Primary::Ready => xs_button(
                 "pr-ready",
                 Some("git-pull-request-arrow"),
-                Some("Ready for review".into()),
+                Some(t("Ready for review").into()),
                 Kind::Primary,
                 theme,
             )
@@ -514,9 +517,9 @@ impl PrDetail {
                 .flex()
                 .items_center()
                 .gap_1()
-                .h(px(24.))
-                .px(px(7.))
-                .rounded(RADIUS)
+                .h(dp(24.))
+                .px(dp(7.))
+                .rounded(radius())
                 .bg(
                     Hsla::from(gpui_kit::rgb(0x2b7fff)).opacity(if theme.is_dark() {
                         0.16
@@ -527,44 +530,64 @@ impl PrDetail {
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.info_foreground)
-                .child(icon("git-merge", px(14.), theme.info_foreground))
-                .child("Auto-merge")
+                .child(icon("git-merge", dp(14.), theme.info_foreground))
+                .child(t("Auto-merge"))
                 .into_any_element(),
-            Primary::Resolve => xs_button(
-                "pr-resolve-conflicts",
-                Some("triangle-alert"),
-                Some("Resolve conflicts".into()),
-                Kind::DestructiveOutline,
-                theme,
-            )
-            .opacity(0.64)
-            .tip("Resolving conflicts in a thread is not available here yet")
-            .into_any_element(),
+            Primary::Resolve => {
+                let checkout = self.session.read(cx).pull_checkout.as_ref();
+                let label = if checkout.is_some_and(|(_, why)| *why == Why::Conflicts) {
+                    t("Preparing...")
+                } else {
+                    t("Resolve conflicts")
+                };
+                let locked = checkout.is_some() || !self.may_resolve(cx);
+                xs_button(
+                    "pr-resolve-conflicts",
+                    Some("triangle-alert"),
+                    Some(label.into()),
+                    Kind::DestructiveOutline,
+                    theme,
+                )
+                .tip(label)
+                .when(locked, |button| button.opacity(0.64).cursor_default())
+                .when(!locked, |button| {
+                    button.on_click(cx.listener(|this, _, _, cx| this.resolve_conflicts(cx)))
+                })
+                .into_any_element()
+            }
             Primary::Merged | Primary::Closed => {
                 let (glyph, ink) = self.state_glyph(theme);
                 div()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .h(px(24.))
-                    .px(px(7.))
-                    .rounded(RADIUS)
+                    .h(dp(24.))
+                    .px(dp(7.))
+                    .rounded(radius())
                     .border_1()
                     .border_color(theme.border)
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ink)
-                    .child(icon(glyph, px(14.), ink))
+                    .child(icon(glyph, dp(14.), ink))
                     .child(if primary == Primary::Merged {
-                        "Merged"
+                        t("Merged")
                     } else {
-                        "Closed"
+                        crate::i18n::meaning(0xbcdb_d67c_1aa3_3eca, "Closed")
                     })
                     .into_any_element()
             }
         });
         let checkout_open = self.menu == Some(Menu::Checkout);
         let actions_open = self.menu == Some(Menu::Actions);
+        let preparing = self.session.read(cx).pull_checkout.as_ref();
+        let locked = preparing.is_some();
+        let bare = preparing.is_some_and(|(_, why)| matches!(why, Why::Worktree | Why::Local));
+        let label = if bare {
+            t("Checking out...")
+        } else {
+            t("Check out")
+        };
         let checkout = div()
             .relative()
             .flex_none()
@@ -572,24 +595,29 @@ impl PrDetail {
                 xs_button(
                     "pr-checkout",
                     Some("git-branch"),
-                    Some("Check out".into()),
+                    Some(label.into()),
                     Kind::Outline,
                     theme,
                 )
+                .when(locked, |b| b.opacity(0.64).cursor_default())
                 .when(checkout_open, |b| b.bg(theme.accent))
-                .child(icon("chevron-down", px(14.), theme.muted_foreground).mx(px(-2.)))
-                .tip("Check out this pull request")
+                .child(icon("chevron-down", dp(14.), theme.muted_foreground).mx(dp(-2.)))
+                .tip(t("Check out this pull request"))
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     this.over_trigger = *hovered;
                     cx.notify();
                 }))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Checkout, cx))),
+                .when(!locked, |button| {
+                    button.on_click(
+                        cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Checkout, cx)),
+                    )
+                }),
             )
             .children(checkout_open.then(|| {
                 deferred(
                     div()
                         .absolute()
-                        .top(px(28.))
+                        .top(dp(28.))
                         .right_0()
                         .child(self.checkout_menu(theme, cx)),
                 )
@@ -604,15 +632,15 @@ impl PrDetail {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(24.))
-                    .rounded(RADIUS)
+                    .size(dp(24.))
+                    .rounded(radius())
                     .cursor_pointer()
                     .when(actions_open, |b| b.bg(theme.accent))
                     .hover({
                         let hover = theme.accent;
                         move |style| style.bg(hover)
                     })
-                    .tip("More pull request actions")
+                    .tip(t("More pull request actions"))
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                         this.over_trigger = *hovered;
                         cx.notify();
@@ -620,13 +648,13 @@ impl PrDetail {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_menu(Menu::Actions, cx);
                     }))
-                    .child(icon("ellipsis", px(16.), theme.muted_foreground)),
+                    .child(icon("ellipsis", dp(16.), theme.muted_foreground)),
             )
             .children(actions_open.then(|| {
                 deferred(
                     div()
                         .absolute()
-                        .top(px(28.))
+                        .top(dp(28.))
                         .right_0()
                         .child(self.actions_menu(theme, cx)),
                 )
@@ -667,47 +695,72 @@ impl PrDetail {
             }))
             .p_1()
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .text_color(theme.foreground)
     }
 
     fn checkout_menu(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let row = |icon_name: &'static str, title: &'static str, hint: &'static str| {
-            div()
+        let locks = &self.machine(cx).grants;
+        let write = !locks.deny("source-control:write");
+        let operate = !locks.deny("orchestration:operate");
+        let rows = [
+            (
+                Why::Worktree,
+                "git-branch",
+                t("In a separate worktree"),
+                t("Its own folder and thread. Nothing you have open moves."),
+                write && operate,
+            ),
+            (
+                Why::Local,
+                "folder-git-2",
+                t("In this repository"),
+                t("Switches the branch you are working in."),
+                write,
+            ),
+        ];
+        let rows = rows.map(|(why, glyph, title, hint, allowed)| {
+            let row = div()
+                .id(title)
                 .flex()
                 .items_start()
                 .gap_2()
-                .min_h(px(28.))
+                .min_h(dp(28.))
                 .px_2()
                 .py_1()
-                .rounded(px(4.))
-                .opacity(0.64)
+                .rounded(dp(4.))
                 .child(
-                    icon(icon_name, px(14.), theme.muted_foreground)
-                        .mt(px(3.))
-                        .mx(px(-2.)),
+                    icon(glyph, dp(14.), theme.muted_foreground)
+                        .mt(dp(3.))
+                        .mx(dp(-2.)),
                 )
                 .child(
                     div().flex().flex_col().child(title).child(
                         div()
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .text_color(theme.muted_foreground)
                             .child(hint),
                     ),
-                )
-        };
+                );
+            if !allowed {
+                return row.opacity(0.64).into_any_element();
+            }
+            let hover = theme.accent;
+            menu::reachable(
+                row.cursor_pointer().hover(move |style| style.bg(hover)),
+                SharedString::from(title),
+                hover,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.menu = None;
+                this.check_out(why, None, cx);
+                cx.notify();
+            }))
+            .into_any_element()
+        });
         self.menu_surface("pr-checkout-menu", cx, theme)
-            .child(row(
-                "git-branch",
-                "In a separate worktree",
-                "Its own folder and thread. Nothing you have open moves.",
-            ))
-            .child(row(
-                "folder-git-2",
-                "In this repository",
-                "Switches the branch you are working in.",
-            ))
+            .children(rows)
             .into_any_element()
     }
 
@@ -727,14 +780,14 @@ impl PrDetail {
                 .flex()
                 .items_center()
                 .gap_2()
-                .min_h(px(28.))
+                .min_h(dp(28.))
                 .px_2()
                 .py_1()
-                .rounded(px(4.))
+                .rounded(dp(4.))
                 .cursor_pointer()
                 .text_color(fg)
                 .hover(move |style| style.bg(hover))
-                .child(icon(icon_name, px(14.), tone.unwrap_or(theme.muted_foreground)).mx(px(-2.)))
+                .child(icon(icon_name, dp(14.), tone.unwrap_or(theme.muted_foreground)).mx(dp(-2.)))
                 .child(
                     div()
                         .flex_1()
@@ -744,20 +797,20 @@ impl PrDetail {
                 );
             menu::reachable(row, label, hover)
         };
-        let shortcut = |keys: &'static str| {
+        let shortcut = |keys: &str| {
             div()
                 .ml_auto()
                 .pl_4()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.secondary_label)
-                .child(keys)
+                .child(keys.to_owned())
         };
         let mut rows: Vec<AnyElement> = vec![
-            item("pr-menu-link", "link-2", "Link to thread".into(), None)
+            item("pr-menu-link", "link-2", t("Link to thread").into(), None)
                 .on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx)))
                 .into_any_element(),
-            item("pr-menu-refresh", "refresh-cw", "Refresh".into(), None)
+            item("pr-menu-refresh", "refresh-cw", t("Refresh").into(), None)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.menu = None;
                     this.load(true, cx);
@@ -771,9 +824,9 @@ impl PrDetail {
                     "pr-menu-guide",
                     "scroll-text",
                     if written {
-                        "Rewrite guide"
+                        t("Rewrite guide")
                     } else {
-                        "Write guide"
+                        t("Write guide")
                     }
                     .into(),
                     None,
@@ -789,9 +842,9 @@ impl PrDetail {
                     "pr-menu-watch",
                     if watching { "eye-off" } else { "eye" },
                     if watching {
-                        "Stop watching"
+                        t("Stop watching")
                     } else {
-                        "Watch for changes"
+                        t("Watch for changes")
                     }
                     .into(),
                     None,
@@ -816,9 +869,9 @@ impl PrDetail {
                         "git-pull-request-draft"
                     },
                     if draft {
-                        "Ready for review"
+                        t("Ready for review")
                     } else {
-                        "Convert to draft"
+                        t("Convert to draft")
                     }
                     .into(),
                     None,
@@ -843,10 +896,10 @@ impl PrDetail {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .min_h(px(28.))
+                    .min_h(dp(28.))
                     .px_2()
                     .py_1()
-                    .rounded(px(4.))
+                    .rounded(dp(4.))
                     .cursor_pointer()
                     .when(checked, |row| row.bg(theme.foreground.opacity(0.08)))
                     .hover(move |style| style.bg(hover))
@@ -855,7 +908,7 @@ impl PrDetail {
                         this.menu = None;
                         cx.notify();
                     }))
-                    .child(icon("git-merge", px(14.), theme.muted_foreground).mx(px(-2.)))
+                    .child(icon("git-merge", dp(14.), theme.muted_foreground).mx(dp(-2.)))
                     .child(label);
                 group.push(menu::reachable(row, label, hover).into_any_element());
             }
@@ -871,28 +924,34 @@ impl PrDetail {
             item(
                 "pr-menu-open",
                 "arrow-up-right",
-                "Open on GitHub".into(),
+                tr!("Open on {provider}", provider = "GitHub").into(),
                 None,
             )
             .on_click(cx.listener(move |this, _, _, cx| this.open_url(&open_url, cx)))
             .into_any_element(),
         );
         rows.push(
-            item("pr-menu-copy-link", "link-2", "Copy link".into(), None)
-                .child(shortcut("Ctrl+Shift+C"))
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.copy(url.clone(), "Link copied", cx)),
+            item("pr-menu-copy-link", "link-2", t("Copy link").into(), None)
+                .children(
+                    crate::keybindings::shortcut("thread.copyReference", "mod+shift+c", cx)
+                        .map(|spec| shortcut(&crate::keybindings::label(&spec))),
                 )
+                .on_click(cx.listener(move |this, _, _, cx| this.copy(url.clone(), cx)))
                 .into_any_element(),
         );
-        let number = format!("#{}", self.reference.number);
         rows.push(
-            item("pr-menu-copy-number", "copy", "Copy PR number".into(), None)
-                .child(shortcut("Ctrl+Shift+K"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.copy(number.clone(), "PR number copied", cx);
-                }))
-                .into_any_element(),
+            item(
+                "pr-menu-copy-number",
+                "copy",
+                t("Copy PR number").into(),
+                None,
+            )
+            .children(
+                crate::keybindings::shortcut("pullRequest.copyNumber", "mod+shift+k", cx)
+                    .map(|spec| shortcut(&crate::keybindings::label(&spec))),
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.copy_number(cx)))
+            .into_any_element(),
         );
         let state = detail["state"].as_str().unwrap_or("open");
         if state == "open" && self.can("close") {
@@ -903,9 +962,9 @@ impl PrDetail {
                     "pr-menu-close",
                     "git-pull-request-closed",
                     if armed {
-                        "Confirm close?"
+                        t("Confirm close?")
                     } else {
-                        "Close pull request"
+                        t("Close pull request")
                     }
                     .into(),
                     Some(theme.error_foreground),
@@ -919,7 +978,7 @@ impl PrDetail {
                 item(
                     "pr-menu-reopen",
                     "git-pull-request-arrow",
-                    "Reopen pull request".into(),
+                    t("Reopen pull request").into(),
                     None,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.perform("reopen", cx)))
@@ -927,12 +986,55 @@ impl PrDetail {
             );
         }
         self.menu_surface("pr-actions-menu", cx, theme)
-            .min_w(px(220.))
+            .min_w(dp(220.))
             .children(rows)
             .into_any_element()
     }
 
     /// `PullRequestDetailHeaderBody`, or its condensed row.
+    /// `PullRequestCopyableCode`.
+    fn copyable(
+        &self,
+        id: &'static str,
+        code: String,
+        label: &'static str,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let copied = (self.copied.as_ref()).is_some_and(|(shown, _)| *shown == id);
+        let (hover, ink) = (theme.accent.opacity(0.45), theme.foreground);
+        div()
+            .id(id)
+            .relative()
+            .px_1()
+            .py(dp(2.))
+            .rounded(dp(4.))
+            .font_family(mono_font())
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover).text_color(ink))
+            .tip_code(format!(
+                "{}: {code}",
+                if copied { t("Copied") } else { label }
+            ))
+            .child(
+                div()
+                    .truncate()
+                    .when(copied, |code| code.opacity(0.))
+                    .child(code.clone()),
+            )
+            .when(copied, |button| {
+                button.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .py(dp(2.))
+                        .text_center()
+                        .child(t("Copied")),
+                )
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.copy_code(id, code.clone(), cx)))
+    }
+
     fn header_body(
         &self,
         detail: &Value,
@@ -962,8 +1064,8 @@ impl PrDetail {
                 .flex_none()
                 .gap_1()
                 .font_family(mono_font())
-                .text_size(px(size))
-                .line_height(px(16.))
+                .text_size(dp(size))
+                .line_height(dp(16.))
                 .when(additions > 0 || deletions > 0, |stat| {
                     stat.child(div().text_color(addition).child(format!("+{additions}")))
                         .child(div().text_color(deletion).child(format!("-{deletions}")))
@@ -980,14 +1082,14 @@ impl PrDetail {
                 .pt_1()
                 .pb_2()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .child(
                     div()
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .child(avatar(&author, 16., theme))
                         .child(updated),
                 )
@@ -995,7 +1097,7 @@ impl PrDetail {
                     div()
                         .flex_none()
                         .w(px(1.))
-                        .h(px(12.))
+                        .h(dp(12.))
                         .bg(theme.border.opacity(0.7)),
                 )
                 .child(
@@ -1004,13 +1106,13 @@ impl PrDetail {
                         .flex_1()
                         .min_w_0()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .font_family(mono_font())
-                        .text_size(px(11.))
+                        .text_size(dp(11.))
                         .text_color(faint)
-                        .child(icon("layers", px(12.), faint))
+                        .child(icon("layers", dp(12.), faint))
                         .child(div().flex_none().child(base))
-                        .child(icon("arrow-left", px(12.), faint).opacity(0.6))
+                        .child(icon("arrow-left", dp(12.), faint).opacity(0.6))
                         .child(div().min_w_0().truncate().child(head)),
                 )
                 .child(
@@ -1019,13 +1121,13 @@ impl PrDetail {
                         .flex_none()
                         .items_center()
                         .gap_2()
-                        .text_size(px(11.))
+                        .text_size(dp(11.))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .child(icon("file-diff", px(12.), theme.muted_foreground))
+                                .child(icon("file-diff", dp(12.), theme.muted_foreground))
                                 .child(files.to_string()),
                         )
                         .child(stat(11.)),
@@ -1033,7 +1135,6 @@ impl PrDetail {
                 .into_any_element();
         }
         let checkout = format!("gh pr checkout {}", self.reference.number);
-        let hover = theme.accent;
         let faint = theme.muted_foreground.opacity(0.7);
         div()
             .mt_1()
@@ -1043,9 +1144,9 @@ impl PrDetail {
                 div()
                     .flex()
                     .items_center()
-                    .min_h(px(24.))
+                    .min_h(dp(24.))
                     .text_base()
-                    .line_height(px(22.))
+                    .line_height(dp(22.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.foreground)
                     .child(detail["title"].as_str().unwrap_or_default().to_owned()),
@@ -1057,39 +1158,30 @@ impl PrDetail {
                     .min_w_0()
                     .items_center()
                     .gap_2()
-                    .h(px(20.))
+                    .h(dp(20.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .child(meta_line(
                         vec![
                             actor(&author, theme).into_any_element(),
                             div()
                                 .flex_none()
-                                .child(format!("updated {updated}"))
+                                .child(tr!("updated {}", _ = updated))
                                 .into_any_element(),
                         ],
                         theme,
                     ))
                     .child(
-                        div()
-                            .id("pr-checkout-command")
-                            .ml_auto()
-                            .flex_none()
-                            .px_1()
-                            .py(px(2.))
-                            .rounded(px(4.))
-                            .font_family(mono_font())
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(hover))
-                            .tip("Copy checkout command")
-                            .on_click(cx.listener({
-                                let checkout = checkout.clone();
-                                move |this, _, _, cx| {
-                                    this.copy(checkout.clone(), "Checkout command copied", cx);
-                                }
-                            }))
-                            .child(checkout),
+                        self.copyable(
+                            "pr-checkout-command",
+                            checkout,
+                            t("Copy checkout command"),
+                            theme,
+                            cx,
+                        )
+                        .ml_auto()
+                        .flex_none(),
                     ),
             )
             .child(
@@ -1099,9 +1191,9 @@ impl PrDetail {
                     .min_w_0()
                     .items_center()
                     .gap_2()
-                    .h(px(20.))
+                    .h(dp(20.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .child(
                         div()
@@ -1109,7 +1201,7 @@ impl PrDetail {
                             .flex_1()
                             .min_w_0()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(dp(6.))
                             .font_family(mono_font())
                             .text_color(faint)
                             .child(
@@ -1118,28 +1210,19 @@ impl PrDetail {
                                     .flex_none()
                                     .items_center()
                                     .gap_1()
-                                    .child(icon("layers", px(14.), faint))
+                                    .child(icon("layers", dp(14.), faint))
                                     .child(base),
                             )
-                            .child(icon("arrow-left", px(14.), faint).opacity(0.6))
+                            .child(icon("arrow-left", dp(14.), faint).opacity(0.6))
                             .child(
-                                div()
-                                    .id("pr-head-branch")
-                                    .min_w_0()
-                                    .px_1()
-                                    .py(px(2.))
-                                    .rounded(px(4.))
-                                    .truncate()
-                                    .cursor_pointer()
-                                    .hover(move |style| style.bg(hover))
-                                    .tip("Copy pull request branch")
-                                    .on_click(cx.listener({
-                                        let head = head.clone();
-                                        move |this, _, _, cx| {
-                                            this.copy(head.clone(), "Branch name copied", cx);
-                                        }
-                                    }))
-                                    .child(head),
+                                self.copyable(
+                                    "pr-head-branch",
+                                    head,
+                                    t("Copy pull request branch"),
+                                    theme,
+                                    cx,
+                                )
+                                .min_w_0(),
                             ),
                     )
                     .child(
@@ -1151,14 +1234,15 @@ impl PrDetail {
                             .child(
                                 div()
                                     .flex()
-                                    .min_w(px(64.))
+                                    .min_w(dp(64.))
                                     .justify_end()
                                     .items_center()
-                                    .gap(px(6.))
-                                    .child(icon("file-diff", px(14.), theme.muted_foreground))
-                                    .child(format!(
-                                        "{files} {}",
-                                        if files == 1 { "file" } else { "files" }
+                                    .gap(dp(6.))
+                                    .child(icon("file-diff", dp(14.), theme.muted_foreground))
+                                    .child(crate::i18n::counted(
+                                        usize::try_from(files).unwrap_or(usize::MAX),
+                                        "{n} file",
+                                        "{n} files",
                                     )),
                             )
                             .child(stat(12.)),
@@ -1181,11 +1265,11 @@ impl PrDetail {
                 .id(ElementId::Name(format!("pr-tab-{}", tab.label()).into()))
                 .flex()
                 .items_center()
-                .h(px(24.))
-                .px(px(10.))
-                .rounded(px(6.))
+                .h(dp(24.))
+                .px(dp(11.))
+                .rounded(dp(6.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
                 .when(active, |t| {
@@ -1226,16 +1310,16 @@ impl PrDetail {
                     .min_w_0()
                     .justify_end()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.checks_open = true;
                         this.select_tab(Tab::Summary, window, cx);
                     }))
-                    .child(icon(glyph, px(14.), tone))
+                    .child(icon(glyph, dp(14.), tone))
                     .child(div().truncate().child(logic::checks_summary(checks)))
                     .into_any_element()
             }
@@ -1257,9 +1341,9 @@ impl PrDetail {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(2.))
-                    .p(px(2.))
-                    .rounded(RADIUS)
+                    .gap(dp(2.))
+                    .p(dp(2.))
+                    .rounded(radius())
                     .bg(crate::diff::header::segmented_track(theme))
                     .children(toggles),
             )
@@ -1291,12 +1375,12 @@ impl PrDetail {
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .px_4()
                     .py_3()
                     .cursor_pointer()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
                     .hover(move |style| style.text_color(hover))
@@ -1311,7 +1395,7 @@ impl PrDetail {
                         } else {
                             "chevron-right"
                         },
-                        px(14.),
+                        dp(14.),
                         theme.muted_foreground.opacity(0.6),
                     )),
             )
@@ -1351,18 +1435,18 @@ impl PrDetail {
                 .flex()
                 .items_center()
                 .gap_2()
-                .min_h(px(24.))
+                .min_h(dp(24.))
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .child(
                     div()
                         .flex()
                         .flex_none()
-                        .w(px(96.))
+                        .w(dp(96.))
                         .items_center()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .text_color(theme.muted_foreground)
-                        .child(icon(icon_name, px(14.), theme.muted_foreground))
+                        .child(icon(icon_name, dp(14.), theme.muted_foreground))
                         .child(label),
                 )
                 .child(
@@ -1413,9 +1497,9 @@ impl PrDetail {
                                 .flex_none()
                                 .items_center()
                                 .justify_center()
-                                .size(px(20.))
+                                .size(dp(20.))
                                 .rounded_full()
-                                .when(index > 0, |a| a.ml(px(-6.)))
+                                .when(index > 0, |a| a.ml(dp(-6.)))
                                 .when_some(ring, Styled::bg)
                                 .tip(label)
                                 .child(avatar(&login, 16., theme).bg(
@@ -1430,16 +1514,16 @@ impl PrDetail {
                                     };
                                     div()
                                         .absolute()
-                                        .right(px(-2.))
-                                        .bottom(px(-2.))
+                                        .right(dp(-2.))
+                                        .bottom(dp(-2.))
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .size(px(12.))
+                                        .size(dp(12.))
                                         .rounded_full()
                                         .bg(fill)
                                         .when(stale, |b| b.opacity(0.5))
-                                        .child(icon(glyph, px(8.), theme.background))
+                                        .child(icon(glyph, dp(8.), theme.background))
                                 }))
                         }),
                 );
@@ -1450,14 +1534,18 @@ impl PrDetail {
             .gap_2()
             .child(meta_row(
                 "users",
-                "Reviewers",
+                t("Reviewers"),
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(dp(6.))
                     .when(reviewers.is_empty(), |row| {
-                        row.child(div().text_color(theme.muted_foreground).child("None"))
+                        row.child(
+                            div()
+                                .text_color(theme.muted_foreground)
+                                .child(crate::i18n::meaning(0xeba7_9691_ca07_4ef8, "None")),
+                        )
                     })
                     .when(!reviewers.is_empty(), |row| row.child(reviewer_avatars))
                     .child(
@@ -1465,8 +1553,8 @@ impl PrDetail {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(20.))
-                            .child(icon("user-plus", px(14.), theme.muted_foreground)),
+                            .size(dp(20.))
+                            .child(icon("user-plus", dp(14.), theme.muted_foreground)),
                     )
                     .into_any_element(),
             ))
@@ -1475,14 +1563,18 @@ impl PrDetail {
                 |meta| {
                     meta.child(meta_row(
                         "tag",
-                        "Labels",
+                        t("Labels"),
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
                             .gap_1()
                             .when(labels.is_empty(), |row| {
-                                row.child(div().text_color(theme.muted_foreground).child("None"))
+                                row.child(
+                                    div()
+                                        .text_color(theme.muted_foreground)
+                                        .child(crate::i18n::meaning(0xeba7_9691_ca07_4ef8, "None")),
+                                )
                             })
                             .children(
                                 labels
@@ -1494,8 +1586,8 @@ impl PrDetail {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .size(px(20.))
-                                    .child(icon("tag", px(14.), theme.muted_foreground)),
+                                    .size(dp(20.))
+                                    .child(icon("tag", dp(14.), theme.muted_foreground)),
                             )
                             .into_any_element(),
                     ))
@@ -1505,7 +1597,7 @@ impl PrDetail {
         let description = div()
             .child(self.section_heading(
                 "pr-description",
-                "Description".into(),
+                t("Description").into(),
                 self.description_open,
                 theme,
                 |this| this.description_open = !this.description_open,
@@ -1518,7 +1610,7 @@ impl PrDetail {
                         .text_sm()
                         .italic()
                         .text_color(theme.foreground.opacity(0.9))
-                        .child("No description provided.")
+                        .child(t("_No description provided._").trim_matches('_'))
                         .into_any_element()
                 } else {
                     markdown("pr-body", &body, theme)
@@ -1529,7 +1621,7 @@ impl PrDetail {
             div()
                 .child(self.section_heading(
                     "pr-checks",
-                    "Checks".into(),
+                    crate::i18n::meaning(0xc4fb_cbd6_1e1e_6c38, "Checks").into(),
                     self.checks_open,
                     theme,
                     |this| this.checks_open = !this.checks_open,
@@ -1543,7 +1635,7 @@ impl PrDetail {
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child("No checks reported."),
+                                    .child(t("No checks reported.")),
                             );
                         }
                         list.children(checks.iter().enumerate().map(|(index, check)| {
@@ -1558,15 +1650,15 @@ impl PrDetail {
                                 .gap_2()
                                 .px_2()
                                 .py_2()
-                                .rounded(px(6.))
+                                .rounded(dp(6.))
                                 .text_xs()
-                                .line_height(px(20.))
+                                .line_height(dp(20.))
                                 .hover(move |style| style.bg(hover))
                                 .when_some(url, |row, url| {
                                     row.cursor_pointer()
                                         .on_click(move |_, _, cx| cx.open_url(&url))
                                 })
-                                .child(icon(glyph, px(14.), tone).mt(px(3.)))
+                                .child(icon(glyph, dp(14.), tone).mt(dp(3.)))
                                 .child(
                                     div().flex_1().min_w_0().text_color(theme.foreground).child(
                                         check["name"].as_str().unwrap_or_default().to_owned(),
@@ -1587,7 +1679,7 @@ impl PrDetail {
             .flex_col()
             .child(
                 div()
-                    .pt(px(10.))
+                    .pt(dp(10.))
                     .px_4()
                     .pb_1()
                     .child(meta)
@@ -1631,9 +1723,9 @@ impl PrDetail {
                     "pr-comment-filter",
                     Some("list-filter"),
                     Some(if hidden > 0 {
-                        format!("{hidden} hidden").into()
+                        tr!("{hidden} hidden", hidden).into()
                     } else {
-                        "Filter".into()
+                        crate::i18n::meaning(0x9ba4_36da_b2b1_d109, "Filter").into()
                     }),
                     Kind::GhostMuted,
                     theme,
@@ -1657,43 +1749,48 @@ impl PrDetail {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .min_h(px(28.))
+                            .min_h(dp(28.))
                             .pl_2()
                             .pr_4()
-                            .rounded(px(4.))
+                            .rounded(dp(4.))
                             .cursor_pointer()
                             .hover(move |style| style.bg(hover))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 flip(this);
                                 cx.notify();
                             }))
-                            .child(div().flex().w(px(16.)).children(
-                                checked.then(|| icon("check", px(14.), theme.foreground)),
+                            .child(div().flex().w(dp(16.)).children(
+                                checked.then(|| icon("check", dp(14.), theme.foreground)),
                             ))
                             .child(label);
                         menu::reachable(row, label, hover)
                     };
-                let bots = check_row("pr-filter-bots", "Bot comments", self.show_bots, |this| {
-                    this.show_bots = !this.show_bots;
-                });
+                let bots = check_row(
+                    "pr-filter-bots",
+                    t("Bot comments"),
+                    self.show_bots,
+                    |this| {
+                        this.show_bots = !this.show_bots;
+                    },
+                );
                 let resolved = check_row(
                     "pr-filter-resolved",
-                    "Resolved or dismissed",
+                    t("Resolved or dismissed"),
                     self.show_resolved,
                     |this| this.show_resolved = !this.show_resolved,
                 );
                 deferred(
-                    div().absolute().top(px(28.)).right_0().child(
+                    div().absolute().top(dp(28.)).right_0().child(
                         self.menu_surface("pr-filter-menu", cx, theme)
-                            .min_w(px(200.))
+                            .min_w(dp(200.))
                             .child(
                                 div()
                                     .px_2()
-                                    .py(px(6.))
+                                    .py(dp(6.))
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.muted_foreground)
-                                    .child("Show"),
+                                    .child(t("Show")),
                             )
                             .child(bots)
                             .child(resolved),
@@ -1706,9 +1803,9 @@ impl PrDetail {
             Some("arrow-down-up"),
             Some(
                 if self.newest_first {
-                    "Newest first"
+                    t("Newest first")
                 } else {
-                    "Oldest first"
+                    t("Oldest first")
                 }
                 .into(),
             ),
@@ -1751,7 +1848,7 @@ impl PrDetail {
                 .py_2()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("No comments yet.")
+                .child(t("No comments yet."))
                 .into_any_element()
         } else if ordered.is_empty() {
             div()
@@ -1759,9 +1856,12 @@ impl PrDetail {
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child(if hidden == 1 {
-                    "The only comment is hidden by the filter.".to_owned()
+                    t("The only comment is hidden by the filter.").to_owned()
                 } else {
-                    format!("All {hidden} comments are hidden by the filter.")
+                    tr!(
+                        "All {count} comments are hidden by the filter.",
+                        count = hidden
+                    )
                 })
                 .into_any_element()
         } else {
@@ -1779,7 +1879,7 @@ impl PrDetail {
         div()
             .child(self.section_heading(
                 "pr-comments",
-                format!("Comments ({count})"),
+                tr!("Comments ({count})", count),
                 self.comments_open,
                 theme,
                 |this| this.comments_open = !this.comments_open,
@@ -1807,7 +1907,7 @@ impl PrDetail {
             .items_center()
             .gap_2()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .child(actor(&login, theme))
             .child(
                 div()
@@ -1819,7 +1919,7 @@ impl PrDetail {
                     .when_some(url, |time, url| {
                         time.cursor_pointer()
                             .hover(move |style| style.text_color(hover).underline())
-                            .tip("Open comment on host")
+                            .tip(t("Open comment on host"))
                             .on_click(move |_, _, cx| cx.open_url(&url))
                     })
                     .child(crate::time::relative_ago(at, now)),
@@ -1884,7 +1984,14 @@ impl PrDetail {
                 xs_button(
                     ElementId::Name(format!("pr-resolve-{id}").into()),
                     None,
-                    Some(if resolved { "Unresolve" } else { "Resolve" }.into()),
+                    Some(
+                        if resolved {
+                            t("Unresolve")
+                        } else {
+                            t("Resolve")
+                        }
+                        .into(),
+                    ),
                     Kind::Ghost,
                     theme,
                 )
@@ -1904,7 +2011,7 @@ impl PrDetail {
                     .items_center()
                     .gap_2()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .child(
                         div()
@@ -1914,7 +2021,7 @@ impl PrDetail {
                             .child(path),
                     )
                     .when(outdated, |row| {
-                        row.child(div().flex_none().child("Outdated"))
+                        row.child(div().flex_none().child(t("Outdated")))
                     }),
             )
         });
@@ -1923,14 +2030,14 @@ impl PrDetail {
             let open = self.expanded.contains(&key);
             let reply_count = item.replies.len();
             let label = if thread.is_some_and(|t| t["isResolved"] == true) {
-                "Resolved"
+                crate::i18n::meaning(0x3781_9cf9_b549_b56b, "Resolved")
             } else {
-                "Review dismissed"
+                t("Review dismissed")
             };
             let hover = theme.muted;
             let toggle_key = key.clone();
             return div()
-                .rounded(RADIUS)
+                .rounded(radius())
                 .border_1()
                 .border_color(theme.border.opacity(0.6))
                 .child(
@@ -1950,9 +2057,10 @@ impl PrDetail {
                                             .py_1()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
-                                            .child(format!(
-                                                "{reply_count} {}",
-                                                if reply_count == 1 { "reply" } else { "replies" }
+                                            .child(crate::i18n::counted(
+                                                reply_count,
+                                                "{n} reply",
+                                                "{n} replies",
                                             )),
                                     )
                                 })
@@ -1965,12 +2073,12 @@ impl PrDetail {
                                         .flex()
                                         .flex_none()
                                         .items_center()
-                                        .gap(px(6.))
+                                        .gap(dp(6.))
                                         .px_2()
                                         .py_1()
-                                        .rounded(px(6.))
+                                        .rounded(dp(6.))
                                         .text_xs()
-                                        .line_height(px(16.))
+                                        .line_height(dp(16.))
                                         .text_color(theme.muted_foreground)
                                         .cursor_pointer()
                                         .hover(move |style| style.bg(hover))
@@ -1983,7 +2091,7 @@ impl PrDetail {
                                         .child(label)
                                         .child(icon(
                                             if open { "chevron-up" } else { "chevron-down" },
-                                            px(14.),
+                                            dp(14.),
                                             theme.muted_foreground,
                                         )),
                                 )
@@ -2098,7 +2206,7 @@ impl PrDetail {
             });
         let id = comment["id"].as_str().unwrap_or_default().to_owned();
         div()
-            .rounded(RADIUS)
+            .rounded(radius())
             .border_1()
             .border_color(theme.border.opacity(0.6))
             .bg(theme.background)
@@ -2108,10 +2216,10 @@ impl PrDetail {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .rounded_t(RADIUS)
+                    .rounded_t(radius())
                     .bg(theme.muted.opacity(0.25))
                     .px_3()
-                    .py(px(10.))
+                    .py(dp(10.))
                     .child(
                         div()
                             .flex()
@@ -2153,21 +2261,21 @@ impl PrDetail {
         });
         let (title, hint) = if self.guide_running {
             (
-                "Writing a review guide",
-                "An agent is reading the change. A large one takes a few minutes. You can leave; you will be told when it is ready.".to_owned(),
+                t("Writing a review guide"),
+                t("An agent is reading the change. A large one takes a few minutes. You can leave; you will be told when it is ready.").to_owned(),
             )
         } else if let Some(failure) = &failure {
-            ("Could not write a review guide", failure.clone())
+            (t("Could not write a review guide"), failure.clone())
         } else if written {
             (
-                "Review guide",
+                t("Review guide"),
                 "This guide was written elsewhere; open it in the web app to take the tour."
                     .to_owned(),
             )
         } else {
             (
-                "No review guide yet",
-                "A guide is a tour of the change: stops through the code in reading order, with the calls only a maintainer can make.".to_owned(),
+                t("No review guide yet"),
+                t("A guide is a tour of the change: stops through the code in reading order, with the calls only a maintainer can make.").to_owned(),
             )
         };
         div()
@@ -2186,16 +2294,16 @@ impl PrDetail {
             .child(
                 div()
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .child(title),
             )
             .child(
                 div()
-                    .max_w(px(448.))
+                    .max_w(dp(448.))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .child(hint),
             )
@@ -2205,11 +2313,11 @@ impl PrDetail {
                         "pr-guide-write",
                         Some("scroll-text"),
                         if self.guide_running {
-                            "Reading the change..."
+                            t("Reading the change...")
                         } else if failure.is_some() {
-                            "Try again"
+                            t("Try again")
                         } else {
-                            "Write guide"
+                            t("Write guide")
                         },
                         false,
                         theme,
@@ -2247,11 +2355,11 @@ impl PrDetail {
             .id("pr-composer-toggle")
             .absolute()
             .right_4()
-            .bottom(px(12.))
+            .bottom(dp(12.))
             .flex()
             .items_center()
             .justify_center()
-            .size(px(32.))
+            .size(dp(32.))
             .rounded_full()
             .border_1()
             .border_color(theme.border.opacity(0.6))
@@ -2263,7 +2371,7 @@ impl PrDetail {
                 let border = theme.border;
                 move |style| style.border_color(border)
             })
-            .tip("Comment on pull request")
+            .tip(t("Comment on pull request"))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.composer_open = !this.composer_open;
                 if this.composer_open {
@@ -2277,7 +2385,7 @@ impl PrDetail {
                 }
                 cx.notify();
             }))
-            .child(icon("message-square", px(16.), theme.muted_foreground));
+            .child(icon("message-square", dp(16.), theme.muted_foreground));
         if !self.composer_open {
             return button.into_any_element();
         }
@@ -2291,9 +2399,9 @@ impl PrDetail {
                     .id(id)
                     .flex()
                     .items_center()
-                    .h(px(24.))
-                    .px(px(10.))
-                    .rounded(px(6.))
+                    .h(dp(24.))
+                    .px(dp(11.))
+                    .rounded(dp(6.))
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
@@ -2318,16 +2426,20 @@ impl PrDetail {
             div()
                 .flex()
                 .items_center()
-                .gap(px(2.))
-                .p(px(2.))
-                .rounded(RADIUS)
+                .gap(dp(2.))
+                .p(dp(2.))
+                .rounded(radius())
                 .bg(crate::diff::header::segmented_track(theme))
                 .child(toggle(
                     "pr-composer-comment",
-                    "Comment",
+                    crate::i18n::meaning(0x29fb_3b6d_f867_952f, "Comment"),
                     ComposerMode::Comment,
                 ))
-                .child(toggle("pr-composer-review", "Review", ComposerMode::Review))
+                .child(toggle(
+                    "pr-composer-review",
+                    crate::i18n::meaning(0xd502_8d0a_8289_8ae7, "Review"),
+                    ComposerMode::Review,
+                ))
         });
         let state = detail["state"].as_str().unwrap_or("open");
         let follow_up = (!review)
@@ -2360,11 +2472,11 @@ impl PrDetail {
                                     Kind::Outline,
                                     theme,
                                 )
-                                .gap(px(6.))
+                                .gap(dp(6.))
                                 .child(
-                                    icon("chevron-down", px(14.), theme.muted_foreground)
+                                    icon("chevron-down", dp(14.), theme.muted_foreground)
                                         .opacity(0.7)
-                                        .mx(px(-2.)),
+                                        .mx(dp(-2.)),
                                 )
                                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                     this.over_trigger = *hovered;
@@ -2385,10 +2497,10 @@ impl PrDetail {
                                         .id(ElementId::Name(format!("pr-verdict-{verdict}").into()))
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.))
-                                        .min_h(px(28.))
+                                        .gap(dp(6.))
+                                        .min_h(dp(28.))
                                         .px_2()
-                                        .rounded(px(4.))
+                                        .rounded(dp(4.))
                                         .cursor_pointer()
                                         .hover(move |style| style.bg(hover))
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2396,15 +2508,15 @@ impl PrDetail {
                                             this.menu = None;
                                             cx.notify();
                                         }))
-                                        .child(icon(glyph, px(12.), theme.foreground))
+                                        .child(icon(glyph, dp(12.), theme.foreground))
                                         .child(label);
                                     menu::reachable(row, label, hover)
                                 });
                                 let rows: Vec<_> = rows.collect();
                                 deferred(
-                                    div().absolute().bottom(px(28.)).right_0().child(
+                                    div().absolute().bottom(dp(28.)).right_0().child(
                                         self.menu_surface("pr-verdict-menu", cx, theme)
-                                            .min_w(px(160.))
+                                            .min_w(dp(160.))
                                             .children(rows),
                                     ),
                                 )
@@ -2418,9 +2530,9 @@ impl PrDetail {
                         None,
                         Some(
                             if sending {
-                                "Submitting..."
+                                t("Submitting...")
                             } else {
-                                "Submit review"
+                                t("Submit review")
                             }
                             .into(),
                         ),
@@ -2444,12 +2556,12 @@ impl PrDetail {
                     let armed = self.armed == Some("close-with-comment");
                     let label = if close {
                         if armed {
-                            "Confirm close?"
+                            t("Confirm close?")
                         } else {
-                            "Close with comment"
+                            t("Close with comment")
                         }
                     } else {
-                        "Reopen with comment"
+                        t("Reopen with comment")
                     };
                     xs_button(
                         "pr-comment-close",
@@ -2483,7 +2595,14 @@ impl PrDetail {
                     xs_button(
                         "pr-comment-send",
                         Some("send"),
-                        Some(if sending { "Posting..." } else { "Comment" }.into()),
+                        Some(
+                            if sending {
+                                t("Posting...")
+                            } else {
+                                crate::i18n::meaning(0xe014_8ba1_3fb4_142d, "Comment")
+                            }
+                            .into(),
+                        ),
                         Kind::Outline,
                         theme,
                     )
@@ -2496,8 +2615,8 @@ impl PrDetail {
         let popover = div()
             .absolute()
             .right_4()
-            .bottom(px(52.))
-            .w(px(384.))
+            .bottom(dp(52.))
+            .w(dp(384.))
             .child(
                 popup(theme)
                     .id("pr-composer")
@@ -2522,8 +2641,8 @@ impl PrDetail {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .size(px(24.))
-                                    .rounded(RADIUS)
+                                    .size(dp(24.))
+                                    .rounded(radius())
                                     .cursor_pointer()
                                     .hover({
                                         let hover = theme.accent;
@@ -2533,22 +2652,22 @@ impl PrDetail {
                                         this.composer_open = false;
                                         cx.notify();
                                     }))
-                                    .child(icon("x", px(14.), theme.muted_foreground)),
+                                    .child(icon("x", dp(14.), theme.muted_foreground)),
                             ),
                     )
                     .child(
                         div()
-                            .rounded(RADIUS)
+                            .rounded(radius())
                             .border_1()
                             .border_color(theme.ring)
                             .bg(field_bg(theme))
                             .text_sm()
-                            .line_height(px(20.))
+                            .line_height(dp(20.))
                             .relative()
                             .when(field.read(cx).value().is_empty(), |parent| {
                                 parent.child(crate::ui::textarea_hint(
                                     if *field == self.comment {
-                                        "Leave a comment"
+                                        t("Leave a comment")
                                     } else {
                                         "Leave a review summary"
                                     },
@@ -2563,8 +2682,8 @@ impl PrDetail {
                                 move |height| {
                                     Textarea::new(&field)
                                         .appearance(false)
-                                        .px(px(10.))
-                                        .py(px(4.))
+                                        .px(dp(10.))
+                                        .py(dp(4.))
                                         .when_some(height, Textarea::h)
                                         .into_any_element()
                                 }
@@ -2603,9 +2722,15 @@ impl PrDetail {
 
 fn verdict_presentation(verdict: &str) -> (&'static str, &'static str) {
     match verdict {
-        "approve" => ("check", "Approve"),
-        "request-changes" => ("circle-x", "Request changes"),
-        _ => ("message-square", "Comment"),
+        "approve" => (
+            "check",
+            crate::i18n::meaning(0x1549_a5d9_6bbb_3b25, "Approve"),
+        ),
+        "request-changes" => ("circle-x", t("Request changes")),
+        _ => (
+            "message-square",
+            crate::i18n::meaning(0x0bfe_ccb3_889f_efd7, "Comment"),
+        ),
     }
 }
 
@@ -2642,11 +2767,11 @@ impl Render for PrDetail {
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child("Pull requests unavailable"),
+                        .child(t("Pull requests unavailable")),
                 )
                 .child(
                     div()
-                        .max_w(px(448.))
+                        .max_w(dp(448.))
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(error.clone()),
@@ -2655,7 +2780,7 @@ impl Render for PrDetail {
                     crate::settings::widgets::outline_button(
                         "pr-retry",
                         Some("refresh-cw"),
-                        "Try again",
+                        t("Try again"),
                         true,
                         &theme,
                     )
@@ -2666,7 +2791,7 @@ impl Render for PrDetail {
                 .p_4()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("Loading…")
+                .child(t("Loading…"))
                 .into_any_element(),
             (Some(detail), _) => match self.tab {
                 Tab::Summary => div()
@@ -2713,6 +2838,7 @@ impl Render for PrDetail {
                     &input,
                     window,
                     cx,
+                    |thread| self.link_in(thread).is_some(),
                     PrDetail::link_thread,
                     |this, _| this.picker = None,
                 )

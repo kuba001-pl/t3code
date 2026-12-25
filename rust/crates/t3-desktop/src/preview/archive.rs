@@ -16,12 +16,14 @@ use t3_preview::protocol::{ArchiveEntry, Failure, Kind, Reply, Request};
 
 use super::worker::{Answered, REQUEST_TIME, Worker};
 use super::{
-    DocumentPreview, Source, border, failure_text, kind_of, loading, notice, plural, stopped_text,
-    tool,
+    DocumentPreview, Source, border, explained, failure_text, kind_of, loading, notice, plural,
+    stopped_text, tool,
 };
 use crate::attachments::size_label;
 use crate::files::Text;
 use crate::files::view::source_preview;
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::ui::{icon, theme};
 
@@ -219,11 +221,11 @@ impl ArchiveView {
                             let lines = gpui_kit::ListState::new(
                                 text.lines.len(),
                                 gpui_kit::ListAlignment::Top,
-                                px(400.),
+                                dp(400.),
                             );
                             Opened::Text(Arc::new(text), lines)
                         }
-                        None => Opened::Failed(OTHERS.into()),
+                        None => Opened::Failed(t(OTHERS).into()),
                     };
                     this.opened = Some((path, opened));
                     cx.notify();
@@ -272,9 +274,9 @@ impl ArchiveView {
 
     fn header(&self, theme: &Theme, cx: &Context<Self>) -> AnyElement {
         let (path, label) = match &self.opened {
-            Some((path, _)) => (path.as_str(), "Back to archive"),
-            None if self.folder.is_empty() => ("Archive contents", "Parent folder"),
-            None => (self.folder.as_str(), "Parent folder"),
+            Some((path, _)) => (path.as_str(), t("Back to archive")),
+            None if self.folder.is_empty() => (t("Archive contents"), t("Parent folder")),
+            None => (self.folder.as_str(), t("Parent folder")),
         };
         let enabled = self.opened.is_some() || !self.folder.is_empty();
         div()
@@ -282,7 +284,7 @@ impl ArchiveView {
             .flex_none()
             .items_center()
             .gap_2()
-            .h(px(40.))
+            .h(dp(40.))
             .px_3()
             .border_b_1()
             .border_color(border(theme))
@@ -319,12 +321,12 @@ impl ArchiveView {
             .flex()
             .flex_none()
             .items_center()
-            .h(px(32.))
-            .px(px(6.))
+            .h(dp(32.))
+            .px(dp(6.))
             .text_color(theme.muted_foreground)
-            .child(div().flex_1().px_3().child("Name"))
-            .child(cell(80.).child("Size"))
-            .child(cell(112.).child("Modified"));
+            .child(div().flex_1().px_3().child(t("Name")))
+            .child(cell(80.).child(t("Size")))
+            .child(cell(112.).child(t("Modified")));
         let (rows, theme_) = (self.rows.clone(), theme.clone());
         let folder = self.folder.len();
         let cursor = self.cursor.filter(|_| self.focus.is_focused(window));
@@ -341,7 +343,7 @@ impl ArchiveView {
                     .flex()
                     .w_full()
                     .items_center()
-                    .h(px(ROW))
+                    .h(dp(ROW))
                     .border_b_1()
                     .border_color(border(theme))
                     .hover(move |style| style.bg(hover))
@@ -350,7 +352,7 @@ impl ArchiveView {
                             color: theme.ring,
                             offset: gpui_kit::Point::default(),
                             blur_radius: px(0.),
-                            spread_radius: px(2.),
+                            spread_radius: dp(2.),
                             inset: true,
                         }])
                     })
@@ -368,7 +370,7 @@ impl ArchiveView {
                             .gap_2()
                             .px_3()
                             .hover(move |style| style.text_color(primary))
-                            .child(icon(glyph, px(16.), theme.muted_foreground).flex_none())
+                            .child(icon(glyph, dp(16.), theme.muted_foreground).flex_none())
                             .child(
                                 div()
                                     .min_w_0()
@@ -379,7 +381,7 @@ impl ArchiveView {
                     .child(
                         div()
                             .flex_none()
-                            .w(px(80.))
+                            .w(dp(80.))
                             .px_3()
                             .text_right()
                             .text_color(theme.muted_foreground)
@@ -388,7 +390,7 @@ impl ArchiveView {
                     .child(
                         div()
                             .flex_none()
-                            .w(px(112.))
+                            .w(dp(112.))
                             .px_3()
                             .text_right()
                             .whitespace_nowrap()
@@ -407,18 +409,18 @@ impl ArchiveView {
             .flex_1()
             .min_h_0()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .child(head)
             .child(if self.rows.is_empty() {
                 div()
                     .p_6()
                     .text_color(theme.muted_foreground)
-                    .child("This folder is empty.")
+                    .child(t("This folder is empty."))
                     .into_any_element()
             } else {
                 list.flex_1()
                     .min_h_0()
-                    .px(px(6.))
+                    .px(dp(6.))
                     .track_scroll(&self.scroll)
                     .into_any_element()
             })
@@ -451,12 +453,12 @@ fn text(name: &str, bytes: &[u8]) -> Option<Text> {
 fn opened(path: &str, answer: Answered, cx: &mut Context<ArchiveView>) -> Opened {
     let bytes = match answer {
         Ok((Reply::Bytes, bytes)) => bytes,
-        Ok((Reply::Error { failure }, _)) => return Opened::Failed(failure.text()),
-        Ok(_) => return Opened::Failed(Failure::PreviewFailed.text()),
+        Ok((Reply::Error { failure }, _)) => return Opened::Failed(explained(&failure)),
+        Ok(_) => return Opened::Failed(explained(&Failure::PreviewFailed)),
         Err(stopped) => return Opened::Failed(stopped_text(stopped, Kind::Archive)),
     };
     if kind_of(path, None) != Some(Kind::Image) {
-        return Opened::Failed(OTHERS.into());
+        return Opened::Failed(t(OTHERS).into());
     }
     let bytes: Arc<[u8]> = bytes.into();
     let source = Source {
@@ -499,7 +501,7 @@ impl Render for ArchiveView {
             .overflow_hidden()
             .child(self.header(&theme, cx))
             .when(cut, |view| {
-                view.child(notice("Preview limited to the first 1 MB.", &theme))
+                view.child(notice(t("Preview limited to the first 1 MB."), &theme))
             })
             .child(body)
     }

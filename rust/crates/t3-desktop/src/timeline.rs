@@ -14,6 +14,7 @@ use t3_client::store::{ThreadDetail, item_request_id};
 use t3_client::t3_protocol::common::RunStatus;
 use t3_client::t3_protocol::thread::{Run, TurnItem, TurnItemBody};
 
+use crate::i18n::t;
 use crate::time;
 use crate::work_log::replies::{self, Entry, Reply};
 use crate::work_log::{self, Phase};
@@ -66,6 +67,17 @@ pub enum Row {
         thought: Option<usize>,
         active: bool,
     },
+    /// The pictures the work above it opened, each by the first call that did; `true` while the
+    /// call still runs and its file may not be there yet.
+    Images(Vec<(usize, bool)>),
+    /// An app a tool of the work above it came with.
+    App(usize),
+    /// What a run did before a steer cut it off, folded.
+    Attempt {
+        key: String,
+        expanded: bool,
+        hides: Range<usize>,
+    },
     /// A divider: a fork, a handoff or a compaction.
     Event(usize),
     /// Subagents started together.
@@ -77,6 +89,8 @@ pub enum Row {
         item: usize,
         open: bool,
     },
+    /// A thread the turn started, again under its answer.
+    Created(usize),
     /// A pending approval card.
     Approval(usize),
     /// "Run interrupted Stopped by user".
@@ -165,6 +179,13 @@ fn segment_end(detail: &ThreadDetail, start: usize) -> usize {
         .iter()
         .position(|row| &row.item.base.run_id != run)
         .map_or(detail.rows.len(), |len| start + len)
+}
+
+/// The work of an attempt that a steer replaced.
+struct Attempt {
+    key: String,
+    /// The places in `Turn::kinds` it holds.
+    places: Vec<usize>,
 }
 
 /// How an item takes part in the timeline.
@@ -336,12 +357,21 @@ impl Turn<'_> {
             kind == Kind::Reply && work_log::text(self.item(at), "delivery") != Some("async")
         });
         let folds = self.folds(terminal);
+        let attempts = self.attempts();
+        let attempt_of = |place: usize| attempts.iter().find(|of| of.places.contains(&place));
         // The newest work of the live run is one row.
         let tail = if self.live && self.newest() {
             self.kinds
                 .iter()
                 .rposition(|&(_, kind)| kind != Kind::Work)
                 .map_or(0, |at| at + 1)
+                .max(
+                    attempts
+                        .iter()
+                        .filter_map(|of| of.places.last())
+                        .max()
+                        .map_or(0, |last| last + 1),
+                )
         } else {
             self.kinds.len()
         };
@@ -382,15 +412,191 @@ impl Turn<'_> {
             };
             if folds.iter().any(is_closed) {
                 self.flush(&mut group, out);
-            } else {
-                self.push(place, at, kind, terminal, &mut group, out);
+                continue;
+            }
+            let attempt = attempt_of(place);
+            if let Some(attempt) = attempt
+                && attempt.places.first() == Some(&place)
+            {
+                self.flush(&mut group, out);
+                let of = |place: Option<&usize>| place.map_or(at, |&place| self.kinds[place].0);
+                out.push(Row::Attempt {
+                    key: attempt.key.clone(),
+                    expanded: self.context.expanded.contains(&attempt.key),
+                    hides: of(attempt.places.first())..of(attempt.places.last()) + 1,
+                });
+            }
+            if attempt.is_some_and(|of| !self.context.expanded.contains(&of.key)) {
+                self.flush(&mut group, out);
+                continue;
+            }
+            self.push(place, at, kind, terminal, &mut group, out);
+            if attempt.is_some_and(|of| of.places.last() == Some(&place)) {
+                self.flush(&mut group, out);
             }
         }
         self.flush(&mut group, out);
         if self.live {
             self.push_live(&work, start, out);
         } else if let Some(terminal) = terminal {
+            self.push_created(terminal, &folds, start, out);
             push_meta(out, start, self.kinds[terminal].0, self.detail);
+        }
+    }
+
+    /// `attachCreatedThreadSummaries`: the threads the turn started, under its answer. Their own
+    /// rows go where they would stand in a closed fold or after the answer.
+    fn push_created(&self, terminal: usize, folds: &[Fold], start: usize, out: &mut Vec<Row>) {
+        let places = self.kinds.iter().enumerate();
+        let created: Vec<(usize, usize)> = places
+            .filter(|(_, (at, _))| work_log::kind(self.item(*at)) == "thread_created")
+            .map(|(place, &(at, _))| (place, at))
+            .collect();
+        if created.is_empty() {
+            return;
+        }
+        let closed = |place: usize| {
+            folds.iter().any(|fold| {
+                let next = folds.iter().map(|of| of.at).find(|&at| at > fold.at);
+                !self.context.expanded.contains(&fold.key)
+                    && place >= fold.at
+                    && next.is_none_or(|next| place < next)
+            })
+        };
+        let goes = |item: usize| {
+            created
+                .iter()
+                .any(|&(place, at)| at == item && (place > terminal || closed(place)))
+        };
+        let own = out.split_off(start);
+        out.extend(own.into_iter().filter(|row| match row {
+            Row::Entry { item, .. } => !goes(*item),
+            _ => true,
+        }));
+        let reply = self.kinds[terminal].0;
+        if let Some(at) = out.iter().rposition(|row| *row == Row::Assistant(reply)) {
+            let rows = created.iter().map(|&(_, at)| Row::Created(at));
+            out.splice(at + 1..at + 1, rows);
+        }
+    }
+
+    /// `failedTimelineRunIds`: the run failed, or met an error it does not say it got over.
+    fn failed(&self) -> bool {
+        self.run.is_some_and(|run| run.status == RunStatus::Failed)
+            || self.kinds.iter().any(|&(at, _)| {
+                let item = self.item(at);
+                work_log::kind(item) == "error"
+                    && work_log::phase(item) == Phase::Failed
+                    && item.base.parent_item_id.is_none()
+            })
+    }
+
+    /// `deriveSupersededAttemptFolds`: what the attempts did that a steer cut off. One that got
+    /// as far as an answer stays, and so does everything of a run that failed.
+    fn attempts(&self) -> Vec<Attempt> {
+        let Some(run) = self.run.filter(|_| !self.failed()) else {
+            return Vec::new();
+        };
+        let superseded = self.detail.attempts.iter().filter(|attempt| {
+            attempt["status"] == "superseded" && attempt["runId"].as_str() == Some(run.id.as_str())
+        });
+        superseded
+            .filter_map(|attempt| self.attempt(attempt))
+            .collect()
+    }
+
+    fn attempt(&self, attempt: &serde_json::Value) -> Option<Attempt> {
+        let node = attempt["rootNodeId"].as_str()?;
+        let of = |&(_, &(at, _)): &(usize, &(usize, Kind))| {
+            self.item(at).base.node_id.as_deref() == Some(node)
+        };
+        let answers = |at: usize| work_log::text(self.item(at), "phase") == Some("final_answer");
+        let mut last = None;
+        for (_, &(at, kind)) in self.kinds.iter().enumerate().filter(of) {
+            if kind == Kind::Reply && answers(at) {
+                return None;
+            }
+            let output = matches!(kind, Kind::Reply | Kind::Work | Kind::Alone);
+            let notice = matches!(
+                work_log::kind(self.item(at)),
+                "system_notice" | "notification"
+            );
+            if output && !notice {
+                last = Some((at, kind));
+            }
+        }
+        if let Some((at, Kind::Reply)) = last {
+            let item = self.item(at);
+            let done = item
+                .base
+                .completed_at
+                .as_deref()
+                .and_then(time::parse_iso_ms);
+            let cut = attempt["completedAt"].as_str().and_then(time::parse_iso_ms);
+            if work_log::text(item, "phase").is_none()
+                && work_log::phase(item) == Phase::Completed
+                && done.zip(cut).is_some_and(|(done, cut)| done < cut)
+            {
+                return None;
+            }
+        }
+        let working = |place: usize| {
+            let row = |(_, kind): &&(usize, Kind)| *kind == Kind::Subagent;
+            let runs = |&(at, _): &(usize, Kind)| work_log::phase(self.item(at)) == Phase::Running;
+            self.kinds[..place].iter().rev().take_while(row).any(runs)
+                || self.kinds[place..].iter().take_while(row).any(runs)
+        };
+        let hidden = |&(place, &(at, kind)): &(usize, &(usize, Kind))| match kind {
+            Kind::Prompt | Kind::Steer | Kind::Pending => false,
+            Kind::Subagent => !working(place),
+            Kind::Event => work_log::kind(self.item(at)) != "handoff",
+            Kind::Reply | Kind::Work | Kind::Alone | Kind::Plan | Kind::Interrupted => !matches!(
+                work_log::kind(self.item(at)),
+                "system_notice" | "thread_created"
+            ),
+        };
+        let places: Vec<usize> = self
+            .kinds
+            .iter()
+            .enumerate()
+            .filter(of)
+            .filter(hidden)
+            .map(|(place, _)| place)
+            .collect();
+        (!places.is_empty()).then(|| Attempt {
+            key: format!("attempt:{}", attempt["id"].as_str().unwrap_or(node)),
+            places,
+        })
+    }
+
+    /// `viewedImagesRows`, under the work of `entries`.
+    fn push_images(&self, entries: &[usize], out: &mut Vec<Row>) {
+        let apps = entries.iter().copied();
+        out.extend(
+            apps.filter(|&at| work_log::app_server(self.item(at)).is_some())
+                .map(Row::App),
+        );
+        let mut seen: Vec<(String, usize, bool)> = Vec::new();
+        for &at in entries {
+            let item = self.item(at);
+            if work_log::phase(item) == Phase::Failed {
+                continue;
+            }
+            let Some(path) = work_log::viewed_image(item) else {
+                continue;
+            };
+            let pending = work_log::phase(item) == Phase::Running;
+            match seen.iter_mut().find(|(known, ..)| *known == path) {
+                Some((_, _, waits)) => *waits &= pending,
+                None => seen.push((path, at, pending)),
+            }
+        }
+        if !seen.is_empty() {
+            out.push(Row::Images(
+                seen.into_iter()
+                    .map(|(_, at, pending)| (at, pending))
+                    .collect(),
+            ));
         }
     }
 
@@ -468,27 +674,31 @@ impl Turn<'_> {
     fn flush(&self, group: &mut Vec<usize>, out: &mut Vec<Row>) {
         let all = std::mem::take(group);
         let Some(&first) = all.first() else { return };
-        let failed_run = self.run.is_some_and(|run| run.status == RunStatus::Failed);
+        let failed_run = self.failed();
         let entries: Vec<usize> = all
             .into_iter()
             .filter(|&at| work_log::visible(self.item(at), self.live || failed_run))
             .collect();
         if let Some(shown) = entries.iter().copied().rfind(|&at| self.running(at)) {
             out.push(Row::Live {
-                group: self.group(entries, first),
+                group: self.group(entries.clone(), first),
                 shown,
                 thought: None,
                 active: true,
             });
+            self.push_images(&entries, out);
             return;
         }
         match entries[..] {
             [] => {}
-            [item] if work_log::tool_like(self.item(item)) => out.push(Row::Entry {
-                item,
-                lone: true,
-                open: self.is_open(item),
-            }),
+            [item] if work_log::tool_like(self.item(item)) => {
+                out.push(Row::Entry {
+                    item,
+                    lone: true,
+                    open: self.is_open(item),
+                });
+                self.push_images(&entries, out);
+            }
             _ => {
                 let items: Vec<&TurnItem> = entries.iter().map(|&at| self.item(at)).collect();
                 let summary = match items[..] {
@@ -497,10 +707,11 @@ impl Turn<'_> {
                 };
                 let icon = work_log::summary_icon(&items);
                 out.push(Row::Group {
-                    group: self.group(entries, first),
+                    group: self.group(entries.clone(), first),
                     summary,
                     icon,
                 });
+                self.push_images(&entries, out);
             }
         }
     }
@@ -532,6 +743,7 @@ impl Turn<'_> {
                     }),
                     active: running.is_some() || (done && !waits),
                 });
+                self.push_images(work, out);
             }
         }
         if !self.newest() {
@@ -562,11 +774,14 @@ impl Turn<'_> {
         };
         out.push(Row::Thinking {
             label: (waiting_on > 0).then(|| match waiting_on {
-                1 => "Waiting on a subagent".to_owned(),
-                n => format!("Waiting on {n} subagents"),
+                1 => t("Waiting on a subagent").to_owned(),
+                n => tr!("Waiting on {count} subagents", count = n),
             }),
-            group: failed,
+            group: failed.clone(),
         });
+        if failed.is_some() {
+            self.push_images(work, out);
+        }
     }
 
     /// `runningSubagentsAtRunTail`: the children the run has nothing newer than.
@@ -661,10 +876,10 @@ impl Turn<'_> {
                         Some((start, end.max(stopped_at.unwrap_or(end))))
                     });
                     let label = match (stopped, times.map(took)) {
-                        (true, Some(took)) => format!("You stopped after {took}"),
-                        (true, None) => "You stopped this response".into(),
-                        (false, Some(took)) => format!("Worked for {took}"),
-                        (false, None) => "Worked".into(),
+                        (true, Some(took)) => tr!("You stopped after {duration}", duration = took),
+                        (true, None) => t("You stopped this response").into(),
+                        (false, Some(took)) => tr!("Worked for {duration}", duration = took),
+                        (false, None) => t("Worked").into(),
                     };
                     (format!("fold:{id}"), label)
                 } else {
@@ -674,8 +889,8 @@ impl Turn<'_> {
                         (start, end_of(from..to).max(last).unwrap_or(start))
                     });
                     let label = match times.map(took) {
-                        Some(took) => format!("Continued for {took}"),
-                        None => "Continued".into(),
+                        Some(took) => tr!("Continued for {duration}", duration = took),
+                        None => t("Continued").into(),
                     };
                     (format!("fold:{id}:steer:{}", steer.base.id), label)
                 };
@@ -812,7 +1027,8 @@ fn push_meta(out: &mut Vec<Row>, start: usize, reply: usize, detail: &ThreadDeta
     };
     let after = start + at + 1;
     let trails = |row: &Row| match row {
-        Row::Group { .. } | Row::Interrupted(_) => true,
+        Row::Group { .. } | Row::Interrupted(_) | Row::Created(_) => true,
+        Row::Images(_) | Row::App(_) => false,
         Row::Entry { item, .. } => {
             let item = &detail.rows[*item].item;
             work_log::tool_like(item) || (work_log::kind(item) == "error" && work_log::failed(item))
@@ -903,6 +1119,11 @@ impl Timeline {
                 hides,
                 expanded: false,
                 ..
+            }
+            | Row::Attempt {
+                key,
+                hides,
+                expanded: false,
             } if hides.contains(&item) => Some(key.as_str()),
             _ => None,
         })
@@ -951,6 +1172,8 @@ fn signature(row: &Row, detail: &ThreadDetail) -> u64 {
         | Row::Event(ix)
         | Row::Approval(ix)
         | Row::Interrupted(ix)
+        | Row::Created(ix)
+        | Row::App(ix)
         | Row::Meta(ix) => item(*ix),
         Row::Group { group, .. }
         | Row::Live { group, .. }
@@ -958,7 +1181,11 @@ fn signature(row: &Row, detail: &ThreadDetail) -> u64 {
             group: Some(group), ..
         } => group.entries.iter().for_each(|ix| item(*ix)),
         Row::Subagents { items, .. } => items.iter().for_each(|ix| item(*ix)),
-        Row::Working { .. } | Row::Fold { .. } | Row::Thinking { group: None, .. } => {}
+        Row::Images(images) => images.iter().for_each(|(ix, _)| item(*ix)),
+        Row::Working { .. }
+        | Row::Fold { .. }
+        | Row::Attempt { .. }
+        | Row::Thinking { group: None, .. } => {}
     }
     hasher.finish()
 }

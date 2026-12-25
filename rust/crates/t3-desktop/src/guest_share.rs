@@ -6,7 +6,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
     FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Task, Window, div, px, rgb,
+    StatefulInteractiveElement, Styled, Task, Window, div, rgb,
 };
 use serde_json::{Value, json};
 use t3_client::CallError;
@@ -15,9 +15,11 @@ use t3_client::t3_protocol::errors::RpcError;
 
 use crate::bridge;
 use crate::dialog::{self, Dismissed};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::settings::widgets::{fade, field, outline_button};
-use crate::theme::{RADIUS, RADIUS_2XL, Theme};
+use crate::theme::{Theme, radius, radius_2xl};
 use crate::ui::{ButtonKind, button, icon, theme};
 use crate::{thread_view, time};
 
@@ -61,8 +63,8 @@ pub fn surface(theme: &Theme) -> Hsla {
 pub fn message_name(name: &str, theme: &Theme) -> gpui_kit::Div {
     div()
         .mr_1()
-        .text_size(px(11.))
-        .line_height(px(16.5))
+        .text_size(dp(11.))
+        .line_height(dp(16.5))
         .text_color(guest(theme).1)
         .child(name.to_owned())
 }
@@ -99,7 +101,7 @@ fn create_error(error: &CallError) -> String {
             "changed" => "The guest link changed while it was being created.",
             _ => value["message"]
                 .as_str()
-                .unwrap_or("Could not create a guest link."),
+                .unwrap_or(t("Could not create a guest link.")),
         };
         return message.to_owned();
     }
@@ -202,13 +204,13 @@ impl Render for GuestShareDialog {
                     .items_center()
                     .gap_2()
                     .child(
-                        field(&theme, None).h(px(32.)).flex_1().min_w_0().child(
+                        field(&theme, None).h(dp(32.)).flex_1().min_w_0().child(
                             div().flex_1().min_w_0().child(
                                 Input::new(input)
                                     .appearance(false)
                                     .readonly(true)
                                     .px_0()
-                                    .h(px(30.))
+                                    .h(dp(30.))
                                     .text_sm(),
                             ),
                         ),
@@ -217,7 +219,7 @@ impl Render for GuestShareDialog {
                         outline_button(
                             "guest-copy",
                             Some(if self.copied { "check" } else { "copy" }),
-                            if self.copied { "Copied" } else { "Copy" },
+                            if self.copied { t("Copied") } else { t("Copy") },
                             false,
                             &theme,
                         )
@@ -227,12 +229,12 @@ impl Render for GuestShareDialog {
             }
             _ => div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(if active {
-                    "A new link ends the current one."
+                    t("A new link ends the current one.")
                 } else {
-                    "The link works once and expires in 24 hours."
+                    t("The link works once and expires in 24 hours.")
                 })
                 .into_any_element(),
         };
@@ -241,7 +243,7 @@ impl Render for GuestShareDialog {
                 div()
                     .mt_2()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.destructive)
                     .child(message.clone()),
             ),
@@ -252,7 +254,7 @@ impl Render for GuestShareDialog {
         let (footer, stops) = if matches!(self.state, Creating::Created(..)) {
             (
                 footer.child(
-                    dialog::submit_button(true, "Done", false, submit, &theme)
+                    dialog::submit_button(true, t("Done"), false, submit, &theme)
                         .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                 ),
                 vec![submit.clone()],
@@ -268,7 +270,11 @@ impl Render for GuestShareDialog {
                     .child(
                         dialog::submit_button(
                             true,
-                            if busy { "Creating..." } else { "Create link" },
+                            if busy {
+                                t("Creating...")
+                            } else {
+                                t("Create link")
+                            },
                             busy,
                             submit,
                             &theme,
@@ -282,8 +288,8 @@ impl Render for GuestShareDialog {
         dialog::Frame {
             id: "guest-share",
             width: 512.,
-            title: "Share with guest".into(),
-            description: Some("The guest sees the thread as you do, including command output and the agent's reasoning. Each message they send waits for you.".into()),
+            title: t("Share with guest").into(),
+            description: Some(t("The guest sees the thread as you do, including command output and the agent's reasoning. Each message they send waits for you.").into()),
             stops,
             ..Default::default()
         }
@@ -305,9 +311,9 @@ pub fn indicator(
         .and_then(time::parse_iso_ms)
         .is_some_and(|expires| time::now_ms() >= expires);
     let status = match share["guestName"].as_str() {
-        _ if expired => "Guest link expired".to_owned(),
-        Some(name) => format!("{name} is a guest"),
-        None => "Guest link active".to_owned(),
+        _ if expired => t("Guest link expired").to_owned(),
+        Some(name) => tr!("{guestName} is a guest", guestName = name),
+        None => t("Guest link active").to_owned(),
     };
     let session = session.clone();
     let thread_id = thread_id.clone();
@@ -320,10 +326,10 @@ pub fn indicator(
         .text_xs()
         .font_weight(FontWeight::NORMAL)
         .text_color(theme.muted_foreground)
-        .child(icon("user-round", px(14.), theme.muted_foreground))
+        .child(icon("user-round", dp(14.), theme.muted_foreground))
         .child(status)
         .child(
-            quiet_button(id, "Stop sharing", theme).on_click(move |_, _, cx| {
+            quiet_button(id, t("Stop sharing"), theme).on_click(move |_, _, cx| {
                 session.update(cx, |session, cx| {
                     session.stop_guest_share(thread_id.clone(), cx);
                 });
@@ -347,9 +353,9 @@ fn quiet_button(
         .id(id)
         .flex()
         .items_center()
-        .h(px(24.))
+        .h(dp(24.))
         .px_2()
-        .rounded(RADIUS)
+        .rounded(radius())
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.muted_foreground)
@@ -373,7 +379,7 @@ pub fn pending(
     if messages.is_empty() {
         return None;
     }
-    let name = share["guestName"].as_str().unwrap_or("Guest");
+    let name = share["guestName"].as_str().unwrap_or(t("Guest"));
     let line = guest(theme).0;
     let rows = messages.into_iter().map(|message| {
         let id = message["id"].as_str().unwrap_or_default().to_owned();
@@ -405,26 +411,26 @@ pub fn pending(
                     .gap_2()
                     .min_w_0()
                     .max_w(gpui_kit::relative(0.8))
-                    .rounded(RADIUS_2XL)
+                    .rounded(radius_2xl())
                     .border_1()
                     .border_dashed()
                     .border_color(fade(line, 0.5))
                     .p_3()
                     .text_sm()
-                    .line_height(px(22.75))
+                    .line_height(dp(22.75))
                     .text_color(theme.foreground)
                     .children(files.into_iter().map(|file| {
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .rounded(RADIUS)
+                            .rounded(radius())
                             .border_1()
                             .border_color(theme.border)
                             .px_2()
                             .py_1()
                             .text_xs()
-                            .child(icon("paperclip", px(14.), theme.muted_foreground))
+                            .child(icon("paperclip", dp(14.), theme.muted_foreground))
                             .child(file)
                     }))
                     .when(!text.is_empty(), |bubble| bubble.child(text)),
@@ -436,17 +442,17 @@ pub fn pending(
                     .gap_1()
                     .pr_1()
                     .child(
-                        quiet_button(format!("guest-dismiss-{id}").into(), "Dismiss", theme)
+                        quiet_button(format!("guest-dismiss-{id}").into(), t("Dismiss"), theme)
                             .on_click(resolve(false)),
                     )
                     .child(
                         button(
                             gpui_kit::SharedString::from(format!("guest-send-{id}")),
-                            "Send",
+                            t("Send"),
                             ButtonKind::Primary,
                             theme,
                         )
-                        .h(px(24.))
+                        .h(dp(24.))
                         .px_2()
                         .text_xs()
                         .on_click(resolve(true)),

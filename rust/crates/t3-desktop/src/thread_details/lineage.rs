@@ -7,7 +7,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, InteractiveElement, IntoElement,
     ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Task, div, px,
+    Task, div,
 };
 use serde_json::{Value, json};
 use t3_client::store::ThreadDetail;
@@ -19,7 +19,9 @@ use t3_client::t3_protocol::thread::Run;
 use super::items::Visibility;
 use super::rows::{self, action, heading};
 use super::{Menu, Request, ThreadDetails};
+use crate::i18n::t;
 use crate::menu;
+use crate::prefs::dp;
 use crate::session::{Selection, request};
 use crate::settings::widgets::nested_scroll;
 use crate::subagents::lineage::{mark, section_status, title, trailing};
@@ -78,13 +80,13 @@ fn status_of(shell: &ThreadShell) -> String {
 /// `threadRelationshipStatusLabel`.
 fn label(status: &str) -> &'static str {
     match status {
-        "" => "Unknown",
-        "preparing" | "starting" => "Starting",
-        "rolled_back" => "Reverted",
-        "resolved_native" => "Resolved (native)",
-        "resolved_portable" => "Resolved (portable)",
-        "consumed" => "Consumed",
-        "superseded" => "Superseded",
+        "" => crate::i18n::meaning(0x0591_b689_3eeb_a4d0, "Unknown"),
+        "preparing" | "starting" => crate::i18n::meaning(0x46a1_f59b_084a_6fbe, "Starting"),
+        "rolled_back" => t("Reverted"),
+        "resolved_native" => t("Resolved (native)"),
+        "resolved_portable" => t("Resolved (portable)"),
+        "consumed" => t("Consumed"),
+        "superseded" => t("Superseded"),
         status => logic::status_label(normalize(status)),
     }
 }
@@ -341,8 +343,8 @@ impl ThreadDetails {
             // A lone "Previous agents" row still carries the button that opens the panel.
             let actions = self.lineage_actions(subagents, detach, theme, cx);
             let name = match running {
-                0 => "Lineage".to_owned(),
-                running => format!("Lineage \u{b7} {running} running"),
+                0 => crate::i18n::meaning(0x205a_ebd3_9280_171b, "Lineage").to_owned(),
+                running => tr!("Lineage · {runningCount} running", runningCount = running),
             };
             block = block.child(heading(name, actions, theme));
             block = block
@@ -377,10 +379,10 @@ impl ThreadDetails {
                 let failed = previous.iter().filter(|row| row.status == "failed").count();
                 let ink = theme.muted_foreground;
                 let toggle = rows::row("lineage-previous", theme)
-                    .child(icon("bot", px(16.), ink))
-                    .child(rows::label("Previous agents"))
+                    .child(icon("bot", dp(16.), ink))
+                    .child(rows::label(t("Previous agents")))
                     .children(
-                        (failed > 0).then(|| section_status(format!("{failed} failed"), theme)),
+                        (failed > 0).then(|| section_status(tr!("{failed} failed", failed), theme)),
                     )
                     .when(!open, |row| {
                         row.child(
@@ -398,7 +400,7 @@ impl ThreadDetails {
                         } else {
                             "chevron-right"
                         },
-                        px(16.),
+                        dp(16.),
                         ink,
                     ))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -423,8 +425,11 @@ impl ThreadDetails {
                 .filter(|(relation, _)| normalize(&relation.status) == "running")
                 .count();
             let name = match running {
-                0 => "Side chats".to_owned(),
-                running => format!("Side chats \u{b7} {running} running"),
+                0 => t("Side chats").to_owned(),
+                running => tr!(
+                    "Side chats · {runningSideChats} running",
+                    runningSideChats = running
+                ),
             };
             let rows: Vec<AnyElement> = side_chats
                 .iter()
@@ -436,8 +441,8 @@ impl ThreadDetails {
             let section = div()
                 .when(lineage, |section| {
                     section
-                        .mt(px(10.))
-                        .mx(px(-8.))
+                        .mt(dp(10.))
+                        .mx(dp(-8.))
                         .px_2()
                         .pt_2()
                         .border_t_1()
@@ -468,7 +473,7 @@ impl ThreadDetails {
                 .id(name)
                 .flex()
                 .flex_col()
-                .max_h(px(216.))
+                .max_h(dp(216.))
                 .children(rows.into_iter().map(|row| div().flex_none().child(row))),
             scroll,
         );
@@ -477,8 +482,8 @@ impl ThreadDetails {
             rows::row(SharedString::from(format!("lineage-more-{name}")), theme)
                 .text_sm()
                 .text_color(ink)
-                .child(icon("plus", px(16.), ink))
-                .child(format!("Show {} more", hidden.min(PAGE)))
+                .child(icon("plus", dp(16.), ink))
+                .child(tr!("Show {} more", _ = hidden.min(PAGE)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(held) = &mut this.relations {
                         held.shown.insert(name, shown + PAGE);
@@ -500,11 +505,11 @@ impl ThreadDetails {
         let panel = subagents.then(|| {
             action(
                 "lineage-panel",
-                icon("panel-right", px(14.), ink),
+                icon("panel-right", dp(14.), ink),
                 true,
                 theme,
             )
-            .tip_left(4., "Open subagents in panel", Vec::new())
+            .tip_left(4., t("Open subagents in panel"), Vec::new())
             .on_click(cx.listener(|_, _, _, cx| cx.emit(Request::Subagents)))
         });
         let idle = self
@@ -513,7 +518,7 @@ impl ThreadDetails {
             .is_some_and(|held| held.working.is_none());
         let open = self.menu == Some(Menu::Lineage);
         let more = detach.then(|| {
-            let button = action("lineage-more", icon("ellipsis", px(14.), ink), idle, theme)
+            let button = action("lineage-more", icon("ellipsis", dp(14.), ink), idle, theme)
                 .on_hover(cx.listener(|this, hovered: &bool, _, _| this.over_trigger = *hovered))
                 .when(idle, |button| {
                     button.on_click(cx.listener(|this, _, window, cx| {
@@ -522,18 +527,18 @@ impl ThreadDetails {
                 });
             div().relative().child(button).when(open, |anchor| {
                 let detach = menu::row("lineage-detach", theme)
-                    .child(icon("unplug", px(14.), theme.muted_foreground))
-                    .child(menu::Name("Disconnect agent session".into()))
+                    .child(icon("unplug", dp(14.), theme.muted_foreground))
+                    .child(menu::Name(t("Disconnect agent session").into()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.close_menu(cx);
                         this.detach(cx);
                     }));
                 anchor.child(
                     gpui_kit::deferred(
-                        div().absolute().top(px(28.)).right_0().child(
+                        div().absolute().top(dp(28.)).right_0().child(
                             menu::surface(theme)
                                 .id("lineage-menu")
-                                .w(px(240.))
+                                .w(dp(240.))
                                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                                     if !this.over_trigger {
                                         this.close_menu(cx);
@@ -552,7 +557,7 @@ impl ThreadDetails {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(2.))
+                .gap(dp(2.))
                 .children(panel)
                 .children(more)
                 .into_any_element()
@@ -570,20 +575,22 @@ impl ThreadDetails {
     ) -> AnyElement {
         let ink = theme.muted_foreground;
         let (glyph, hint) = match relation.kind {
-            Kind::Parent if relation.agent => ("corner-left-up", "Open parent agent in this chat"),
-            Kind::Parent => ("corner-left-up", "Open parent thread in this chat"),
-            Kind::Fork => ("git-fork", "Open fork in this chat"),
-            Kind::SideChat => ("messages-square", "Open side chat"),
-            Kind::Transfer => ("git-fork", "Open context transfer in this chat"),
+            Kind::Parent if relation.agent => {
+                ("corner-left-up", t("Open parent agent in this chat"))
+            }
+            Kind::Parent => ("corner-left-up", t("Open parent thread in this chat")),
+            Kind::Fork => ("git-fork", t("Open fork in this chat")),
+            Kind::SideChat => ("messages-square", t("Open side chat")),
+            Kind::Transfer => ("git-fork", t("Open context transfer in this chat")),
         };
         let status = normalize(&relation.status);
-        let glyph = icon(glyph, px(16.), ink).into_any_element();
+        let glyph = icon(glyph, dp(16.), ink).into_any_element();
         let group: SharedString = format!("{}-{}", id.0, id.1).into();
         let arrow = div()
             .flex_none()
             .opacity(0.)
             .group_hover(group.clone(), |style| style.opacity(1.))
-            .child(icon("arrow-right", px(12.), ink));
+            .child(icon("arrow-right", dp(12.), ink));
         let ending = trailing(label(&relation.status), status == "failed", theme);
         let side = relation.kind == Kind::SideChat;
         let thread = relation.thread.clone();
@@ -610,9 +617,12 @@ impl ThreadDetails {
         let working = self.relations.as_ref().and_then(|held| held.working);
         let enabled = run.is_some() && working.is_none();
         let hint = if run.is_none() {
-            "Complete a run in this fork before merging it back".to_owned()
+            t("Complete a run in this fork before merging it back").to_owned()
         } else {
-            format!("Merge this conversation back into {name}")
+            tr!(
+                "Merge this conversation back into {parentTitle}",
+                parentTitle = name
+            )
         };
         let target = relation.thread.clone();
         let run = run.clone();
@@ -627,8 +637,8 @@ impl ThreadDetails {
             .flex_none()
             .items_center()
             .justify_center()
-            .w(px(32.))
-            .h(px(32.))
+            .w(dp(32.))
+            .h(dp(32.))
             .map(|button| {
                 if enabled {
                     let fill = rows::hover_fill(theme);
@@ -642,12 +652,12 @@ impl ThreadDetails {
                     button.opacity(0.64)
                 }
             })
-            .child(icon(glyph, px(12.), theme.foreground.opacity(0.8)))
+            .child(icon(glyph, dp(12.), theme.foreground.opacity(0.8)))
             .tip_left(4., hint, Vec::new());
         rows::split(body(rows::primary(id, theme)), false, theme)
             .group(group)
             .child(button)
-            .child(ending.pl_1().pr(px(11.)))
+            .child(ending.pl_1().pr(dp(11.)))
             .into_any_element()
     }
 
@@ -670,20 +680,23 @@ impl ThreadDetails {
         let known = machine.map(|machine| machine.environment_label().to_owned());
         let label = known.clone().or(fallback);
         let hint = match (&known, &label) {
-            (Some(label), _) => format!("Open parent agent on {label}"),
+            (Some(label), _) => tr!("Open parent agent on {label}", label),
             (None, Some(label)) => {
-                format!("Delegated from {label}. Connect to it to open the parent thread.")
+                tr!(
+                    "Delegated from {label}. Connect to it to open the parent thread.",
+                    label
+                )
             }
-            _ => "Delegated from a linked environment. Connect to it to open the parent thread."
+            _ => t("Delegated from a linked environment. Connect to it to open the parent thread.")
                 .to_owned(),
         };
-        let glyph = icon("corner-left-up", px(16.), theme.muted_foreground);
+        let glyph = icon("corner-left-up", dp(16.), theme.muted_foreground);
         let server = machine.map(|machine| machine.key);
         let row = rows::row("lineage-delegated", theme)
             .child(mark(glyph.into_any_element(), "idle", theme))
             .child(title(name.clone(), theme))
             .children(label.map(|label| {
-                trailing(format!("on {label}"), false, theme)
+                trailing(tr!("on {}", _ = label), false, theme)
                     .max_w(gpui_kit::relative(0.5))
                     .truncate()
             }))
@@ -718,11 +731,11 @@ impl ThreadDetails {
                 use crate::toast::{Kind, Toast};
                 match answer {
                     Err(_) => crate::toast::show(
-                        Toast::new(Kind::Error, "Could not open the parent thread"),
+                        Toast::new(Kind::Error, t("Could not open the parent thread")),
                         cx,
                     ),
                     Ok(titles) if titles[thread.as_str()].is_null() => crate::toast::show(
-                        Toast::new(Kind::Info, "The parent thread was deleted"),
+                        Toast::new(Kind::Info, t("The parent thread was deleted")),
                         cx,
                     ),
                     Ok(_) => cx.emit(Request::OpenThread(thread, Intent::Main)),
@@ -797,7 +810,7 @@ impl ThreadDetails {
         self.relate(
             "merge",
             vec![command],
-            "Could not merge back",
+            t("Could not merge back"),
             cx,
             |_, cx| {
                 cx.emit(Request::OpenThread(target, Intent::Main));
@@ -825,7 +838,7 @@ impl ThreadDetails {
                 })
             })
             .collect();
-        let failed = "Could not disconnect agent session";
+        let failed = t("Could not disconnect agent session");
         self.relate("detach", commands, failed, cx, |_, _| {});
     }
 

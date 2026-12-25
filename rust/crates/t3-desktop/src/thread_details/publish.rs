@@ -13,11 +13,13 @@ use serde_json::{Value, json};
 
 use super::script_editor::input_box;
 use crate::dialog::{self, Dismissed};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::{Session, request};
 use crate::settings::pages::source_control::option;
 use crate::settings::pages::wizard;
 use crate::settings::widgets;
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::{Tipped, host_mark, icon, theme};
 
 /// A host a repository can be created on (`sourceControlClients.definitions`).
@@ -172,7 +174,7 @@ impl PublishDialog {
     fn blocked(&self, kind: &str) -> Option<String> {
         let Some(found) = self.found(kind) else {
             return Some(
-                "Provider status unavailable. Open Settings -> Source control & issues and rescan."
+                t("Provider status unavailable. Open Settings -> Source control & issues and rescan.")
                     .into(),
             );
         };
@@ -183,9 +185,7 @@ impl PublishDialog {
             let detail = option(&found["auth"]["detail"]).map(str::to_owned);
             return Some(detail.unwrap_or_else(|| {
                 let label = found["label"].as_str().unwrap_or_default();
-                format!(
-                    "{label} is not authenticated. Open Settings -> Source control & issues for setup guidance."
-                )
+                tr!("{provider} is not authenticated. Open Settings -> Source control & issues for setup guidance.", provider = label)
             }));
         }
         None
@@ -299,8 +299,8 @@ impl PublishDialog {
                     theme.foreground
                 };
                 let card = choice(host.kind, picked, blocked.is_none(), theme)
-                    .py(px(11.))
-                    .child(host_mark(host.kind, px(20.), ink))
+                    .py(dp(11.))
+                    .child(host_mark(host.kind, dp(20.), ink))
                     .child(
                         div()
                             .flex_1()
@@ -322,19 +322,19 @@ impl PublishDialog {
                             div()
                                 .id(("publish-setup", host.label.len()))
                                 .flex_none()
-                                .h(px(20.))
-                                .px(px(5.))
+                                .h(dp(20.))
+                                .px(dp(5.))
                                 .flex()
                                 .items_center()
-                                .rounded(px(4.))
+                                .rounded(dp(4.))
                                 .border_1()
                                 .border_color(theme.warning.opacity(0.3))
-                                .text_size(px(11.))
-                                .line_height(px(16.))
+                                .text_size(dp(11.))
+                                .line_height(dp(16.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.warning_foreground)
                                 .cursor_pointer()
-                                .child("Setup Required")
+                                .child(t("Setup Required"))
                                 .tip(reason)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
@@ -350,7 +350,7 @@ impl PublishDialog {
                 }
             })
             .collect();
-        section("Provider", grid(cards), theme).into_any_element()
+        section(t("Provider"), grid(cards), theme).into_any_element()
     }
 
     fn repository_step(
@@ -368,8 +368,8 @@ impl PublishDialog {
         let focused = self.repository.read(cx).focus_handle(cx).is_focused(window);
         let path = div()
             .flex()
-            .h(px(38.))
-            .rounded(px(6.))
+            .h(dp(38.))
+            .rounded(dp(6.))
             .border_1()
             .border_color(if focused { theme.ring } else { theme.input })
             .bg(theme.background)
@@ -379,15 +379,15 @@ impl PublishDialog {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(6.))
-                    .px(px(10.))
+                    .gap(dp(6.))
+                    .px(dp(10.))
                     .border_r_1()
                     .border_color(theme.input)
                     .bg(theme.muted.opacity(0.5))
-                    .rounded_l(px(5.))
+                    .rounded_l(dp(5.))
                     .text_xs()
                     .text_color(muted)
-                    .child(host_mark(host.kind, px(14.), muted))
+                    .child(host_mark(host.kind, dp(14.), muted))
                     .child(format!("{domain}/")),
             )
             .child(
@@ -401,8 +401,8 @@ impl PublishDialog {
             );
         let card = |public: bool, glyph, label, detail, cx: &mut Context<Self>| {
             choice(label, self.public == public, true, theme)
-                .py(px(9.))
-                .child(icon(glyph, px(16.), muted))
+                .py(dp(9.))
+                .child(icon(glyph, dp(16.), muted))
                 .child(
                     div()
                         .flex_1()
@@ -411,7 +411,7 @@ impl PublishDialog {
                         .child(
                             div()
                                 .text_xs()
-                                .line_height(px(16.))
+                                .line_height(dp(16.))
                                 .text_color(muted)
                                 .child(detail),
                         ),
@@ -425,8 +425,8 @@ impl PublishDialog {
                 .into_any_element()
         };
         let cards = vec![
-            card(false, "lock", "Private", "Only invited people", cx),
-            card(true, "globe", "Public", "Anyone on the web", cx),
+            card(false, "lock", t("Private"), t("Only invited people"), cx),
+            card(true, "globe", t("Public"), t("Anyone on the web"), cx),
         ];
         let ink = theme.foreground;
         let advanced = div()
@@ -438,7 +438,7 @@ impl PublishDialog {
                         .items_center()
                         .gap_1()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(muted)
                         .cursor_pointer()
@@ -449,10 +449,10 @@ impl PublishDialog {
                             } else {
                                 "chevron-right"
                             },
-                            px(14.),
+                            dp(14.),
                             muted,
                         ))
-                        .child("Advanced")
+                        .child(crate::i18n::meaning(0x18c4_c0ec_6803_e392, "Advanced"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.advanced = !this.advanced;
                             cx.notify();
@@ -468,10 +468,10 @@ impl PublishDialog {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .h(px(32.))
-                        .min_w(px(32.))
-                        .px(px(9.))
-                        .rounded(RADIUS)
+                        .h(dp(32.))
+                        .min_w(dp(32.))
+                        .px(dp(9.))
+                        .rounded(radius())
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if on { theme.foreground } else { muted })
@@ -491,7 +491,7 @@ impl PublishDialog {
                         .gap_3()
                         .child(
                             self::section(
-                                "Remote",
+                                crate::i18n::meaning(0x3c6d_1cae_f66f_3135, "Remote"),
                                 div()
                                     .flex()
                                     .child(input_box(&self.remote, window, theme, cx)),
@@ -502,10 +502,10 @@ impl PublishDialog {
                         )
                         .child(
                             self::section(
-                                "Protocol",
+                                t("Protocol"),
                                 div()
                                     .flex()
-                                    .gap(px(2.))
+                                    .gap(dp(2.))
                                     .child(protocol(false, "SSH", cx))
                                     .child(protocol(true, "HTTPS", cx)),
                                 theme,
@@ -519,16 +519,16 @@ impl PublishDialog {
             .flex()
             .flex_col()
             .gap_5()
-            .child(section("Repository", path, theme))
-            .child(section("Visibility", grid(cards), theme))
+            .child(section(t("Repository"), path, theme))
+            .child(section(t("Visibility"), grid(cards), theme))
             .child(advanced)
             .when(self.publishing, |step| {
                 step.child(
                     well(theme)
                         .text_xs()
                         .text_color(muted)
-                        .child(icon("loader-circle", px(16.), muted))
-                        .child(format!("Publishing repository to {}...", host.label)),
+                        .child(icon("loader-circle", dp(16.), muted))
+                        .child(tr!("Publishing repository to {}...", _ = host.label)),
                 )
             })
             .children(
@@ -540,19 +540,19 @@ impl PublishDialog {
                         div()
                             .px_3()
                             .py_2()
-                            .rounded(px(6.))
+                            .rounded(dp(6.))
                             .border_1()
                             .border_color(red.opacity(0.4))
                             .bg(red.opacity(0.1))
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .text_color(red)
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child("Publish failed"),
+                                    .child(t("Publish failed")),
                             )
-                            .child(div().mt(px(2.)).child(error))
+                            .child(div().mt(dp(2.)).child(error))
                     }),
             )
             .into_any_element()
@@ -568,11 +568,15 @@ impl PublishDialog {
         let pushed = result["status"] == "pushed";
         let text = |key: &str| result[key].as_str().unwrap_or_default();
         let detail = if pushed {
-            format!("{} is now live on {}.", text("branch"), host.label)
+            tr!(
+                "{branch} is now live on {provider}.",
+                branch = text("branch"),
+                provider = host.label
+            )
         } else {
-            format!(
-                "Remote \"{}\" is set up. Make a commit and push it to share your code.",
-                text("remoteName")
+            tr!(
+                "Remote \"{remote}\" is set up. Make a commit and push it to share your code.",
+                remote = text("remoteName")
             )
         };
         let url = repository["url"].as_str().unwrap_or_default().to_owned();
@@ -593,10 +597,10 @@ impl PublishDialog {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(32.))
+                            .size(dp(32.))
                             .rounded_full()
                             .bg(green.opacity(0.15))
-                            .child(icon("check", px(16.), green)),
+                            .child(icon("check", dp(16.), green)),
                     )
                     .child(
                         div()
@@ -604,16 +608,16 @@ impl PublishDialog {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
                             .child(if pushed {
-                                "Repository published"
+                                t("Repository published")
                             } else {
-                                "Repository created"
+                                t("Repository created")
                             }),
                     )
                     .child(
                         div()
-                            .max_w(px(320.))
+                            .max_w(dp(320.))
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .text_center()
                             .text_color(theme.muted_foreground)
                             .child(detail),
@@ -621,7 +625,7 @@ impl PublishDialog {
             )
             .child(
                 well(theme)
-                    .child(host_mark(host.kind, px(14.), theme.muted_foreground))
+                    .child(host_mark(host.kind, dp(14.), theme.muted_foreground))
                     .child(
                         div()
                             .flex_1()
@@ -642,7 +646,7 @@ impl PublishDialog {
                 widgets::outline_button(
                     "publish-open",
                     None,
-                    format!("Open on {}", host.label),
+                    tr!("Open on {}", _ = host.label),
                     false,
                     theme,
                 )
@@ -661,7 +665,7 @@ fn well(theme: &Theme) -> Div {
         .gap_2()
         .px_3()
         .py_2()
-        .rounded(RADIUS)
+        .rounded(radius())
         .border_1()
         .map(|well| {
             if theme.is_dark() {
@@ -681,7 +685,7 @@ fn section(label: &'static str, content: impl IntoElement, theme: &Theme) -> Div
         .child(
             div()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .child(label),
@@ -727,8 +731,8 @@ fn choice(id: &'static str, picked: bool, enabled: bool, theme: &Theme) -> gpui_
         .min_w_0()
         .items_center()
         .gap_3()
-        .px(px(11.))
-        .rounded(RADIUS)
+        .px(dp(11.))
+        .rounded(radius())
         .border_1()
         .border_color(border)
         .bg(fill)
@@ -737,12 +741,12 @@ fn choice(id: &'static str, picked: bool, enabled: bool, theme: &Theme) -> gpui_
                 color: theme.primary.opacity(0.35),
                 offset: gpui_kit::point(px(0.), px(0.)),
                 blur_radius: px(0.),
-                spread_radius: px(3.),
+                spread_radius: dp(3.),
                 inset: true,
             }])
         })
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(theme.foreground)
         .when(enabled, |card| {
             card.cursor_pointer().hover(move |style| style.bg(hover))
@@ -767,11 +771,11 @@ impl Render for PublishDialog {
         let provider = if self.step > 0 {
             format!("Provider: {label}")
         } else {
-            "Provider".to_owned()
+            t("Provider").to_owned()
         };
         let steps = wizard::steps(
             "publish",
-            &[provider.as_str(), STEPS[1], STEPS[2]],
+            &[provider.as_str(), t(STEPS[1]), t(STEPS[2])],
             self.step,
             Some(back),
             &theme,
@@ -781,7 +785,7 @@ impl Render for PublishDialog {
         let footer = dialog::bare_footer().map(|footer| {
             if self.step == 2 {
                 return footer.child(
-                    dialog::submit_button(false, "Done", false, forward, &theme)
+                    dialog::submit_button(false, t("Done"), false, forward, &theme)
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(Dismissed))),
                 );
             }
@@ -793,16 +797,16 @@ impl Render for PublishDialog {
                 !self.ready(cx)
             };
             let forward_label = match (first, publishing) {
-                (true, _) => "Next",
-                (_, true) => "Publishing...",
-                _ => "Publish",
+                (true, _) => crate::i18n::meaning(0x77b5_f98f_1f9a_4ca7, "Next"),
+                (_, true) => t("Publishing..."),
+                _ => t("Publish"),
             };
             footer
                 .child(
                     dialog::outline_button(
                         false,
                         "publish-back",
-                        if first { "Cancel" } else { "Back" },
+                        if first { t("Cancel") } else { t("Back") },
                         back,
                         &theme,
                     )
@@ -848,8 +852,10 @@ impl Render for PublishDialog {
         dialog::Frame {
             id: "publish-dialog",
             width: 576.,
-            title: "Publish repository".into(),
-            description: Some("Pick where to host it, then point us at a repo to push to.".into()),
+            title: t("Publish repository").into(),
+            description: Some(
+                t("Pick where to host it, then point us at a repo to push to.").into(),
+            ),
             header: Some(steps),
             panel: Some(wizard::panel("publish", content, &theme)),
             stops,

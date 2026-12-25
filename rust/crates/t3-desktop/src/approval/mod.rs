@@ -21,10 +21,12 @@ use t3_client::t3_protocol::thread::{
     ResponseCapability, RuntimeRequest, RuntimeRequestStatus, TurnItem, TurnItemBody,
 };
 
+use crate::i18n::t;
 use crate::menu;
+use crate::prefs::dp;
 use crate::prefs::mono_font;
 use crate::session::{Selection, Session};
-use crate::theme::{RADIUS, RADIUS_XL, Theme};
+use crate::theme::{Theme, radius, radius_xl};
 use crate::ui::{ButtonKind, Tipped as _, button, icon, theme};
 use crate::work_log::{Span, selectable};
 
@@ -38,11 +40,11 @@ pub fn is_approval(kind: &str) -> bool {
 
 fn title(kind: &str) -> &'static str {
     match kind {
-        "command" => "Command approval",
-        "file-change" => "File change approval",
-        "file-read" => "File read approval",
-        "mcp-elicitation" => "App access approval",
-        _ => "App permission approval",
+        "command" => t("Command approval"),
+        "file-change" => t("File change approval"),
+        "file-read" => t("File read approval"),
+        "mcp-elicitation" => t("App access approval"),
+        _ => t("App permission approval"),
     }
 }
 
@@ -77,8 +79,8 @@ impl Approval {
     /// Why it asks although the thread runs with full access.
     fn override_reason(&self) -> Option<&'static str> {
         self.text("fullAccessOverride").map(|cause| match cause {
-            "ask_rule" => ASK_RULE,
-            _ => PROVIDER_CHECK,
+            "ask_rule" => t(ASK_RULE),
+            _ => t(PROVIDER_CHECK),
         })
     }
 
@@ -88,13 +90,19 @@ impl Approval {
         given.map_or_else(
             || {
                 [
-                    (ApprovalDecision::Cancel, "Cancel"),
-                    (ApprovalDecision::Decline, "Decline"),
+                    (
+                        ApprovalDecision::Cancel,
+                        crate::i18n::meaning(0xc4a6_1442_7d04_5f96, "Cancel"),
+                    ),
+                    (ApprovalDecision::Decline, t("Decline")),
                     (
                         ApprovalDecision::AcceptForSession,
-                        "Always allow this session",
+                        t("Always allow this session"),
                     ),
-                    (ApprovalDecision::Accept, "Approve"),
+                    (
+                        ApprovalDecision::Accept,
+                        crate::i18n::meaning(0xa339_47f1_7a81_a235, "Approve"),
+                    ),
                 ]
                 .map(|(decision, label)| Choice {
                     decision,
@@ -128,7 +136,7 @@ impl Approval {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(div().text_color(theme.foreground).child(PUSH_HOOKS))
+                .child(div().text_color(theme.foreground).child(t(PUSH_HOOKS)))
                 .child(push_hooks(hooks, theme));
         }
         let fallback = if sans { title(&self.kind) } else { &self.kind };
@@ -147,17 +155,17 @@ struct Choice {
 /// `PushHooksApprovalDetails`.
 fn push_hooks(hooks: &Value, theme: &Theme) -> Div {
     let list = |field: &str| hooks[field].as_array().cloned().unwrap_or_default();
-    let mut rows = vec![("Branch", None, hooks["branch"].clone())];
-    rows.extend((list("files").into_iter()).map(|file| ("Hook file", None, file)));
+    let mut rows = vec![(t("Branch"), None, hooks["branch"].clone())];
+    rows.extend((list("files").into_iter()).map(|file| (t("Hook file"), None, file)));
     rows.extend(list("commands").into_iter().map(|hook| {
         let name = hook["name"].as_str().map(str::to_owned);
-        ("Configured hook", name, hook["command"].clone())
+        (t("Configured hook"), name, hook["command"].clone())
     }));
-    let column = || div().flex().flex_col().gap(px(2.));
-    let label_width = if rows.len() > 1 { px(94.) } else { px(38.) };
+    let column = || div().flex().flex_col().gap(dp(2.));
+    let label_width = if rows.len() > 1 { dp(94.) } else { dp(38.) };
     column()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .children(rows.into_iter().map(|(label, name, code)| {
             let code = code.as_str().unwrap_or_default().to_owned();
             div()
@@ -196,31 +204,27 @@ fn approval_text(
     let note = |text: String| {
         div()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .text_color(theme.warning_foreground)
             .child(text)
     };
     let column = div().flex().flex_col().gap_2().child(head);
     let Some((tail, hidden)) = &parts.tail else {
         return column.when(head_clipped, |column| {
-            column.child(note("Scroll to read all of it.".into()))
+            column.child(note(t("Scroll to read all of it.").into()))
         });
     };
     let count = crate::locale::number(hidden);
-    let left_out = if *hidden == 1 {
-        "character in the middle is"
-    } else {
-        "characters in the middle are"
-    };
     let end = format!("{id}/end");
     let (tail, tail_clipped) = text_box(&end, tail, (sans, true), theme, window, cx);
     column
-        .child(note(format!(
-            "… {count} {left_out} not shown. The text ends with:"
+        .child(note(tr!(
+            "… {hidden} characters in the middle are not shown. The text ends with:",
+            hidden = count
         )))
         .child(tail)
         .when(head_clipped || tail_clipped, |column| {
-            column.child(note("Scroll each part to read all of it.".into()))
+            column.child(note(t("Scroll each part to read all of it.").into()))
         })
 }
 
@@ -253,8 +257,8 @@ fn text_box(
     let mut style = StyleRefinement::default()
         .bg(gpui_kit::transparent_black())
         .p_0()
-        .text_size(px(12.))
-        .line_height(px(20.))
+        .text_size(dp(12.))
+        .line_height(dp(20.))
         .text_color(ink)
         .font_family(if sans {
             crate::prefs::ui_font()
@@ -285,7 +289,7 @@ fn text_box(
     let (known, measured) = (clipped.clone(), handle.clone());
     let element = div()
         .id(key)
-        .max_h(px(160.))
+        .max_h(dp(160.))
         .overflow_y_scroll()
         .track_scroll(&handle)
         .child(shown);
@@ -378,7 +382,7 @@ impl RenderOnce for Actions {
             )
             .when(warned, |button| {
                 button
-                    .child(icon("triangle-alert", px(12.), ink))
+                    .child(icon("triangle-alert", dp(12.), ink))
                     .child(choice.label)
             })
             .when_some(choice.warning, crate::ui::Tipped::tip)
@@ -397,8 +401,8 @@ impl RenderOnce for Actions {
             .flex()
             .items_center()
             .justify_center()
-            .size(px(28.))
-            .rounded(RADIUS)
+            .size(dp(28.))
+            .rounded(radius())
             .border_1()
             .border_color(theme.input)
             .bg(crate::settings::widgets::outline_bg(theme))
@@ -417,14 +421,14 @@ impl RenderOnce for Actions {
                         });
                     })
             })
-            .child(icon("ellipsis", px(16.), theme.muted_foreground));
+            .child(icon("ellipsis", dp(16.), theme.muted_foreground));
         let popup = is_open.then(|| {
             let close = open.clone();
             let rows = more.iter().cloned().enumerate().map(|(index, choice)| {
                 let respond = respond.clone();
                 menu::row(("approval-option", index), theme)
                     .when(choice.warning.is_some(), |row| {
-                        row.child(icon("triangle-alert", px(12.), theme.warning))
+                        row.child(icon("triangle-alert", dp(12.), theme.warning))
                     })
                     .child(menu::Name(choice.label))
                     .when_some(choice.warning, crate::ui::Tipped::tip)
@@ -434,8 +438,8 @@ impl RenderOnce for Actions {
                 div().absolute().top_0().right_0().size_0().child(
                     anchored()
                         .anchor(gpui_kit::Anchor::BottomRight)
-                        .offset(point(px(0.), px(-4.)))
-                        .snap_to_window_with_margin(px(4.))
+                        .offset(point(px(0.), dp(-4.)))
+                        .snap_to_window_with_margin(dp(4.))
                         .child(
                             menu::surface(theme)
                                 .id(named("approval-popup"))
@@ -495,7 +499,7 @@ impl RenderOnce for Card {
         let approval = &self.approval;
         let hooks = approval.item["pushHooks"].is_object();
         let heading = if hooks {
-            "Push hooks approval"
+            t("Push hooks approval")
         } else {
             title(&approval.kind)
         };
@@ -510,15 +514,15 @@ impl RenderOnce for Card {
         div()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .my(px(6.))
-            .rounded(RADIUS_XL)
+            .gap(dp(10.))
+            .my(dp(6.))
+            .rounded(radius_xl())
             .border_1()
             .border_color(theme.border.opacity(0.6))
             .bg(theme.card)
             .p_3()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .child(
                 div()
                     .flex()
@@ -533,51 +537,49 @@ impl RenderOnce for Card {
                             .gap_2()
                             .child(
                                 div()
-                                    .mt(px(2.))
-                                    .child(icon("shield", px(16.), theme.warning)),
+                                    .mt(dp(2.))
+                                    .child(icon("shield", dp(16.), theme.warning)),
                             )
                             .child(
                                 div()
                                     .text_sm()
-                                    .line_height(px(20.))
+                                    .line_height(dp(20.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
                                     .child(heading),
                             )
-                            .children(app.map(|app| muted(app).truncate().pt(px(3.)))),
+                            .children(app.map(|app| muted(app).truncate().pt(dp(3.)))),
                     )
                     .children(approval.override_reason().map(|why| {
                         let foreground = theme.foreground;
                         div()
                             .id("why-asked")
                             .flex_none()
-                            .pt(px(2.))
+                            .pt(dp(2.))
                             .cursor_pointer()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
                             .hover(move |style| style.text_color(foreground).underline())
-                            .child("Why am I being asked this?")
+                            .child(t("Why am I being asked this?"))
                             .tip(why)
                     })),
             )
             .child(
                 div()
                     .min_w_0()
-                    .rounded(RADIUS)
+                    .rounded(radius())
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.background)
-                    .px(px(10.))
+                    .px(dp(10.))
                     .py_2()
                     .child(asked),
             )
             .children(reason.map(muted))
             .when(self.pending && !approval.live, |card| {
-                card.child(
-                    div().text_color(theme.warning).child(
-                        "Provider process is gone. Interrupt or restart the run to respond.",
-                    ),
-                )
+                card.child(div().text_color(theme.warning).child(t(
+                    "Provider process is gone. Interrupt or restart the run to respond.",
+                )))
             })
             .when(self.pending && approval.live, |card| {
                 card.child(div().flex().justify_end().child(Actions {
@@ -743,24 +745,24 @@ impl Render for ChildApprovals {
                 let app = approval.text("appName").map(|app| app.to_owned().into());
                 let reason = approval.text("reason").map(|why| why.to_owned().into());
                 let card = div()
-                    .rounded(RADIUS)
+                    .rounded(radius())
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.background)
                     .p_3()
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.foreground)
                     .child(
                         div()
                             .mb_2()
                             .font_weight(FontWeight::MEDIUM)
-                            .child(format!("Approval needed from {name}")),
+                            .child(tr!("Approval needed from {}", _ = name)),
                     )
                     .child(asked)
                     .children(app.map(|app| line(app, muted)))
                     .when(!approval.live, |card| {
-                        let gone = "Provider process is gone. Interrupt or restart the child thread to respond.";
+                        let gone = t("Provider process is gone. Interrupt or restart the child thread to respond.");
                         card.child(line(gone.into(), theme.warning))
                     })
                     .children(reason.map(|reason| line(reason, muted)))
@@ -778,7 +780,7 @@ impl Render for ChildApprovals {
                 div()
                     .id("child-approvals")
                     .mb_2()
-                    .max_h(px(320.))
+                    .max_h(dp(320.))
                     .flex()
                     .flex_col()
                     .gap_2()

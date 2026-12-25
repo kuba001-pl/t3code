@@ -1,8 +1,11 @@
 //! T3 Code native desktop client.
 
+#[macro_use]
+mod i18n;
 mod activity;
 mod add_project;
 mod add_to_machine;
+mod announce;
 mod approval;
 mod assets;
 mod attachment_view;
@@ -11,7 +14,9 @@ mod attachments;
 mod automation;
 mod branch_toolbar;
 mod bridge;
+mod callouts;
 mod chat_header;
+mod chat_images;
 mod chips;
 mod clone_url;
 mod code_block;
@@ -30,12 +35,14 @@ mod dialog;
 mod diff;
 mod editors;
 mod environments;
+mod error_banner;
 mod file_icons;
 mod file_link;
 mod files;
 mod find;
 mod force_stop;
 mod frames;
+mod grain;
 mod guest_share;
 mod highlight;
 mod issues;
@@ -43,15 +50,21 @@ mod keybindings;
 mod linked_items;
 mod list_states;
 mod locale;
+mod lucide;
+mod math;
+mod mcp_sign_in;
 mod mentions;
 mod menu;
 mod message_footer;
 mod minimap;
 mod model_name;
+mod motion;
+mod notify;
 mod open_vsx;
 mod palette;
 mod peer_links;
 mod permissions;
+mod pictures;
 mod plan_card;
 mod pr_detail;
 mod prefs;
@@ -68,9 +81,12 @@ mod sent_attachments;
 mod sent_message;
 mod session;
 mod settings;
+mod shine;
 mod side_chat;
 mod sidebar;
 mod snooze;
+mod sound;
+mod stage;
 mod standalone;
 mod subagents;
 mod table_copy;
@@ -99,7 +115,9 @@ mod welcome;
 mod work_log;
 mod workflows;
 mod workspace;
+mod worktree_setup;
 
+use crate::prefs::dp;
 use gpui_kit::{
     App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowAppearance, WindowBounds,
     WindowOptions, actions, px, size,
@@ -169,10 +187,18 @@ pub fn set_appearance(appearance: Appearance, cx: &mut App) {
                 Some(Theme::from_roles(&roles, appearance))
             })
         })
-        .unwrap_or_else(|| Theme::new(appearance));
+        .unwrap_or_else(|| Theme::new(appearance))
+        .settled(prefs::contrast(), prefs::glass());
     theme.apply_to_components(syntax.as_ref(), cx);
     cx.set_global(theme);
     cx.refresh_windows();
+}
+
+/// The shown theme again, after a setting that its colours depend on changed.
+pub fn repaint_theme(cx: &mut App) {
+    if let Some(theme) = cx.try_global::<Theme>() {
+        set_appearance(theme.appearance, cx);
+    }
 }
 
 fn system_appearance(cx: &App) -> Appearance {
@@ -209,6 +235,8 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
     let terminal = Some("Terminal");
     let not_terminal = Some("!Terminal");
     let usage = Some(usage::CONTEXT);
+    let picker = Some(composer::model_picker::CONTEXT);
+    let not_picker = Some("!ModelPicker");
     vec![
         (pick("cmd-b", "ctrl-b"), "sidebar.toggle", None),
         (pick("cmd-alt-b", "ctrl-alt-b"), "rightPanel.toggle", None),
@@ -240,6 +268,7 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
             not_terminal,
         ),
         (pick("cmd-u", "ctrl-u"), "usage.open", not_terminal),
+        (pick("cmd-s", "ctrl-s"), "composer.stash", not_terminal),
         (
             pick("cmd-shift-b", "ctrl-shift-b"),
             "threadPanel.toggle",
@@ -318,6 +347,58 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
             "composer.branch",
             not_terminal,
         ),
+        (
+            pick("cmd-shift-l", "ctrl-shift-l"),
+            "composer.previousWorktree",
+            not_terminal,
+        ),
+        (pick("cmd-[", "ctrl-["), "navigation.back", not_terminal),
+        (pick("cmd-]", "ctrl-]"), "navigation.forward", not_terminal),
+        (pick("cmd-shift-[", "ctrl-{"), "thread.previous", None),
+        (pick("cmd-shift-]", "ctrl-}"), "thread.next", None),
+        (
+            pick("cmd-alt-a", "ctrl-alt-a"),
+            "theme.select",
+            not_terminal,
+        ),
+        (
+            pick("cmd-alt-shift-t", "ctrl-alt-shift-t"),
+            "themeEditor.toggle",
+            None,
+        ),
+        (
+            pick("cmd-shift-k", "ctrl-shift-k"),
+            "pullRequest.copyNumber",
+            not_terminal,
+        ),
+        (
+            pick("cmd-shift-up", "ctrl-shift-up"),
+            "modelPicker.previousProvider",
+            picker,
+        ),
+        (
+            pick("cmd-shift-down", "ctrl-shift-down"),
+            "modelPicker.nextProvider",
+            picker,
+        ),
+        (pick("cmd-1", "ctrl-1"), "thread.jump.1", not_picker),
+        (pick("cmd-1", "ctrl-1"), "modelPicker.jump.1", picker),
+        (pick("cmd-2", "ctrl-2"), "thread.jump.2", not_picker),
+        (pick("cmd-2", "ctrl-2"), "modelPicker.jump.2", picker),
+        (pick("cmd-3", "ctrl-3"), "thread.jump.3", not_picker),
+        (pick("cmd-3", "ctrl-3"), "modelPicker.jump.3", picker),
+        (pick("cmd-4", "ctrl-4"), "thread.jump.4", not_picker),
+        (pick("cmd-4", "ctrl-4"), "modelPicker.jump.4", picker),
+        (pick("cmd-5", "ctrl-5"), "thread.jump.5", not_picker),
+        (pick("cmd-5", "ctrl-5"), "modelPicker.jump.5", picker),
+        (pick("cmd-6", "ctrl-6"), "thread.jump.6", not_picker),
+        (pick("cmd-6", "ctrl-6"), "modelPicker.jump.6", picker),
+        (pick("cmd-7", "ctrl-7"), "thread.jump.7", not_picker),
+        (pick("cmd-7", "ctrl-7"), "modelPicker.jump.7", picker),
+        (pick("cmd-8", "ctrl-8"), "thread.jump.8", not_picker),
+        (pick("cmd-8", "ctrl-8"), "modelPicker.jump.8", picker),
+        (pick("cmd-9", "ctrl-9"), "thread.jump.9", not_picker),
+        (pick("cmd-9", "ctrl-9"), "modelPicker.jump.9", picker),
     ]
 }
 
@@ -330,7 +411,7 @@ fn open_main_window(cx: &mut App) {
         app_id: Some(std::env::var("T3_DESKTOP_APP_ID").unwrap_or_else(|_| "t3code".into())),
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(1200.), px(800.)),
+            size(px(1200.), dp(800.)),
             cx,
         ))),
         ..Default::default()
@@ -401,8 +482,14 @@ fn main() -> std::process::ExitCode {
                 let at = modes.iter().position(|mode| *mode == appearance_mode(cx));
                 let next = modes[at.map_or(0, |at| (at + 1) % modes.len())];
                 set_appearance_mode(next, cx);
+                let branch = match next {
+                    AppearanceMode::System => "system",
+                    AppearanceMode::Light => "light",
+                    AppearanceMode::Dark => "dark",
+                };
+                let said = i18n::choice("Appearance: Dark", branch);
                 toast::show(
-                    toast::Toast::new(toast::Kind::Plain, format!("Appearance: {}", next.label()))
+                    toast::Toast::new(toast::Kind::Plain, said)
                         .id("appearance-cycle")
                         .timeout(std::time::Duration::from_millis(1500)),
                     cx,

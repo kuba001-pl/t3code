@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::ServerKey;
 
+use crate::i18n::t;
 use crate::session::Session;
 use crate::toast::{self, Toast};
 
@@ -43,7 +44,7 @@ pub fn force_stop(
             session.update(cx, |_, cx| cx.notify());
             match answer {
                 Err(error) => toast::show(
-                    Toast::new(toast::Kind::Error, "Could not force stop the agent")
+                    Toast::new(toast::Kind::Error, t("Could not force stop the agent"))
                         .description(error),
                     cx,
                 ),
@@ -58,17 +59,19 @@ fn settled(result: &Value, cx: &mut App) {
     let info = |title: &'static str| Toast::new(toast::Kind::Info, title);
     match result["outcome"].as_str() {
         Some("releasing") => {
-            toast::show(info("Turn stopped; the agent is still shutting down"), cx);
+            toast::show(
+                info(t("Turn stopped; the agent is still shutting down")),
+                cx,
+            );
         }
         Some("shared") => {
             let others = result["sharedWithThreadIds"].as_array().map_or(0, Vec::len);
-            let description = match others {
-                0 => "It is shared with other working threads. Stop those to free it.".into(),
-                1 => "It is shared with 1 working thread. Stop that thread to free it.".into(),
-                _ => format!("It is shared with {others} working threads. Stop those to free it."),
-            };
+            let description = tr!(
+                "It is shared with {others} working threads. Stop those to free it.",
+                others
+            );
             toast::show(
-                info("Turn stopped; the agent process kept running").description(description),
+                info(t("Turn stopped; the agent process kept running")).description(description),
                 cx,
             );
         }

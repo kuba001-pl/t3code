@@ -2,6 +2,7 @@
 //! checks summary, the header's primary control, review outcomes, the Summary's conversation
 //! items and the Timeline's events.
 
+use crate::i18n::t;
 use serde_json::{Value, json};
 
 fn instant(iso: &str) -> i64 {
@@ -46,7 +47,7 @@ pub fn is_workflow_approval(check: &Value) -> bool {
 /// `summarizePullRequestChecks`.
 pub fn checks_summary(checks: &[Value]) -> String {
     if checks.is_empty() {
-        return "No checks reported".into();
+        return t("No checks reported").into();
     }
     let total = checks.len();
     let count = |states: &[&str]| {
@@ -63,42 +64,42 @@ pub fn checks_summary(checks: &[Value]) -> String {
     let plural =
         |n: usize, one: &str, other: &str| format!("{n} {}", if n == 1 { one } else { other });
     if failed > 0 {
-        format!("{failed} of {total} failing")
+        tr!("{failed} of {total} failing", failed, total)
     } else if workflows > 0 && others > 0 {
-        format!(
-            "{} and {} awaiting action",
-            plural(workflows, "workflow", "workflows"),
-            plural(others, "check", "checks")
+        tr!(
+            "{workflows} workflows and {checks} checks awaiting action",
+            workflows,
+            checks = others
         )
     } else if workflows > 0 {
-        format!(
-            "{} awaiting approval",
-            plural(workflows, "workflow", "workflows")
-        )
+        tr!("{count} workflows awaiting approval", count = workflows)
     } else if others > 0 {
-        format!("{} awaiting action", plural(others, "check", "checks"))
+        tr!(
+            "{count} awaiting action",
+            count = plural(others, "check", "checks")
+        )
     } else if pending > 0 {
-        format!("{pending} of {total} running")
+        tr!("{pending} of {total} running", pending, total)
     } else if passed == total {
-        "All checks passed".into()
+        t("All checks passed").into()
     } else {
-        format!("{passed} of {total} passing")
+        tr!("{passed} of {total} passing", passed, total)
     }
 }
 
 /// `pullRequestCheckStatusLabel`.
 pub fn check_label(check: &Value) -> &'static str {
     if is_workflow_approval(check) {
-        return "Awaiting approval";
+        return t("Awaiting approval");
     }
     match status(check) {
-        "pending" => "Running",
-        "action-required" => "Awaiting action",
-        "success" => "Passed",
-        "failure" => "Failed",
-        "cancelled" => "Cancelled",
-        "skipped" => "Skipped",
-        _ => "Neutral",
+        "pending" => crate::i18n::meaning(0x00fa_3979_6ba1_43d1, "Running"),
+        "action-required" => t("Awaiting action"),
+        "success" => t("Passed"),
+        "failure" => crate::i18n::meaning(0x3453_c4f7_72b5_e8e7, "Failed"),
+        "cancelled" => crate::i18n::meaning(0x3c49_3499_59e8_c1d3, "Cancelled"),
+        "skipped" => crate::i18n::meaning(0x2f58_184a_4d87_4f06, "Skipped"),
+        _ => t("Neutral"),
     }
 }
 
@@ -191,20 +192,20 @@ pub fn primary_control(
 
 pub fn merge_method_label(method: &str) -> &'static str {
     match method {
-        "squash" => "Squash and merge",
-        "rebase" => "Rebase and merge",
-        "fast-forward" => "Fast-forward merge",
-        _ => "Merge",
+        "squash" => t("Squash and merge"),
+        "rebase" => t("Rebase and merge"),
+        "fast-forward" => t("Fast-forward merge"),
+        _ => t("Merge"),
     }
 }
 
 /// `AUTO_MERGE_LABELS`.
 pub fn auto_merge_label(method: &str) -> &'static str {
     match method {
-        "squash" => "Auto-merge (squash and merge)",
-        "rebase" => "Auto-merge (rebase and merge)",
-        "fast-forward" => "Auto-merge (fast-forward merge)",
-        _ => "Auto-merge (merge)",
+        "squash" => t("Auto-merge (squash and merge)"),
+        "rebase" => t("Auto-merge (rebase and merge)"),
+        "fast-forward" => t("Auto-merge (fast-forward merge)"),
+        _ => t("Auto-merge (merge)"),
     }
 }
 
@@ -218,9 +219,9 @@ pub enum Outcome {
 impl Outcome {
     pub fn label(self) -> &'static str {
         match self {
-            Outcome::Approved => "Approved",
-            Outcome::ChangesRequested => "Changes requested",
-            Outcome::Dismissed => "Review dismissed",
+            Outcome::Approved => crate::i18n::meaning(0x4440_97f1_4feb_63c5, "Approved"),
+            Outcome::ChangesRequested => t("Changes requested"),
+            Outcome::Dismissed => t("Review dismissed"),
         }
     }
 }

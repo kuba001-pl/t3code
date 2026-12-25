@@ -4,7 +4,7 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
 use t3_client::t3_protocol::shell::ServerKey;
 
@@ -13,8 +13,10 @@ use super::environments_map::{
     select,
 };
 use super::fleet::{EdgeKind, Graph, Linking, NodeKind, Outgoing};
-use super::{environments, links};
+use super::{environments, environments_stack, links};
+use crate::i18n::t;
 use crate::peer_links::{Health, PeerLink};
+use crate::prefs::dp;
 use crate::settings::SettingsView;
 use crate::settings::widgets;
 use crate::theme::Theme;
@@ -24,20 +26,27 @@ pub(super) fn render(
     view: &mut SettingsView,
     graph: &Graph,
     theme: &Theme,
+    window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Div {
     let selection = view.map.selection.clone();
     let node = selection.as_deref().and_then(|id| graph.node(id));
+    let stack = selection.as_deref().and_then(|id| graph.stack(id));
     let edge = selection.as_deref().and_then(|id| {
         let edge = graph.edges.iter().position(|edge| edge.id == id)?;
         graph.edges[edge].access().map(|_| edge)
     });
     let panel = div()
-        .min_h(px(80.))
+        .min_h(dp(80.))
         .border_t_1()
         .border_color(widgets::fade(theme.border, 0.6))
         .text_xs()
-        .line_height(px(16.));
+        .line_height(dp(16.));
+    if let Some(stack) = stack {
+        return panel.child(environments_stack::details(
+            view, graph, stack, theme, window, cx,
+        ));
+    }
     match (node, edge) {
         (Some(node), _) => panel.children(node_details(view, graph, node, theme, cx)),
         (_, Some(edge)) => {
@@ -46,7 +55,7 @@ pub(super) fn render(
                 div()
                     .mb_3()
                     .text_color(theme.muted_foreground)
-                    .child("Two links, one each way.")
+                    .child(t("Two links, one each way."))
             });
             let links = [Some(edge), both].into_iter().flatten();
             let links: Vec<_> = links
@@ -60,11 +69,11 @@ pub(super) fn render(
 }
 
 /// `px-3 py-3 sm:px-4`.
-fn section() -> Div {
+pub(super) fn section() -> Div {
     div().px_4().py_3()
 }
 
-fn heading(title: String, detail: Option<String>, theme: &Theme) -> Div {
+pub(super) fn heading(title: String, detail: Option<String>, theme: &Theme) -> Div {
     div()
         .mb_2()
         .flex()
@@ -74,7 +83,7 @@ fn heading(title: String, detail: Option<String>, theme: &Theme) -> Div {
         .child(
             div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .child(title),
@@ -93,16 +102,14 @@ fn summary(graph: &Graph, theme: &Theme) -> Div {
             matches!(&edge.kind, EdgeKind::Link { health, .. } if health.needs_attention())
         })
         .count();
-    let machines = count(machines, "machine", "machines");
     let title = match links {
-        Some(0) => format!("{machines}, no links"),
-        Some(links) => format!("{machines}, {}", count(links, "link", "links")),
-        None => machines,
+        Some(links) => tr!("{machines} machines, {links} links", machines, links),
+        None => count(machines, "machine", "machines"),
     };
     let detail = if loading {
-        Some("Loading links…".to_owned())
+        Some(t("Loading links…").to_owned())
     } else {
-        (trouble > 0).then(|| count(trouble, "needs attention", "need attention"))
+        (trouble > 0).then(|| tr!("{count} need attention", count = trouble))
     };
     section().child(heading(title, detail, theme))
 }
@@ -117,13 +124,17 @@ fn node_details(
     let item = &graph.nodes[node];
     let label = item.label.clone();
     let muted = theme.muted_foreground;
-    let note = |text: String| div().max_w(px(672.)).text_color(muted).child(text);
+    let note = |text: String| div().max_w(dp(672.)).text_color(muted).child(text);
     match &item.kind {
         NodeKind::Client => {
             let hosts = &view.host.read(cx).machines;
             let connected = hosts.iter().filter(|host| host.is_connected()).count();
-            let detail = format!("{connected} of {} connected", hosts.len());
-            let text = "Each line from here is a saved route to an environment.";
+            let detail = tr!(
+                "{connected} of {total} connected",
+                connected,
+                total = hosts.len()
+            );
+            let text = t("Each line from here is a saved route to an environment.");
             vec![
                 section()
                     .child(heading(label, Some(detail), theme))
@@ -136,7 +147,7 @@ fn node_details(
             let add = widgets::outline_button(
                 "environments-map-add",
                 Some("plus"),
-                "Add environment",
+                t("Add environment"),
                 true,
                 theme,
             )
@@ -160,13 +171,13 @@ fn node_details(
                             .gap_2()
                             .child(heading(
                                 label,
-                                Some("Known only through a link".into()),
+                                Some(t("Known only through a link").into()),
                                 theme,
                             ))
                             .child(add),
                     )
                     .child(div().flex().flex_col().gap_4().children(links))
-                    .child(note("Not connected, so its links are not shown.".into()).mt_3())
+                    .child(note(t("Not connected, so its links are not shown.").into()).mt_3())
                     .into_any_element(),
             ]
         }
@@ -185,36 +196,34 @@ fn node_details(
             let reconnect = listed.then(|| reconnect(view, key, theme, cx)).flatten();
             let why = match outgoing {
                 _ if *linking == Linking::Disconnected => {
-                    Some("Not connected, so its links are not shown.".to_owned())
+                    Some(t("Not connected, so its links are not shown.").to_owned())
                 }
-                Outgoing::Off => Some(format!(
-                    "To link from {label}, turn on Linked environments in its Labs settings."
+                Outgoing::Off => Some(tr!(
+                    "To link from {label}, turn on Linked environments in its Labs settings.",
+                    label
                 )),
                 Outgoing::Unknown => {
-                    Some(format!("This app may not read the links {label} holds."))
+                    Some(tr!("This app may not read the links {label} holds.", label))
                 }
-                Outgoing::Failed(error) => {
-                    Some(format!("Could not load the links {label} holds: {error}"))
-                }
-                Outgoing::Loading => Some("Loading linked environments…".to_owned()),
+                Outgoing::Failed(error) => Some(tr!(
+                    "Could not load the links {label} holds: {error}",
+                    label,
+                    error
+                )),
+                Outgoing::Loading => Some(t("Loading linked environments…").to_owned()),
                 Outgoing::Loaded(_) => None,
             };
             let out = link_rows(graph, theme, cx, |edge| edge.0 == node, |edge| edge.1);
             let incoming = link_rows(graph, theme, cx, |edge| edge.1 == node, |edge| edge.0);
-            let title = matches!(outgoing, Outgoing::Loaded(_)).then(|| match out.len() {
-                0 => "Links to no one".to_owned(),
-                many => format!("Links to {}", count(many, "machine", "machines")),
-            });
+            let title = matches!(outgoing, Outgoing::Loaded(_))
+                .then(|| tr!("Links to {count} machines", count = out.len()));
             let source = item.id.clone();
             let add = (*linking == Linking::Ready).then(|| {
                 links::link_button("environments-map-link", theme).on_click(
                     cx.listener(move |this, _, _, cx| request_link(this, &source, None, cx)),
                 )
             });
-            let from = match incoming.len() {
-                0 => "No known machine links here".to_owned(),
-                many => format!("Linked from {}", count(many, "machine", "machines")),
-            };
+            let from = tr!("Linked from {count} machines", count = incoming.len());
             let list =
                 |title: Option<String>, action: Option<AnyElement>, rows: Vec<AnyElement>| {
                     div()
@@ -222,7 +231,7 @@ fn node_details(
                             div()
                                 .mb_1()
                                 .flex()
-                                .min_h(px(24.))
+                                .min_h(dp(24.))
                                 .items_center()
                                 .gap_3()
                                 .children(title.map(|title| {
@@ -233,7 +242,7 @@ fn node_details(
                                 }))
                                 .children(action),
                         )
-                        .children((!rows.is_empty()).then(|| div().mx(px(-6.)).children(rows)))
+                        .children((!rows.is_empty()).then(|| div().mx(dp(-6.)).children(rows)))
                 };
             vec![
                 row,
@@ -280,7 +289,7 @@ fn reconnect(
                 widgets::outline_button(
                     "environments-map-reconnect",
                     None,
-                    "Reconnect",
+                    t("Reconnect"),
                     true,
                     theme,
                 )
@@ -315,7 +324,10 @@ fn link_rows(
             let state = if trouble {
                 health.label()
             } else {
-                format!("Expires {}", crate::time::date_time(&link.expires_at))
+                tr!(
+                    "Expires {date}",
+                    date = crate::time::date_time(&link.expires_at)
+                )
             };
             let ink = if trouble {
                 health_tone(health, theme)
@@ -327,15 +339,15 @@ fn link_rows(
                 .flex()
                 .items_center()
                 .gap_3()
-                .px(px(6.))
+                .px(dp(6.))
                 .py_1()
-                .rounded(px(6.))
+                .rounded(dp(6.))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover_bg))
                 .child(access_meter(link.access, 1., theme.foreground.opacity(0.8)))
                 .child(
                     div()
-                        .w(px(160.))
+                        .w(dp(160.))
                         .truncate()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
@@ -343,7 +355,7 @@ fn link_rows(
                 )
                 .child(
                     div()
-                        .w(px(160.))
+                        .w(dp(160.))
                         .truncate()
                         .text_color(theme.foreground.opacity(0.8))
                         .child(link.access.about().0),
@@ -354,7 +366,7 @@ fn link_rows(
                         .min_w_0()
                         .truncate()
                         .font_family(crate::prefs::mono_font())
-                        .text_size(px(11.))
+                        .text_size(dp(11.))
                         .text_color(theme.muted_foreground)
                         .children(link.urls.first().cloned()),
                 )
@@ -363,7 +375,7 @@ fn link_rows(
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .text_color(ink)
                         .child(health_glyph(health, 1., theme))
                         .child(state),
@@ -405,11 +417,11 @@ fn link_details(
         .flex_wrap()
         .min_w_0()
         .items_center()
-        .gap(px(6.))
+        .gap(dp(6.))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .child(endpoint(item.from))
-        .child(icon("arrow-right", px(14.), theme.muted_foreground))
+        .child(icon("arrow-right", dp(14.), theme.muted_foreground))
         .child(endpoint(item.to));
     let source = machine_key(view, &graph.nodes[item.from].id, cx);
     let back = (link_back && links::back_offered(view, graph, item.from, item.to, cx)).then(|| {
@@ -420,7 +432,7 @@ fn link_details(
         widgets::outline_button(
             SharedString::from(format!("{}-back", item.id)),
             None,
-            "Link back…",
+            t("Link back…"),
             true,
             theme,
         )
@@ -460,7 +472,7 @@ fn facts(link: &PeerLink, health: &Health, theme: &Theme) -> Div {
             .gap_4()
             .child(
                 div()
-                    .w(px(76.))
+                    .w(dp(76.))
                     .flex_none()
                     .text_color(theme.muted_foreground)
                     .child(term),
@@ -483,7 +495,7 @@ fn facts(link: &PeerLink, health: &Health, theme: &Theme) -> Div {
     let status = div()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(dp(6.))
         .text_color(if health.needs_attention() {
             health_tone(health, theme)
         } else {
@@ -493,19 +505,28 @@ fn facts(link: &PeerLink, health: &Health, theme: &Theme) -> Div {
         .child(div().min_w_0().child(health.text()));
     let addresses = div()
         .font_family(crate::prefs::mono_font())
-        .text_size(px(11.))
+        .text_size(dp(11.))
         .text_color(ink)
         .children(link.urls.iter().map(|url| div().child(url.clone())));
     let date = |iso: &str| plain(crate::time::date_time(iso));
     div()
-        .max_w(px(672.))
+        .max_w(dp(672.))
         .flex()
         .flex_col()
-        .gap(px(6.))
-        .child(fact("Access", access))
-        .child(fact("Status", status))
-        .child(fact("Expires", date(&link.expires_at)))
-        .child(fact("Addresses", addresses))
-        .child(fact("Linked", date(&link.linked_at)))
-        .children((link.last_reached_at.as_deref()).map(|at| fact("Last reached", date(at))))
+        .gap(dp(6.))
+        .child(fact(
+            crate::i18n::meaning(0x49e3_cf16_b3ac_3e5f, "Access"),
+            access,
+        ))
+        .child(fact(
+            crate::i18n::meaning(0xcc77_db78_ab83_646f, "Status"),
+            status,
+        ))
+        .child(fact(t("Expires"), date(&link.expires_at)))
+        .child(fact(t("Addresses"), addresses))
+        .child(fact(
+            crate::i18n::meaning(0xcad0_2575_4d33_7625, "Linked"),
+            date(&link.linked_at),
+        ))
+        .children((link.last_reached_at.as_deref()).map(|at| fact(t("Last reached"), date(at))))
 }

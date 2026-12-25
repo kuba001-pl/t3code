@@ -9,11 +9,14 @@ use std::sync::LazyLock;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, deferred, div,
 };
 use serde_json::{Value, json};
 
+use crate::i18n::{shown, t};
+use crate::keybindings::key_parts;
 use crate::menu;
+use crate::prefs::dp;
 use crate::settings::lock::area;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{SettingsView, page_section};
@@ -81,42 +84,20 @@ pub fn default_whens() -> impl Iterator<Item = &'static str> {
 }
 
 /// `commandLabel`: the exported label, or the command itself (`script.*` names its script).
-fn command_label(command: &str) -> String {
-    META.labels.get(command).cloned().unwrap_or_else(|| {
-        command
-            .strip_prefix("script.")
-            .map_or_else(|| command.to_owned(), |name| format!("Run script: {name}"))
-    })
-}
-
-/// A key part as the web's `Kbd` shows it.
-fn key_caps(input: &str) -> Vec<String> {
-    let mac = cfg!(target_os = "macos");
-    input
-        .split('+')
-        .map(|part| {
-            match (part, mac) {
-                ("mod" | "meta", true) => "⌘",
-                ("mod", false) | ("ctrl", _) => "Ctrl",
-                ("meta", false) => "Super",
-                ("shift", true) => "⇧",
-                ("shift", false) => "Shift",
-                ("alt", true) => "⌥",
-                ("alt", false) => "Alt",
-                ("esc", _) => "Esc",
-                ("space", _) => "Space",
-                ("arrowup", _) => "↑",
-                ("arrowdown", _) => "↓",
-                ("arrowleft", _) => "←",
-                ("arrowright", _) => "→",
-                ("enter", _) => "Enter",
-                ("tab", _) => "Tab",
-                ("backspace", _) => "Backspace",
-                _ => return part.to_uppercase(),
-            }
-            .to_owned()
-        })
-        .collect()
+pub fn command_label(command: &str) -> String {
+    if let Some(n) = command.strip_prefix("thread.jump.") {
+        return tr!("Thread: Jump: {n}", n);
+    }
+    if let Some(n) = command.strip_prefix("modelPicker.jump.") {
+        return tr!("Model Picker: Jump: {n}", n);
+    }
+    if let Some(label) = META.labels.get(command) {
+        return shown(label);
+    }
+    command.strip_prefix("script.").map_or_else(
+        || command.to_owned(),
+        |name| tr!("Run Script: {name}", name),
+    )
 }
 
 #[derive(Clone)]
@@ -144,11 +125,11 @@ fn rows(resolved: &[Value]) -> Vec<KbRow> {
             .iter()
             .any(|entry| entry.command == command && entry.key == key && entry.when == when);
         let source = if command.starts_with("script.") {
-            "Project"
+            t("Project")
         } else if is_default {
             "Default"
         } else {
-            "Custom"
+            crate::i18n::meaning(0xe0d1_04c2_adfd_66b8, "Custom")
         };
         let default = META
             .defaults
@@ -337,9 +318,12 @@ fn conflict_warning(id: &str, labels: &[String], theme: &Theme) -> Option<AnyEle
         return None;
     }
     let description = match labels.len() {
-        1 => format!("Conflicts with {}.", labels[0]),
-        2 | 3 => format!("Conflicts with {}.", labels.join(", ")),
-        _ => format!("Conflicts with {}, and more.", labels[..3].join(", ")),
+        1 => tr!("Conflicts with {command}.", command = labels[0]),
+        2 | 3 => tr!("Conflicts with {command}.", command = labels.join(", ")),
+        _ => tr!(
+            "Conflicts with {commands}, and more.",
+            commands = labels[..3].join(", ")
+        ),
     };
     Some(
         div()
@@ -348,12 +332,13 @@ fn conflict_warning(id: &str, labels: &[String], theme: &Theme) -> Option<AnyEle
             .flex_none()
             .items_center()
             .justify_center()
-            .size(px(20.))
-            .rounded(px(4.))
+            .size(dp(20.))
+            .rounded(dp(4.))
             .hover(|style| style.bg(theme.warning.opacity(0.1)))
-            .child(icon("triangle-alert", px(14.), theme.warning))
+            .child(icon("triangle-alert", dp(14.), theme.warning))
             .tip(format!(
-                "{description} The most recent matching binding wins when both conditions can apply."
+                "{description} {}",
+                t("The most recent matching binding wins when both conditions can apply.")
             ))
             .into_any_element(),
     )
@@ -370,9 +355,9 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let failure = if method == "server.removeKeybinding" {
-            "Unable to remove keybinding"
+            t("Unable to remove keybinding")
         } else {
-            "Unable to save keybinding"
+            t("Unable to save keybinding")
         };
         self.scratch.insert("kb-saving".into(), Value::Bool(true));
         let view = cx.entity().downgrade();
@@ -451,7 +436,7 @@ fn save_button(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     super::wizard::primary_button(
         id,
-        if saving { "Saving" } else { "Save" },
+        if saving { t("Saving") } else { t("Save") },
         !enabled || saving,
         theme,
     )
@@ -479,11 +464,15 @@ fn key_field(
                     field.border_color(theme.primary).child(
                         div()
                             .text_color(theme.muted_foreground)
-                            .child("Press shortcut"),
+                            .child(t("Press shortcut")),
                     )
                 })
                 .when(!recording && key.is_empty(), |field| {
-                    field.child(div().text_color(theme.muted_foreground).child("Unassigned"))
+                    field.child(
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .child(t("Unassigned")),
+                    )
                 })
                 .when(!recording && !key.is_empty(), |field| {
                     field.child(key.to_owned())
@@ -519,7 +508,7 @@ pub fn render(
     let search = view.bare_text_field(
         "keybindings-search",
         "",
-        "Search keybindings",
+        t("Search keybindings"),
         window,
         cx,
         |_, _, cx| cx.notify(),
@@ -540,25 +529,24 @@ pub fn render(
         .child(
             widgets::field(theme, None)
                 .flex_1()
-                .h(px(34.))
-                .pl(px(10.))
-                .gap(px(8.))
+                .h(dp(34.))
+                .pl(dp(9.))
+                .gap(dp(4.))
                 .child(icon(
                     "search",
-                    px(14.),
+                    dp(14.),
                     widgets::fade(theme.muted_foreground, 0.8),
                 ))
                 .child(div().flex_1().min_w_0().child(search)),
         )
         .child(
-            widgets::outline_button(
+            widgets::full_size(widgets::outline_button(
                 "keybindings-add",
                 Some("plus"),
-                "Add keybinding",
+                t("Add keybinding"),
                 false,
                 theme,
-            )
-            .h(px(32.))
+            ))
             .when(adding || locked, |button| button.opacity(0.64))
             .when(!adding && !locked, |button| {
                 button.on_click(cx.listener(|this, _, _, cx| {
@@ -578,10 +566,10 @@ pub fn render(
                 false,
                 theme,
             )
-            .w(px(32.))
-            .h(px(32.))
+            .w(dp(32.))
+            .h(dp(32.))
             .px_0()
-            .tip("Open keybindings.json")
+            .tip(t("Open keybindings.json"))
             .when(!opens, |button| button.opacity(0.64))
             .when(opens, |button| {
                 button.on_click(move |_, _, cx| {
@@ -596,14 +584,16 @@ pub fn render(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(20.))
-        .child(icon("triangle-alert", px(14.), theme.warning))
-        .tip("The browser may claim some shortcuts first. The desktop app receives them all.")
+        .size(dp(20.))
+        .child(icon("triangle-alert", dp(14.), theme.warning))
+        .tip(t(
+            "The browser may claim some shortcuts first. The desktop app receives them all.",
+        ))
         .into_any_element();
     let mut sections = vec![
         widgets::section(
             "keybindings",
-            "Keybindings",
+            t("Keybindings"),
             Some(warning),
             None,
             widgets::group(vec![toolbar.into_any_element()], theme),
@@ -615,9 +605,11 @@ pub fn render(
         sections.push(
             div()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
-                .child("This connection can view keybindings but cannot change them.")
+                .child(t(
+                    "This connection can view keybindings but cannot change them.",
+                ))
                 .into_any_element(),
         );
     }
@@ -630,8 +622,14 @@ pub fn render(
     }
     let mut titles = META.titles.clone();
     titles.retain(|(id, _)| id != "other");
-    titles.push(("scripts".into(), "Project scripts".into()));
-    titles.push(("other".into(), "Other".into()));
+    for (_, title) in &mut titles {
+        *title = shown(title);
+    }
+    titles.push(("scripts".into(), t("Project scripts").into()));
+    titles.push((
+        "other".into(),
+        crate::i18n::meaning(0x4b28_6598_d9c5_58e5, "Other").into(),
+    ));
     let mut any = false;
     for (group, heading) in titles {
         let group_rows: Vec<KbRow> = all
@@ -671,7 +669,7 @@ pub fn render(
                         .justify_center()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child("No keybindings match your search.")
+                        .child(t("No keybindings match your search."))
                         .into_any_element(),
                 ],
                 theme,
@@ -680,7 +678,10 @@ pub fn render(
         );
     }
     if locked {
-        let rows = sections.drain(head..).map(|rows| area(rows, true, false));
+        let rows = sections
+            .drain(head..)
+            .enumerate()
+            .map(|(at, rows)| area(("kb-rows", at), rows, true, false));
         let rows: Vec<_> = rows.map(IntoElement::into_any_element).collect();
         sections.extend(rows);
     }
@@ -739,7 +740,7 @@ fn new_row(
         "kb-new-command-trigger",
         None,
         if command.is_empty() {
-            "Command".to_owned()
+            t("Command").to_owned()
         } else {
             command_label(&command)
         },
@@ -754,7 +755,7 @@ fn new_row(
         let search = view.bare_text_field(
             "kb-new-command-search",
             "",
-            "Search",
+            t("Search"),
             window,
             cx,
             |_, _, cx| cx.notify(),
@@ -772,7 +773,7 @@ fn new_row(
             shortcuts
                 .entry(row.command.as_str())
                 .or_default()
-                .push((key_caps(&row.key).join("+"), row.when.clone()));
+                .push((key_parts(&row.key).join("+"), row.when.clone()));
         }
         let field = view.inputs.get("kb-new-command-search");
         let field = field.map(|input| gpui_kit::Focusable::focus_handle(input.read(cx), cx));
@@ -786,7 +787,8 @@ fn new_row(
             })
             .enumerate()
             .map(|(index, option)| {
-                let hover = theme.accent;
+                let hover = widgets::fade(theme.foreground, 0.09);
+                let first = picks && index == 0;
                 let labels = shortcuts.get(option.as_str()).cloned().unwrap_or_default();
                 let pick = option.clone();
                 let row = div()
@@ -796,18 +798,19 @@ fn new_row(
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .min_h(px(28.))
+                    .min_h(dp(28.))
                     .px_2()
                     .py_1()
-                    .line_height(px(20.))
-                    .rounded(px(6.))
+                    .line_height(dp(20.))
+                    .rounded(dp(4.))
                     .text_sm()
                     .text_color(theme.foreground)
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .when(option == command || (picks && index == 0), |row| {
-                        row.bg(theme.accent)
+                    .when(option == command, |row| {
+                        row.bg(widgets::fade(theme.foreground, 0.06))
                     })
+                    .when(first, |row| row.bg(hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(draft) = this.scratch.get_mut(&draft_key("new")) {
                             draft["command"] = Value::from(pick.clone());
@@ -836,44 +839,46 @@ fn new_row(
             .collect();
         let empty = options.is_empty();
         deferred(
-            div().absolute().top(px(32.)).left_0().child(
+            div().absolute().top(dp(32.)).left_0().child(
                 menu::panel(theme)
                     .when_some(field, |popup, field| popup.searched_by(field, picks))
                     .id("kb-new-command-popup")
                     .flex()
                     .flex_col()
-                    .w(px(384.))
+                    .w(dp(384.))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .mx_3()
-                            .h(px(40.))
-                            .border_b_1()
-                            .border_color(theme.primary)
-                            .child(icon(
-                                "search",
-                                px(14.),
-                                widgets::fade(theme.muted_foreground, 0.8),
-                            ))
-                            .child(div().flex_1().min_w_0().child(search)),
+                        div().px_3().pt(dp(9.)).pb(dp(1.)).child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .h(dp(33.))
+                                .pb(dp(6.))
+                                .border_b_1()
+                                .border_color(theme.ring)
+                                .child(icon(
+                                    "search",
+                                    dp(16.),
+                                    widgets::fade(theme.muted_foreground, 0.55),
+                                ))
+                                .child(div().flex_1().min_w_0().child(search)),
+                        ),
                     )
                     .child(
                         menu::List::new("kb-new-command-list")
                             .flex()
                             .flex_col()
-                            .max_h(px(320.))
+                            .max_h(dp(325.))
                             .p_1()
                             .when(empty, |list| {
                                 list.child(
                                     div()
-                                        .px_2()
-                                        .py_2()
+                                        .p_1()
+                                        .text_center()
                                         .text_sm()
                                         .text_color(theme.muted_foreground)
-                                        .child("No results found."),
+                                        .child(t("No results found.")),
                                 )
                             })
                             .children(options),
@@ -909,8 +914,8 @@ fn new_row(
         },
     );
     let cancel = widgets::ghost_button("kb-new-cancel", None, None, 28., theme)
-        .child(icon("x", px(14.), theme.muted_foreground))
-        .tip("Cancel")
+        .child(icon("x", dp(14.), theme.muted_foreground))
+        .tip(t("Cancel"))
         .on_click(cx.listener(|this, _, _, cx| {
             this.scratch.remove(&draft_key("new"));
             if this
@@ -926,19 +931,19 @@ fn new_row(
     div()
         .bg(widgets::fade(theme.muted, 0.15))
         .child(
-            Row::new("New keybinding")
+            Row::new(t("New keybinding"))
                 .description_element(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
-                        .h(px(24.))
+                        .gap(dp(6.))
+                        .h(dp(24.))
                         .child(
                             div()
                                 .text_xs()
-                                .line_height(px(12.))
+                                .line_height(dp(12.))
                                 .text_color(widgets::fade(theme.muted_foreground, 0.7))
-                                .child("When"),
+                                .child(crate::i18n::meaning(0xa871_9ef2_8bc7_0f35, "When")),
                         )
                         .child(when_control),
                 )
@@ -992,25 +997,27 @@ fn keybinding_row(
         .when(row.source != "Default", |title| {
             title.child(
                 div()
-                    .h(px(18.))
-                    .px(px(5.))
-                    .rounded(px(4.))
+                    .h(dp(18.))
+                    .px(dp(5.))
+                    .rounded(dp(4.))
                     .border_1()
                     .border_color(theme.border)
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .child(if row.source == "Project" {
-                        "Project"
+                        t("Project")
                     } else {
-                        "Custom"
+                        crate::i18n::meaning(0xe0d1_04c2_adfd_66b8, "Custom")
                     }),
             )
         });
     let description: AnyElement = if row.unassigned && !dirty {
         div()
-            .child("No keyboard shortcut assigned. Click Unassigned to set one.")
+            .child(t(
+                "No keyboard shortcut assigned. Click Unassigned to set one.",
+            ))
             .into_any_element()
     } else {
         let seed = row.clone();
@@ -1026,14 +1033,14 @@ fn keybinding_row(
         div()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .h(px(24.))
+            .gap(dp(6.))
+            .h(dp(24.))
             .child(
                 div()
                     .text_xs()
-                    .line_height(px(12.))
+                    .line_height(dp(12.))
                     .text_color(widgets::fade(theme.muted_foreground, 0.7))
-                    .child("When"),
+                    .child(crate::i18n::meaning(0xa871_9ef2_8bc7_0f35, "When")),
             )
             .child(control)
             .into_any_element()
@@ -1064,7 +1071,7 @@ fn keybinding_row(
             actions.push(menu_action(
                 &id,
                 "reset",
-                "Reset to default",
+                crate::i18n::meaning(0xe373_8ef0_423d_dfe7, "Reset to default"),
                 false,
                 theme,
                 cx,
@@ -1087,7 +1094,7 @@ fn keybinding_row(
             actions.push(menu_action(
                 &id,
                 "unassign",
-                "Unassign",
+                t("Unassign"),
                 true,
                 theme,
                 cx,
@@ -1107,7 +1114,7 @@ fn keybinding_row(
             actions.push(menu_action(
                 &id,
                 "remove",
-                "Remove",
+                t("Remove"),
                 true,
                 theme,
                 cx,
@@ -1133,7 +1140,7 @@ fn keybinding_row(
         })
         .child(
             widgets::ghost_button(menu_id.clone(), None, None, 28., theme)
-                .child(icon("ellipsis", px(14.), theme.muted_foreground))
+                .child(icon("ellipsis", dp(14.), theme.muted_foreground))
                 .on_click(cx.listener({
                     let menu_id = menu_id.clone();
                     move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
@@ -1141,10 +1148,10 @@ fn keybinding_row(
         )
         .children((open && !actions.is_empty()).then(|| {
             deferred(
-                div().absolute().top(px(32.)).right_0().child(
+                div().absolute().top(dp(32.)).right_0().child(
                     menu::surface(theme)
                         .id(SharedString::from(format!("{id}-actions-popup")))
-                        .min_w(px(160.))
+                        .min_w(dp(160.))
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                         .children(actions),
                 ),
@@ -1191,10 +1198,10 @@ fn keybinding_row(
             .flex()
             .items_center()
             .gap_1()
-            .h(px(28.))
-            .px(px(6.))
-            .mr(px(-6.))
-            .rounded(px(6.))
+            .h(dp(28.))
+            .px(dp(6.))
+            .mr(dp(-6.))
+            .rounded(dp(6.))
             .border_1()
             .border_color(gpui_kit::transparent_black())
             .cursor_pointer()
@@ -1202,11 +1209,11 @@ fn keybinding_row(
             .when(row.unassigned, |pill| {
                 pill.text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("Unassigned")
+                    .child(t("Unassigned"))
             })
             .when(!row.unassigned, |pill| {
                 pill.children(
-                    key_caps(&row.key)
+                    key_parts(&row.key)
                         .into_iter()
                         .map(|cap| widgets::kbd(cap, theme)),
                 )
@@ -1235,7 +1242,7 @@ fn keybinding_row(
                         .flex_wrap()
                         .justify_end()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .children(conflict_warning(&id, &conflicts, theme))
                         .child(actions_trigger)
                         .children(save)

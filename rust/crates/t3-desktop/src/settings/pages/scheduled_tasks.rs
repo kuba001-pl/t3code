@@ -8,6 +8,8 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{Load, SettingsView};
 use crate::theme::Theme;
@@ -66,7 +68,7 @@ pub fn page(
     let new_task = widgets::ghost_button(
         "scheduled-new",
         Some("plus"),
-        Some("New task".into()),
+        Some(t("New task").into()),
         24.,
         theme,
     )
@@ -80,7 +82,7 @@ pub fn page(
         Some(Load::Failed(error)) => {
             body = body.child(widgets::group(
                 vec![
-                    Row::new("Could not load scheduled tasks")
+                    Row::new(t("Could not load scheduled tasks"))
                         .description(error.clone())
                         .render(theme),
                 ],
@@ -92,17 +94,19 @@ pub fn page(
             let tasks: Vec<Value> = all
                 .iter()
                 .filter(|task| {
-                    view.selected_project
-                        .as_deref()
-                        .is_none_or(|project| task["projectId"].as_str() == Some(project))
+                    let server = view.session.read(cx).key;
+                    let project = task["projectId"].as_str().unwrap_or_default();
+                    view.shows_project(server, project, cx)
                 })
                 .cloned()
                 .collect();
             if tasks.is_empty() && !all.is_empty() {
                 body = body.child(widgets::group(
                     vec![
-                        Row::new("No scheduled tasks")
-                            .description("No tasks match this environment and project selection.")
+                        Row::new(t("No scheduled tasks"))
+                            .description(t(
+                                "No tasks match this environment and project selection.",
+                            ))
                             .render(theme),
                     ],
                     theme,
@@ -111,7 +115,7 @@ pub fn page(
                 body = body
                     .child(widgets::group(vec![empty_state(theme)], theme))
                     .child(tiles(
-                        "Start from an example",
+                        t("Start from an example"),
                         TEMPLATES
                             .iter()
                             .enumerate()
@@ -119,9 +123,9 @@ pub fn page(
                                 template_tile(
                                     index,
                                     icon_name,
-                                    badge,
-                                    title,
-                                    description,
+                                    t(badge),
+                                    t(title),
+                                    t(description),
                                     theme,
                                     cx,
                                 )
@@ -130,11 +134,11 @@ pub fn page(
                         theme,
                     ))
                     .child(tiles(
-                        "How a run works",
+                        t("How a run works"),
                         RUN_TILES
                             .iter()
                             .map(|(icon_name, title, description)| {
-                                tile(icon_name, title, description, theme).into_any_element()
+                                tile(icon_name, t(title), t(description), theme).into_any_element()
                             })
                             .collect(),
                         theme,
@@ -153,7 +157,7 @@ pub fn page(
     vec![
         widgets::section(
             "scheduled-tasks",
-            "Scheduled tasks",
+            t("Scheduled tasks"),
             Some(new_task),
             None,
             body,
@@ -165,71 +169,38 @@ pub fn page(
 
 /// `PageEmptyState className="py-8"` with the calendar icon stack.
 fn empty_state(theme: &Theme) -> AnyElement {
-    let card = |left: f32| {
-        div()
-            .absolute()
-            .top_0()
-            .left(px(left))
-            .size(px(35.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.card)
-    };
     div()
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(28.))
+        .gap(dp(28.))
         .py_8()
-        .child(
-            div()
-                .relative()
-                .w(px(50.))
-                .h(px(36.))
-                .child(card(0.))
-                .child(card(15.))
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left(px(7.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(36.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.card)
-                        .child(icon("calendar-clock", px(18.), theme.foreground)),
-                ),
-        )
+        .child(crate::ui::empty_media("calendar-clock", theme))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(6.))
-                .max_w(px(480.))
+                .gap(dp(6.))
+                .max_w(dp(480.))
                 .text_center()
                 .child(
                     div()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child("No scheduled tasks yet"),
+                        .child(t("No scheduled tasks yet")),
                 )
                 .child(
                     div()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .text_color(theme.muted_foreground)
-                        .child(
+                        .child(t(
                             "A task runs a prompt on a schedule, in a project checkout or a new \
                              worktree, and shows up in the sidebar as a thread when it runs.",
-                        ),
+                        )),
                 ),
         )
         .into_any_element()
@@ -245,9 +216,9 @@ fn tiles(title: &'static str, tiles: Vec<AnyElement>, theme: &Theme) -> AnyEleme
             div()
                 .flex()
                 .items_center()
-                .min_h(px(28.))
+                .min_h(dp(28.))
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(title),
         )
@@ -264,7 +235,7 @@ fn tile_frame(theme: &Theme) -> gpui_kit::Div {
         .flex_1()
         .min_w_0()
         .p_3()
-        .rounded(px(12.))
+        .rounded(dp(12.))
         .border_1()
         .border_color(widgets::fade(theme.border, 0.6))
         .bg(if theme.is_dark() {
@@ -278,11 +249,11 @@ fn tile_text(description: &'static str, theme: &Theme) -> [gpui_kit::Div; 2] {
     [
         div()
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .text_color(theme.foreground),
         div()
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .text_color(theme.muted_foreground)
             .child(description),
     ]
@@ -301,7 +272,7 @@ fn tile(
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(icon(icon_name, px(14.), theme.muted_foreground))
+                .child(icon(icon_name, dp(14.), theme.muted_foreground))
                 .child(title),
         )
         .child(text)
@@ -331,21 +302,24 @@ fn template_tile(
                 .justify_between()
                 .gap_2()
                 .mb_1()
-                .child(icon(icon_name, px(14.), theme.muted_foreground))
+                .child(icon(icon_name, dp(14.), theme.muted_foreground))
                 .child(badge_label(badge, badge_fg, badge_bg)),
         )
         .child(heading.child(title))
         .child(text)
         .child(
-            div().flex().mt_auto().pt_2().ml(px(-8.)).child(
+            div().flex().mt_auto().pt_2().ml(dp(-8.)).child(
                 widgets::ghost_button(
                     SharedString::from(format!("scheduled-template-{title}")),
                     None,
-                    Some("Use template".into()),
+                    Some(t("Use template").into()),
                     24.,
                     theme,
                 )
-                .child(icon("arrow-right", px(14.), theme.muted_foreground))
+                .child(
+                    icon("arrow-right", dp(14.), theme.muted_foreground)
+                        .mx(dp(widgets::ICON_INSET)),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     super::scheduled_editor::open(this, None, Some(index), cx);
                 })),
@@ -360,12 +334,12 @@ pub(super) fn badge_label(label: impl Into<SharedString>, color: Hsla, bg: Hsla)
         .flex()
         .flex_none()
         .items_center()
-        .h(px(18.))
-        .px(px(4.))
-        .rounded(px(4.))
+        .h(dp(18.))
+        .px(dp(4.))
+        .rounded(dp(4.))
         .bg(bg)
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(color)
         .child(label.into())
@@ -402,20 +376,20 @@ fn skeleton(theme: &Theme) -> AnyElement {
                         .gap_2()
                         .flex_1()
                         .min_w_0()
-                        .child(pill(px(160.).into(), 16.))
-                        .child(pill(gpui_kit::relative(1.), 12.).max_w(px(384.)))
-                        .child(pill(px(192.).into(), 12.)),
+                        .child(pill(dp(160.).into(), 16.))
+                        .child(pill(gpui_kit::relative(1.), 12.).max_w(dp(384.)))
+                        .child(pill(dp(192.).into(), 12.)),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(pill(px(36.).into(), 20.))
+                        .child(pill(dp(36.).into(), 20.))
                         .child(
                             div()
-                                .size(px(28.))
-                                .rounded(px(8.))
+                                .size(dp(28.))
+                                .rounded(dp(8.))
                                 .bg(theme.muted.opacity(0.6)),
                         ),
                 )
@@ -485,18 +459,18 @@ pub(super) fn zone_label(time_zone: Option<&str>, run_at: Option<&str>) -> Optio
 /// `scheduleLabel`.
 fn schedule_label(schedule: &Value, zone: Option<&str>) -> String {
     match schedule["type"].as_str() {
-        Some("webhook") => "On webhook".into(),
+        Some("webhook") => t("On webhook").into(),
         Some("once") => {
             let at = schedule["runAt"].as_str().unwrap_or_default();
-            format!("Once, {}", crate::time::clock(at))
+            tr!("Once, {time}", time = crate::time::clock(at))
         }
         Some("interval") => {
             let ms = schedule["everyMs"].as_f64().unwrap_or(0.);
             let minutes = ms / 60_000.;
             if minutes.fract() == 0. {
-                format!("Every {minutes} min")
+                tr!("Every {minutes} min", minutes)
             } else {
-                format!("Every {} sec", (ms / 1000.).round())
+                tr!("Every {seconds} sec", seconds = (ms / 1000.).round())
             }
         }
         _ => {
@@ -514,13 +488,14 @@ fn schedule_label(schedule: &Value, zone: Option<&str>) -> String {
                 time = format!("{time} {zone}");
             }
             if days.is_empty() || days.len() == 7 {
-                format!("Daily at {time}")
+                tr!("Daily at {time}", time)
             } else if days == [1, 2, 3, 4, 5] {
-                format!("Weekdays at {time}")
+                tr!("Weekdays at {time}", time)
             } else {
-                const SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-                let days: Vec<&str> = days.iter().map(|day| SHORT[*day as usize]).collect();
-                format!("{} at {time}", days.join(", "))
+                let days: Vec<&str> = (days.iter())
+                    .map(|day| crate::i18n::short_weekday(*day as usize))
+                    .collect();
+                tr!("{days} at {time}", days = days.join(", "), time)
             }
         }
     }
@@ -529,7 +504,7 @@ fn schedule_label(schedule: &Value, zone: Option<&str>) -> String {
 /// `scheduledRelativeLabel` for a future run.
 fn next_run_label(iso: &str) -> String {
     let Some(at) = crate::time::parse_iso_ms(iso) else {
-        return "Not scheduled".into();
+        return t("Not scheduled").into();
     };
     let diff = at - crate::time::now_ms();
     if diff <= 0 {
@@ -537,16 +512,16 @@ fn next_run_label(iso: &str) -> String {
     }
     let minutes = (diff as f64 / 60_000.).ceil() as i64;
     if minutes < 2 {
-        return "in under a minute".into();
+        return t("in under a minute").into();
     }
     if minutes < 60 {
-        return format!("in {minutes}m");
+        return tr!("in {minutes}m", minutes);
     }
     let hours = (minutes as f64 / 60.).round() as i64;
     if hours < 24 {
-        return format!("in {hours}h");
+        return tr!("in {hours}h", hours);
     }
-    format!("in {}d", (hours as f64 / 24.).round() as i64)
+    tr!("in {days}d", days = (hours as f64 / 24.).round() as i64)
 }
 
 /// `taskScheduleLine`: when the task runs, on one line.
@@ -556,9 +531,12 @@ pub fn schedule_line(task: &Value, zone: Option<&str>) -> String {
     if let Some(policy) = task["blockedByPolicy"].as_str() {
         format!("{schedule} · {policy}")
     } else if task["enabled"] != true {
-        format!("{schedule} · paused")
+        format!("{schedule} · {}", t("paused"))
     } else if let Some(next) = task["nextRunAt"].as_str() {
-        format!("{schedule} · next {}", next_run_label(next))
+        format!(
+            "{schedule} · {}",
+            tr!("next {time}", time = next_run_label(next))
+        )
     } else {
         schedule
     }
@@ -593,7 +571,7 @@ fn act(
                         crate::toast::show(
                             crate::toast::Toast::new(
                                 crate::toast::Kind::Error,
-                                "Could not update scheduled task",
+                                t("Could not update scheduled task"),
                             )
                             .description(error),
                             cx,
@@ -629,13 +607,13 @@ fn task_row(
     let state = if let Some(policy) = task["blockedByPolicy"].as_str() {
         policy.to_owned()
     } else if !enabled {
-        "Paused".into()
+        crate::i18n::meaning(0x93ef_e2d3_1392_f93f, "Paused").into()
     } else if webhook {
-        "Listening".into()
+        t("Listening").into()
     } else if let Some(next) = task["nextRunAt"].as_str() {
-        format!("Next run {}", next_run_label(next))
+        tr!("Next run {}", _ = next_run_label(next))
     } else {
-        "Not scheduled".into()
+        t("Not scheduled").into()
     };
     let last = task["lastRunStatus"].as_str().unwrap_or("never");
     let success: Hsla = rgb(0x00_bc_7d).into();
@@ -643,12 +621,20 @@ fn task_row(
     let tint = if theme.is_dark() { 0.16 } else { 0.08 };
     let status_badge = match last {
         "failed" => Some((
-            "Failed",
+            crate::i18n::meaning(0x3151_fa57_7f0a_6433, "Failed"),
             theme.error_foreground,
             theme.destructive.opacity(tint),
         )),
-        "succeeded" => Some(("Succeeded", theme.success_foreground, success.opacity(tint))),
-        "running" => Some(("Running", theme.info_foreground, info.opacity(tint))),
+        "succeeded" => Some((
+            t("Succeeded"),
+            theme.success_foreground,
+            success.opacity(tint),
+        )),
+        "running" => Some((
+            crate::i18n::meaning(0xfc52_382a_95ac_165d, "Running"),
+            theme.info_foreground,
+            info.opacity(tint),
+        )),
         _ => None,
     };
     let status = div()
@@ -675,63 +661,75 @@ fn task_row(
     let item = |key: &str, icon_name: &'static str, label: &'static str| {
         widgets::menu_item(
             SharedString::from(format!("scheduled-{key}-{id}")),
-            Some(icon(icon_name, px(16.), theme.foreground.opacity(0.8)).into_any_element()),
+            Some(icon(icon_name, dp(16.), theme.foreground.opacity(0.8)).into_any_element()),
             label,
             false,
             false,
             theme,
         )
-        .h(px(28.))
+        .h(dp(28.))
     };
     let popup = open.then(|| {
         let (run_id, delete_id) = (id.clone(), id.clone());
         let delete_title = title.clone();
         deferred(
-            div().absolute().top(px(32.)).right_0().child(
+            div().absolute().top(dp(32.)).right_0().child(
                 crate::menu::surface(theme)
                     .id(SharedString::from(format!("scheduled-popup-{id}")))
-                    .min_w(px(160.))
+                    .min_w(dp(160.))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
-                    .child(item("edit", "pencil", "Edit").on_click(cx.listener({
-                        let task = task.clone();
-                        move |this, _, _, cx| {
-                            this.open_menu = None;
-                            super::scheduled_editor::open(this, Some(task.clone()), None, cx);
-                        }
-                    })))
+                    .child(
+                        item(
+                            "edit",
+                            "pencil",
+                            crate::i18n::meaning(0xb0d6_a54d_a63a_a886, "Edit"),
+                        )
+                        .on_click(cx.listener({
+                            let task = task.clone();
+                            move |this, _, _, cx| {
+                                this.open_menu = None;
+                                super::scheduled_editor::open(this, Some(task.clone()), None, cx);
+                            }
+                        })),
+                    )
                     .when(!webhook, |menu| {
-                        menu.child(item("run", "play", "Run now").on_click(cx.listener(
+                        menu.child(item("run", "play", t("Run now")).on_click(cx.listener(
                             move |this, _, _, cx| {
                                 act(this, "scheduledTasks.runNow", json!({ "id": run_id }), cx);
                             },
                         )))
                     })
                     .when(webhook, |menu| {
-                        menu.child(
-                            item("deliveries", "inbox", "Deliveries").on_click(cx.listener({
+                        menu.child(item("deliveries", "inbox", t("Deliveries")).on_click(
+                            cx.listener({
                                 let task = task.clone();
                                 move |this, _, _, cx| {
                                     this.open_menu = None;
                                     super::scheduled_deliveries::open(this, task.clone(), cx);
                                 }
-                            })),
-                        )
+                            }),
+                        ))
                     })
                     .child(div().mx_1().my_1().h(px(1.)).bg(theme.border))
-                    .child(item("delete", "trash-2", "Delete").on_click(cx.listener(
-                        move |this, _, _, cx| {
+                    .child(
+                        item(
+                            "delete",
+                            "trash-2",
+                            crate::i18n::meaning(0xfdf2_73ca_647a_967f, "Delete"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_menu = None;
                             let id = delete_id.clone();
                             this.confirm(
-                                format!("Delete \"{delete_title}\"?"),
-                                "This cannot be undone.",
+                                tr!("Delete \"{title}\"?", title = delete_title),
+                                t("This cannot be undone."),
                                 move |this, cx| {
                                     act(this, "scheduledTasks.delete", json!({ "id": id }), cx);
                                 },
                                 cx,
                             );
-                        },
-                    ))),
+                        })),
+                    ),
             ),
         )
         .with_priority(1)
@@ -778,6 +776,7 @@ fn task_row(
         .description_element(
             div()
                 .line_clamp(2)
+                .text_ellipsis()
                 .child(task["prompt"].as_str().unwrap_or_default().to_owned()),
         )
         .status(status)

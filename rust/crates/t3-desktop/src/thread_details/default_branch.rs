@@ -10,6 +10,7 @@ use super::ThreadDetails;
 use super::git::{Pending, Run};
 use super::git_logic;
 use crate::dialog::{self, Dismissed};
+use crate::i18n::t;
 use crate::ui::theme;
 
 pub struct DefaultBranchDialog {
@@ -67,7 +68,7 @@ impl Render for DefaultBranchDialog {
         let footer = dialog::bare_footer()
             .flex_wrap()
             .child(
-                dialog::outline_button(true, "default-branch-abort", "Abort", abort, &theme)
+                dialog::outline_button(true, "default-branch-abort", t("Abort"), abort, &theme)
                     .mr_auto()
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(Dismissed))),
             )
@@ -78,7 +79,7 @@ impl Render for DefaultBranchDialog {
             .child(
                 dialog::submit_button(
                     true,
-                    "Check out feature branch & continue",
+                    t("Check out feature branch & continue"),
                     blocked.is_some(),
                     feature,
                     &theme,

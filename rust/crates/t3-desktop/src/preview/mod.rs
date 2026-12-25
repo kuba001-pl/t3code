@@ -3,15 +3,21 @@
 //! broken or hostile file costs its own preview and never the app.
 
 mod archive;
+pub mod audio;
 mod book;
 pub mod diagram;
 mod document;
 mod font;
 mod notebook;
+mod pages;
 mod pdf;
 mod picture;
+mod player;
 mod sheets;
 mod sqlite;
+mod stretch;
+mod text_layer;
+mod workbook;
 mod worker;
 
 use std::cell::Cell;
@@ -33,11 +39,13 @@ use t3_preview::protocol::{Failure, Kind, Reply, Request};
 use url::Url;
 
 use crate::attachments::size_label;
+use crate::i18n::{known, t};
 use crate::menu;
+use crate::prefs::dp;
 use crate::settings::widgets::{
     field, focus_ring, outline_button, select_item, select_row_fill, select_trigger,
 };
-use crate::theme::{RADIUS, Theme};
+use crate::theme::{Theme, radius};
 use crate::ui::{icon, theme};
 pub use worker::ARGUMENT;
 use worker::{Answered, OPEN_TIME, Stopped, Worker};
@@ -74,9 +82,16 @@ pub fn kind_of(name: &str, mime: Option<&str>) -> Option<Kind> {
         "sqlite" | "sqlite3" | "db" => Some(Kind::Sqlite),
         "odt" | "ods" | "odp" | "rtf" => Some(Kind::Document),
         "epub" => Some(Kind::Epub),
+        "docx" | "xlsx" | "pptx" => Some(Kind::Office),
+        "aac" | "flac" | "m4a" | "mp3" | "oga" | "ogg" | "opus" | "wav" => Some(Kind::Sound),
         _ => None,
     };
-    if generic || matches!(named, Some(Kind::Notebook | Kind::Document | Kind::Epub)) {
+    if generic
+        || matches!(
+            named,
+            Some(Kind::Notebook | Kind::Document | Kind::Epub | Kind::Office)
+        )
+    {
         return named;
     }
     match mime.as_str() {
@@ -93,6 +108,12 @@ pub fn kind_of(name: &str, mime: Option<&str>) -> Option<Kind> {
         | "application/x-compressed-tar" => Some(Kind::Archive),
         "application/epub+zip" => Some(Kind::Epub),
         "application/x-ipynb+json" => Some(Kind::Notebook),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        | "application/vnd.openxmlformats-officedocument.presentationml.presentation" => {
+            Some(Kind::Office)
+        }
+        mime if mime.starts_with("audio/") && mime != "audio/aiff" => Some(Kind::Sound),
         mime if mime.starts_with("font/") => Some(Kind::Font),
         mime if mime.starts_with("image/") => Some(Kind::Image),
         _ if extension == "otf" => Some(Kind::Font),
@@ -105,28 +126,7 @@ pub fn kind_of(name: &str, mime: Option<&str>) -> Option<Kind> {
 pub fn unsupported(name: &str) -> bool {
     matches!(
         extension(name).as_str(),
-        "mp3"
-            | "wav"
-            | "ogg"
-            | "oga"
-            | "flac"
-            | "aac"
-            | "m4a"
-            | "opus"
-            | "aiff"
-            | "aif"
-            | "weba"
-            | "mp4"
-            | "m4v"
-            | "mov"
-            | "webm"
-            | "mkv"
-            | "avi"
-            | "ogv"
-            | "docx"
-            | "xlsx"
-            | "pptx"
-            | "dmg"
+        "aiff" | "aif" | "weba" | "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "ogv" | "dmg"
     )
 }
 
@@ -201,6 +201,8 @@ pub async fn read_asset(
 enum Body {
     Picture(Entity<picture::PictureView>),
     Pdf(Entity<pdf::PdfView>),
+    Pages(Entity<pages::PagesView>),
+    Workbook(Entity<workbook::WorkbookView>),
     Notebook(Entity<notebook::NotebookView>),
     Archive(Entity<archive::ArchiveView>),
     Sqlite(Entity<sqlite::SqliteView>),
@@ -208,6 +210,7 @@ enum Body {
     Document(Entity<document::DocumentView>),
     Sheets(Entity<sheets::SheetsView>),
     Book(Entity<book::BookView>),
+    Sound(Entity<audio::AudioView>),
 }
 
 enum State {
@@ -276,6 +279,11 @@ impl DocumentPreview {
                 }
             };
             let size = bytes.len() as u64;
+            if kind == Kind::Sound {
+                let sound = player::Sound::open(name, bytes).await;
+                let _ = this.update(cx, |this, cx| this.sounded(sound, cx));
+                return;
+            }
             let answer = worker
                 .ask(Request::Open { kind, name }, bytes, OPEN_TIME)
                 .await;
@@ -289,18 +297,20 @@ impl DocumentPreview {
 
     fn unread(&mut self, error: &ReadError, cx: &mut Context<Self>) {
         let (message, too_large) = match (error, self.source.kind) {
-            (ReadError::TooLarge(_), Kind::Font) => (Failure::FontTooLarge.text(), None),
-            (ReadError::TooLarge(size), _) => {
-                ("This file is too large to preview.".to_owned(), Some(*size))
-            }
+            (ReadError::TooLarge(_), Kind::Font) => (explained(&Failure::FontTooLarge), None),
+            (ReadError::TooLarge(size), _) => (
+                t("This file is too large to preview.").to_owned(),
+                Some(*size),
+            ),
             (ReadError::Unavailable, _) if let Some(message) = self.source.unavailable => {
                 (message.to_owned(), None)
             }
-            (ReadError::Unavailable, Kind::Image) => ("Unable to load image.".to_owned(), None),
+            (ReadError::Unavailable, Kind::Sound) => (t("Unable to load audio.").to_owned(), None),
+            (ReadError::Unavailable, Kind::Image) => (t("Unable to load image.").to_owned(), None),
             (ReadError::Unavailable, Kind::Font) => {
-                ("The font could not be loaded.".to_owned(), None)
+                (t("The font could not be loaded.").to_owned(), None)
             }
-            (ReadError::Unavailable, _) => ("This file is unavailable.".to_owned(), None),
+            (ReadError::Unavailable, _) => (t("This file is unavailable.").to_owned(), None),
         };
         self.state = State::Failed { message, too_large };
         self.worker = None;
@@ -356,6 +366,20 @@ impl DocumentPreview {
                 .detach();
                 Body::Pdf(view)
             }
+            Ok((Reply::Office { slides, pages }, _)) => {
+                let view = cx.new(|cx| pages::PagesView::new(slides, pages, worker, cx));
+                cx.subscribe(&view, |this, _, pdf::Failed(message): &pdf::Failed, cx| {
+                    this.failed(message.clone(), cx);
+                })
+                .detach();
+                Body::Pages(view)
+            }
+            Ok((Reply::Workbook { tabs, grid }, _)) => {
+                let source = self.source.clone();
+                Body::Workbook(
+                    cx.new(|cx| workbook::WorkbookView::new(source, tabs, grid, worker, cx)),
+                )
+            }
             Ok((Reply::Notebook(notebook), _)) => {
                 self.worker = None;
                 Body::Notebook(cx.new(|cx| notebook::NotebookView::new(key, notebook, size, cx)))
@@ -382,10 +406,26 @@ impl DocumentPreview {
             Ok((Reply::Ready, _)) if self.source.kind == Kind::Font => {
                 Body::Font(cx.new(|cx| font::FontView::new(worker, cx)))
             }
-            Ok(_) => return self.failed(Failure::PreviewFailed.text(), cx),
+            Ok(_) => return self.failed(explained(&Failure::PreviewFailed), cx),
             Err(stopped) => return self.failed(stopped_text(stopped, self.source.kind), cx),
         };
         self.state = State::Shown(body);
+        cx.notify();
+    }
+
+    fn sounded(&mut self, sound: Option<(player::Sound, Rc<Worker>)>, cx: &mut Context<Self>) {
+        let unable = t("Unable to load audio.");
+        let Some((sound, worker)) = sound else {
+            return self.failed(unable.into(), cx);
+        };
+        self.worker = None;
+        let save = self.source.save.clone();
+        let view = cx.new(|cx| audio::AudioView::new(sound, worker, save, cx));
+        cx.subscribe(&view, move |this, _, _: &player::Failed, cx| {
+            this.failed(unable.into(), cx);
+        })
+        .detach();
+        self.state = State::Shown(Body::Sound(view));
         cx.notify();
     }
 
@@ -396,9 +436,9 @@ impl DocumentPreview {
             "heic" | "heif" | "tif" | "tiff"
         );
         if self.source.kind == Kind::Image && !named && *failure != Failure::ImageTooLarge {
-            return "Unable to load image.".into();
+            return t("Unable to load image.").into();
         }
-        failure.text()
+        explained(failure)
     }
 
     fn failed(&mut self, message: String, cx: &mut Context<Self>) {
@@ -457,22 +497,22 @@ impl DocumentPreview {
             .justify_center()
             .gap_3()
             .p_4()
-            .child(div().text_sm().line_height(px(20.)).child(if incorrect {
-                "Incorrect password. Try again."
+            .child(div().text_sm().line_height(dp(20.)).child(if incorrect {
+                t("Incorrect password. Try again.")
             } else {
-                "This file requires a password."
+                t("This file requires a password.")
             }))
             .child(
                 div()
                     .flex()
                     .w_full()
-                    .max_w(px(320.))
+                    .max_w(dp(320.))
                     .gap_2()
                     .child(box_.child(Input::new(&input).appearance(false).px_0()))
                     .child(
                         crate::ui::button(
                             "preview-unlock",
-                            "Unlock",
+                            t("Unlock"),
                             crate::ui::ButtonKind::Primary,
                             theme,
                         )
@@ -493,15 +533,18 @@ impl DocumentPreview {
         cx: &Context<Self>,
     ) -> AnyElement {
         if self.source.kind == Kind::Font {
-            let detail = format!("{message} Save it to open in another app.");
+            let detail = tr!("{error} Save it to open in another app.", error = message);
             return no_preview(detail, theme).into_any_element();
         }
         let is_document = matches!(
             self.source.kind,
-            Kind::Document | Kind::Notebook | Kind::Epub
+            Kind::Document | Kind::Notebook | Kind::Epub | Kind::Office
         );
         if is_document && too_large.is_none() {
-            let detail = format!("{message} Save it or open it in another app.");
+            let detail = tr!(
+                "{error} Save it or open it in another app.",
+                error = message
+            );
             return no_preview(detail, theme).into_any_element();
         }
         let size = too_large.flatten().filter(|size| *size > 0);
@@ -510,12 +553,16 @@ impl DocumentPreview {
         failure_text(message.to_owned(), theme)
             .children(size.filter(|_| anyway).map(|size| {
                 div()
-                    .mt(px(-8.))
+                    .mt(dp(-8.))
                     .text_color(theme.muted_foreground)
                     .child(size_label(size))
             }))
             .when(anyway || retry, |view| {
-                let label = if anyway { "Load anyway" } else { "Try again" };
+                let label = if anyway {
+                    t("Load anyway")
+                } else {
+                    t("Try again")
+                };
                 view.child(
                     outline_button("preview-again", None, label, true, theme).on_click(
                         cx.listener(move |this, _, _, cx| {
@@ -541,6 +588,8 @@ impl Render for DocumentPreview {
             State::Shown(body) => match body {
                 Body::Picture(view) => view.clone().into_any_element(),
                 Body::Pdf(view) => view.clone().into_any_element(),
+                Body::Pages(view) => view.clone().into_any_element(),
+                Body::Workbook(view) => view.clone().into_any_element(),
                 Body::Notebook(view) => view.clone().into_any_element(),
                 Body::Archive(view) => view.clone().into_any_element(),
                 Body::Sqlite(view) => view.clone().into_any_element(),
@@ -548,6 +597,7 @@ impl Render for DocumentPreview {
                 Body::Document(view) => view.clone().into_any_element(),
                 Body::Sheets(view) => view.clone().into_any_element(),
                 Body::Book(view) => view.clone().into_any_element(),
+                Body::Sound(view) => view.clone().into_any_element(),
             },
         };
         div()
@@ -562,19 +612,26 @@ impl Render for DocumentPreview {
     }
 }
 
+/// What the web says about a failure, in the reader's language.
+fn explained(failure: &Failure) -> String {
+    let text = failure.text();
+    known(&text).map_or(text, str::to_owned)
+}
+
 fn stopped_text(stopped: Stopped, kind: Kind) -> String {
     match (stopped, kind) {
-        (Stopped::Ended, Kind::Image) => "Unable to load image.",
-        (Stopped::Ended, Kind::Pdf) => "Unable to open PDF.",
-        (Stopped::Ended, Kind::Font) => "The font is damaged or unsupported.",
-        (Stopped::Ended, _) => "Could not preview this file.",
-        (Stopped::TooSlow, Kind::Image) => "This image took too long to decode.",
-        (Stopped::TooSlow, Kind::Pdf) => "This PDF took too long to load. Try again.",
-        (Stopped::TooSlow, Kind::Font) => "The font took too long to load.",
-        (Stopped::TooSlow, Kind::Document | Kind::Notebook | Kind::Epub) => {
-            "This document took too long to preview. Open it in another app."
+        (Stopped::Ended, Kind::Image) => t("Unable to load image."),
+        (Stopped::Ended, Kind::Pdf) => t("Unable to open PDF."),
+        (Stopped::Ended, Kind::Font) => t("The font is damaged or unsupported."),
+        (Stopped::Ended, Kind::Office) => t("Could not render this Office document."),
+        (Stopped::Ended, _) => t("Could not preview this file."),
+        (Stopped::TooSlow, Kind::Image) => t("This image took too long to decode."),
+        (Stopped::TooSlow, Kind::Pdf) => t("This PDF took too long to load. Try again."),
+        (Stopped::TooSlow, Kind::Font) => t("The font took too long to load."),
+        (Stopped::TooSlow, Kind::Document | Kind::Notebook | Kind::Epub | Kind::Office) => {
+            t("This document took too long to preview. Open it in another app.")
         }
-        (Stopped::TooSlow, _) => "This file took too long to preview. Close it and try again.",
+        (Stopped::TooSlow, _) => t("This file took too long to preview. Close it and try again."),
     }
     .into()
 }
@@ -596,7 +653,7 @@ pub fn loading(theme: &Theme) -> Div {
         .min_h_0()
         .items_center()
         .justify_center()
-        .child(icon("loader-circle", px(24.), theme.muted_foreground))
+        .child(icon("loader-circle", dp(24.), theme.muted_foreground))
 }
 
 /// The message of `FileSurfaceFailure`.
@@ -612,7 +669,7 @@ fn failure_text(message: String, theme: &Theme) -> Div {
         .px_6()
         .text_center()
         .text_xs()
-        .line_height(px(19.5))
+        .line_height(dp(19.5))
         .child(div().text_color(theme.destructive).child(message))
 }
 
@@ -630,16 +687,16 @@ fn no_preview(detail: String, theme: &Theme) -> Div {
         .child(
             div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(theme.foreground)
-                .child("No preview for this file"),
+                .child(t("No preview for this file")),
         )
         .child(
             div()
-                .max_w(px(384.))
+                .max_w(dp(384.))
                 .text_xs()
-                .line_height(px(19.5))
+                .line_height(dp(19.5))
                 .text_color(theme.muted_foreground)
                 .child(detail),
         )
@@ -650,14 +707,14 @@ pub fn unsupported_view(name: &str, theme: &Theme) -> Div {
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let what = match name.rsplit_once('.') {
         Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
-            format!("{extension} files")
+            tr!(
+                "Save it to open in an app that supports {} files.",
+                _ = extension
+            )
         }
-        _ => "this format".to_owned(),
+        _ => t("Save it to open in an app that supports this format.").to_owned(),
     };
-    no_preview(
-        format!("Save it to open in an app that supports {what}."),
-        theme,
-    )
+    no_preview(what, theme)
 }
 
 /// `FileSurfaceNotice`.
@@ -666,14 +723,36 @@ fn notice(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
         .flex_none()
         .px_3()
-        .py(px(6.))
+        .py(dp(6.))
         .border_b_1()
         .border_color(theme.warning.opacity(0.2))
         .bg(theme.warning.opacity(surface))
-        .text_size(px(11.))
-        .line_height(px(16.))
+        .text_size(dp(11.))
+        .line_height(dp(16.))
         .text_color(theme.warning_foreground)
         .child(text.into())
+}
+
+/// `FILE_SURFACE_SUBHEADER_CLASS` in the panel: lower than a toolbar, without its line.
+fn subheader(bar: Div) -> Div {
+    bar.h(dp(28.))
+        .mb(dp(12.))
+        .border_color(gpui_kit::transparent_black())
+}
+
+/// The subheader with what a document holds.
+fn details(theme: &Theme) -> Div {
+    subheader(div())
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .border_b_1()
+        .bg(theme.background)
+        .text_xs()
+        .line_height(dp(16.))
+        .text_color(theme.muted_foreground)
 }
 
 /// A `FileSurfaceAction` that can be off.
@@ -699,11 +778,11 @@ fn scroll_key(event: &KeyDownEvent, handle: &ScrollHandle) -> bool {
         return false;
     }
     let (max, page) = (handle.max_offset().y, handle.bounds().size.height);
-    let page = (page * 0.875).max(page - px(40.));
+    let page = (page * 0.875).max(page - dp(40.));
     let at = -handle.offset().y;
     let next = match event.keystroke.key.as_str() {
-        "down" => at + px(40.),
-        "up" => at - px(40.),
+        "down" => at + dp(40.),
+        "up" => at - dp(40.),
         "pagedown" => at + page,
         "pageup" => at - page,
         "space" if modifiers.shift => at - page,
@@ -723,10 +802,10 @@ fn scroll_list(event: &KeyDownEvent, list: &ListState) -> bool {
         return false;
     }
     let page = list.viewport_bounds().size.height;
-    let page = (page * 0.875).max(page - px(40.));
+    let page = (page * 0.875).max(page - dp(40.));
     let by = match event.keystroke.key.as_str() {
-        "down" => px(40.),
-        "up" => px(-40.),
+        "down" => dp(40.),
+        "up" => dp(-40.),
         "pagedown" => page,
         "pageup" => -page,
         "space" if modifiers.shift => -page,
@@ -767,12 +846,12 @@ fn pager<V: 'static>(
         .flex_none()
         .items_center()
         .gap_2()
-        .h(px(40.))
+        .h(dp(40.))
         .px_3()
         .border_b_1()
         .border_color(border(theme))
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .child(button("pager-back", "chevron-left", back, can_go_back, -1))
         .child(middle)
         .child(button("pager-next", "chevron-right", next, can_go_on, 1))
@@ -796,10 +875,10 @@ fn picker<V: 'static>(
     let shown = rows.is_some();
     let trigger = select_trigger(id, None, name, 0., theme)
         .w_full()
-        .min_w(px(144.))
-        .h(px(24.))
+        .min_w(dp(144.))
+        .h(dp(24.))
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         // A press on the trigger closes the open list before its click arrives.
         .on_mouse_down(MouseButton::Left, move |_, _, _| SHOWN.set(shown))
         .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
@@ -832,7 +911,7 @@ fn picker<V: 'static>(
                         .starts_at(at)
                         .w_full()
                         .on_mouse_down_out(cx.listener(move |this, _, _, cx| open(this, false, cx)))
-                        .max_h(px(320.))
+                        .max_h(dp(320.))
                         .overflow_y_scroll()
                         .children(rows),
                 ),
@@ -868,7 +947,12 @@ fn border(theme: &Theme) -> gpui_kit::Hsla {
 
 fn plural(count: usize, one: &str, many: &str) -> String {
     let count_text = crate::locale::number(count);
-    format!("{count_text} {}", if count == 1 { one } else { many })
+    crate::i18n::counted_as(
+        count,
+        &count_text,
+        &format!("{{n}} {one}"),
+        &format!("{{n}} {many}"),
+    )
 }
 
 /// Straight BGRA pixels as a texture.
@@ -900,10 +984,10 @@ pub fn find_field(input: &Entity<InputState>, theme: &Theme) -> Div {
         .flex()
         .items_center()
         .gap_1()
-        .h(px(36.))
-        .pl(px(10.))
-        .pr(px(6.))
-        .rounded(RADIUS)
+        .h(dp(36.))
+        .pl(dp(10.))
+        .pr(dp(6.))
+        .rounded(radius())
         .border_1()
         .border_color(theme.input)
         .bg(theme.popover)

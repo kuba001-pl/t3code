@@ -3,9 +3,8 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext as _, Context, Div, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
-    px,
 };
 use serde_json::{Value, json};
 use t3_client::t3_protocol::shell::ServerKey;
@@ -13,10 +12,13 @@ use t3_client::{ConnectionStatus, FailureReason};
 
 use super::{dialogs, wizard};
 use crate::environments::{self, route_label};
+use crate::i18n::t;
 use crate::menu::{self, HasSubmenus, Submenus};
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::session::diagnosis::{Diagnosis, Hop};
 use crate::session::machine::{MACHINE_KINDS, Machine, kind_icon};
+use crate::session::server_update::{Offer, Stage, Update, server_label};
 use crate::settings::SettingsView;
 use crate::settings::widgets;
 use crate::theme::Theme;
@@ -54,11 +56,11 @@ pub fn render(
         super::environments_map::render(view, theme, window, cx)
     };
     if list && content.is_empty() {
-        let description = "Click “Add environment” to pair another environment.";
+        let description = t("Click “Add environment” to pair another environment.");
         content.push(
             widgets::empty(
                 "chevrons-left-right-ellipsis",
-                "No saved remote environments",
+                t("No saved remote environments"),
                 Some(description.into()),
                 None,
                 theme,
@@ -69,7 +71,7 @@ pub fn render(
     let machines = div()
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(dp(10.))
         .child(header(list, theme, cx))
         .child(widgets::group(content, theme))
         .into_any_element();
@@ -77,6 +79,7 @@ pub fn render(
     if list {
         sections.extend(super::links::sections(view, theme, cx));
     }
+    sections.extend(super::balancing::sections(view, theme, cx));
     sections
 }
 
@@ -87,11 +90,11 @@ fn header(list: bool, theme: &Theme, cx: &Context<SettingsView>) -> Div {
             .id(text)
             .flex()
             .items_center()
-            .h(px(24.))
-            .px(px(10.))
-            .rounded(px(6.))
+            .h(dp(24.))
+            .px(dp(11.))
+            .rounded(dp(6.))
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .font_weight(FontWeight::MEDIUM)
             .cursor_pointer()
             .when(active, |toggle| {
@@ -113,18 +116,18 @@ fn header(list: bool, theme: &Theme, cx: &Context<SettingsView>) -> Div {
     };
     let title = div()
         .text_base()
-        .line_height(px(24.))
+        .line_height(dp(24.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.foreground)
-        .child("Environments");
+        .child(t("Environments"));
     let views = div()
         .flex()
-        .gap(px(2.))
-        .p(px(2.))
-        .rounded(px(8.))
+        .gap(dp(2.))
+        .p(dp(2.))
+        .rounded(dp(8.))
         .bg(widgets::fade(theme.input, 0.4))
-        .child(toggle("Map", false))
-        .child(toggle("List", true));
+        .child(toggle(t("Map"), false))
+        .child(toggle(t("List"), true));
     div()
         .flex()
         .items_center()
@@ -139,14 +142,8 @@ fn header(list: bool, theme: &Theme, cx: &Context<SettingsView>) -> Div {
                 .child(views),
         )
         .child(
-            widgets::ghost_muted_button(
-                "add-environment",
-                Some("plus"),
-                Some("Add environment".into()),
-                24.,
-                theme,
-            )
-            .on_click(cx.listener(|this, _, _, cx| open_add(this, None, cx))),
+            widgets::ghost_muted_small("add-environment", "plus", t("Add environment"), theme)
+                .on_click(cx.listener(|this, _, _, cx| open_add(this, None, cx))),
         )
 }
 
@@ -170,8 +167,8 @@ pub(super) fn plain_row(machine: &Machine, theme: &Theme) -> AnyElement {
         .items_center()
         .gap_3()
         .px_4()
-        .py(px(10.))
-        .child(icon(machine.icon(), px(16.), theme.muted_foreground))
+        .py(dp(10.))
+        .child(icon(machine.icon(), dp(16.), theme.muted_foreground))
         .child(
             div()
                 .flex_1()
@@ -180,7 +177,7 @@ pub(super) fn plain_row(machine: &Machine, theme: &Theme) -> AnyElement {
                     div()
                         .truncate()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .child(machine.saved.label.clone()),
@@ -189,7 +186,7 @@ pub(super) fn plain_row(machine: &Machine, theme: &Theme) -> AnyElement {
                     div()
                         .truncate()
                         .text_xs()
-                        .line_height(px(16.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
                         .child(parts.join(" · ")),
                 ),
@@ -206,10 +203,10 @@ fn rows(view: &mut SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) 
     let heading = |text: &'static str| {
         div()
             .px_4()
-            .py(px(6.))
+            .py(dp(6.))
             .bg(widgets::fade(theme.muted, 0.2))
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.muted_foreground)
             .child(text)
@@ -218,10 +215,10 @@ fn rows(view: &mut SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) 
     let mut rows = Vec::new();
     for (index, (key, pinned)) in listed.iter().enumerate() {
         if *pinned && index == 0 {
-            rows.push(heading("Pinned"));
+            rows.push(heading(t("Pinned")));
         }
         if !pinned && index > 0 && listed[index - 1].1 {
-            rows.push(heading("Other environments"));
+            rows.push(heading(t("Other environments")));
         }
         rows.push(row(view, *key, theme, cx));
     }
@@ -231,56 +228,64 @@ fn rows(view: &mut SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) 
 /// `savedBackendStatus`: the word after the address, and whether it is an error.
 pub(super) fn status(machine: &Machine) -> (String, bool) {
     if !machine.saved.enabled {
-        return ("Off".into(), false);
+        return (
+            crate::i18n::meaning(0x61f6_d6b3_d547_0ca7, "Off").into(),
+            false,
+        );
     }
     match &machine.status {
-        ConnectionStatus::Connected { .. } => ("Connected".into(), false),
-        ConnectionStatus::Connecting => ("Connecting".into(), false),
+        ConnectionStatus::Connected { .. } => (t("Connected").into(), false),
+        ConnectionStatus::Connecting => (t("Connecting").into(), false),
         ConnectionStatus::Reconnecting {
             failure: Some(error),
             ..
-        } => (format!("Reconnecting: {}", error.detail), true),
-        ConnectionStatus::Reconnecting { .. } => ("Reconnecting".into(), true),
+        } => (tr!("Reconnecting: {error}", error = error.detail), true),
+        ConnectionStatus::Reconnecting { .. } => (t("Reconnecting").into(), true),
         ConnectionStatus::Blocked(error) if error.reason == FailureReason::Unsupported => {
-            ("Client not supported".into(), false)
+            (t("Client not supported").into(), false)
         }
-        ConnectionStatus::Blocked(error) => (format!("Connection failed: {}", error.detail), true),
-        ConnectionStatus::Closed => ("Not connected".into(), false),
+        ConnectionStatus::Blocked(error) => (
+            tr!("Connection failed: {error}", error = error.detail),
+            true,
+        ),
+        ConnectionStatus::Closed => (t("Not connected").into(), false),
     }
 }
 
 /// `connectionStatusText`, the status's tooltip.
 pub(super) fn status_hint(machine: &Machine) -> String {
     if !machine.saved.enabled {
-        return "Switched off".into();
+        return crate::i18n::meaning(0x5e0d_a5ab_b10c_02b6, "Switched off").into();
     }
     match &machine.status {
-        ConnectionStatus::Connected { .. } => "Connected".into(),
-        ConnectionStatus::Connecting => "Connecting...".into(),
+        ConnectionStatus::Connected { .. } => t("Connected").into(),
+        ConnectionStatus::Connecting => t("Connecting...").into(),
         ConnectionStatus::Reconnecting {
             failure: Some(error),
             ..
-        } => format!(
-            "Failed to connect. Reconnecting... Reason: {}",
-            error.detail
+        } => tr!(
+            "Failed to connect. Reconnecting... Reason: {error}",
+            error = error.detail
         ),
-        ConnectionStatus::Reconnecting { .. } => "Reconnecting...".into(),
+        ConnectionStatus::Reconnecting { .. } => t("Reconnecting...").into(),
         ConnectionStatus::Blocked(error) if error.reason == FailureReason::Unsupported => {
             error.detail.clone()
         }
-        ConnectionStatus::Blocked(error) => format!("Connection failed. Reason: {}", error.detail),
-        ConnectionStatus::Closed => "Available".into(),
+        ConnectionStatus::Blocked(error) => {
+            tr!("Connection failed. Reason: {error}", error = error.detail)
+        }
+        ConnectionStatus::Closed => t("Available").into(),
     }
 }
 
 /// `environmentTransportLabel`.
-fn transport(machine: &Machine) -> String {
+pub(super) fn transport(machine: &Machine) -> String {
     let routes = &machine.saved.routes;
     match (machine.route_in_use(), routes.as_slice()) {
-        (Some(used), [_, _, ..]) => format!("via {}", route_label(used.as_str())),
+        (Some(used), [_, _, ..]) => tr!("via {route}", route = route_label(used.as_str())),
         (None, [first, _, ..]) => route_label(&first.url),
         (_, [only]) => only.url.clone(),
-        (_, []) => "Remote link".into(),
+        (_, []) => t("Remote link").into(),
     }
 }
 
@@ -292,7 +297,7 @@ fn disclosure(id: String, label: String, open: bool, theme: &Theme) -> Stateful<
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(2.))
+        .gap(dp(2.))
         .cursor_pointer()
         .hover(move |style| style.text_color(ink))
         .child(label)
@@ -302,7 +307,7 @@ fn disclosure(id: String, label: String, open: bool, theme: &Theme) -> Stateful<
             } else {
                 "chevron-right"
             },
-            px(12.),
+            dp(12.),
             theme.muted_foreground,
         ))
 }
@@ -326,8 +331,14 @@ pub(super) fn row(
         ConnectionStatus::Blocked(error) if error.reason == FailureReason::Unsupported
     );
     let enabled = machine.saved.enabled && !unsupported;
-    let diagnosis = machine.diagnosis();
-    let (status, failed) = status(&machine);
+    let update = view.host.read(cx).server_update(key).cloned();
+    let restarting = matches!(update, Some(Update::Running(Stage::Restarting)));
+    let diagnosis = machine.diagnosis().filter(|_| !restarting);
+    let (status, failed) = if restarting {
+        (t("Restarting").into(), false)
+    } else {
+        status(&machine)
+    };
     let mut subtitle = transport(&machine);
     if diagnosis.is_none() {
         subtitle = format!("{subtitle} · {status}");
@@ -338,7 +349,14 @@ pub(super) fn row(
             subtitle = format!("{subtitle} · {version}");
         }
         let ours = env!("CARGO_PKG_VERSION");
-        hint = format!("{hint}\nUpdate available: {version} → {ours}");
+        hint = format!(
+            "{hint}\n{}",
+            tr!(
+                "Update available: {serverVersion} → {clientVersion}",
+                serverVersion = version,
+                clientVersion = ours
+            )
+        );
     }
     let [routes, permissions, details] =
         ["routes", "permissions", "diagnosis"].map(|part| format!("env-{part}-{key}"));
@@ -348,8 +366,8 @@ pub(super) fn row(
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&id, cx)))
     };
     let route_count = match machine.saved.routes.len() {
-        1 => "Routes".to_owned(),
-        count => format!("{count} routes"),
+        1 => t("Routes").to_owned(),
+        count => tr!("{count} routes", count),
     };
     let line = div()
         .flex()
@@ -370,19 +388,19 @@ pub(super) fn row(
         .child(dot())
         .child(fold(&routes, route_count))
         .child(dot())
-        .child(fold(&permissions, "Permissions".into()));
+        .child(fold(&permissions, t("Permissions").into()));
     let text = div()
         .flex_1()
         .min_w_0()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(muted)
         .when(!enabled, |text| text.opacity(0.6))
         .child(
             div()
                 .truncate()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .child(label),
@@ -391,7 +409,12 @@ pub(super) fn row(
         .children(
             diagnosis
                 .as_ref()
-                .map(|diagnosis| summary(diagnosis, fold(&details, "Details".into()), theme)),
+                .map(|diagnosis| summary(diagnosis, fold(&details, t("Details").into()), theme)),
+        )
+        .children(
+            update
+                .as_ref()
+                .map(|update| update_line(key, update, theme)),
         );
     if diagnosis.as_ref().is_some_and(|d| d.retry_at.is_some()) {
         super::tick(view, "environments-tick", cx);
@@ -418,7 +441,7 @@ pub(super) fn row(
     div()
         .group(group.clone())
         .px_4()
-        .py(px(10.))
+        .py(dp(10.))
         .child(
             div()
                 .flex()
@@ -428,7 +451,7 @@ pub(super) fn row(
                     div()
                         .flex_none()
                         .when(!enabled, |glyph| glyph.opacity(0.6))
-                        .child(icon(machine.icon(), px(16.), muted)),
+                        .child(icon(machine.icon(), dp(16.), muted)),
                 )
                 .child(text)
                 .child(
@@ -437,6 +460,11 @@ pub(super) fn row(
                         .flex_none()
                         .items_center()
                         .gap_1()
+                        .children(
+                            (enabled && machine.is_connected())
+                                .then(|| update_action(&machine, update.as_ref(), theme, cx))
+                                .flatten(),
+                        )
                         .child(pin(&machine, group, theme, cx))
                         .child(
                             widgets::switch(
@@ -445,7 +473,11 @@ pub(super) fn row(
                                 false,
                                 theme,
                             )
-                            .tip(if enabled { "Switch off" } else { "Switch on" })
+                            .tip(if enabled {
+                                t("Switch off")
+                            } else {
+                                t("Switch on")
+                            })
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.host.update(cx, |host, cx| {
@@ -461,8 +493,148 @@ pub(super) fn row(
                         .child(more(view, &machine, true, theme, cx)),
                 ),
         )
-        .children((!detail.is_empty()).then(|| div().pl(px(28.)).children(detail)))
+        .children((!detail.is_empty()).then(|| div().pl(dp(28.)).children(detail)))
         .into_any_element()
+}
+
+/// `ServerUpdateProgress`.
+fn update_line(key: ServerKey, update: &Update, theme: &Theme) -> AnyElement {
+    let line = |ink| {
+        div()
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .mt_1()
+            .max_w(dp(448.))
+            .text_color(ink)
+            .child(div().flex_none().size(dp(6.)).rounded_full().bg(ink))
+    };
+    match update {
+        Update::Running(stage) => line(theme.foreground)
+            .font_weight(FontWeight::MEDIUM)
+            .child(stage.label())
+            .into_any_element(),
+        Update::Failed { message, .. } => line(theme.destructive)
+            .child(
+                div()
+                    .id(SharedString::from(format!("env-update-failed-{key}")))
+                    .min_w_0()
+                    .truncate()
+                    .child(message.clone())
+                    .tip(message.clone()),
+            )
+            .into_any_element(),
+    }
+}
+
+/// `ServerUpdateAction` as an icon: updates an outdated server, or copies what does.
+fn update_action(
+    machine: &Machine,
+    update: Option<&Update>,
+    theme: &Theme,
+    cx: &Context<SettingsView>,
+) -> Option<AnyElement> {
+    if matches!(update, Some(Update::Running(_))) {
+        return None;
+    }
+    let key = machine.key;
+    let button = || {
+        widgets::ghost_muted_button(
+            SharedString::from(format!("env-update-{key}")),
+            Some("circle-arrow-up"),
+            None,
+            24.,
+            theme,
+        )
+    };
+    let locked = |why: SharedString| {
+        let id = SharedString::from(format!("env-update-locked-{key}"));
+        let held =
+            crate::settings::lock::held(id.clone(), button().opacity(0.64).into_any_element());
+        div().id(id).child(held).tip(why).into_any_element()
+    };
+    let retries = matches!(update, Some(Update::Failed { .. }));
+    let action = match machine.update_offer()? {
+        Offer::Managed(why) => return Some(locked(why)),
+        Offer::Note(note) => {
+            let line = div().text_xs().line_height(dp(16.));
+            let line = line.text_color(theme.muted_foreground).child(note);
+            return Some(line.into_any_element());
+        }
+        Offer::Command(command, installed) => {
+            let label = server_label(machine);
+            button()
+                .tip(if installed {
+                    t("Copy update command")
+                } else {
+                    t("Copy relaunch command")
+                })
+                .on_click(move |_, _, cx| copy_command(&command, installed, &label, cx))
+        }
+        Offer::Update {
+            relaunches,
+            allowed,
+        } => {
+            let name = if retries {
+                t("Retry update")
+            } else {
+                t("Update")
+            };
+            if !allowed {
+                return Some(locked(name.into()));
+            }
+            button().tip(name).on_click(
+                cx.listener(move |this, _, _, cx| update_server(this, key, relaunches, cx)),
+            )
+        }
+    };
+    Some(action.into_any_element())
+}
+
+fn update_server(
+    view: &mut SettingsView,
+    key: ServerKey,
+    relaunches: bool,
+    cx: &mut Context<SettingsView>,
+) {
+    let run = move |this: &mut SettingsView, cx: &mut Context<SettingsView>| {
+        this.host
+            .update(cx, |host, cx| host.update_server(key, true, cx));
+    };
+    if !relaunches {
+        return run(view, cx);
+    }
+    let label = server_label(view.host.read(cx).machine(key));
+    let (title, text) = crate::i18n::question(&tr!(
+        "Update the T3 Code desktop app that runs the {serverLabel}? It will close and relaunch on that machine.",
+        serverLabel = label
+    ));
+    view.confirm(title, text, run, cx);
+}
+
+fn copy_command(command: &str, installed: bool, label: &str, cx: &mut App) {
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(command.to_owned()));
+    let (title, text) = if installed {
+        (
+            t("Update command copied"),
+            tr!(
+                "Run `{command}` on {serverLabel}, then restart t3 with your usual options.",
+                command,
+                serverLabel = label
+            ),
+        )
+    } else {
+        (
+            t("Relaunch command copied"),
+            tr!(
+                "Stop t3 on {serverLabel}, then relaunch with `{command}` using the same subcommand and options. This does not update an installed t3 command.",
+                command,
+                serverLabel = label
+            ),
+        )
+    };
+    toast(Toast::new(Kind::Success, title).description(text), cx);
 }
 
 /// A pin that fills once set and turns into "unpin" under the pointer.
@@ -474,7 +646,7 @@ fn pin(
 ) -> Stateful<Div> {
     let (key, pinned) = (machine.key, machine.saved.pinned);
     let group = SharedString::from(format!("env-pin-{key}"));
-    let glyph = |name, ink| icon(name, px(14.), ink).absolute().top(px(5.)).left(px(5.));
+    let glyph = |name, ink| icon(name, dp(14.), ink).absolute().top(dp(5.)).left(dp(5.));
     let ink = theme.foreground;
     let quiet = theme.muted_foreground;
     let marks = if pinned {
@@ -497,7 +669,7 @@ fn pin(
         .group(group)
         .relative()
         .children(marks)
-        .tip(if pinned { "Unpin" } else { "Pin" })
+        .tip(if pinned { t("Unpin") } else { t("Pin") })
         .on_click(cx.listener(move |this, _, _, cx| toggle_pin(this, key, cx)))
 }
 
@@ -560,7 +732,7 @@ fn menu_popup(
         }))
     };
     let item = |glyph: Option<&'static str>, label: &'static str, pick: Pick| {
-        let glyph = glyph.map(|name| icon(name, px(16.), ink).mx(px(-2.)));
+        let glyph = glyph.map(|name| icon(name, dp(16.), ink).mx(dp(-2.)));
         act(
             menu::row(label, theme)
                 .children(glyph)
@@ -574,34 +746,38 @@ fn menu_popup(
     let rows = [
         item(
             Some(if pinned { "pin-off" } else { "pin" }),
-            if pinned { "Unpin" } else { "Pin" },
+            if pinned { t("Unpin") } else { t("Pin") },
             toggle_pin,
         )
         .into_any_element(),
         icons,
-        item(Some("pencil"), "Rename…", open_rename).into_any_element(),
+        item(Some("pencil"), t("Rename…"), open_rename).into_any_element(),
     ];
     let routes = item(
         Some("route"),
-        if routes_open { "Hide routes" } else { "Routes" },
+        if routes_open {
+            t("Hide routes")
+        } else {
+            t("Routes")
+        },
         |this, key, cx| this.toggle_fold(&format!("env-routes-{key}"), cx),
     );
-    let mcp = mcp_url(machine).map(|_| item(None, "Copy MCP URL", copy_mcp_url));
+    let mcp = mcp_url(machine).map(|_| item(None, t("Copy MCP URL"), copy_mcp_url));
     let trace = trace.map(|_| {
-        item(None, "Copy trace ID", |this, key, cx| {
+        item(None, t("Copy trace ID"), |this, key, cx| {
             let diagnosis = this.host.read(cx).machine(key).diagnosis();
             if let Some(trace) = diagnosis.and_then(|diagnosis| diagnosis.trace_id) {
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(trace));
             }
         })
     });
-    let remove = "Remove from this device…";
+    let remove = t("Remove from this device…");
     let remove = act(
         menu::danger_row(remove, theme).child(menu::Name(remove.into())),
         confirm_remove,
     );
     gpui_kit::deferred(
-        div().absolute().top(px(28.)).right_0().child(
+        div().absolute().top(dp(28.)).right_0().child(
             menu::surface(theme)
                 .id("env-menu-popup")
                 .whitespace_nowrap()
@@ -630,7 +806,7 @@ fn menu_popup(
 }
 
 /// Why this app cannot change a machine's own settings now.
-fn locked(view: &SettingsView, key: ServerKey, cx: &gpui_kit::App) -> bool {
+fn locked(view: &SettingsView, key: ServerKey, cx: &App) -> bool {
     view.host
         .read(cx)
         .machine(key)
@@ -647,9 +823,11 @@ fn icon_menu(
 ) -> AnyElement {
     let key = machine.key;
     let lock = if !machine.is_connected() {
-        Some("Connect to this environment to change its icon.")
+        Some(t("Connect to this environment to change its icon."))
     } else if locked(view, key, cx) {
-        Some("Your session on this environment cannot change its settings.")
+        Some(t(
+            "Your session on this environment cannot change its settings.",
+        ))
     } else {
         None
     };
@@ -661,10 +839,10 @@ fn icon_menu(
     menu::sub(
         "environment-icon",
         &view.submenus,
-        icon(machine.icon(), px(16.), ink)
-            .mx(px(-2.))
+        icon(machine.icon(), dp(16.), ink)
+            .mx(dp(-2.))
             .into_any_element(),
-        menu::Name("Icon".into()),
+        menu::Name(t("Icon").into()),
         None,
         theme,
         cx,
@@ -682,8 +860,8 @@ fn icon_menu(
                     .min_w_0()
                     .items_center()
                     .gap_2()
-                    .child(icon(kind_icon(kind), px(14.), theme.foreground))
-                    .child(div().flex_1().child(label))
+                    .child(icon(kind_icon(kind), dp(14.), theme.foreground))
+                    .child(div().flex_1().child(t(label)))
                     .children(is_detected.then(|| menu::value(note, theme)));
                 let row = menu::radio_row(kind, content, kind == current, theme);
                 rows.push(if lock.is_some() {
@@ -713,8 +891,9 @@ fn copy_mcp_url(view: &mut SettingsView, key: ServerKey, cx: &mut Context<Settin
     };
     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(url.clone()));
     toast(
-        Toast::new(Kind::Success, "MCP URL copied").description(format!(
-            "Add it to an agent, e.g. claude mcp add --transport http t3 {url}"
+        Toast::new(Kind::Success, t("MCP URL copied")).description(tr!(
+            "Add it to an agent, e.g. claude mcp add --transport http t3 {url}",
+            url
         )),
         cx,
     );
@@ -722,11 +901,16 @@ fn copy_mcp_url(view: &mut SettingsView, key: ServerKey, cx: &mut Context<Settin
 
 fn confirm_remove(view: &mut SettingsView, key: ServerKey, cx: &mut Context<SettingsView>) {
     let label = view.host.read(cx).machine(key).saved.label.clone();
+    let (title, text) = crate::i18n::question(&tr!(
+        "Remove {environment} from this device?\nThis forgets its pairing, credentials, and cached threads here. Switch it off instead to keep it saved.",
+        environment = label
+    ));
     view.confirm(
-        format!("Remove {label} from this device?"),
-        "This forgets its pairing, credentials, and cached threads here. Switch it off instead to keep it saved.",
+        title,
+        text,
         move |this, cx| {
-            this.host.update(cx, |host, cx| host.remove_machine(key, cx));
+            this.host
+                .update(cx, |host, cx| host.remove_machine(key, cx));
         },
         cx,
     );
@@ -738,13 +922,13 @@ fn summary(diagnosis: &Diagnosis, details: Stateful<Div>, theme: &Theme) -> Div 
     if let Some(at) = diagnosis.retry_at {
         let left = crate::time::unix_ms(at) - crate::time::now_ms();
         parts.push(if left > 0 {
-            format!("retrying in {}s", (left + 999) / 1000)
+            tr!("retrying in {seconds}s", seconds = (left + 999) / 1000)
         } else {
             "retrying".into()
         });
     }
     if diagnosis.attempt > 0 {
-        parts.push(format!("attempt {}", diagnosis.attempt));
+        parts.push(tr!("attempt {}", _ = diagnosis.attempt));
     }
     div()
         .child(
@@ -776,14 +960,14 @@ fn diagnosis_panel(
     let muted = theme.muted_foreground;
     let hops = diagnosis.hops.iter().map(|(label, result)| {
         let (mark, note, ink) = match result {
-            Hop::Failed => ("✕", "Failed", theme.destructive),
-            Hop::Unchecked => ("–", "Not checked", muted),
+            Hop::Failed => ("✕", t("Failed"), theme.destructive),
+            Hop::Unchecked => ("–", t("Not checked"), muted),
         };
         div()
             .flex()
             .gap_2()
             .text_color(ink)
-            .child(div().w(px(12.)).text_center().child(mark))
+            .child(div().w(dp(12.)).text_center().child(mark))
             .child(label.clone())
             .child(note)
     });
@@ -792,7 +976,7 @@ fn diagnosis_panel(
             .flex()
             .child(
                 div()
-                    .w(px(16.))
+                    .w(dp(16.))
                     .flex_none()
                     .child(format!("{}.", index + 1)),
             )
@@ -807,7 +991,7 @@ fn diagnosis_panel(
                 div()
                     .flex()
                     .gap_3()
-                    .child(div().w(px(87.)).flex_none().child(label))
+                    .child(div().w(dp(87.)).flex_none().child(label))
                     .child(
                         div()
                             .flex_1()
@@ -834,16 +1018,16 @@ fn diagnosis_panel(
         .border_t_1()
         .border_color(widgets::fade(theme.border, 0.5))
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(muted)
-        .child(div().flex().flex_col().gap(px(2.)).children(hops))
+        .child(div().flex().flex_col().gap(dp(2.)).children(hops))
         .child(
             div()
                 .child(
                     div()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child("What to try"),
+                        .child(t("What to try")),
                 )
                 .children(steps),
         )
@@ -852,11 +1036,11 @@ fn diagnosis_panel(
             div()
                 .flex()
                 .gap_2()
-                .child(button("env-retry", "Retry now").on_click(cx.listener(
+                .child(button("env-retry", t("Retry now")).on_click(cx.listener(
                     move |this, _, _, cx| this.host.update(cx, |host, cx| host.retry(key, cx)),
                 )))
                 .child(
-                    button("env-copy-diagnostics", "Copy diagnostics").on_click(cx.listener(
+                    button("env-copy-diagnostics", t("Copy diagnostics")).on_click(cx.listener(
                         move |this, _, _, cx| {
                             let machine = this.host.read(cx).machine(key);
                             if let Some(diagnosis) = machine.diagnosis() {
@@ -882,11 +1066,11 @@ struct DraggedRoute(SharedString);
 impl Render for DraggedRoute {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = crate::ui::theme(cx);
-        div()
+        crate::assets::base_text(div())
             .font_family(crate::prefs::ui_font())
             .px_2()
             .py_2()
-            .rounded(px(6.))
+            .rounded(dp(6.))
             .bg(theme.background)
             .shadow_md()
             .text_xs()
@@ -906,10 +1090,10 @@ fn routes_list(machine: &Machine, theme: &Theme, cx: &Context<SettingsView>) -> 
     let chip = |text: &'static str, ink, fill| {
         div()
             .px_1()
-            .rounded(px(4.))
+            .rounded(dp(4.))
             .bg(fill)
-            .text_size(px(11.))
-            .line_height(px(16.))
+            .text_size(dp(11.))
+            .line_height(dp(16.))
             .font_weight(FontWeight::NORMAL)
             .text_color(ink)
             .child(text)
@@ -917,8 +1101,8 @@ fn routes_list(machine: &Machine, theme: &Theme, cx: &Context<SettingsView>) -> 
     let small = |text: String| {
         div()
             .truncate()
-            .text_size(px(11.))
-            .line_height(px(16.))
+            .text_size(dp(11.))
+            .line_height(dp(16.))
             .text_color(muted)
             .child(text)
     };
@@ -931,37 +1115,39 @@ fn routes_list(machine: &Machine, theme: &Theme, cx: &Context<SettingsView>) -> 
             let label = SharedString::from(route_label(&route.url));
             let in_use = used.is_some_and(|used| environments::same_address(used, &route.url));
             let refused = machine.is_refused(&route.url);
-            let title = div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .text_xs()
-                .line_height(px(16.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.foreground)
-                .child(label.clone())
-                .children(
-                    in_use.then(|| chip("In use", theme.success_foreground, success.opacity(0.12))),
-                )
-                .children(refused.then(|| {
-                    let fill = theme.destructive.opacity(0.08);
-                    chip("Sign-in refused", theme.error_foreground, fill)
-                }));
-            let hint =
-                "The host refused this device's sign-in. Pair this address again with Add route.";
+            let title =
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(dp(6.))
+                    .text_xs()
+                    .line_height(dp(16.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .child(label.clone())
+                    .children(in_use.then(|| {
+                        chip(t("In use"), theme.success_foreground, success.opacity(0.12))
+                    }))
+                    .children(refused.then(|| {
+                        let fill = theme.destructive.opacity(0.08);
+                        chip(t("Sign-in refused"), theme.error_foreground, fill)
+                    }));
+            let hint = t(
+                "The host refused this device's sign-in. Pair this address again with Add route.",
+            );
             let ink = theme.foreground;
             let line = theme.primary;
             let grip = div()
                 .id("grip")
                 .flex()
                 .flex_none()
-                .size(px(24.))
+                .size(dp(24.))
                 .items_center()
                 .justify_center()
-                .rounded(px(4.))
+                .rounded(dp(4.))
                 .cursor_grab()
                 .child(
-                    icon("grip-vertical", px(14.), widgets::fade(muted, 0.7))
+                    icon("grip-vertical", dp(14.), widgets::fade(muted, 0.7))
                         .hover(move |style| style.text_color(ink)),
                 )
                 .on_drag(
@@ -1016,12 +1202,12 @@ fn routes_list(machine: &Machine, theme: &Theme, cx: &Context<SettingsView>) -> 
                         24.,
                         theme,
                     )
-                    .child(icon("x", px(12.), muted))
-                    .tip("Remove route")
+                    .child(icon("x", dp(12.), muted))
+                    .tip(t("Remove route"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let removed = url.clone();
                         this.confirm(
-                            format!("Remove {label} route?"),
+                            tr!("Remove {route} route?", route = label),
                             url.clone(),
                             move |this, cx| {
                                 this.host.update(cx, |host, cx| {
@@ -1042,7 +1228,7 @@ fn routes_list(machine: &Machine, theme: &Theme, cx: &Context<SettingsView>) -> 
         .border_color(widgets::fade(theme.border, 0.5))
         .children(rows)
         .child(
-            div().flex().ml(px(-6.)).pt_1().child(
+            div().flex().ml(dp(-6.)).pt_1().child(
                 widgets::ghost_muted_button(
                     SharedString::from(format!("env-add-route-{key}")),
                     None,
@@ -1052,8 +1238,8 @@ fn routes_list(machine: &Machine, theme: &Theme, cx: &Context<SettingsView>) -> 
                 )
                 .w_auto()
                 .px_2()
-                .child(icon("plus", px(12.), muted))
-                .child("Add route")
+                .child(icon("plus", dp(12.), muted))
+                .child(t("Add route"))
                 .on_click(cx.listener(move |this, _, _, cx| open_add(this, Some(key), cx))),
             ),
         )
@@ -1118,12 +1304,12 @@ pub(super) fn add_dialog(
         window,
         cx,
     );
-    let code = dialogs::input(view, CODE, "PAIRCODE", false, busy, theme, window, cx);
+    let code = dialogs::input(view, CODE, t("PAIRCODE"), false, busy, theme, window, cx);
     let label = |text: &'static str| {
         div()
-            .mb(px(6.))
+            .mb(dp(6.))
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.foreground)
             .child(text)
@@ -1132,25 +1318,25 @@ pub(super) fn add_dialog(
         .flex()
         .items_start()
         .gap_3()
-        .min_h(px(96.))
-        .p(px(16.))
-        .rounded(px(10.))
+        .min_h(dp(96.))
+        .p(dp(16.))
+        .rounded(dp(10.))
         .border_1()
         .border_color(widgets::fade(theme.primary, 0.5))
         .bg(widgets::fade(theme.primary, 0.05))
         .child(
             div()
-                .mt(px(2.))
+                .mt(dp(2.))
                 .flex()
                 .flex_none()
-                .size(px(32.))
+                .size(dp(32.))
                 .items_center()
                 .justify_center()
-                .rounded(px(8.))
+                .rounded(dp(8.))
                 .border_1()
                 .border_color(widgets::fade(theme.primary, 0.3))
                 .bg(widgets::fade(theme.primary, 0.1))
-                .child(icon("chevrons-left-right-ellipsis", px(16.), theme.primary)),
+                .child(icon("chevrons-left-right-ellipsis", dp(16.), theme.primary)),
         )
         .child(
             div()
@@ -1158,34 +1344,33 @@ pub(super) fn add_dialog(
                 .child(
                     div()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child("Remote link"),
+                        .child(t("Remote link")),
                 )
                 .child(
                     div()
                         .mt_1()
                         .text_xs()
-                        .line_height(px(19.5))
+                        .line_height(dp(19.5))
                         .text_color(theme.muted_foreground)
-                        .child("Enter a backend host and pairing code."),
+                        .child(t("Enter a backend host and pairing code.")),
                 ),
         );
     let error = Some(dialogs::text(view, ERROR)).filter(|error| !error.is_empty());
-    let submit = widgets::outline_button(
+    let submit = widgets::full_size(widgets::outline_button(
         "add-environment-submit",
         Some("plus"),
         match (busy, &route_of) {
-            (true, _) => "Adding…",
-            (_, Some(_)) => "Add route",
-            _ => "Add environment",
+            (true, _) => t("Adding…"),
+            (_, Some(_)) => t("Add route"),
+            _ => t("Add environment"),
         },
         false,
         theme,
-    )
+    ))
     .w_full()
-    .h(px(32.))
     .when(busy, |button| button.opacity(0.64))
     .when(!busy, |button| {
         button.on_click(cx.listener(|this, _, _, cx| add(this, cx)))
@@ -1203,39 +1388,43 @@ pub(super) fn add_dialog(
                     div()
                         .flex()
                         .gap_3()
-                        .child(div().flex_1().min_w_0().child(label("Host")).child(host))
+                        .child(div().flex_1().min_w_0().child(label(t("Host"))).child(host))
                         .child(
                             div()
-                                .w(px(160.))
+                                .w(dp(160.))
                                 .flex_none()
-                                .child(label("Pairing code"))
+                                .child(label(t("Pairing code")))
                                 .child(code),
                         ),
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
-                        .line_height(px(16.))
+                        .text_size(dp(11.))
+                        .line_height(dp(16.))
                         .text_color(theme.muted_foreground)
-                        .child("Paste a full pairing URL here to fill both fields automatically."),
+                        .child(t(
+                            "Paste a full pairing URL here to fill both fields automatically.",
+                        )),
                 ),
         )
         .children(error.map(|error| {
             div()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .text_color(theme.destructive)
                 .child(error)
         }))
         .child(submit);
     let (title, description) = match route_of {
         Some(label) => (
-            format!("Add a route to {label}"),
-            "Pair this machine again over another address, such as its Tailscale name. It joins the existing routes instead of adding a second machine.",
+            tr!("Add a route to {environment}", environment = label),
+            t(
+                "Pair this machine again over another address, such as its Tailscale name. It joins the existing routes instead of adding a second machine.",
+            ),
         ),
         None => (
-            "Add Environment".into(),
-            "Pair another environment to this client.",
+            t("Add Environment").into(),
+            t("Pair another environment to this client."),
         ),
     };
     let body = div()
@@ -1263,7 +1452,7 @@ fn add(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
     let refuse = |view: &mut SettingsView, message: String, cx: &mut Context<SettingsView>| {
         dialogs::put(view, ERROR, message.clone());
         toast(
-            Toast::new(Kind::Error, "Could not add backend").description(message),
+            Toast::new(Kind::Error, t("Could not add backend")).description(message),
             cx,
         );
         cx.notify();
@@ -1294,12 +1483,15 @@ fn add(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
                     wizard::close(this, cx);
                     let (title, description) = match route_of {
                         Some(_) => (
-                            "Route added",
-                            format!("{label} now has another way to connect."),
+                            t("Route added"),
+                            tr!(
+                                "{environment} now has another way to connect.",
+                                environment = label
+                            ),
                         ),
                         None => (
-                            "Backend added",
-                            "The environment is saved and will reconnect on app startup.".into(),
+                            t("Backend added"),
+                            t("The environment is saved and will reconnect on app startup.").into(),
                         ),
                     };
                     toast(
@@ -1325,7 +1517,7 @@ fn open_rename(view: &mut SettingsView, key: ServerKey, cx: &mut Context<Setting
 }
 
 /// The new name, when it can be saved.
-fn new_name(view: &SettingsView, cx: &gpui_kit::App) -> Option<(ServerKey, String)> {
+fn new_name(view: &SettingsView, cx: &App) -> Option<(ServerKey, String)> {
     let key = about(view)?;
     let name = dialogs::text(view, NAME).trim().to_owned();
     let current = &view.host.read(cx).machine(key).saved.label;
@@ -1336,14 +1528,16 @@ fn new_name(view: &SettingsView, cx: &gpui_kit::App) -> Option<(ServerKey, Strin
         .then_some((key, name))
 }
 
-fn rename_blocked(view: &SettingsView, key: ServerKey, cx: &gpui_kit::App) -> Option<&'static str> {
+fn rename_blocked(view: &SettingsView, key: ServerKey, cx: &App) -> Option<&'static str> {
     let machine = view.host.read(cx).machine(key);
     if !machine.is_connected() {
-        Some("Connect to this environment to rename it.")
+        Some(t("Connect to this environment to rename it."))
     } else if !machine.supports("environmentName") {
-        Some("Update T3 Code on this environment to rename it.")
+        Some(t("Update T3 Code on this environment to rename it."))
     } else if locked(view, key, cx) {
-        Some("Your session on this environment cannot change its settings.")
+        Some(t(
+            "Your session on this environment cannot change its settings.",
+        ))
     } else {
         None
     }
@@ -1363,7 +1557,7 @@ pub(super) fn rename_dialog(
     let input = dialogs::input(
         view,
         NAME,
-        "Machine name",
+        t("Machine name"),
         false,
         disabled,
         theme,
@@ -1388,27 +1582,27 @@ pub(super) fn rename_dialog(
     let body = div()
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(dp(6.))
         .px_6()
         .pt_1()
         .pb_6()
-        .child(dialogs::labeled("Name", input, theme))
+        .child(dialogs::labeled(t("Name"), input, theme))
         .children(blocked.map(|blocked| {
             div()
                 .text_sm()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(blocked)
         }))
         .into_any_element();
     let can_save = new_name(view, cx).is_some();
     let buttons = vec![
-        dialogs::button("rename-cancel", "Cancel", false, false, theme)
+        dialogs::button("rename-cancel", t("Cancel"), false, false, theme)
             .on_click(cx.listener(|this, _, _, cx| wizard::close(this, cx)))
             .into_any_element(),
         dialogs::button(
             "rename-save",
-            if busy { "Saving…" } else { "Save" },
+            if busy { t("Saving…") } else { t("Save") },
             true,
             !can_save,
             theme,

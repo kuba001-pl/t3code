@@ -24,16 +24,18 @@ use t3_client::t3_protocol::shell::{ProjectShell, ServerKey};
 use gpui_kit::Focusable as _;
 
 use crate::diff::view::{addition_foreground, compact_count};
-use crate::issues::{avatar, label_chip, page_button};
+use crate::i18n::{Word, t};
+use crate::issues::{avatar, label_chip, marked_button, page_button};
 use crate::list_states;
 use crate::menu;
 use crate::pr_detail::render::{amber, emerald};
+use crate::prefs::dp;
 use crate::prefs::mono_font;
 use crate::project_groups;
 use crate::saved_views::SavedViewsHost as _;
 use crate::session::{CallFailure, Machine, OpenAddProject, Page, Session};
 use crate::settings::widgets::{field_bg, outline_button};
-use crate::theme::{RADIUS, TOPBAR_HEIGHT, Theme};
+use crate::theme::{TOPBAR_HEIGHT, Theme, radius};
 use crate::ui::{ButtonKind, Tipped, icon, icon_button, theme};
 
 const PAGE_SIZE: u64 = 99;
@@ -64,6 +66,10 @@ enum Menu {
     Filters,
     Views,
     Host,
+    /// The ones in the header while the page is scrolled.
+    State,
+    Involvement,
+    HeaderHost,
 }
 
 pub struct PullRequestsView {
@@ -112,22 +118,45 @@ pub struct PullRequestsView {
     /// The picked pull request's panel, kept while hidden so reopening keeps its place.
     detail: Option<Entity<crate::pr_detail::PrDetail>>,
     panel_open: bool,
+    slide: crate::motion::Slide<()>,
     scroll: ScrollHandle,
+    /// The toolbar is scrolled away, and the header has its filters and its search (`condensed`).
+    condensed: bool,
+    /// The header's search is a field rather than a button (`searchOpen`).
+    search_open: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl PullRequestsView {
+    pub fn shown_detail(&self) -> Option<&Entity<crate::pr_detail::PrDetail>> {
+        self.detail.as_ref()
+    }
+
     /// The page focuses its search field when it opens (`PullRequestsPage`).
     pub fn focus_search(&self, window: &mut Window, cx: &mut App) {
         let handle = self.search.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
     }
 
+    /// Mod+F: the search that is in view.
+    pub fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let away = self.panel_open
+            && (self.detail.as_ref()).is_some_and(|detail| detail.read(cx).maximized);
+        if away || self.menu.is_some() {
+            return;
+        }
+        self.search_open = self.condensed;
+        self.focus_search(window, cx);
+        self.search
+            .update(cx, |search, cx| search.select_all(window, cx));
+        cx.notify();
+    }
+
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search pull requests, or label:bug")
+            InputState::new(window, cx).placeholder(t("Search pull requests, or label:bug"))
         });
-        let facet_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let facet_query = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search")));
         let mut subscriptions = vec![cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.debounce = Some(cx.spawn(async move |this, cx| {
@@ -202,7 +231,10 @@ impl PullRequestsView {
             selected: None,
             detail: None,
             panel_open: false,
+            slide: crate::motion::Slide::default(),
             scroll: ScrollHandle::new(),
+            condensed: false,
+            search_open: false,
             _subscriptions: subscriptions,
         };
         // The page opens with its search focused (`PullRequestSearchInput autoFocus`).
@@ -716,12 +748,12 @@ impl PullRequestsView {
             button.on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
         };
         let more = self.more().then(|| {
-            outline_button("pr-more", None, "Load more pull requests", false, theme)
+            outline_button("pr-more", None, t("Load more pull requests"), false, theme)
                 .on_click(cx.listener(|this, _, _, cx| this.load_more(cx)))
         });
         if !sections.is_empty() {
             let notice = self.error.as_ref().map(|error| {
-                let text = format!("{error} Showing the last pull requests loaded.");
+                let text = tr!("{error} Showing the last pull requests loaded.", error);
                 list_states::notice(text, |button| refresh(button, cx), theme)
             });
             let more = more.map(|more| div().py_3().flex().justify_center().child(more));
@@ -734,12 +766,12 @@ impl PullRequestsView {
         let reads_nothing = self.asked.is_empty();
         let connected = !self.machines(session).is_empty();
         if (busy && !answered) || (reads_nothing && !connected) {
-            return list_states::ghost(7, Some("Loading pull requests…".into()), theme);
+            return list_states::ghost(7, Some(t("Loading pull requests…").into()), theme);
         }
         if let Some(error) = &self.error {
-            let retry = list_states::action("pr-retry", "refresh-cw", "Retry", busy, theme);
+            let retry = list_states::action("pr-retry", "refresh-cw", t("Retry"), busy, theme);
             let retry = Some(refresh(retry, cx));
-            let title = "Could not load pull requests";
+            let title = t("Could not load pull requests");
             return list_states::unavailable(title, error.clone(), retry, theme);
         }
         let mark = list_states::branch_mark(theme);
@@ -747,18 +779,22 @@ impl PullRequestsView {
             let add = icon_button(
                 "pr-add-project",
                 Some("plus"),
-                "Add project",
+                t("Add project"),
                 ButtonKind::Primary,
                 theme,
             )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.session.update(cx, |_, cx| cx.emit(OpenAddProject));
             }));
-            let text = "Add a project, and the pull requests from its repository appear here.";
-            let title = "No projects in this workspace";
+            let text = t("Add a project, and the pull requests from its repository appear here.");
+            let title = t("No projects in this workspace");
             return list_states::empty(mark, title, Some(text.into()), vec![add], theme);
         }
-        let label = if busy { "Checking..." } else { "Check again" };
+        let label = if busy {
+            t("Checking...")
+        } else {
+            t("Check again")
+        };
         let again = list_states::action("pr-again", "refresh-cw", label, busy, theme);
         let again = refresh(again, cx);
         if !self.query.is_empty() {
@@ -767,30 +803,32 @@ impl PullRequestsView {
                 query = format!("{}…", query.trim_end());
             }
             if busy {
-                let caption = format!("Searching every host for “{query}”");
+                let caption = tr!("Searching every host for “{query}”", query);
                 return list_states::ghost(5, Some(caption.into()), theme);
             }
-            let clear = list_states::action("pr-clear", "search", "Clear search", false, theme)
+            let clear = list_states::action("pr-clear", "search", t("Clear search"), false, theme)
                 .on_click(cx.listener(|this, _, window, cx| {
                     let search = this.search.clone();
                     search.update(cx, |search, cx| search.set_value("", window, cx));
                     this.query.clear();
                     this.load(cx);
                 }));
-            let text = "The hosts were searched for it. Try fewer words, or search by number, \
-                        author or branch.";
-            let title = format!("Nothing matches “{query}”");
+            let text = t(
+                "The hosts were searched for it. Try fewer words, or search by number, \
+                        author or branch.",
+            );
+            let title = tr!("Nothing matches “{}”", _ = query);
             return list_states::empty(mark, title, Some(text.into()), vec![clear, again], theme);
         }
         let (title, text) = if self.filter_count() > 0 {
             (
-                "Nothing under these filters",
-                "Widen the state, involvement or project filter to see more.",
+                t("Nothing under these filters"),
+                t("Widen the state, involvement or project filter to see more."),
             )
         } else {
             (
-                "No pull requests",
-                "Pull requests from every project in this workspace appear here.",
+                t("No pull requests"),
+                t("Pull requests from every project in this workspace appear here."),
             )
         };
         let actions = more.into_iter().chain([again]).collect();
@@ -799,14 +837,19 @@ impl PullRequestsView {
 
     fn panel_width(&self, window: &Window) -> gpui_kit::Pixels {
         let total = window.viewport_size().width;
-        let available = total - crate::theme::sidebar_width(window);
-        (total / 2.).min(available - px(360.)).max(px(280.))
+        let available = total - crate::theme::sidebar_room(window);
+        (total / 2.).min(available - dp(360.)).max(dp(280.))
     }
 
     fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
         self.menu = (self.menu != Some(menu)).then_some(menu);
         self.submenus.close();
         cx.notify();
+    }
+
+    /// The search shows in the header: opened there, or holding a query.
+    fn search_in_header(&self, cx: &App) -> bool {
+        self.condensed && (self.search_open || !self.search.read(cx).value().is_empty())
     }
 
     fn menu_popup(
@@ -830,7 +873,37 @@ impl PullRequestsView {
             }
             Menu::Filters => self.filters_menu(theme, facet_focused, cx),
             Menu::Views => crate::saved_views::menu_rows(self, theme, cx),
-            Menu::Host => {
+            Menu::State => {
+                let options = STATE_OPTIONS.iter().map(menu::PickRow::choice).collect();
+                let pick = |this: &mut Self, state: Option<String>, cx: &mut Context<Self>| {
+                    let held = (STATE_OPTIONS.iter()).find(|held| Some(held.0) == state.as_deref());
+                    this.state = held.unwrap_or(&STATE_OPTIONS[0]).0;
+                    this.load(cx);
+                };
+                menu::pick_rows(
+                    "header-state",
+                    options,
+                    Some(self.state),
+                    false,
+                    theme,
+                    cx,
+                    pick,
+                )
+            }
+            Menu::Involvement => {
+                let options = (INVOLVEMENT_OPTIONS.iter())
+                    .map(menu::PickRow::choice)
+                    .collect();
+                let pick = |this: &mut Self, who: Option<String>, cx: &mut Context<Self>| {
+                    let held =
+                        (INVOLVEMENT_OPTIONS.iter()).find(|held| Some(held.0) == who.as_deref());
+                    this.involvement = held.unwrap_or(&INVOLVEMENT_OPTIONS[0]).0;
+                    this.load(cx);
+                };
+                let held = Some(self.involvement);
+                menu::pick_rows("header-involvement", options, held, false, theme, cx, pick)
+            }
+            Menu::Host | Menu::HeaderHost => {
                 let (options, host) = (self.host_choices(), self.host.as_deref());
                 let pick = |this: &mut Self, host, cx: &mut Context<Self>| {
                     this.host = host;
@@ -855,6 +928,119 @@ impl PullRequestsView {
             .into_any_element()
     }
 
+    /// The search field; `typed` false draws it without its text, which is in the header then.
+    fn search_field(&self, height: f32, focused: bool, typed: bool, theme: &Theme) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .h(dp(height))
+            .pl(dp(9.))
+            .rounded(radius())
+            .border_1()
+            .border_color(if focused { theme.ring } else { theme.input })
+            .bg(field_bg(theme))
+            .shadow(crate::issues::field_shadow(focused, theme))
+            .text_sm()
+            .child(icon("search", dp(16.), theme.muted_foreground))
+            .when(typed, |field| {
+                field.child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(&self.search)
+                            .appearance(false)
+                            .h(dp(height - 2.))
+                            .pl(dp(5.))
+                            .pr(dp(11.)),
+                    ),
+                )
+            })
+    }
+
+    /// `PullRequestCompactFilterMenu` in the header.
+    fn header_filter(
+        &self,
+        menu: Menu,
+        id: &'static str,
+        label: SharedString,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let open = self.menu == Some(menu);
+        let (hover, bright) = (theme.accent, theme.foreground);
+        let button = div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap(dp(6.))
+            .h(dp(28.))
+            .px(dp(10.))
+            .rounded(radius())
+            .text_sm()
+            .line_height(dp(20.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if open { bright } else { theme.muted_foreground })
+            .when(open, |button| button.bg(hover))
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover).text_color(bright))
+            .child(div().min_w_0().truncate().child(label))
+            .child(icon("chevron-down", dp(12.), theme.muted_foreground.opacity(0.7)).mx(dp(-2.)))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.over_trigger = *hovered;
+                cx.notify();
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(menu, cx)));
+        div()
+            .relative()
+            .min_w_0()
+            .child(button)
+            .children(open.then(|| {
+                deferred(
+                    div()
+                        .absolute()
+                        .top(dp(32.))
+                        .left_0()
+                        .child(self.menu_popup(menu, theme, false, cx)),
+                )
+                .with_priority(1)
+            }))
+    }
+
+    /// What the header shows of the toolbar once that is scrolled away.
+    fn header_filters(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let label = |options: &[FilterOption], value: &str| {
+            let held = options.iter().find(|option| option.0 == value);
+            SharedString::from(held.unwrap_or(&options[0]).1.shown())
+        };
+        let hosts = self.host_choices();
+        let host = (hosts.len() > 2).then(|| {
+            let held = hosts.iter().find(|choice| choice.value == self.host);
+            let label = held.unwrap_or(&hosts[0]).label.clone();
+            self.header_filter(Menu::HeaderHost, "pr-header-host", label, theme, cx)
+        });
+        div()
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap(dp(6.))
+            .child(
+                self.header_filter(
+                    Menu::State,
+                    "pr-header-state",
+                    label(&STATE_OPTIONS, self.state),
+                    theme,
+                    cx,
+                )
+                .flex_none(),
+            )
+            .child(self.header_filter(
+                Menu::Involvement,
+                "pr-header-involvement",
+                label(&INVOLVEMENT_OPTIONS, self.involvement),
+                theme,
+                cx,
+            ))
+            .children(host)
+    }
+
     fn toolbar(
         &self,
         theme: &Theme,
@@ -863,6 +1049,7 @@ impl PullRequestsView {
         search_focused: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let in_header = self.search_in_header(cx);
         let filter_count = self.filter_count();
         let (views_name, modified) = self.saved.trigger(&self.view_preferences());
         let views_label: SharedString = if modified {
@@ -870,6 +1057,10 @@ impl PullRequestsView {
         } else {
             views_name
         };
+        // Only the glyph of a picked host, as `iconOnly`.
+        let picked_host = (self.host.is_some())
+            .then(|| self.host_choices().into_iter())
+            .and_then(|mut choices| choices.find(|choice| choice.value == self.host));
         let menu_button = |menu: Menu,
                            id: &'static str,
                            icon_name: &'static str,
@@ -881,39 +1072,47 @@ impl PullRequestsView {
                 .relative()
                 .flex_none()
                 .child(
-                    page_button(id, icon_name, Some(&label), theme)
-                        .when(open, |button| button.bg(theme.accent))
-                        .when(menu == Menu::Filters && filter_count > 0, |button| {
-                            button.child(
-                                div()
-                                    .px(px(6.))
-                                    .rounded_full()
-                                    .bg(theme.muted)
-                                    .text_xs()
-                                    .line_height(px(16.))
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_color(theme.muted_foreground)
-                                    .child(filter_count.to_string()),
-                            )
-                        })
-                        .when(chevron, |button| {
-                            button.child(
-                                icon("chevron-down", px(14.), theme.muted_foreground).mx(px(-2.)),
-                            )
-                        })
-                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                            this.over_trigger = *hovered;
-                            cx.notify();
-                        }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_menu(menu, cx);
-                        })),
+                    match &picked_host {
+                        Some(host) if menu == Menu::Host => {
+                            let mark = (host.mark)(theme.muted_foreground);
+                            let tip = format!("{}: {}", t("Filter by provider"), host.label);
+                            marked_button(id, mark, None, theme).tip(tip)
+                        }
+                        _ => page_button(id, icon_name, Some(&label), theme),
+                    }
+                    .when(open, |button| button.bg(theme.accent))
+                    .when(menu == Menu::Filters && filter_count > 0, |button| {
+                        button.child(
+                            div()
+                                .px(dp(6.))
+                                .rounded_full()
+                                .bg(theme.muted)
+                                .text_xs()
+                                .line_height(dp(16.))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(theme.muted_foreground)
+                                .child(filter_count.to_string()),
+                        )
+                    })
+                    .when(chevron, |button| {
+                        button.child(
+                            icon("chevron-down", dp(12.), theme.muted_foreground.opacity(0.7))
+                                .mx(dp(-2.)),
+                        )
+                    })
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.over_trigger = *hovered;
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_menu(menu, cx);
+                    })),
                 )
                 .children(open.then(|| {
                     deferred(
                         div()
                             .absolute()
-                            .top(px(36.))
+                            .top(dp(36.))
                             // `align="end"` for Filters; Host turns over at the window's edge.
                             .map(|popup| {
                                 let last = menu == Menu::Host && !narrow;
@@ -934,41 +1133,17 @@ impl PullRequestsView {
             .items_center()
             .gap_2()
             .child(
-                div()
-                    .flex()
+                self.search_field(34., search_focused && !in_header, !in_header, theme)
                     .when(narrow, Styled::w_full)
                     .when(!narrow, |search| {
                         search.flex_1().flex_basis(px(0.)).min_w_0()
-                    })
-                    .items_center()
-                    .h(px(34.))
-                    .pl(px(12.))
-                    .rounded(RADIUS)
-                    .border_1()
-                    .border_color(if search_focused {
-                        theme.ring
-                    } else {
-                        theme.input
-                    })
-                    .bg(field_bg(theme))
-                    .shadow(crate::issues::field_shadow(search_focused, theme))
-                    .text_sm()
-                    .child(icon("search", px(16.), theme.muted_foreground))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.search)
-                                .appearance(false)
-                                .h(px(32.))
-                                .pl(px(4.))
-                                .pr(px(11.)),
-                        ),
-                    ),
+                    }),
             )
             .child(menu_button(
                 Menu::Sort,
                 "pr-sort",
                 "arrow-down-up",
-                "Sort".into(),
+                crate::i18n::meaning(0x096c_369a_6b22_480b, "Sort").into(),
                 false,
                 cx,
             ))
@@ -976,7 +1151,7 @@ impl PullRequestsView {
                 Menu::Filters,
                 "pr-filters",
                 "list-filter",
-                "Filters".into(),
+                t("Filters").into(),
                 false,
                 cx,
             ))
@@ -992,13 +1167,13 @@ impl PullRequestsView {
                 Menu::Host,
                 "pr-host",
                 "plug-2",
-                self.host_label(),
+                crate::i18n::meaning(0xab01_f9bb_26df_7457, "All").into(),
                 false,
                 cx,
             ))
             .child(
                 page_button("pr-refresh", "refresh-cw", None, theme)
-                    .tip("Refresh pull requests")
+                    .tip(t("Refresh pull requests"))
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
     }
@@ -1041,7 +1216,7 @@ impl PullRequestsView {
             let mark = div()
                 .id(("pr-elsewhere", index))
                 .flex()
-                .min_w(px(24.))
+                .min_w(dp(24.))
                 .items_center()
                 .gap_1()
                 .overflow_hidden()
@@ -1049,11 +1224,11 @@ impl PullRequestsView {
                 .border_1()
                 .border_color(theme.border.opacity(0.6))
                 .px_1()
-                .text_size(px(10.))
-                .line_height(px(14.))
-                .tip("Matched in the description")
-                .child(icon("search", px(12.), theme.muted_foreground))
-                .child(div().truncate().child("matched in the description"));
+                .text_size(dp(10.))
+                .line_height(dp(14.))
+                .tip(t("Matched in the description"))
+                .child(icon("search", dp(12.), theme.muted_foreground))
+                .child(div().truncate().child(t("matched in the description")));
             meta.push(mark.into_any_element());
         }
         meta.extend([
@@ -1084,8 +1259,8 @@ impl PullRequestsView {
             .items_center()
             .gap_2()
             .px_3()
-            .py(px(10.))
-            .rounded(px(6.))
+            .py(dp(10.))
+            .rounded(dp(6.))
             .cursor_pointer()
             .when(selected, |row| row.bg(theme.accent))
             .when(!selected, |row| row.hover(move |style| style.bg(hover)))
@@ -1097,10 +1272,10 @@ impl PullRequestsView {
                 div()
                     .flex()
                     .flex_none()
-                    .w(px(16.))
+                    .w(dp(16.))
                     .self_start()
-                    .mt(px(3.))
-                    .child(icon(glyph, px(16.), ink)),
+                    .mt(dp(3.))
+                    .child(icon(glyph, dp(16.), ink)),
             )
             .child(row_lines(
                 RowLines {
@@ -1140,8 +1315,8 @@ pub fn row_lines(lines: RowLines, theme: &Theme) -> Div {
                 .flex()
                 .min_w_0()
                 .items_center()
-                .gap(px(6.))
-                .h(px(20.))
+                .gap(dp(6.))
+                .h(dp(20.))
                 .child(
                     div()
                         .flex_none()
@@ -1174,8 +1349,8 @@ pub fn row_lines(lines: RowLines, theme: &Theme) -> Div {
                         .flex()
                         .flex_none()
                         .items_center()
-                        .text_size(px(11.))
-                        .line_height(px(16.))
+                        .text_size(dp(11.))
+                        .line_height(dp(16.))
                         .child(status)
                 })),
         )
@@ -1184,15 +1359,15 @@ pub fn row_lines(lines: RowLines, theme: &Theme) -> Div {
                 .flex()
                 .min_w_0()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .overflow_hidden()
-                .text_size(px(11.))
-                .line_height(px(16.))
+                .text_size(dp(11.))
+                .line_height(dp(16.))
                 .text_color(theme.muted_foreground)
                 .children(lines.meta)
                 .when(!lines.updated.is_empty(), |line| {
                     line.child(
-                        div()
+                        crate::prefs::tabular(div())
                             .ml_auto()
                             .flex_none()
                             .whitespace_nowrap()
@@ -1205,16 +1380,16 @@ pub fn row_lines(lines: RowLines, theme: &Theme) -> Div {
 /// `ChecksGlyph`.
 pub fn checks_icon(id: (&'static str, usize), state: &Value, theme: &Theme) -> Option<AnyElement> {
     let (glyph, tone, label) = match state.as_str()? {
-        "passing" => ("circle-check", emerald(theme), "All checks have passed"),
+        "passing" => ("circle-check", emerald(theme), t("All checks have passed")),
         "failing" => (
             "circle-x",
             theme.destructive,
-            "Some checks were not successful",
+            t("Some checks were not successful"),
         ),
         "pending" => (
             "circle-dot",
             amber(theme, true),
-            "Some checks haven't completed yet",
+            t("Some checks haven't completed yet"),
         ),
         _ => return None,
     };
@@ -1228,12 +1403,16 @@ pub fn review_icon(
     theme: &Theme,
 ) -> Option<AnyElement> {
     let (glyph, tone, label) = match decision.as_str()? {
-        "approved" => ("user-check", emerald(theme), "Approved"),
-        "changes-requested" => ("user-round-x", amber(theme, true), "Changes requested"),
+        "approved" => (
+            "user-check",
+            emerald(theme),
+            crate::i18n::meaning(0x7618_2af1_ca82_e194, "Approved"),
+        ),
+        "changes-requested" => ("user-round-x", amber(theme, true), t("Changes requested")),
         "review-required" => (
             "user-round",
             theme.muted_foreground.opacity(0.6),
-            "Awaiting review",
+            t("Awaiting review"),
         ),
         _ => return None,
     };
@@ -1249,7 +1428,7 @@ fn signal(
     div()
         .id(id)
         .flex_none()
-        .child(icon(glyph, px(14.), tone))
+        .child(icon(glyph, dp(14.), tone))
         .tip(label)
         .into_any_element()
 }
@@ -1316,7 +1495,7 @@ pub fn machine_name(entry: &Value, session: &Session) -> Option<AnyElement> {
     }
     let machine = session.machine_of_project(entry["projectId"].as_str()?);
     let name = machine.saved.label.clone();
-    let name = div().min_w_0().max_w(px(128.)).truncate().child(name);
+    let name = div().min_w_0().max_w(dp(128.)).truncate().child(name);
     Some(name.into_any_element())
 }
 
@@ -1347,16 +1526,17 @@ fn entry_key(entry: &Value) -> String {
 impl Render for PullRequestsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
-        let panel = self.detail.clone().filter(|_| self.panel_open);
+        let open = self.detail.is_some() && self.panel_open;
+        let share = self.slide.at(open, (), window, cx);
+        let panel = self.detail.clone().filter(|_| share > 0.);
         let maximized = panel
             .as_ref()
             .is_some_and(|detail| detail.read(cx).maximized);
         let panel_width = self.panel_width(window);
         // `@lg/pr-list`: the search takes its own row while the column is under 32rem.
-        let narrow = window.viewport_size().width
-            - crate::theme::sidebar_width(window)
-            - if panel.is_some() { panel_width } else { px(0.) }
-            < px(512.);
+        let narrow =
+            window.viewport_size().width - crate::theme::sidebar_room(window) - panel_width * share
+                < px(512.);
         let now = crate::time::now();
         let preferences = self.view_preferences();
         self.saved.sync(&preferences);
@@ -1367,11 +1547,17 @@ impl Render for PullRequestsView {
             .focus_handle(cx)
             .is_focused(window);
         let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
+        // Until the search has scrolled out of view: `pt-6` and the field's row.
+        self.condensed = -self.scroll.offset().y > dp(24. + 34.);
+        let typed = !self.search.read(cx).value().is_empty();
+        self.search_open = self.condensed && search_focused && (self.search_open || typed);
+        let in_header = self.search_in_header(cx);
         let groups = self.groups();
         let sections: Vec<AnyElement> = groups
             .iter()
             .map(|(index, rows)| {
                 let (_, label, icon_name) = GROUPS[*index];
+                let label = t(label);
                 let tone = theme.muted_foreground.opacity(0.7);
                 let rows: Vec<AnyElement> = rows
                     .iter()
@@ -1380,7 +1566,7 @@ impl Render for PullRequestsView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(dp(2.))
                     .child(
                         div()
                             .flex()
@@ -1388,12 +1574,12 @@ impl Render for PullRequestsView {
                             .gap_2()
                             .px_3()
                             .pb_1()
-                            .h(px(20.))
+                            .h(dp(20.))
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(tone)
-                            .child(icon(icon_name, px(14.), tone))
+                            .child(icon(icon_name, dp(14.), tone))
                             .child(label)
                             .child(
                                 div()
@@ -1420,15 +1606,60 @@ impl Render for PullRequestsView {
                     .flex_none()
                     .items_center()
                     .h(TOPBAR_HEIGHT)
-                    .px(px(20.))
+                    .pl(crate::theme::gutter_start())
+                    .pr(dp(13.))
                     .child(
                         div()
+                            .flex()
                             .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(dp(12.))
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child("Pull requests"),
+                            .when(!in_header, |row| {
+                                row.child(div().min_w_0().truncate().child(t("Pull requests")))
+                            })
+                            .when(self.condensed, |row| {
+                                row.when(!in_header, |row| {
+                                    row.child(div().text_color(theme.icon_muted).child("/"))
+                                })
+                                .child(self.header_filters(&theme, cx))
+                            }),
                     )
+                    .when(self.condensed, |header| {
+                        let search = if in_header {
+                            self.search_field(30., search_focused, true, &theme)
+                                .w(dp(224.))
+                                .min_w(dp(96.))
+                                .into_any_element()
+                        } else {
+                            header_button("pr-header-search", "search", &theme)
+                                .tip(t("Search pull requests"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.search_open = true;
+                                    this.focus_search(window, cx);
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        };
+                        let busy = self.pending > 0;
+                        header
+                            .child(search)
+                            .child(
+                                header_button("pr-header-refresh", "refresh-cw", &theme)
+                                    .ml(dp(6.))
+                                    .tip(t("Refresh pull requests"))
+                                    .when(busy, |button| button.opacity(0.64).cursor_default())
+                                    .when(!busy, |button| {
+                                        button.on_click(
+                                            cx.listener(|this, _, _, cx| this.refresh(cx)),
+                                        )
+                                    }),
+                            )
+                            .child(div().w(dp(11.)))
+                    })
                     .when(panel.is_none(), |header| {
                         let available = self.detail.is_some();
                         let hover = theme.accent;
@@ -1438,8 +1669,8 @@ impl Render for PullRequestsView {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(28.))
-                                .rounded(RADIUS)
+                                .size(dp(28.))
+                                .rounded(radius())
                                 .when(available, |button| {
                                     button
                                         .cursor_pointer()
@@ -1450,17 +1681,17 @@ impl Render for PullRequestsView {
                                         }))
                                 })
                                 .tip(if available {
-                                    "Toggle right panel"
+                                    t("Toggle right panel")
                                 } else {
-                                    "Select a pull request first"
+                                    t("Select a pull request first")
                                 })
                                 .child(icon(
                                     "panel-right",
-                                    px(16.),
+                                    dp(16.),
                                     if available {
                                         theme.muted_foreground
                                     } else {
-                                        theme.muted_foreground.opacity(0.5)
+                                        theme.muted_foreground.opacity(0.64)
                                     },
                                 )),
                         )
@@ -1468,22 +1699,41 @@ impl Render for PullRequestsView {
             )
             .child(
                 div()
-                    .id("pr-list-scroll")
+                    .relative()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_4()
-                            .px(px(30.))
-                            .pt(px(24.))
-                            .pb_8()
-                            .child(self.toolbar(&theme, narrow, facet_focused, search_focused, cx))
-                            .child(self.list_body(sections, &theme, cx)),
-                    ),
+                            .id("pr-list-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .w_full()
+                                    .max_w(dp(1164.))
+                                    .mx_auto()
+                                    .min_h_full()
+                                    .gap_4()
+                                    .px(dp(30.))
+                                    .pt(dp(24.))
+                                    .pb_12()
+                                    .child(self.toolbar(
+                                        &theme,
+                                        narrow,
+                                        facet_focused,
+                                        search_focused,
+                                        cx,
+                                    ))
+                                    .child(self.list_body(sections, &theme, cx)),
+                            ),
+                    )
+                    .child(crate::ui::top_fade(theme.background)),
             );
         div()
             .flex()
@@ -1492,18 +1742,38 @@ impl Render for PullRequestsView {
             .children(saved_dialog)
             .when(!maximized, |page| page.child(list))
             .when_some(panel, |page, panel| {
-                page.child(
-                    div()
-                        .flex_none()
-                        .h_full()
-                        .when(maximized, Styled::flex_1)
-                        .when(!maximized, |slot| slot.w(panel_width))
-                        .border_l_1()
-                        .border_color(theme.border)
-                        .child(panel),
-                )
+                let panel = div()
+                    .flex_none()
+                    .h_full()
+                    .when(maximized, Styled::flex_1)
+                    .when(!maximized, |slot| slot.w(panel_width))
+                    .border_l_1()
+                    .border_color(theme.border)
+                    .child(panel)
+                    .into_any_element();
+                page.child(if maximized {
+                    panel
+                } else {
+                    crate::motion::sliding(panel_width, share, panel)
+                })
             })
     }
+}
+
+/// `size="icon-sm" variant="ghost"`.
+fn header_button(id: &'static str, icon_name: &'static str, theme: &Theme) -> Stateful<Div> {
+    let hover = theme.accent;
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(dp(28.))
+        .rounded(radius())
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .child(icon(icon_name, dp(16.), theme.muted_foreground))
 }
 
 /// `PullRequestFilterOption`: value, label, glyph.
@@ -1512,42 +1782,70 @@ type AuthorFacet = (Value, usize, usize);
 
 /// `STATE_TABS`.
 const STATE_OPTIONS: [FilterOption; 4] = [
-    ("all", "All", "layers"),
-    ("open", "Open", "git-pull-request-arrow"),
-    ("closed", "Closed", "git-pull-request-closed"),
-    ("merged", "Merged", "git-merge"),
+    ("all", Word::meaning(0x904b_a7dd_648e_09c0, "All"), "layers"),
+    (
+        "open",
+        Word::meaning(0xc25a_f012_d8b6_0677, "Open"),
+        "git-pull-request-arrow",
+    ),
+    (
+        "closed",
+        Word::meaning(0xbcdb_d67c_1aa3_3eca, "Closed"),
+        "git-pull-request-closed",
+    ),
+    ("merged", Word::plain("Merged"), "git-merge"),
 ];
 /// `INVOLVEMENT_TABS`.
 const INVOLVEMENT_OPTIONS: [FilterOption; 3] = [
-    ("all", "All", "layers"),
-    ("reviewing", "Reviewing", "eye"),
-    ("authored", "Authored", "pen-line"),
+    ("all", Word::meaning(0x904b_a7dd_648e_09c0, "All"), "layers"),
+    ("reviewing", Word::plain("Reviewing"), "eye"),
+    (
+        "authored",
+        Word::meaning(0x5fda_b46e_b9ca_236f, "Authored"),
+        "pen-line",
+    ),
 ];
 const SORT_OPTIONS: [FilterOption; 7] = [
-    ("ready", "Merge readiness", "list-checks"),
-    ("blocked", "Blocked on me", "user-lock"),
-    ("updated", "Recently updated", "clock"),
-    ("newest", "Newest shown", "calendar-arrow-down"),
-    ("oldest", "Oldest shown", "calendar-arrow-up"),
-    ("largest", "Largest shown", "maximize-2"),
-    ("smallest", "Smallest shown", "minimize-2"),
+    ("ready", Word::plain("Merge readiness"), "list-checks"),
+    ("blocked", Word::plain("Blocked on me"), "user-lock"),
+    ("updated", Word::plain("Recently updated"), "clock"),
+    ("newest", Word::plain("Newest shown"), "calendar-arrow-down"),
+    ("oldest", Word::plain("Oldest shown"), "calendar-arrow-up"),
+    ("largest", Word::plain("Largest shown"), "maximize-2"),
+    ("smallest", Word::plain("Smallest shown"), "minimize-2"),
 ];
 const DRAFT_OPTIONS: [FilterOption; 3] = [
-    ("all", "All", "layers"),
-    ("only", "Drafts only", "git-pull-request-draft"),
-    ("hide", "Hide drafts", "eye-off"),
+    ("all", Word::meaning(0x904b_a7dd_648e_09c0, "All"), "layers"),
+    ("only", Word::plain("Drafts only"), "git-pull-request-draft"),
+    ("hide", Word::plain("Hide drafts"), "eye-off"),
 ];
 const REVIEW_OPTIONS: [FilterOption; 5] = [
-    ("all", "All", "layers"),
-    ("approved", "Approved", "circle-check"),
-    ("changes-requested", "Changes requested", "circle-x"),
-    ("review-required", "Review required", "circle-dashed"),
-    ("none", "No reviews", "circle-slash"),
+    ("all", Word::meaning(0x904b_a7dd_648e_09c0, "All"), "layers"),
+    (
+        "approved",
+        Word::meaning(0x7618_2af1_ca82_e194, "Approved"),
+        "circle-check",
+    ),
+    (
+        "changes-requested",
+        Word::plain("Changes requested"),
+        "circle-x",
+    ),
+    (
+        "review-required",
+        Word::plain("Review required"),
+        "circle-dashed",
+    ),
+    ("none", Word::plain("No reviews"), "circle-slash"),
 ];
 const CHECKS_OPTIONS: [FilterOption; 3] = [
-    ("all", "All", "layers"),
-    ("passing", "Passing", "circle-check"),
-    ("failing", "Failing", "circle-x"),
+    ("all", Word::meaning(0x904b_a7dd_648e_09c0, "All"), "layers"),
+    ("passing", Word::plain("Passing"), "circle-check"),
+    (
+        "failing",
+        Word::meaning(0xb234_3e2c_b202_2cae, "Failing"),
+        "circle-x",
+    ),
 ];
 
 /// How many loaded matches come before the host's answers (`HOSTED_CHOICE_ROOM`).
@@ -1627,9 +1925,9 @@ impl menu::HasSubmenus for PullRequestsView {
                 input.set_value(String::new(), window, cx);
                 input.set_placeholder(
                     if key == "author" {
-                        "Search authors"
+                        t("Search authors")
                     } else {
-                        "Search labels"
+                        t("Search labels")
                     },
                     window,
                     cx,
@@ -1842,14 +2140,14 @@ impl PullRequestsView {
     /// `PullRequestAuthorFilter`.
     fn author_submenu(&self, theme: &Theme, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let trailing = menu::value(
-            self.author.clone().unwrap_or_else(|| "Anyone".into()),
+            self.author.clone().unwrap_or_else(|| t("Anyone").into()),
             theme,
         );
         menu::sub(
             "author",
             &self.submenus,
             menu::glyph("user-round", theme.muted_foreground.opacity(0.8)),
-            menu::Name("Author".into()),
+            menu::Name(t("Author").into()),
             Some(trailing),
             theme,
             cx,
@@ -1900,7 +2198,7 @@ impl PullRequestsView {
                             row.bg(theme.foreground.opacity(0.08))
                         })
                         .child(menu::glyph("layers", theme.foreground))
-                        .child(menu::Name("Anyone".into()))
+                        .child(menu::Name(t("Anyone").into()))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if this.author.take().is_some() {
                                 this.load(cx);
@@ -1929,11 +2227,7 @@ impl PullRequestsView {
                                         .flex_none()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child(if *merged == 1 {
-                                            "1 merge loaded".to_owned()
-                                        } else {
-                                            format!("{merged} merges loaded")
-                                        }),
+                                        .child(tr!("{count} merges loaded", count = merged)),
                                 )
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1951,9 +2245,9 @@ impl PullRequestsView {
                 if visible.is_empty() && !self.hosted_pending {
                     rows.push(menu::disabled_row(
                         if self.hosted_failed() {
-                            "Couldn't search authors on the host"
+                            t("Couldn't search authors on the host")
                         } else {
-                            "No authors found"
+                            t("No authors found")
                         },
                         theme,
                     ));
@@ -1966,15 +2260,15 @@ impl PullRequestsView {
     /// `PullRequestLabelFilter`.
     fn labels_submenu(&self, theme: &Theme, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let trailing = if self.labels.is_empty() {
-            "Any".to_owned()
+            t("Any").to_owned()
         } else {
-            format!("{} selected", self.labels.len())
+            tr!("{count} selected", count = self.labels.len())
         };
         menu::sub(
             "labels",
             &self.submenus,
             menu::glyph("tag", theme.muted_foreground.opacity(0.8)),
-            menu::Name("Labels".into()),
+            menu::Name(t("Labels").into()),
             Some(menu::value(trailing, theme)),
             theme,
             cx,
@@ -2013,9 +2307,9 @@ impl PullRequestsView {
                 if visible.is_empty() && !self.hosted_pending {
                     rows.push(menu::disabled_row(
                         if self.hosted_failed() {
-                            "Couldn't search labels on the host"
+                            t("Couldn't search labels on the host")
                         } else {
-                            "No labels found"
+                            crate::i18n::meaning(0xd14b_fd1e_3c33_026c, "No labels found")
                         },
                         theme,
                     ));
@@ -2032,7 +2326,7 @@ impl PullRequestsView {
                         .items_center()
                         .gap_2()
                         .min_w_0()
-                        .child(div().flex_none().size(px(10.)).rounded_full().bg(dot))
+                        .child(div().flex_none().size(dp(10.)).rounded_full().bg(dot))
                         .child(div().flex_1().min_w_0().truncate().child(text.clone()))
                         .when(count > 0, |row| {
                             row.child(
@@ -2083,7 +2377,7 @@ impl PullRequestsView {
             .flatten()
             .filter_map(|error| Some((error["projectId"].as_str()?, error["message"].as_str()?)))
             .collect();
-        let mut rows = vec![menu::PickRow::all("All projects", "layers")];
+        let mut rows = vec![menu::PickRow::all(t("All projects"), "layers")];
         rows.extend(choices.into_iter().map(|(project, title)| {
             let unavailable = errors.get(project.id.as_str());
             let unavailable = unavailable.map(|reason| SharedString::from((*reason).to_owned()));
@@ -2094,7 +2388,7 @@ impl PullRequestsView {
                 value: Some(id),
                 label: title.clone().into(),
                 mark: Box::new(move |_| {
-                    crate::project_icon::project_icon(Some(&project), &title, px(14.), &theme)
+                    crate::project_icon::project_icon(Some(&project), &title, dp(14.), &theme)
                 }),
                 unavailable,
             }
@@ -2108,7 +2402,7 @@ impl PullRequestsView {
         menu::pick_sub(
             "project",
             &self.submenus,
-            "Project",
+            t("Project"),
             rows,
             picked,
             theme,
@@ -2128,7 +2422,7 @@ impl PullRequestsView {
             let text = |key: &str| provider[key].as_str().unwrap_or_default().to_owned();
             let unavailable = (provider["configured"] == false).then(|| {
                 let detail = provider["detail"].as_str();
-                let detail = detail.unwrap_or("This host could not be read.");
+                let detail = detail.unwrap_or(t("This host could not be read."));
                 SharedString::from(detail.to_owned())
             });
             match hosts.iter_mut().find(|(host, ..)| *host == text("host")) {
@@ -2148,23 +2442,16 @@ impl PullRequestsView {
             menu::PickRow {
                 value: Some(host.clone()),
                 label: label.into(),
-                mark: Box::new(move |ink| crate::ui::host_mark(&kind, px(14.), ink)),
+                mark: Box::new(move |ink| crate::ui::host_mark(&kind, dp(14.), ink)),
                 unavailable: unavailable.clone(),
             }
         });
-        std::iter::once(menu::PickRow::all("All", "plug-2"))
-            .chain(choices)
-            .collect()
-    }
-
-    fn host_label(&self) -> SharedString {
-        let choices = self.host_choices().into_iter();
-        let picked = choices.into_iter().find(|choice| choice.value == self.host);
-        match (picked, &self.host) {
-            (Some(choice), _) => choice.label,
-            (None, Some(host)) => host.clone().into(),
-            (None, None) => "All".into(),
-        }
+        std::iter::once(menu::PickRow::all(
+            crate::i18n::meaning(0x904b_a7dd_648e_09c0, "All"),
+            "plug-2",
+        ))
+        .chain(choices)
+        .collect()
     }
 
     fn server_submenu(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2175,7 +2462,7 @@ impl PullRequestsView {
             return None;
         }
         machines.sort_by_key(|machine| machine.environment_id());
-        let mut rows = vec![menu::PickRow::all("All servers", "layers")];
+        let mut rows = vec![menu::PickRow::all(t("All servers"), "layers")];
         rows.extend(machines.into_iter().map(|machine| {
             let glyph = machine.icon();
             menu::PickRow {
@@ -2194,7 +2481,7 @@ impl PullRequestsView {
         let server = menu::pick_sub(
             "server",
             &self.submenus,
-            "Server",
+            t("Server"),
             rows,
             picked,
             theme,
@@ -2217,7 +2504,7 @@ impl PullRequestsView {
         let mut rows = vec![
             self.radio_submenu(
                 "state",
-                "State",
+                crate::i18n::meaning(0xfe4d_9614_37e6_6da1, "State"),
                 &STATE_OPTIONS,
                 state,
                 theme,
@@ -2228,7 +2515,7 @@ impl PullRequestsView {
             ),
             self.radio_submenu(
                 "involvement",
-                "Involvement",
+                t("Involvement"),
                 &INVOLVEMENT_OPTIONS,
                 involvement,
                 theme,
@@ -2240,7 +2527,7 @@ impl PullRequestsView {
             self.labels_submenu(theme, focused, cx),
             self.radio_submenu(
                 "draft",
-                "Draft",
+                crate::i18n::meaning(0x3364_5417_6dc6_4618, "Draft"),
                 &DRAFT_OPTIONS,
                 self.draft.unwrap_or("all"),
                 theme,
@@ -2249,7 +2536,7 @@ impl PullRequestsView {
             ),
             self.radio_submenu(
                 "review",
-                "Review",
+                crate::i18n::meaning(0x724d_8589_15fa_c684, "Review"),
                 &REVIEW_OPTIONS,
                 self.review.unwrap_or("all"),
                 theme,
@@ -2258,7 +2545,7 @@ impl PullRequestsView {
             ),
             self.radio_submenu(
                 "checks",
-                "Checks",
+                crate::i18n::meaning(0x0437_621f_c311_ddec, "Checks"),
                 &CHECKS_OPTIONS,
                 self.checks.unwrap_or("all"),
                 theme,
@@ -2277,7 +2564,7 @@ impl PullRequestsView {
             rows.push(menu::pick_sub(
                 "host",
                 &self.submenus,
-                "Host",
+                t("Host"),
                 hosts,
                 picked,
                 theme,

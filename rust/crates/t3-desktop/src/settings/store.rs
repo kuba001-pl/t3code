@@ -119,6 +119,14 @@ pub fn client_value(key: &str, cx: &mut App) -> Value {
     client(cx).values.get(key).cloned().unwrap_or(Value::Null)
 }
 
+/// [`client_value`] where the app is only lent: null until something has read the store, which
+/// the first window does.
+pub fn held_value(key: &str, cx: &App) -> Value {
+    let settings = cx.try_global::<ClientSettings>();
+    let value = settings.and_then(|settings| settings.values.get(key));
+    value.cloned().unwrap_or(Value::Null)
+}
+
 pub fn set_client(entries: Vec<(String, Value)>, cx: &mut App) {
     client(cx);
     let settings = cx.global_mut::<ClientSettings>();

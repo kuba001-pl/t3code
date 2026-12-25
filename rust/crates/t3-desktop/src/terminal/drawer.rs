@@ -25,6 +25,8 @@ use t3_client::t3_protocol::common::ThreadId;
 use super::connection::{self, TerminalKey};
 use super::pane::{AddSelection, OpenPath, PaneActivated, PaneEnded, TerminalPane};
 use crate::bridge::{self, Pump};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::{Selection, Session};
 use crate::ui::{Tipped, icon, theme, tip_box};
 
@@ -393,7 +395,7 @@ pub fn terminal_label(terminal_id: &str) -> String {
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
         let tail = &rest[digits.len()..];
         if !digits.is_empty() && (tail.is_empty() || tail.len() == 37 && tail.starts_with('-')) {
-            return format!("Terminal {digits}");
+            return tr!("Terminal {number}", number = digits);
         }
     }
     terminal_id.to_owned()
@@ -479,6 +481,7 @@ pub struct TerminalDrawer {
     metadata_stream: Option<(Pump, Task<()>)>,
     /// A drag of the top edge: the pointer's start y and the start height.
     drag: Option<(f32, f32)>,
+    slide: crate::motion::Slide<ThreadId>,
     drag_height: Option<f32>,
     /// The action button whose popover shows (after [`TIP_DELAY`]), and whether it shows yet.
     tip: Option<(SharedString, bool)>,
@@ -551,6 +554,7 @@ impl TerminalDrawer {
             suppressed: HashMap::new(),
             metadata_stream: None,
             drag: None,
+            slide: crate::motion::Slide::default(),
             drag_height: None,
             tip: None,
             _tip_task: None,
@@ -795,6 +799,28 @@ impl TerminalDrawer {
             _ => {}
         }
         self.metadata_seq = seq;
+        let mut running: Vec<_> = (self.metadata.iter())
+            .filter(|(_, summary)| summary.running_subprocess)
+            .map(|((thread, terminal), summary)| (summary.seq, thread, terminal))
+            .collect();
+        running.sort_unstable();
+        let mut by_thread: HashMap<ThreadId, Vec<String>> = HashMap::new();
+        for (_, thread, terminal) in running {
+            let terminals = by_thread.entry(thread.clone()).or_default();
+            terminals.push(terminal.clone());
+        }
+        if *self.session.read(cx).running_terminals() != by_thread {
+            self.session.update(cx, |session, cx| {
+                session.set_running_terminals(by_thread, cx);
+            });
+        }
+    }
+
+    /// The right panel's tab that holds one of a thread's terminals.
+    pub fn panel_of(&self, thread_id: &str, terminal: &str) -> Option<SharedString> {
+        let mut surfaces = self.panels.get(thread_id).into_iter().flatten();
+        let holds = |surface: &&PanelTerminals| surface.terminals.iter().any(|id| id == terminal);
+        surfaces.find(holds).map(|surface| surface.id.clone())
     }
 
     /// The label a tab shows: the server's (a running program's name) once it differs from the
@@ -923,6 +949,24 @@ impl TerminalDrawer {
             self.threads.entry(thread_id).or_default().add_group(id);
         } else {
             state.open = true;
+        }
+        self.persist(cx);
+        cx.notify();
+        self.focus_active(window, cx);
+    }
+
+    /// Shows a terminal the server started, like a setup script's.
+    pub fn reveal(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread) = self.thread_id(cx).filter(|_| self.available(cx)) else {
+            return;
+        };
+        self.unsuppress(&thread, id);
+        let state = self.threads.entry(thread).or_default();
+        if state.contains(id) {
+            state.active = id.to_owned();
+            state.open = true;
+        } else {
+            state.add_group(id.to_owned());
         }
         self.persist(cx);
         cx.notify();
@@ -1079,7 +1123,7 @@ impl TerminalDrawer {
     pub fn panel_title(&self, surface: &str, cx: &App) -> SharedString {
         let thread_id = self.thread_id(cx).unwrap_or_default();
         self.panel(surface, cx).map_or_else(
-            || "Terminal".into(),
+            || t("Terminal").into(),
             |panel| self.label(&thread_id, &panel.active).into(),
         )
     }
@@ -1635,7 +1679,7 @@ impl TerminalDrawer {
                     .when(sidebar, |button| button.h_full().px_1())
                     .when(!sidebar, Styled::p_1)
                     .text_color(theme.foreground.opacity(0.9))
-                    .child(icon(icon_name, px(13.), theme.foreground.opacity(0.9)))
+                    .child(icon(icon_name, dp(13.), theme.foreground.opacity(0.9)))
                     .when(disabled, |button| button.opacity(0.64))
                     .when(!disabled, |button| {
                         button
@@ -1655,14 +1699,14 @@ impl TerminalDrawer {
                     div()
                         .absolute()
                         .top(relative(1.))
-                        .mt(px(6.))
+                        .mt(dp(6.))
                         .left(relative(0.5))
                         .size_0()
                         .child(
                             deferred(
                                 gpui_kit::anchored()
                                     .anchor(gpui_kit::Anchor::TopCenter)
-                                    .snap_to_window_with_margin(px(5.))
+                                    .snap_to_window_with_margin(dp(5.))
                                     .child(tip_box(label, &theme).whitespace_nowrap()),
                             )
                             .with_priority(3),
@@ -1680,12 +1724,8 @@ impl TerminalDrawer {
     ) -> Vec<AnyElement> {
         let theme = theme(cx).clone();
         let suffix = |base: &str, keys: &str| format!("{base} ({})", shortcut_label(keys));
-        let split_label = |base: &str, keys: &str| {
-            if at_limit {
-                format!("{base} (max {MAX_PER_GROUP} per group)")
-            } else {
-                suffix(base, keys)
-            }
+        let split_label = |base: &str, full: String, keys: &str| {
+            if at_limit { full } else { suffix(base, keys) }
         };
         let scope = match owner {
             Owner::Drawer => "drawer".to_owned(),
@@ -1698,7 +1738,14 @@ impl TerminalDrawer {
             self.action_button(
                 id("terminal-split"),
                 "square-split-horizontal",
-                split_label("Split Terminal Horizontally", "Mod+D"),
+                split_label(
+                    t("Split Terminal Horizontally"),
+                    tr!(
+                        "Split Terminal Horizontally (max {max} per group)",
+                        max = MAX_PER_GROUP
+                    ),
+                    "Mod+D",
+                ),
                 at_limit || read_only,
                 sidebar,
                 cx,
@@ -1707,7 +1754,14 @@ impl TerminalDrawer {
             self.action_button(
                 id("terminal-split-vertical"),
                 "square-split-vertical",
-                split_label("Split Terminal Vertically", "Mod+Shift+D"),
+                split_label(
+                    t("Split Terminal Vertically"),
+                    tr!(
+                        "Split Terminal Vertically (max {max} per group)",
+                        max = MAX_PER_GROUP
+                    ),
+                    "Mod+Shift+D",
+                ),
                 at_limit || read_only,
                 sidebar,
                 cx,
@@ -1716,7 +1770,7 @@ impl TerminalDrawer {
             self.action_button(
                 id("terminal-new"),
                 "plus",
-                suffix("New Terminal", "Mod+N"),
+                suffix(t("New Terminal"), "Mod+N"),
                 read_only,
                 sidebar,
                 cx,
@@ -1725,7 +1779,7 @@ impl TerminalDrawer {
             self.action_button(
                 id("terminal-close"),
                 "trash-2",
-                suffix("Close Terminal", "Mod+W"),
+                suffix(t("Close Terminal"), "Mod+W"),
                 read_only,
                 sidebar,
                 cx,
@@ -1746,7 +1800,7 @@ impl TerminalDrawer {
                 if index > 0 {
                     out.push(
                         div()
-                            .h(px(16.))
+                            .h(dp(16.))
                             .w(px(1.))
                             .bg(theme.border.opacity(0.8))
                             .into_any_element(),
@@ -1783,9 +1837,12 @@ impl TerminalDrawer {
             let is_active_group = group.terminals.iter().any(|id| id == active);
             let count = group.terminals.len();
             let (group_icon, group_label) = match (count > 1, group.split) {
-                (false, _) => ("square", "Single"),
-                (true, Split::Vertical) => ("square-split-vertical", "Stacked"),
-                (true, Split::Horizontal) => ("square-split-horizontal", "Side by side"),
+                (false, _) => ("square", t("Single")),
+                (true, Split::Vertical) => (
+                    "square-split-vertical",
+                    crate::i18n::meaning(0x8439_849a_7c71_3585, "Stacked"),
+                ),
+                (true, Split::Horizontal) => ("square-split-horizontal", t("Side by side")),
             };
             let target = if is_active_group {
                 active.to_owned()
@@ -1811,19 +1868,19 @@ impl TerminalDrawer {
                         .cursor_pointer()
                         .items_center()
                         .gap_1()
-                        .rounded(px(4.))
+                        .rounded(dp(4.))
                         .px_1p5()
-                        .text_size(px(11.))
+                        .text_size(dp(11.))
                         .text_color(fg)
                         .when(is_active_group, |row| row.bg(theme.accent.opacity(0.5)))
                         .when(!is_active_group, |row| {
                             row.hover(move |style| style.bg(hover_bg).text_color(hover_fg))
                         })
-                        .child(icon(group_icon, px(12.), fg))
+                        .child(icon(group_icon, dp(12.), fg))
                         .child(div().min_w_0().flex_1().truncate().child(group_label))
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(dp(10.))
                                 .text_color(theme.muted_foreground.opacity(0.7))
                                 .child(count.to_string()),
                         )
@@ -1837,9 +1894,13 @@ impl TerminalDrawer {
                 let is_active = terminal_id == active;
                 let label = self.label(thread_id, terminal_id);
                 let close_label = if is_active {
-                    format!("Close {label} ({})", shortcut_label("Mod+W"))
+                    tr!(
+                        "Close {terminal} ({shortcut})",
+                        terminal = label,
+                        shortcut = shortcut_label("Mod+W")
+                    )
                 } else {
-                    format!("Close {label}")
+                    tr!("Close {title}", title = label)
                 };
                 let fg = if is_active {
                     theme.foreground
@@ -1859,12 +1920,12 @@ impl TerminalDrawer {
                         .id(row_id)
                         .group(group_name.clone())
                         .flex()
-                        .h(px(24.))
+                        .h(dp(24.))
                         .w_full()
                         .cursor_pointer()
                         .items_center()
                         .gap_0p5()
-                        .rounded(px(6.))
+                        .rounded(dp(6.))
                         .pl_1p5()
                         .text_xs()
                         .text_color(fg)
@@ -1881,20 +1942,20 @@ impl TerminalDrawer {
                                 .flex_none()
                                 .items_center()
                                 .justify_center()
-                                .size(px(16.))
-                                .rounded(px(4.))
+                                .size(dp(16.))
+                                .rounded(dp(4.))
                                 .hover(|style| style.bg(theme.muted))
                                 .child(
                                     div()
                                         .group_hover(group_name.clone(), Styled::invisible)
-                                        .child(icon("square-terminal", px(12.), fg)),
+                                        .child(icon("square-terminal", dp(12.), fg)),
                                 )
                                 .child(
                                     div()
                                         .absolute()
                                         .invisible()
                                         .group_hover(group_name, Styled::visible)
-                                        .child(icon("x", px(12.), fg)),
+                                        .child(icon("x", dp(12.), fg)),
                                 )
                                 .when(read_only, |button| button.opacity(0.64))
                                 .when(!read_only, |button| {
@@ -1931,8 +1992,8 @@ impl TerminalDrawer {
         div()
             .flex()
             .flex_col()
-            .w(px(144.))
-            .min_w(px(144.))
+            .w(dp(144.))
+            .min_w(dp(144.))
             .border_1()
             .border_color(theme.border.opacity(0.7))
             .bg(theme.muted.opacity(0.1))
@@ -2021,8 +2082,8 @@ impl TerminalDrawer {
         let floating = (!has_sidebar).then(|| {
             div()
                 .absolute()
-                .top(px(8.))
-                .right(px(8.))
+                .top(dp(8.))
+                .right(dp(8.))
                 .child(
                     div()
                         .id("terminal-floating-actions")
@@ -2030,7 +2091,7 @@ impl TerminalDrawer {
                         .occlude()
                         .flex()
                         .items_center()
-                        .rounded(px(6.))
+                        .rounded(dp(6.))
                         .border_1()
                         .border_color(theme.border.opacity(0.8))
                         .bg(theme.background)
@@ -2132,7 +2193,9 @@ impl Render for TerminalDrawer {
         let Some(state) = self.threads.get(&thread_id).cloned() else {
             return div().into_any_element();
         };
-        if !state.open || state.groups.is_empty() {
+        let open = state.open && !state.groups.is_empty();
+        let share = self.slide.at(open, thread_id.clone(), window, cx);
+        if share <= 0. || state.groups.is_empty() {
             return div().into_any_element();
         }
         let theme = theme(cx).clone();
@@ -2197,7 +2260,7 @@ impl Render for TerminalDrawer {
             .bg(theme.background)
             .border_t_1()
             .border_color(theme.border.opacity(0.8));
-        Self::with_terminal_actions(root, Owner::Drawer, cx)
+        let drawer = Self::with_terminal_actions(root, Owner::Drawer, cx)
             // The invisible 6px resize strip over the top border.
             .child(
                 div()
@@ -2206,12 +2269,22 @@ impl Render for TerminalDrawer {
                     .top_0()
                     .left_0()
                     .right_0()
-                    .h(px(6.))
+                    .h(dp(6.))
                     .cursor_row_resize()
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_handle_down)),
             )
             .child(content)
-            .children(floating)
+            .children(floating);
+        if share >= 1. {
+            return drawer.into_any_element();
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .h(px(height * share))
+            .overflow_hidden()
+            .child(drawer)
             .into_any_element()
     }
 }

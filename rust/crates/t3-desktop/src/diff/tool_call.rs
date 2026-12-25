@@ -5,6 +5,7 @@ use serde_json::Value;
 use similar::{ChangeTag, TextDiff};
 
 use super::patch::{self, FileDiff, Kind, Line};
+use crate::i18n::t;
 
 const CUT: &str = "\n… output truncated for transport";
 /// `MAX_EDIT_LENGTH`'s stand-in: a larger difference is shown as the two texts.
@@ -308,8 +309,8 @@ pub fn read(item: &Value, root: &str, ignores_whitespace: bool) -> Edit {
         Vec::new()
     } else {
         [
-            ("Recorded content before", before),
-            ("Recorded content after", after),
+            (t("Recorded content before"), before),
+            (t("Recorded content after"), after),
         ]
         .into_iter()
         .filter_map(|(label, text)| Some((label, text?)))

@@ -13,6 +13,8 @@ use gpui_kit::{
 };
 use serde_json::Value;
 
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::SettingsView;
 use crate::settings::widgets;
 use crate::theme::Theme;
@@ -117,14 +119,14 @@ pub fn accent_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(28.))
-        .rounded(crate::theme::RADIUS)
+        .size(dp(28.))
+        .rounded(crate::theme::radius())
         .cursor_pointer()
         .map(|button| match &normalized {
             Some(color) => button.bg(hex_color(color)),
             None => button.hover(move |style| style.bg(hover)).child(icon(
                 "plus",
-                px(16.),
+                dp(16.),
                 theme.muted_foreground,
             )),
         })
@@ -243,7 +245,7 @@ fn panel(
     let plane = div()
         .id(SharedString::from(plane_id.clone()))
         .relative()
-        .h(px(144.))
+        .h(dp(144.))
         .w_full()
         .bg(hue_color)
         .cursor_crosshair()
@@ -263,9 +265,9 @@ fn panel(
                 .absolute()
                 .left(gpui_kit::relative(saturation))
                 .top(gpui_kit::relative(1. - brightness))
-                .ml(px(-6.))
-                .mt(px(-6.))
-                .size(px(12.))
+                .ml(dp(-6.))
+                .mt(dp(-6.))
+                .size(dp(12.))
                 .rounded_full()
                 .border_2()
                 .border_color(gpui_kit::white())
@@ -304,14 +306,14 @@ fn panel(
         .relative()
         .flex()
         .items_center()
-        .h(px(24.))
+        .h(dp(24.))
         .cursor_pointer()
         .child(
             div()
                 .relative()
                 .flex()
                 .w_full()
-                .h(px(10.))
+                .h(dp(10.))
                 .rounded_full()
                 .overflow_hidden()
                 .child(track(hue_id.clone()))
@@ -327,8 +329,8 @@ fn panel(
             div()
                 .absolute()
                 .left(gpui_kit::relative(hue / 360.))
-                .ml(px(-8.))
-                .size(px(16.))
+                .ml(dp(-8.))
+                .size(dp(16.))
                 .rounded_full()
                 .border_2()
                 .border_color(gpui_kit::white())
@@ -371,8 +373,8 @@ fn panel(
     let action: AnyElement = if current.is_none() {
         let on_commit = on_commit.clone();
         let shown = shown.clone();
-        super::wizard::primary_button(format!("{id}-add"), "Add color", false, theme)
-            .h(px(24.))
+        super::wizard::primary_button(format!("{id}-add"), t("Add color"), false, theme)
+            .h(dp(24.))
             .text_xs()
             .on_click(cx.listener(move |this, _, _, cx| {
                 on_commit(this, shown.clone(), cx);
@@ -394,16 +396,16 @@ fn panel(
                     .id(SharedString::from(format!("{id}-clear")))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .h(px(24.))
+                    .gap(dp(6.))
+                    .h(dp(24.))
                     .px_2()
-                    .rounded(crate::theme::RADIUS)
+                    .rounded(crate::theme::radius())
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .child(icon("x", px(14.), theme.muted_foreground))
-                    .child("Clear color")
+                    .child(icon("x", dp(14.), theme.muted_foreground))
+                    .child(t("Clear color"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         on_commit(this, String::new(), cx);
                         close_menu(this, cx);
@@ -411,12 +413,12 @@ fn panel(
             )
     });
     div()
-        .w(px(224.))
-        .m(px(-4.))
+        .w(dp(224.))
+        .m(dp(-4.))
         .flex()
         .flex_col()
         .overflow_hidden()
-        .rounded(px(8.))
+        .rounded(dp(8.))
         .child(plane)
         .child(
             div()

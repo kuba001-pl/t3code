@@ -23,7 +23,9 @@ use paint::Spot;
 pub use paint::{Painting, Within, card_text, is_selected, message_text};
 use query::Query;
 
+use crate::i18n::t;
 use crate::palette::FindAt;
+use crate::prefs::dp;
 use crate::session::{Session, ThreadModel};
 use crate::timeline::Row;
 use crate::ui::{Tipped as _, theme};
@@ -204,7 +206,7 @@ impl ThreadFind {
         if self.thread.as_ref() != Some(&thread) {
             self.close(cx);
             self.thread = Some(thread);
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in thread"));
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Find in thread")));
             let typed = cx.subscribe(&input, |this, input, event: &InputEvent, cx| match event {
                 InputEvent::Change => {
                     let query = input.read(cx).value().to_string();
@@ -508,6 +510,11 @@ impl ThreadFind {
                     hides,
                     expanded: false,
                     ..
+                }
+                | Row::Attempt {
+                    hides,
+                    expanded: false,
+                    ..
                 } => detail.rows[hides.clone()]
                     .iter()
                     .find(|row| matches!(row.item.body, TurnItemBody::AssistantMessage { .. }))
@@ -560,9 +567,9 @@ impl ThreadFind {
                     let area = sideways.bounds();
                     let mut offset = sideways.offset();
                     if line.left() < area.left() {
-                        offset.x -= line.left() - area.left() - px(16.);
+                        offset.x -= line.left() - area.left() - dp(16.);
                     } else if line.right() > area.right() {
-                        offset.x -= line.right() - area.right() + px(16.);
+                        offset.x -= line.right() - area.right() + dp(16.);
                     }
                     sideways.set_offset(offset);
                 }
@@ -580,7 +587,7 @@ impl ThreadFind {
                         item_ix: row,
                         offset_in_item: px(0.),
                     });
-                    list.scroll_by(px(-MARGIN));
+                    list.scroll_by(dp(-MARGIN));
                 }
             }
             _ => {}
@@ -591,9 +598,9 @@ impl ThreadFind {
 
     fn label(&self) -> &'static str {
         if self.failed {
-            "Search failed"
+            t("Search failed")
         } else if self.pending && self.found.is_none() {
-            "Searching…"
+            t("Searching…")
         } else {
             ""
         }
@@ -617,7 +624,7 @@ impl ThreadFind {
                     .flex()
                     .flex_none()
                     .justify_center()
-                    .min_w(px(40.))
+                    .min_w(dp(40.))
                     .text_xs()
                     .text_color(if none {
                         theme.destructive
@@ -631,7 +638,7 @@ impl ThreadFind {
                     crate::settings::widgets::ghost_button(
                         "thread-find-retry",
                         None,
-                        Some("Retry".into()),
+                        Some(t("Retry").into()),
                         24.,
                         theme,
                     )
@@ -640,17 +647,17 @@ impl ThreadFind {
             })
             .child(
                 crate::preview::find_button("thread-find-previous", "chevron-up", total > 0, theme)
-                    .tip("Previous match")
+                    .tip(t("Previous match"))
                     .on_click(cx.listener(|this, _, _, cx| this.step(-1, cx))),
             )
             .child(
                 crate::preview::find_button("thread-find-next", "chevron-down", total > 0, theme)
-                    .tip("Next match")
+                    .tip(t("Next match"))
                     .on_click(cx.listener(|this, _, _, cx| this.step(1, cx))),
             )
             .child(
                 crate::preview::find_button("thread-find-close", "x", true, theme)
-                    .tip("Close find")
+                    .tip(t("Close find"))
                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
             )
             .into_any_element()

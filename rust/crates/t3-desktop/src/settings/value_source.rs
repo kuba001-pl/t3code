@@ -10,6 +10,8 @@ use serde_json::Value;
 use t3_client::t3_protocol::shell::ServerKey;
 
 use super::{SettingsView, store, widgets};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon};
 
@@ -21,59 +23,69 @@ fn shown(key: &str, value: &Value) -> String {
     let word = |text: &str| text.to_owned();
     match value {
         Value::Null => word(match key {
-            "pullRequestMergeMethod" => "Last selected",
-            "sidebarAutoSettleAfterDays" => "Never",
-            "defaultModelSelection" => "Automatic",
-            "sourceControlWriterModelSelection" => "Text generation model",
-            "reviewGuideModelSelection" => "Source control writer model",
-            "defaultThreadEnvMode" | "worktreeSubmodules" => "Inherit",
-            _ => "Not set",
+            "pullRequestMergeMethod" => t("Last selected"),
+            "sidebarAutoSettleAfterDays" => t("Never"),
+            "defaultModelSelection" => crate::i18n::meaning(0x7649_181b_d217_3f19, "Automatic"),
+            "sourceControlWriterModelSelection" => t("Text generation model"),
+            "reviewGuideModelSelection" => t("Source control writer model"),
+            "defaultThreadEnvMode" | "worktreeSubmodules" => t("Inherit"),
+            _ => t("Not set"),
         }),
-        Value::Bool(on) => word(if *on { "On" } else { "Off" }),
-        Value::Number(count) if key == "sidebarAutoSettleAfterDays" => match count.as_u64() {
-            Some(1) => word("1 day"),
-            _ => format!("{count} days"),
-        },
+        Value::Bool(on) => word(if *on {
+            crate::i18n::meaning(0x2cce_b4a0_925c_8b62, "On")
+        } else {
+            crate::i18n::meaning(0xa113_52ac_5219_9199, "Off")
+        }),
+        Value::Number(count) if key == "sidebarAutoSettleAfterDays" => {
+            let count = count.as_u64().unwrap_or_default() as usize;
+            crate::i18n::counted(count, "{n} day", "{n} days")
+        }
         Value::Number(count) => count.to_string(),
         Value::String(text) => match (key, text.as_str()) {
-            (_, "") => word("Empty"),
-            ("defaultThreadEnvMode", "local") => word("Current checkout"),
-            ("defaultThreadEnvMode", "worktree") => word("New worktree"),
-            ("worktreeSubmodules", "recursive") => word("Recursive"),
-            ("worktreeSubmodules", "top-level") => word("Top level only"),
-            ("worktreeSubmodules", "none") => word("Skip"),
-            ("pullRequestMergeMethod", "merge") => word("Merge"),
-            ("pullRequestMergeMethod", "squash") => word("Squash and merge"),
-            ("pullRequestMergeMethod", "rebase") => word("Rebase and merge"),
-            ("pullRequestMergeMethod", "fast-forward") => word("Fast-forward merge"),
+            (_, "") => word(t("Empty")),
+            ("defaultThreadEnvMode", "local") => word(t("Current checkout")),
+            ("defaultThreadEnvMode", "worktree") => word(t("New worktree")),
+            ("worktreeSubmodules", "recursive") => word(t("Recursive")),
+            ("worktreeSubmodules", "top-level") => word(t("Top level only")),
+            ("worktreeSubmodules", "none") => word(t("Skip")),
+            ("pullRequestMergeMethod", "merge") => word(t("Merge")),
+            ("pullRequestMergeMethod", "squash") => word(t("Squash and merge")),
+            ("pullRequestMergeMethod", "rebase") => word(t("Rebase and merge")),
+            ("pullRequestMergeMethod", "fast-forward") => word(t("Fast-forward merge")),
             _ => text.clone(),
         },
-        Value::Array(items) => match items.len() {
-            1 => word("1 item"),
-            count => format!("{count} items"),
-        },
+        Value::Array(items) => crate::i18n::counted(items.len(), "{n} item", "{n} items"),
         Value::Object(fields) => {
             let text = |name: &str| fields.get(name).and_then(Value::as_str);
             match (key, text("profile"), text("model"), text("mode")) {
                 ("backgroundActivity", Some(profile), ..) => word(match profile {
-                    "balanced" => "Balanced",
-                    "performance" => "Performance",
-                    "battery-saver" => "Battery saver",
-                    "custom" => "Advanced",
+                    "balanced" => t("Balanced"),
+                    "performance" => t("Performance"),
+                    "battery-saver" => t("Battery saver"),
+                    "custom" => crate::i18n::meaning(0xa418_60df_090d_a07d, "Advanced"),
                     other => other,
                 }),
                 (_, _, Some(model), _) => word(model),
                 (_, _, _, Some(mode)) => word(match (key, mode) {
-                    ("worktreeCleanup" | "agentFeedback", "off") => "Off",
-                    ("worktreeCleanup", _) => "Custom",
-                    ("agentFeedback", "on-request") => "When I ask",
-                    ("agentFeedback", "auto") => "Automatic",
-                    ("sourceControlWritingStyle", "repo_conventions") => "Repository conventions",
-                    ("sourceControlWritingStyle", "conventional_commits") => "Conventional Commits",
-                    ("sourceControlWritingStyle", "custom") => "Custom instructions",
+                    ("agentFeedback", "off") => t("Off"),
+                    ("worktreeCleanup", "off") => {
+                        crate::i18n::meaning(0xa113_52ac_5219_9199, "Off")
+                    }
+                    ("worktreeCleanup", _) => crate::i18n::meaning(0xd750_09ff_8e9d_41d5, "Custom"),
+                    ("agentFeedback", "on-request") => t("When I ask"),
+                    ("agentFeedback", "auto") => {
+                        crate::i18n::meaning(0x7649_181b_d217_3f19, "Automatic")
+                    }
+                    ("sourceControlWritingStyle", "repo_conventions") => {
+                        t("Repository conventions")
+                    }
+                    ("sourceControlWritingStyle", "conventional_commits") => {
+                        t("Conventional Commits")
+                    }
+                    ("sourceControlWritingStyle", "custom") => t("Custom instructions"),
                     (_, other) => other,
                 }),
-                _ => word("Custom"),
+                _ => word(crate::i18n::meaning(0xd750_09ff_8e9d_41d5, "Custom")),
             }
         }
     }
@@ -82,10 +94,37 @@ fn shown(key: &str, value: &Value) -> String {
 impl SettingsView {
     /// A machine's own value for a setting, or the default while it has none.
     pub(super) fn value_on(&self, machine: ServerKey, key: &str, cx: &gpui_kit::App) -> Value {
+        if let Some(own) = self.projects_own(machine, key, cx) {
+            return own;
+        }
         match &self.host.read(cx).machine(machine).server_settings[key] {
             Value::Null => store::default_of(key),
             value => value.clone(),
         }
+    }
+
+    /// What the project the page is about inherits for a setting.
+    pub(super) fn machines_value(&self, key: &str, cx: &gpui_kit::App) -> Value {
+        let server = self.project_scope(cx).first().map(|(server, _)| *server);
+        let server = server.unwrap_or_else(|| self.session.read(cx).key);
+        match &self.host.read(cx).machine(server).server_settings[key] {
+            Value::Null => store::default_of(key),
+            value => value.clone(),
+        }
+    }
+
+    /// What the project the page is about sets for itself on a machine, if anything.
+    pub(super) fn projects_own(
+        &self,
+        machine: ServerKey,
+        key: &str,
+        cx: &gpui_kit::App,
+    ) -> Option<Value> {
+        let settings = &self.host.read(cx).machine(machine).server_settings;
+        let overrides = &settings["projectSettingsOverrides"];
+        let scope = self.project_scope(cx).into_iter();
+        let mut here = scope.filter(|(server, _)| *server == machine);
+        here.find_map(|(_, id)| overrides[id].get(key).cloned())
     }
 
     /// The mark, for a setting the machines keep. One set right here explains nothing new, so it
@@ -106,17 +145,37 @@ impl SettingsView {
         let customized = targets
             .iter()
             .any(|target| self.value_on(*target, key, cx) != default);
+        // What no project can override says nothing about one.
+        let project = !self.project_scope(cx).is_empty() && super::is_project_key(key);
+        let own =
+            project && (targets.iter()).any(|target| self.projects_own(*target, key, cx).is_some());
+        let inherited;
         let summary = if mixed {
-            "Mixed across selected environments"
+            t("Mixed across selected environments")
+        } else if own {
+            t("Overridden for this project")
+        } else if project {
+            let host = self.host.read(cx);
+            match targets.as_slice() {
+                [one] => {
+                    let environment = host.machine(*one).environment_label();
+                    inherited = tr!("Inherited from {environment}", environment);
+                    &inherited
+                }
+                _ => t("Inherited from environment"),
+            }
         } else if customized {
-            "Set on the environment"
+            t("Set on the environment")
         } else {
-            "Built-in default"
+            t("Built-in default")
         };
         let menu = SharedString::from(format!("{id}-source"));
         let open = self.open_menu.as_ref() == Some(&menu);
+        let summary = summary.to_owned();
         let ink = if mixed {
             theme.warning
+        } else if own {
+            theme.primary
         } else {
             theme.muted_foreground
         };
@@ -125,14 +184,14 @@ impl SettingsView {
             .id(menu.clone())
             .map(|mark| widgets::tabbed(mark, theme))
             .flex()
-            .size(px(20.))
+            .size(dp(20.))
             .items_center()
             .justify_center()
-            .rounded(px(6.))
+            .rounded(dp(6.))
             .cursor_pointer()
             .when(open, |mark| mark.bg(hover))
             .hover(move |style| style.bg(hover))
-            .child(icon("layers", px(12.), ink))
+            .child(icon("layers", dp(12.), ink))
             .when(!open, |mark| mark.tip(summary))
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
@@ -140,10 +199,10 @@ impl SettingsView {
             }));
         let sources = open.then(|| {
             deferred(
-                div().absolute().top(px(24.)).left_0().child(
+                div().absolute().top(dp(24.)).left_0().child(
                     crate::menu::popover(theme)
                         .id(SharedString::from(format!("{id}-sources")))
-                        .w(px(320.))
+                        .w(dp(320.))
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
                         .children(self.sources(id, key, targets, theme, cx)),
                 ),
@@ -154,7 +213,7 @@ impl SettingsView {
             div()
                 .relative()
                 .flex_none()
-                .when(!mixed && !open, |mark| {
+                .when(!mixed && !open && !project, |mark| {
                     mark.opacity(0.)
                         .group_hover(ROW_GROUP, |style| style.opacity(1.))
                 })
@@ -179,11 +238,14 @@ impl SettingsView {
         let mut groups: Vec<(Value, Vec<ServerKey>)> = Vec::new();
         for target in targets {
             let value = self.value_on(target, key, cx);
-            match groups.iter_mut().find(|(known, _)| *known == value) {
+            let own = self.projects_own(target, key, cx);
+            let same = |member: ServerKey| self.projects_own(member, key, cx) == own;
+            match (groups.iter_mut()).find(|(known, members)| *known == value && same(members[0])) {
                 Some((_, members)) => members.push(target),
                 None => groups.push((value, vec![target])),
             }
         }
+        let project = !self.project_scope(cx).is_empty();
         let default = store::default_of(key);
         let muted = theme.muted_foreground;
         let folds = groups.len() > 1;
@@ -206,25 +268,48 @@ impl SettingsView {
             .into_iter()
             .enumerate()
             .map(|(index, (value, members))| {
-                let set = value != default;
+                let own = self.projects_own(members[0], key, cx);
+                let machine = match &self.host.read(cx).machine(members[0]).server_settings[key] {
+                    Value::Null => default.clone(),
+                    value => value.clone(),
+                };
+                let set = machine != default;
                 let layers = || {
-                    let own = if set {
-                        shown(key, &value)
+                    let project = project.then(|| {
+                        let text = match &own {
+                            Some(own) => shown(key, own),
+                            None => t("Inherits").to_owned(),
+                        };
+                        layer(t("Project"), text, own.is_some(), own.is_some(), theme)
+                    });
+                    let set_here = set && own.is_none();
+                    let machine_text = if set {
+                        shown(key, &machine)
                     } else {
-                        "Inherits".to_owned()
+                        t("Inherits").to_owned()
                     };
                     div()
-                        .child(layer("Environment", own, set, set, theme))
-                        .child(layer("Default", shown(key, &default), !set, true, theme))
+                        .children(project)
+                        .child(layer(t("Environment"), machine_text, set_here, set, theme))
+                        .child(layer(
+                            crate::i18n::meaning(0x3c99_f657_0374_198e, "Default"),
+                            match key {
+                                "defaultThreadEnvMode" => t("Current checkout").to_owned(),
+                                _ => shown(key, &default),
+                            },
+                            !set && own.is_none(),
+                            true,
+                            theme,
+                        ))
                 };
-                let section = div().px_3().py(px(10.)).when(index > 0, |section| {
+                let section = div().px_3().py(dp(10.)).when(index > 0, |section| {
                     section.border_t_1().border_color(divider)
                 });
                 if !several {
                     let name = machines(&members, 14., cx).into_iter().map(|name| {
-                        name.pb(px(6.))
+                        name.pb(dp(6.))
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(muted)
                     });
@@ -234,11 +319,11 @@ impl SettingsView {
                     return section.child(layers()).child(
                         div()
                             .px_2()
-                            .pt(px(6.))
+                            .pt(dp(6.))
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .text_color(muted)
-                            .child("Same on all machines"),
+                            .child(t("Same on all machines")),
                     );
                 }
                 let fold = format!("{id}-source-{index}");
@@ -249,9 +334,9 @@ impl SettingsView {
                     .flex()
                     .flex_col()
                     .min_w_0()
-                    .px(px(10.))
-                    .py(px(4.))
-                    .rounded(px(8.))
+                    .px(dp(10.))
+                    .py(dp(4.))
+                    .rounded(dp(8.))
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&fold, cx)))
@@ -268,16 +353,22 @@ impl SettingsView {
                                     .min_w_0()
                                     .truncate()
                                     .text_sm()
-                                    .line_height(px(20.))
+                                    .line_height(dp(20.))
                                     .text_color(theme.foreground)
                                     .child(shown(key, &value)),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .line_height(px(16.))
+                                    .line_height(dp(16.))
                                     .text_color(muted)
-                                    .child(if set { "Environment" } else { "Default" }),
+                                    .child(if own.is_some() {
+                                        t("Project")
+                                    } else if set {
+                                        t("Environment")
+                                    } else {
+                                        crate::i18n::meaning(0x3c99_f657_0374_198e, "Default")
+                                    }),
                             )
                             .child(icon(
                                 if unfolded {
@@ -285,7 +376,7 @@ impl SettingsView {
                                 } else {
                                     "chevron-right"
                                 },
-                                px(12.),
+                                dp(12.),
                                 muted,
                             )),
                     )
@@ -293,23 +384,29 @@ impl SettingsView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
+                            .gap(dp(2.))
                             .text_xs()
-                            .line_height(px(16.))
+                            .line_height(dp(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(muted)
                             .children(machines(&members, 12., cx)),
                     );
                 section
                     .child(trigger)
-                    .when(unfolded, |section| section.child(layers().pt(px(6.))))
+                    .when(unfolded, |section| section.child(layers().pt(dp(6.))))
             });
         sections.map(IntoElement::into_any_element).collect()
     }
 }
 
 /// One place a value can come from; `wins` marks the one it does.
-fn layer(name: &'static str, value: String, wins: bool, set: bool, theme: &Theme) -> AnyElement {
+pub(super) fn layer(
+    name: &'static str,
+    value: String,
+    wins: bool,
+    set: bool,
+    theme: &Theme,
+) -> AnyElement {
     let muted = theme.muted_foreground;
     let ink = match (wins, set) {
         (true, _) => theme.foreground,
@@ -323,9 +420,9 @@ fn layer(name: &'static str, value: String, wins: bool, set: bool, theme: &Theme
         .gap_3()
         .px_2()
         .py_1()
-        .rounded(px(6.))
+        .rounded(dp(6.))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .when(wins, |row| row.bg(widgets::fade(theme.foreground, 0.06)))
         .child(
             div()
@@ -340,11 +437,11 @@ fn layer(name: &'static str, value: String, wins: bool, set: bool, theme: &Theme
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .text_color(ink)
-                .child(div().max_w(px(128.)).truncate().child(value))
-                .child(div().size(px(14.)).when(wins, |mark| {
-                    mark.child(icon("check", px(14.), theme.primary))
+                .child(div().max_w(dp(128.)).truncate().child(value))
+                .child(div().size(dp(14.)).when(wins, |mark| {
+                    mark.child(icon("check", dp(14.), theme.primary))
                 })),
         )
         .into_any_element()

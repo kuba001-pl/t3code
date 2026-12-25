@@ -9,10 +9,10 @@ use gpui::{
     AnyElement, App, Axis, Bounds, DefiniteLength, Div, Element, ElementId, FontStyle, FontWeight,
     GlobalElementId, HighlightStyle, Hsla, Image, ImageFormat, ImageSource, InspectorElementId,
     InteractiveElement as _, IntoElement, IsZero as _, LayoutId, ObjectFit, Overflow,
-    ParentElement, Pixels, Point, Refineable as _, Rems, ScrollHandle, SharedString, SharedUri,
+    Length, ParentElement, Pixels, Point, Refineable as _, Rems, ScrollHandle, SharedString, SharedUri,
     StatefulInteractiveElement, StyleRefinement, Styled, StyledImage as _, TextAlign,
     TextStyleRefinement, WhiteSpace, Window, div, img, prelude::FluentBuilder as _, px, relative,
-    rems,
+    rems, rgb,
 };
 use markdown::mdast;
 
@@ -41,8 +41,52 @@ use super::{
     utils::{data_url_image, list_item_prefix, ordered_list_ordinal},
 };
 
-const CHECK_SVG_LIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none"><path d="m3.25 8.25 3 3 6.5-7" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
-const CHECK_SVG_DARK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none"><path d="m3.25 8.25 3 3 6.5-7" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
+/// The colours Chromium paints a checkbox in: fill, edge and tick.
+fn checkbox_colors(dark: bool, live: bool, checked: bool) -> (Hsla, Hsla, &'static str) {
+    let (fill, edge, tick) = match (dark, live, checked) {
+        (true, true, true) => (0x99c8ff, 0x99c8ff, "#3b3b3b"),
+        (true, true, false) => (0x3b3b3b, 0x858585, ""),
+        (true, false, true) => (0x757575, 0x757575, "#3b3b3b"),
+        (true, false, false) => (0x3b3b3b, 0x626262, ""),
+        (false, true, true) => (0x0075ff, 0x0075ff, "#fff"),
+        (false, true, false) => (0xffffff, 0x767676, ""),
+        (false, false, true) => (0xd2d2d2, 0xd0d0d0, "#ededed"),
+        (false, false, false) => (0xf7f7f7, 0xd0d0d0, ""),
+    };
+    (rgb(fill).into(), rgb(edge).into(), tick)
+}
+
+fn check_svg(color: &str) -> Arc<Image> {
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 13 13" fill="none"><path d="M2.6 6.5l2.6 2.6 5.2-5.2" stroke="{color}" stroke-width="2.08"/></svg>"#
+    );
+    Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()))
+}
+
+/// A bullet as Chromium draws it: an ellipse or square sized by the font, a fixed way before
+/// the text. `body` is the font size and `line` the line height.
+fn bullet(depth: usize, color: Hsla, body: Pixels, line: Pixels) -> Div {
+    let ascent = (body * 0.96875).round();
+    let across = (ascent * 2. / 3.).floor();
+    let size = ((across + px(1.)) / 2.).floor();
+    let above = ((ascent - across) * 1.5).floor();
+    let text = (line - ascent - (body * 0.2412).round()) / 2.;
+    let mark = div()
+        .absolute()
+        .right(across + px(8.) - size)
+        .top((text + above).round() + px(1.))
+        .size(size);
+    match depth {
+        0 | 1 => mark.rounded_full().bg(color),
+        2 => mark.rounded_full().border_1().border_color(color),
+        _ => mark.bg(color),
+    }
+}
+
+/// The gap a browser leaves around a list or paragraph inside a list item.
+fn inner_gap(style: &TextViewStyle, window: &Window) -> Pixels {
+    style.paragraph_gap().to_pixels(window.rem_size())
+}
 
 /// The block-level nodes.
 ///
@@ -3166,14 +3210,23 @@ impl Paragraph {
         &self,
         fade_key: Option<TextLeafKey>,
         node_cx: &NodeContext,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
+        // Past this length a paragraph is laid out in one piece, whole pixels
+        // apart: the flow paints every line on its own.
+        const FLOW_MAX_LEN: usize = 8 * 1024;
         let children = &self.children;
         let fades = node_cx.stream_fades(fade_key);
         let backgrounds = node_cx.range_backgrounds(fade_key);
 
-        if self.should_render_inline_flow() {
+        if self.should_render_inline_flow()
+            || (self.leaf_key().is_none()
+                && children.iter().all(|child| child.image.is_none())
+                && (1..FLOW_MAX_LEN)
+                    .contains(&children.iter().map(|child| child.text.len()).sum::<usize>())
+                && super::inline_flow::has_fractional_lines(&window.text_style(), window))
+        {
             return InlineFlow::new(
                 self.element_id(fade_key),
                 self.inline_flow_items(fade_key, fades, backgrounds, node_cx, cx),
@@ -3702,7 +3755,8 @@ fn table_cell_padding_x(style: &TextViewStyle, rem_size: Pixels) -> f32 {
     let padding = &style.table_cell().padding;
     let side = |length: Option<DefiniteLength>| match length {
         Some(DefiniteLength::Absolute(length)) => f32::from(length.to_pixels(rem_size)),
-        _ => CELL_PAD_PX / 2.,
+        // The cell's own `px_3`, which grows with the root font size.
+        _ => f32::from(rems(0.75).to_pixels(rem_size)),
     };
     side(padding.left) + side(padding.right)
 }
@@ -4056,6 +4110,7 @@ impl BlockNode {
         style: &TextViewStyle,
         line_height: Pixels,
         indent: Pixels,
+        body: Pixels,
     ) -> Div {
         h_flex()
             .w_full()
@@ -4067,64 +4122,51 @@ impl BlockNode {
                 // The marker hangs in an indent column, right-aligned against
                 // the text like an outside list marker, and steps back in
                 // color so the item text leads.
+                let color = style.list_style().text.color;
+                let color = color.unwrap_or(style.muted_foreground());
+                let column = div().relative().flex_none().w(indent).h(line_height);
+                if !options.ordered {
+                    return this
+                        .child(column.child(bullet(options.bullet_lists, color, body, line_height)));
+                }
+                let depth = if style.decimal_lists() { 1 } else { options.ordered_lists };
+                let number = list_item_prefix(ix, options.list_start, depth);
                 this.child(
-                    div()
-                        .flex_none()
-                        .min_w(indent)
-                        .pr(indent * 0.3)
-                        .text_right()
-                        .text_color(style.muted_foreground())
-                        .refine_style(style.list_style())
-                        .child(
-                            list_item_prefix(
-                                ix,
-                                options.list_start,
-                                options.ordered,
-                                options.depth,
-                            )
-                            .trim_end()
-                            .to_string(),
-                        ),
+                    // An outside marker may reach past the gutter on the left.
+                    column.child(
+                        div()
+                            .absolute()
+                            .right(px(0.))
+                            .pr((body * 0.28).round())
+                            .whitespace_nowrap()
+                            .text_color(color)
+                            .refine_style(style.list_style())
+                            .child(number),
+                    ),
                 )
             })
             .when_some(checked, |this, checked| {
-                // Todo list checkbox
-                let check_svg = if style.is_dark() {
-                    CHECK_SVG_DARK
-                } else {
-                    CHECK_SVG_LIGHT
-                };
+                let live = task_toggle.is_some();
+                let (fill, edge, tick) = checkbox_colors(style.is_dark(), live, checked);
+                let side = (body * (13. / 14.)).round();
                 this.child(
                     div()
                         .flex()
-                        .mr_2()
+                        // `margin-inline-end: 0.35em` and the space the source has after `[ ]`.
+                        .mr((body * 0.63).round())
                         .h(line_height)
                         .flex_none()
                         .items_center()
-                        .justify_center()
                         .child(
                             div()
                                 .flex()
-                                .size(rems(0.9375))
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(4.))
-                                .border(px(1.5))
-                                .border_color(
-                                    style
-                                        .list_style()
-                                        .text
-                                        .color
-                                        .unwrap_or(style.muted_foreground()),
-                                )
+                                .size(side)
+                                .rounded(px(2.))
+                                .border_1()
+                                .border_color(edge)
+                                .bg(fill)
                                 .when(checked, |this| {
-                                    this.bg(style.link()).border_color(style.link()).child(
-                                        img(Arc::new(Image::from_bytes(
-                                            ImageFormat::Svg,
-                                            check_svg.to_vec(),
-                                        )))
-                                        .size(rems(0.75)),
-                                    )
+                                    this.child(img(check_svg(tick)).absolute().inset(px(-1.)).size(side))
                                 }),
                         )
                         .map(|checkbox| match task_toggle {
@@ -4147,10 +4189,6 @@ impl BlockNode {
                     .flex_auto()
                     .min_w_0()
                     .overflow_hidden()
-                    // A done task steps back so the open ones stand out.
-                    .when(checked == Some(true), |this| {
-                        this.text_color(style.muted_foreground())
-                    })
                     .child(content),
             )
     }
@@ -4158,6 +4196,8 @@ impl BlockNode {
     fn render_list_item(
         item: &BlockNode,
         ix: usize,
+        gap: Pixels,
+        indent: Pixels,
         options: NodeRenderOptions,
         node_cx: &NodeContext,
         window: &mut Window,
@@ -4166,13 +4206,13 @@ impl BlockNode {
         match item {
             BlockNode::ListItem {
                 children,
-                spread,
                 checked,
                 task_marker,
                 span,
+                ..
             } => {
                 let body = body_font_size(node_cx, window);
-                let indent = body * 1.4;
+                let inner = inner_gap(&node_cx.style, window);
                 let task_toggle = match (&node_cx.task_toggle_handler, checked, span, task_marker) {
                     (Some(handler), Some(checked), Some(item), Some(marker)) => Some((
                         handler.clone(),
@@ -4187,18 +4227,7 @@ impl BlockNode {
                 div()
                     .w_full()
                     .min_w_0()
-                    // Items breathe a little apart, less than paragraphs do.
-                    .when(ix > 0, |this| {
-                        let gap = match (node_cx.style.page_lists(), *spread) {
-                            (false, _) => body * 0.25,
-                            (true, false) => px(0.),
-                            (true, true) => {
-                                node_cx.style.paragraph_gap().to_pixels(window.rem_size())
-                            }
-                        };
-                        this.pt(gap)
-                    })
-                    .when(*spread, |this| this.child(div()))
+                    .when(ix > 0, |this| this.pt(gap))
                     .children({
                         let mut items: Vec<Div> = Vec::with_capacity(children.len());
 
@@ -4234,6 +4263,7 @@ impl BlockNode {
                                                     div()
                                                         .w_full()
                                                         .pl(indent)
+                                                        .pt(inner)
                                                         .overflow_hidden()
                                                         .child(text),
                                                 ),
@@ -4251,6 +4281,7 @@ impl BlockNode {
                                                 .w_full()
                                                 .min_w_0()
                                                 .pl(indent)
+                                                .pt(inner)
                                                 .overflow_hidden()
                                                 .child(text),
                                         );
@@ -4266,10 +4297,12 @@ impl BlockNode {
                                         &node_cx.style,
                                         window.line_height(),
                                         indent,
+                                        body,
                                     ));
                                 }
                                 BlockNode::List { .. } => {
-                                    items.push(div().ml(indent).child(child.render_block(
+                                    let gap = if child_ix > 0 { inner } else { px(0.) };
+                                    items.push(div().ml(indent).pt(gap).child(child.render_block(
                                         NodeRenderOptions {
                                             depth: options.depth + 1,
                                             todo: checked.is_some(),
@@ -4311,6 +4344,7 @@ impl BlockNode {
                                             &node_cx.style,
                                             window.line_height(),
                                             indent,
+                                            body,
                                         ));
                                     } else {
                                         // Indent continuation blocks to align with a
@@ -4321,6 +4355,7 @@ impl BlockNode {
                                                 .w_full()
                                                 .min_w_0()
                                                 .pl(indent)
+                                                .pt(inner)
                                                 .overflow_hidden()
                                                 .child(block),
                                         );
@@ -4561,7 +4596,24 @@ impl BlockNode {
 
         let style = &node_cx.style;
         let col_count = columns.len();
-        let total_w = columns.iter().map(|column| column.max).sum::<f32>().max(1.);
+        // A table that hangs out of its column by its outer padding has cells
+        // that sit flush with the text (`th:first-child { padding: 0 }`): that
+        // padding is no part of the width the spare room is shared by.
+        let rem_size = window.rem_size();
+        let hang = |margin: Option<Length>| match margin {
+            Some(Length::Definite(DefiniteLength::Absolute(length))) => {
+                (-f32::from(length.to_pixels(rem_size))).max(0.)
+            }
+            _ => 0.,
+        };
+        let margin = &style.table().margin;
+        let (hang_left, hang_right) = (hang(margin.left), hang(margin.right));
+        let share = |ix: usize| {
+            let left = if ix == 0 { hang_left } else { 0. };
+            let right = if ix + 1 == col_count { hang_right } else { 0. };
+            (columns[ix].max - left - right).max(0.)
+        };
+        let total_w = (0..col_count).map(share).sum::<f32>().max(1.);
         // The slack is part of the column, so it carries the cell's fill and
         // the column divider in the cell's border color.
         let mut slack_style = StyleRefinement::default();
@@ -4594,7 +4646,7 @@ impl BlockNode {
                     cell.children.render(fade_key, node_cx, window, cx)
                 });
 
-                let grow = SLACK_GROW * column.max / total_w;
+                let grow = SLACK_GROW * share(ix) / total_w;
                 let (lead, trail) = match align {
                     ColumnumnAlign::None | ColumnumnAlign::Left => (0., grow),
                     ColumnumnAlign::Center => (grow / 2., grow / 2.),
@@ -4882,16 +4934,41 @@ impl BlockNode {
                 .children({
                     let mut items = Vec::with_capacity(children.len());
                     let mut item_index = 0;
+                    let body = body_font_size(node_cx, window);
+                    let inner = inner_gap(&node_cx.style, window);
+                    let tight = if node_cx.style.page_lists() { px(0.) } else { body * (4. / 14.) };
+                    // One item with paragraphs makes paragraphs of them all.
+                    let loose = (children.iter())
+                        .any(|item| matches!(item, BlockNode::ListItem { spread: true, .. }));
+                    let digits = ordered_list_ordinal(*start, children.len().saturating_sub(1));
+                    let digits = digits.to_string().len();
+                    // `--list-gutter`: `1.25rem`, or the digits and `2ch` more.
+                    let indent = if *ordered && digits > 1 {
+                        (body * 0.62).round() * (digits + 2) as f32
+                    } else {
+                        body * (20. / 14.)
+                    };
+                    let mut ended_in_list = false;
                     for (ix, item) in children.into_iter().enumerate() {
                         let is_item = item.is_list_item();
+                        let gap = if loose || ended_in_list { inner } else { tight };
+                        ended_in_list = matches!(
+                            item,
+                            BlockNode::ListItem { children, .. }
+                                if matches!(children.last(), Some(BlockNode::List { .. }))
+                        );
 
                         items.push(Self::render_list_item(
                             item,
                             item_index,
+                            gap,
+                            indent,
                             NodeRenderOptions {
                                 ix,
                                 ordered: *ordered,
                                 list_start: *start,
+                                ordered_lists: options.ordered_lists + usize::from(*ordered),
+                                bullet_lists: options.bullet_lists + usize::from(!*ordered),
                                 ..options
                             },
                             node_cx,

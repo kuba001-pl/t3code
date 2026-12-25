@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 
 use super::{Choice, DiffPanel, GitKind, Menu, Resolved};
 use crate::bridge;
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::prefs::mono_font;
 use crate::theme::Theme;
 use crate::ui::{Tipped, icon, popup};
@@ -66,11 +68,11 @@ fn xs_button(
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(6.))
-        .h(px(24.))
+        .gap(dp(6.))
+        .h(dp(24.))
         .min_w_0()
-        .px(px(8.))
-        .rounded(px(8.))
+        .px(dp(8.))
+        .rounded(dp(8.))
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
@@ -84,7 +86,7 @@ fn xs_button(
         .when(open, |button| button.bg(hover).text_color(theme.foreground))
         .hover(move |style| style.bg(hover))
         .child(div().min_w_0().truncate().child(label))
-        .child(icon("chevron-down", px(14.), fg).opacity(0.7).mx(px(-2.)))
+        .child(icon("chevron-down", dp(14.), fg).opacity(0.7).mx(dp(-2.)))
 }
 
 /// `Toggle variant="ghost" size="sm"` or `Button size="icon-sm" variant="ghost"`: 28px, a 14px icon.
@@ -109,7 +111,7 @@ fn ghost_button(
 /// `RefreshIcon`: spins (`animate-spin`, 1s linear) only while a refresh is in flight, so an
 /// idle panel schedules no frames.
 fn refresh_button(refreshing: bool, theme: &Theme) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let glyph = icon("refresh-cw", px(14.), theme.muted_foreground);
+    let glyph = icon("refresh-cw", dp(14.), theme.muted_foreground);
     let hover = theme.accent;
     div()
         .id("diff-refresh")
@@ -117,8 +119,8 @@ fn refresh_button(refreshing: bool, theme: &Theme) -> gpui_kit::Stateful<gpui_ki
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(28.))
-        .rounded(px(8.))
+        .size(dp(28.))
+        .rounded(dp(8.))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .map(|button| {
@@ -152,12 +154,12 @@ fn tool_colored(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(28.))
-        .rounded(px(8.))
+        .size(dp(28.))
+        .rounded(dp(8.))
         .cursor_pointer()
         .when(pressed, |button| button.bg(pressed_bg(theme)))
         .hover(move |style| style.bg(hover))
-        .child(icon(glyph, px(14.), color))
+        .child(icon(glyph, dp(14.), color))
 }
 
 /// `MenuRadioItem`: 28px, `px-2`, text-sm; the checked row tinted.
@@ -173,11 +175,11 @@ fn radio_item(
         .flex()
         .items_center()
         .gap_2()
-        .h(px(28.))
+        .h(dp(28.))
         .px_2()
-        .rounded(px(4.))
+        .rounded(dp(4.))
         .text_sm()
-        .line_height(px(20.))
+        .line_height(dp(20.))
         .text_color(theme.foreground)
         .cursor_pointer()
         .when(checked, |row| row.bg(theme.foreground.opacity(0.08)))
@@ -189,7 +191,7 @@ fn disabled_item(text: impl Into<SharedString>, theme: &Theme) -> AnyElement {
     div()
         .flex()
         .items_center()
-        .min_h(px(28.))
+        .min_h(dp(28.))
         .px_2()
         .py_1()
         .text_sm()
@@ -211,8 +213,8 @@ fn short_time(iso: &str) -> String {
 /// The scope trigger's label (`selectedScopeLabel`).
 fn scope_label(panel: &DiffPanel, cx: &gpui_kit::App) -> SharedString {
     match panel.resolved(cx) {
-        Resolved::Turn { latest: true, .. } => "Latest turn".into(),
-        Resolved::Turn { count, .. } => format!("Turn {count}").into(),
+        Resolved::Turn { latest: true, .. } => t("Latest turn").into(),
+        Resolved::Turn { count, .. } => tr!("Turn {count}", count).into(),
         Resolved::Git {
             kind: GitKind::Commit,
             sha,
@@ -223,15 +225,15 @@ fn scope_label(panel: &DiffPanel, cx: &gpui_kit::App) -> SharedString {
                 .source()
                 .filter(|source| source.head_ref.as_deref() == Some(sha.as_str()))
                 .and_then(|source| source.commit_subject.clone())
-                .unwrap_or_else(|| "Commit".into())
+                .unwrap_or_else(|| crate::i18n::meaning(0x08ee_131f_304c_3cfa, "Commit").into())
                 .into()
         }
         Resolved::Git {
             kind: GitKind::Unstaged,
             ..
-        } => "Uncommitted".into(),
-        Resolved::Git { .. } => "Changes".into(),
-        Resolved::ToolCall(_) => "Tool call".into(),
+        } => t("Uncommitted").into(),
+        Resolved::Git { .. } => t("Changes").into(),
+        Resolved::ToolCall(_) => t("Tool call").into(),
     }
 }
 
@@ -538,7 +540,7 @@ fn scope_menu(
         let open = panel.menu == Some(menu);
         radio_item(id, false, open || highlight(row), theme)
             .child(div().flex_1().child(label))
-            .child(icon("chevron-right", px(16.), theme.muted_foreground).opacity(0.8))
+            .child(icon("chevron-right", dp(16.), theme.muted_foreground).opacity(0.8))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if *hovered && this.menu != Some(menu) {
                     this.menu = Some(menu);
@@ -552,7 +554,7 @@ fn scope_menu(
     };
     let mut menu = popup(theme)
         .id("diff-scope-menu")
-        .min_w(px(160.))
+        .min_w(dp(160.))
         .p_1()
         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
             if !this.over_trigger {
@@ -561,7 +563,7 @@ fn scope_menu(
             }
         }))
         .child(
-            item("branch", "Changes", 0, Choice::Branch, cx).on_hover(cx.listener(
+            item("branch", t("Changes"), 0, Choice::Branch, cx).on_hover(cx.listener(
                 |this, hovered: &bool, _, cx| {
                     if *hovered && this.menu != Some(Menu::Scope) {
                         this.menu = Some(Menu::Scope);
@@ -570,15 +572,15 @@ fn scope_menu(
                 },
             )),
         )
-        .child(item("unstaged", "Uncommitted", 1, Choice::Unstaged, cx))
-        .child(item("latest", "Latest turn", 2, Choice::LatestTurn, cx));
+        .child(item("unstaged", t("Uncommitted"), 1, Choice::Unstaged, cx))
+        .child(item("latest", t("Latest turn"), 2, Choice::LatestTurn, cx));
     if !panel.turns().is_empty() {
-        menu = menu.child(sub("turn-sub", "Turn", 3, Menu::Turns, cx));
+        menu = menu.child(sub("turn-sub", t("Turn"), 3, Menu::Turns, cx));
     }
     let commits_row = if panel.turns().is_empty() { 3 } else { 4 };
     menu = menu.child(sub(
         "commits-sub",
-        "Commits",
+        t("Commits"),
         commits_row,
         Menu::Commits,
         cx,
@@ -601,7 +603,7 @@ fn scope_menu(
                         panel.sub_highlight == Some(index),
                         theme,
                     )
-                    .child(div().child(format!("Turn {}", turn.count)))
+                    .child(div().child(tr!("Turn {count}", count = turn.count)))
                     .child(
                         div()
                             .ml_auto()
@@ -618,7 +620,7 @@ fn scope_menu(
             Some(
                 popup(theme)
                     .id("diff-turns")
-                    .min_w(px(160.))
+                    .min_w(dp(160.))
                     .p_1()
                     .children(rows)
                     .into_any_element(),
@@ -680,12 +682,15 @@ fn scope_menu(
             let status = if let Some(error) = &panel.commits.error {
                 Some(disabled_item(error.clone(), theme))
             } else if !panel.commits.loaded {
-                Some(disabled_item("Loading commits...", theme))
+                Some(disabled_item(t("Loading commits..."), theme))
             } else if panel.commits.list.is_empty() {
-                Some(disabled_item("No commits on this branch.", theme))
+                Some(disabled_item(t("No commits on this branch."), theme))
             } else if panel.commits.truncated {
                 Some(disabled_item(
-                    format!("Showing latest {} commits", panel.commits.list.len()),
+                    tr!(
+                        "Showing latest {count} commits",
+                        count = panel.commits.list.len()
+                    ),
                     theme,
                 ))
             } else {
@@ -694,8 +699,8 @@ fn scope_menu(
             Some(
                 popup(theme)
                     .id("diff-commits")
-                    .w(px(384.))
-                    .max_h(px(320.))
+                    .w(dp(384.))
+                    .max_h(dp(320.))
                     .p_1()
                     .overflow_y_scroll()
                     .children(rows)
@@ -726,8 +731,8 @@ fn scope_menu(
             div()
                 .absolute()
                 .top(px(top))
-                .when(!right, |anchor| anchor.right(px(156.)))
-                .when(right, |anchor| anchor.left(px(156.)))
+                .when(!right, |anchor| anchor.right(dp(156.)))
+                .when(right, |anchor| anchor.left(dp(156.)))
                 .child(submenu)
         }))
         .into_any_element()
@@ -766,14 +771,14 @@ fn base_picker(
                 .id("base-automatic")
                 .flex()
                 .items_center()
-                .h(px(28.))
+                .h(dp(28.))
                 .px_2()
-                .rounded(px(4.))
+                .rounded(dp(4.))
                 .text_sm()
                 .cursor_pointer()
                 .when(selected.is_none(), |row| row.bg(theme.accent))
                 .hover(move |style| style.bg(hover))
-                .child("Automatic")
+                .child(crate::i18n::meaning(0x7dab_178e_a684_3399, "Automatic"))
                 .on_click(cx.listener(|this, _, _, cx| this.select_base(None, cx)))
                 .into_any_element(),
         );
@@ -807,8 +812,8 @@ fn base_picker(
                 .id(("remote-only", index))
                 .flex()
                 .justify_end()
-                .child(icon("check", px(12.), theme.muted_foreground))
-                .tip("Remote only")
+                .child(icon("check", dp(12.), theme.muted_foreground))
+                .tip(t("Remote only"))
                 .into_any_element()
         } else {
             div().into_any_element()
@@ -818,15 +823,15 @@ fn base_picker(
                 .id(("base", index))
                 .flex()
                 .items_center()
-                .h(px(28.))
+                .h(dp(28.))
                 .px_2()
-                .rounded(px(4.))
+                .rounded(dp(4.))
                 .text_sm()
                 .cursor_pointer()
                 .when(is_selected, |row| row.bg(theme.accent))
                 .hover(move |style| style.bg(hover))
                 .child(div().flex_1().min_w_0().truncate().pr_2().child(label))
-                .child(div().w(px(32.)).flex().justify_end().child(trailing))
+                .child(div().w(dp(32.)).flex().justify_end().child(trailing))
                 .on_click(cx.listener(move |this, _, _, cx| this.select_base(value.clone(), cx)))
                 .into_any_element(),
         );
@@ -834,7 +839,7 @@ fn base_picker(
     let empty = rows.is_empty() && panel.refs.loaded;
     popup(theme)
         .id("diff-base-picker")
-        .w(px(288.))
+        .w(dp(288.))
         .flex()
         .flex_col()
         .text_sm()
@@ -852,24 +857,24 @@ fn base_picker(
             }
         }))
         .child(
-            div().flex_none().px_3().pt(px(8.)).child(
+            div().flex_none().px_3().pt(dp(8.)).child(
                 div()
                     .relative()
                     .top(px(-1.))
-                    .pb(px(6.))
+                    .pb(dp(6.))
                     .border_b_1()
                     .border_color(underline)
-                    .child(div().absolute().top(px(6.)).left_0().child(icon(
+                    .child(div().absolute().top(dp(6.)).left_0().child(icon(
                         "search",
-                        px(16.),
+                        dp(16.),
                         theme.muted_foreground.opacity(0.55),
                     )))
                     .child(
-                        div().h(px(26.)).pl(px(20.)).text_sm().child(
+                        div().h(dp(26.)).pl(dp(20.)).text_sm().child(
                             Input::new(&panel.ref_query)
                                 .appearance(false)
                                 .px_0()
-                                .h(px(26.)),
+                                .h(dp(26.)),
                         ),
                     ),
             ),
@@ -883,13 +888,13 @@ fn base_picker(
                 .border_b_1()
                 .border_color(theme.border.opacity(0.7))
                 .pl_3()
-                .pr(px(26.))
+                .pr(dp(26.))
                 .pt_2()
-                .pb(px(6.))
-                .text_size(px(10.))
+                .pb(dp(6.))
+                .text_size(dp(10.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
-                .child(div().w(px(16.)))
+                .child(div().w(dp(16.)))
                 .child(div().flex_1().child("BRANCH"))
                 .child("REMOTE"),
         )
@@ -898,7 +903,7 @@ fn base_picker(
                 .id("base-list")
                 .flex()
                 .flex_col()
-                .max_h(px(256.))
+                .max_h(dp(256.))
                 .overflow_y_scroll()
                 .p_1()
                 .children(rows)
@@ -909,7 +914,7 @@ fn base_picker(
                             .py_2()
                             .text_sm()
                             .text_color(theme.muted_foreground)
-                            .child("No matching refs."),
+                            .child(t("No matching refs.")),
                     )
                 }),
         )
@@ -952,7 +957,7 @@ pub fn render(
         .source()
         .and_then(|source| source.base_ref.clone())
         .or_else(|| selected_base.clone())
-        .unwrap_or_else(|| "Automatic".into())
+        .unwrap_or_else(|| crate::i18n::meaning(0x7dab_178e_a684_3399, "Automatic").into())
         .into();
     let menu = panel.menu;
     if panel.focus_menu && matches!(menu, Some(Menu::Scope | Menu::Turns | Menu::Commits)) {
@@ -992,7 +997,7 @@ pub fn render(
                 deferred(
                     div()
                         .absolute()
-                        .top(px(28.))
+                        .top(dp(28.))
                         .left_0()
                         .track_focus(&panel.menu_focus)
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -1010,7 +1015,7 @@ pub fn render(
         let files = panel.all_entries().len();
         left = left
             .child(
-                xs_button("pr-commits", "All commits".into(), false, false, theme)
+                xs_button("pr-commits", t("All commits").into(), false, false, theme)
                     .tip("Showing every commit"),
             )
             .child(
@@ -1018,11 +1023,7 @@ pub fn render(
                     .flex_none()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(if files == 1 {
-                        "1 file".to_owned()
-                    } else {
-                        format!("{files} files")
-                    }),
+                    .child(tr!("{section} files", section = files)),
             );
     } else {
         left = left.child(scope_trigger);
@@ -1070,7 +1071,7 @@ pub fn render(
                                 menu == Some(Menu::Base),
                                 theme,
                             )
-                            .max_w(px(192.))
+                            .max_w(dp(192.))
                             .on_hover(track)
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
@@ -1085,7 +1086,7 @@ pub fn render(
                             )),
                         )
                         .children((menu == Some(Menu::Base)).then(|| {
-                            deferred(div().absolute().top(px(28.)).left_0().child(base_picker(
+                            deferred(div().absolute().top(dp(28.)).left_0().child(base_picker(
                                 panel,
                                 &head,
                                 selected_base.as_deref(),
@@ -1119,15 +1120,15 @@ pub fn render(
             .flex()
             .items_center()
             .justify_center()
-            .h(px(24.))
-            .w(px(32.))
-            .rounded(px(6.))
+            .h(dp(24.))
+            .w(dp(32.))
+            .rounded(dp(6.))
             .cursor_pointer()
             .when(active, |seg| seg.bg(segmented_active(theme)))
             .when(!active, |seg| seg.hover(move |style| style.bg(seg_hover)))
             .child(icon(
                 glyph,
-                px(14.),
+                dp(14.),
                 if active {
                     theme.muted_foreground
                 } else {
@@ -1145,7 +1146,7 @@ pub fn render(
                 .gap_1()
                 .mr_1()
                 .font_family(mono_font())
-                .text_size(px(11.))
+                .text_size(dp(11.))
                 .child(
                     div()
                         .text_color(view::addition_foreground(theme))
@@ -1162,18 +1163,18 @@ pub fn render(
         right = right.child(
             refresh_button(refreshing, theme)
                 .tip(if refreshing {
-                    "Refreshing diff…"
+                    t("Refreshing diff…")
                 } else {
-                    "Refresh diff"
+                    t("Refresh diff")
                 })
                 .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
         );
     }
     if has_files {
         let label = if all_collapsed {
-            "Expand all files"
+            t("Expand all files")
         } else {
-            "Collapse all files"
+            t("Collapse all files")
         };
         right = right.child(
             ghost_button(
@@ -1194,46 +1195,42 @@ pub fn render(
             div()
                 .flex()
                 .flex_none()
-                .gap(px(2.))
-                .p(px(2.))
-                .rounded(px(10.))
+                .gap(dp(2.))
+                .p(dp(2.))
+                .rounded(dp(10.))
                 .bg(segmented_track(theme))
                 .child(
-                    segment("diff-stacked", "rows-3", !split, "Stacked diff view")
+                    segment("diff-stacked", "rows-3", !split, t("Stacked diff view"))
                         .on_click(cx.listener(|this, _, _, cx| this.set_layout(false, cx))),
                 )
                 .child(
-                    segment("diff-split", "columns-2", split, "Split diff view")
+                    segment("diff-split", "columns-2", split, t("Split diff view"))
                         .on_click(cx.listener(|this, _, _, cx| this.set_layout(true, cx))),
                 ),
         )
         .child(
             tool("diff-wrap", "text-wrap", wrap, theme)
                 .tip(if wrap {
-                    "Disable line wrapping"
+                    t("Disable line wrapping")
                 } else {
-                    "Enable line wrapping"
+                    t("Enable line wrapping")
                 })
                 .on_click(cx.listener(move |this, _, _, cx| this.set_wrap(!wrap, cx))),
         )
         .child(
             tool("diff-whitespace", "pilcrow", whitespace, theme)
                 .tip(if whitespace {
-                    "Show whitespace changes"
+                    t("Show whitespace changes")
                 } else {
-                    "Hide whitespace changes"
+                    t("Hide whitespace changes")
                 })
                 .on_click(cx.listener(move |this, _, _, cx| this.set_whitespace(!whitespace, cx))),
         );
     if tests > 0 {
         let label = if hide_tests {
-            if tests == 1 {
-                "Show 1 hidden test file".to_owned()
-            } else {
-                format!("Show {tests} hidden test files")
-            }
+            tr!("Show {count} hidden test files", count = tests)
         } else {
-            "Hide test files".to_owned()
+            t("Hide test files").to_owned()
         };
         right = right.child(
             tool("diff-hide-tests", "flask-conical-off", hide_tests, theme)
@@ -1245,9 +1242,9 @@ pub fn render(
         right = right.child(
             tool("diff-tree", "folder-tree", tree_open, theme)
                 .tip(if tree_open {
-                    "Hide file tree"
+                    t("Hide file tree")
                 } else {
-                    "Show file tree"
+                    t("Show file tree")
                 })
                 .on_click(cx.listener(move |this, _, _, cx| this.set_tree_open(!tree_open, cx))),
         );
@@ -1260,12 +1257,12 @@ pub fn render(
         .gap_2()
         .map(|row| {
             if pr_mode {
-                row.h(px(40.))
+                row.h(dp(40.))
                     .px_4()
                     .border_b_1()
                     .border_color(theme.border.opacity(0.6))
             } else {
-                row.h(px(28.)).mb_3().px_2()
+                row.h(dp(28.)).mb_3().px_2()
             }
         })
         .child(left)

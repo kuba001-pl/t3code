@@ -6,6 +6,7 @@
 //! stripped so the card draws the one surface.
 
 use std::hash::{Hash, Hasher};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use gpui_kit::component::text::{
@@ -18,8 +19,10 @@ use gpui_kit::{
     px, rgb,
 };
 
+use crate::i18n::t;
 use crate::prefs::mono_font;
-use crate::theme::{RADIUS, Theme};
+use crate::prefs::{code_size, dp};
+use crate::theme::{Theme, radius};
 use crate::ui::Tipped as _;
 use crate::ui::{icon, theme};
 
@@ -37,40 +40,52 @@ struct Code {
 /// The chat markdown extensions: fenced code becomes a [`Code`] card. Built once: a new set
 /// carries a new parser revision, which would make every text view parse again.
 pub fn extensions() -> MarkdownExtensions {
-    static EXTENSIONS: std::sync::LazyLock<MarkdownExtensions> = std::sync::LazyLock::new(build);
-    EXTENSIONS.clone()
+    static SETS: Sets = LazyLock::new(|| [false, true].map(|math| build(math, true)));
+    SETS[usize::from(crate::prefs::math())].clone()
 }
 
 /// [`extensions`] plus the chips a sent message shows for its files, threads, models and skills.
 pub fn message_extensions() -> MarkdownExtensions {
-    static EXTENSIONS: std::sync::LazyLock<MarkdownExtensions> =
-        std::sync::LazyLock::new(|| build().plugin(crate::chips::ChipLinks));
-    EXTENSIONS.clone()
+    static SETS: Sets = LazyLock::new(|| {
+        [false, true].map(|math| build(math, false).plugin(crate::chips::ChipLinks))
+    });
+    SETS[usize::from(crate::prefs::math())].clone()
 }
 
-fn build() -> MarkdownExtensions {
-    MarkdownExtensions::default()
-        .block_parser(|node, _| {
-            let markdown_ast::Node::Code(code) = node else {
-                return None;
-            };
-            let lang = code.lang.clone().unwrap_or_default().to_ascii_lowercase();
-            Some(
-                MarkdownNode::new(
-                    NODE,
-                    Code {
-                        lang: lang.into(),
-                        code: code.value.clone().into(),
-                        closed: code.position.as_ref().is_some_and(|at| {
-                            at.end.line > at.start.line + code.value.lines().count()
-                        }),
-                    },
-                )
-                .text(code.value.clone()),
+/// Without formulas, and with them.
+type Sets = LazyLock<[MarkdownExtensions; 2]>;
+
+/// `links`: a link labelled with its file is a chip, which [`crate::chips::ChipLinks`] sees to in
+/// sent messages.
+fn build(math: bool, links: bool) -> MarkdownExtensions {
+    let base = crate::chat_images::extend(crate::callouts::extend(MarkdownExtensions::default()));
+    let base = if math {
+        crate::math::extend(base)
+    } else {
+        base
+    };
+    base.block_parser(|node, _| {
+        let markdown_ast::Node::Code(code) = node else {
+            return None;
+        };
+        let lang = code.lang.clone().unwrap_or_default().to_ascii_lowercase();
+        Some(
+            MarkdownNode::new(
+                NODE,
+                Code {
+                    lang: lang.into(),
+                    code: code.value.clone().into(),
+                    closed: code
+                        .position
+                        .as_ref()
+                        .is_some_and(|at| at.end.line > at.start.line + code.value.lines().count()),
+                },
             )
-        })
-        .block_renderer(NODE, render)
-        .plugin(crate::file_link::FileLinks)
+            .text(code.value.clone()),
+        )
+    })
+    .block_renderer(NODE, render)
+    .plugin(crate::file_link::FileLinks { links })
 }
 
 /// `syntheticFileNameForLanguageId`, for the header icon.
@@ -125,14 +140,14 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
         // No specific icon: the language itself, in mono `text-2xs`.
         div()
             .font_family(mono_font())
-            .text_size(px(11.))
+            .text_size(dp(11.))
             .truncate()
             .child(data.lang.clone())
             .into_any_element()
     } else {
         icon(
             file_icon,
-            px(14.),
+            dp(14.),
             rgb(if theme.is_dark() { dark } else { light }).into(),
         )
         .into_any_element()
@@ -145,14 +160,14 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
             .flex()
             .items_center()
             .justify_center()
-            .size(px(24.))
-            .rounded(RADIUS)
+            .size(dp(24.))
+            .rounded(radius())
             .cursor_pointer()
             .when(pressed, |button| button.bg(secondary(theme)))
             .hover(move |style| style.bg(hover))
             .child(icon(
                 glyph,
-                px(12.),
+                dp(12.),
                 if pressed {
                     theme.foreground
                 } else {
@@ -162,9 +177,9 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
     };
     let wrap_button = button("wrap-button", "wrap-text", is_wrapped, &theme)
         .tip(if is_wrapped {
-            "Disable line wrap"
+            t("Disable line wrap")
         } else {
-            "Wrap lines"
+            t("Wrap lines")
         })
         .on_click({
             let wrapped = wrapped.clone();
@@ -181,7 +196,11 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
         false,
         &theme,
     )
-    .tip(if is_copied { "Copied" } else { "Copy code" })
+    .tip(if is_copied {
+        t("Copied")
+    } else {
+        t("Copy code")
+    })
     .on_click({
         let code = data.code.to_string();
         move |_, _, cx| {
@@ -212,9 +231,9 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
     let shows_source = *source.read(cx);
     let view_button = drawable.then(|| {
         let (glyph, label) = if shows_source {
-            ("workflow", "Show diagram")
+            ("workflow", t("Show diagram"))
         } else {
-            ("code", "Show code")
+            ("code", t("Show code"))
         };
         button("view-button", glyph, false, &theme)
             .tip(label)
@@ -237,9 +256,9 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
                     .flex()
                     .items_center()
                     .justify_end()
-                    .gap(px(2.))
-                    .pt(px(6.))
-                    .pr(px(6.))
+                    .gap(dp(2.))
+                    .pt(dp(6.))
+                    .pr(dp(6.))
                     .children(view_button)
                     .child(copy_button),
             )
@@ -262,10 +281,10 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
     );
     let mut code_style = StyleRefinement::default()
         .bg(gpui_kit::transparent_black())
-        .px(px(14.4))
-        .py(px(12.8))
-        .text_size(px(13.))
-        .line_height(px(17.875))
+        .px(dp(14.4))
+        .py(dp(12.8))
+        .text_size(code_size())
+        .line_height(code_size() * 1.375)
         .font_family(mono_font());
     code_style.border_widths.top = Some(px(0.).into());
     code_style.border_widths.bottom = Some(px(0.).into());
@@ -298,7 +317,7 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
 
     // The block's gap below comes from the text view, like every other block's.
     div()
-        .rounded(RADIUS)
+        .rounded(radius())
         .border_1()
         .border_color(theme.code_block_border)
         .bg(theme.code_block)
@@ -309,8 +328,8 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .pt(px(6.))
-                .pr(px(6.))
+                .pt(dp(6.))
+                .pr(dp(6.))
                 .pl_3()
                 .text_color(theme.foreground.opacity(0.72))
                 .child(title)
@@ -318,7 +337,7 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(2.))
+                        .gap(dp(2.))
                         .child(wrap_button)
                         .children(view_button)
                         .child(copy_button),

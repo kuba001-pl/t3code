@@ -20,17 +20,35 @@ use t3_client::t3_protocol::shell::ServerKey;
 
 use crate::device_panel::{self, Device};
 use crate::device_stream::{DeviceStream, Phase, Status};
+use crate::i18n::t;
+use crate::prefs::{dp, scaled};
 use crate::right_panel::{RightPanel, RightPanelEvent};
 use crate::session::{Page, Session};
-use crate::theme::RADIUS;
+use crate::theme::radius;
 use crate::ui::{Tipped, icon, theme};
 
 use crate::thread_details::CLEARANCE;
 
 const GAP: f32 = 12.;
-const PADDING: f32 = 48.;
-const MAX_CHAT: f32 = 736.;
-const MIN_CHAT: f32 = 640.;
+
+/// The chat column as the canvas is laid out for it: its gutters, its width and the narrowest it
+/// gets. They follow the interface size and the chat width set.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Column {
+    padding: f32,
+    max: f32,
+    min: f32,
+}
+
+impl Column {
+    fn now() -> Self {
+        Self {
+            padding: scaled(48.),
+            max: crate::prefs::chat_width().into(),
+            min: scaled(640.),
+        }
+    }
+}
 const MIN_WIDTH: f32 = 240.;
 const MIN_HEIGHT: f32 = 150.;
 const DEFAULT_BOX: f32 = 320.;
@@ -288,11 +306,18 @@ pub struct ChatInsets {
 }
 
 /// The chat lane without a player: centred, or left of the details card.
-fn lane(container: Area, card: Option<CardSpan>) -> (f32, f32, f32) {
-    let centered = MAX_CHAT.min(container.width - PADDING * 2.).max(0.);
-    let right = card.map_or(container.width - PADDING, |card| card.left - CLEARANCE);
-    let width = centered.min(right - PADDING).max(0.);
-    let left = PADDING.max(((container.width - width) / 2.).min(right - width));
+fn lane(column: Column, container: Area, card: Option<CardSpan>) -> (f32, f32, f32) {
+    let centered = column
+        .max
+        .min(container.width - column.padding * 2.)
+        .max(0.);
+    let right = card.map_or(container.width - column.padding, |card| {
+        card.left - CLEARANCE
+    });
+    let width = centered.min(right - column.padding).max(0.);
+    let left = column
+        .padding
+        .max(((container.width - width) / 2.).min(right - width));
     (left, width, right)
 }
 
@@ -305,6 +330,7 @@ fn lane_insets(container: Area, left: f32, width: f32) -> ChatInsets {
 
 /// `resolveChatCanvasLayout` for a player.
 fn canvas_layout(
+    column: Column,
     container: Area,
     composer_height: f32,
     width: Option<f32>,
@@ -313,25 +339,31 @@ fn canvas_layout(
     card: Option<CardSpan>,
 ) -> (Frame, ChatInsets) {
     let free = Obstacles::default();
-    let (normal_left, normal_width, lane_right) = lane(container, card);
+    let (normal_left, normal_width, lane_right) = lane(column, container, card);
     let normal_right = normal_left + normal_width;
     let sized = width.is_some();
-    let can_reflow = normal_width == MAX_CHAT.min(container.width - PADDING * 2.).max(0.)
-        && container.width > PADDING + MIN_CHAT + MIN_WIDTH + GAP * 2.;
+    let can_reflow = normal_width
+        == column
+            .max
+            .min(container.width - column.padding * 2.)
+            .max(0.)
+        && container.width > column.padding + column.min + MIN_WIDTH + GAP * 2.;
     let mut frame = resolve_frame(width, position, source, container, free);
-    let min_x =
-        if sized || !can_reflow || container.width <= PADDING + MIN_CHAT + frame.width + GAP * 2. {
-            GAP
-        } else {
-            PADDING + MIN_CHAT + GAP
-        };
+    let min_x = if sized
+        || !can_reflow
+        || container.width <= column.padding + column.min + frame.width + GAP * 2.
+    {
+        GAP
+    } else {
+        column.padding + column.min + GAP
+    };
     if position.is_none() {
         frame.y = container.height - frame.height - GAP;
     }
     if sized && composer_height > 0. {
-        let lane = normal_width.min(MIN_CHAT);
+        let lane = normal_width.min(column.min);
         let transition = GAP.max(normal_width - lane);
-        let lift = ((PADDING + normal_width + GAP - frame.x) / transition).clamp(0., 1.);
+        let lift = ((column.padding + normal_width + GAP - frame.x) / transition).clamp(0., 1.);
         if lift > 0. {
             let height = (GAP * 2. + 1.).max(container.height - composer_height * lift);
             frame = resolve_frame(
@@ -365,8 +397,8 @@ fn canvas_layout(
         },
     );
     let lane_at = |left: f32, width: f32| ChatInsets {
-        start: left - PADDING,
-        end: (container.width - PADDING - left - width).max(0.),
+        start: left - column.padding,
+        end: (container.width - column.padding - left - width).max(0.),
         bottom: 0.,
     };
     let normal = lane_insets(container, normal_left, normal_width);
@@ -377,14 +409,14 @@ fn canvas_layout(
         if !can_reflow {
             return None;
         }
-        let width = MAX_CHAT.min(frame.x - GAP - PADDING);
-        if width < MIN_CHAT {
+        let width = column.max.min(frame.x - GAP - column.padding);
+        if width < column.min {
             let start = frame.x + frame.width + GAP;
             if start <= normal_left {
                 return Some(normal);
             }
-            let width = MAX_CHAT.min(lane_right - start);
-            return (width >= MIN_CHAT).then(|| lane_at(start, width));
+            let width = column.max.min(lane_right - start);
+            return (width >= column.min).then(|| lane_at(start, width));
         }
         let left = normal_left.min(frame.x - GAP - width);
         Some(lane_insets(container, left, width))
@@ -399,9 +431,16 @@ fn canvas_layout(
     }
     let mut insets = normal;
     if sized && can_reflow {
-        let width = normal_width.min(MIN_CHAT);
-        let on_left = frame.x + frame.width / 2. < (PADDING + lane_right) / 2.;
-        insets = lane_at(if on_left { lane_right - width } else { PADDING }, width);
+        let width = normal_width.min(column.min);
+        let on_left = frame.x + frame.width / 2. < (column.padding + lane_right) / 2.;
+        insets = lane_at(
+            if on_left {
+                lane_right - width
+            } else {
+                column.padding
+            },
+            width,
+        );
     } else {
         let composer = ComposerSpan {
             left: normal_left,
@@ -486,6 +525,7 @@ pub struct DeviceFloat {
     stream: Option<((ServerKey, String), Entity<DeviceStream>)>,
     /// The chat canvas: its window origin and size.
     container: Rc<Cell<Bounds<Pixels>>>,
+    column: Rc<Cell<Column>>,
     composer_height: f32,
     frame: Option<Frame>,
     insets: ChatInsets,
@@ -531,6 +571,7 @@ impl DeviceFloat {
             players: HashMap::new(),
             stream: None,
             container: Rc::new(Cell::new(Bounds::default())),
+            column: Rc::default(),
             composer_height: 0.,
             frame: None,
             insets: ChatInsets::default(),
@@ -658,6 +699,7 @@ impl DeviceFloat {
 
     fn relayout(&mut self, cx: &mut Context<Self>) {
         let area = self.area();
+        let column = Column::now();
         let shown_card = self.card.filter(|(_, open)| *open).map(|(card, _)| card);
         let laid = self
             .shown(cx)
@@ -669,7 +711,7 @@ impl DeviceFloat {
                 };
                 let lay = |card| {
                     let (width, at) = (player.width, player.position);
-                    canvas_layout(area, self.composer_height, width, at, source, card)
+                    canvas_layout(column, area, self.composer_height, width, at, source, card)
                 };
                 // A closed card has to know whether it would open under the player.
                 let opened = self
@@ -687,7 +729,7 @@ impl DeviceFloat {
         let (frame, insets, covers) = match laid {
             Some(((frame, insets), covers)) => (Some(frame), insets, covers),
             None if area.width > 0. => {
-                let (left, width, _) = lane(area, shown_card);
+                let (left, width, _) = lane(column, area, shown_card);
                 (None, lane_insets(area, left, width), None)
             }
             None => (None, ChatInsets::default(), None),
@@ -879,7 +921,7 @@ impl DeviceFloat {
             .when(status != Status::Streaming, |d| {
                 let (message, error) = match &status {
                     Status::Failed(message) => (message.to_string(), true),
-                    _ => ("Connecting video…".to_owned(), false),
+                    _ => (t("Connecting video…").to_owned(), false),
                 };
                 d.child(
                     div()
@@ -898,7 +940,7 @@ impl DeviceFloat {
                                     crate::settings::widgets::outline_button(
                                         "device-float-reconnect",
                                         None,
-                                        "Reconnect",
+                                        t("Reconnect"),
                                         false,
                                         &theme,
                                     )
@@ -928,12 +970,12 @@ impl DeviceFloat {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(24.))
-                .rounded(px(6.))
+                .size(dp(24.))
+                .rounded(dp(6.))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .tip(label)
-                .child(icon(glyph, px(14.), theme.muted_foreground))
+                .child(icon(glyph, dp(14.), theme.muted_foreground))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         };
         div()
@@ -961,31 +1003,31 @@ impl DeviceFloat {
                 if open {
                     handle
                         .flex()
-                        .h(px(32.))
+                        .h(dp(32.))
                         .items_center()
-                        .gap(px(2.))
-                        .p(px(2.))
-                        .rounded(RADIUS)
+                        .gap(dp(2.))
+                        .p(dp(2.))
+                        .rounded(radius())
                         .border_1()
                         .border_color(theme.border.opacity(0.8))
                         .bg(theme.popover.opacity(0.92))
                         .shadow_lg()
                         .map(crate::ui::css_blur)
                         .child(
-                            action("device-float-dock", "panel-right", "Open in right panel")
+                            action("device-float-dock", "panel-right", t("Open in right panel"))
                                 .on_click(cx.listener(|this, _, _, cx| this.open_in_panel(cx))),
                         )
                         .child(
-                            action("device-float-close", "x", "Close floating preview")
+                            action("device-float-close", "x", t("Close floating preview"))
                                 .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                         )
                 } else {
-                    handle.size(px(12.)).child(
+                    handle.size(dp(12.)).child(
                         div()
                             .absolute()
                             .top(px(-1.))
                             .right(px(-1.))
-                            .size(px(10.))
+                            .size(dp(10.))
                             .rounded_full()
                             .border_1()
                             .border_color(theme.background.opacity(0.7))
@@ -1018,13 +1060,16 @@ impl Render for DeviceFloat {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         let measured = self.container.clone();
+        let columns = self.column.clone();
         let entity = cx.entity().downgrade();
         let dragging = self.gesture.is_some() || self.touching;
         let listener = entity.clone();
         let root = div().absolute().inset_0().child(
             canvas(
                 move |b, window, cx| {
-                    if measured.replace(b).size != b.size {
+                    let resized = measured.replace(b).size != b.size;
+                    let column = Column::now();
+                    if resized || columns.replace(column) != column {
                         let entity = entity.clone();
                         window.defer(cx, move |_, cx| {
                             let _ = entity.update(cx, DeviceFloat::relayout);
@@ -1131,6 +1176,12 @@ impl Render for DeviceFloat {
 mod tests {
     use super::*;
 
+    const COLUMN: Column = Column {
+        padding: 48.,
+        max: 736.,
+        min: 640.,
+    };
+
     const PORTRAIT: Area = Area {
         width: 1080.,
         height: 2400.,
@@ -1142,12 +1193,13 @@ mod tests {
             width: 1400.,
             height: 800.,
         };
-        let (frame, insets) = canvas_layout(wide, 150., None, None, PORTRAIT, None);
+        let (frame, insets) = canvas_layout(COLUMN, wide, 150., None, None, PORTRAIT, None);
         assert_eq!((frame.width, frame.height), (144., 320.));
         assert_eq!((frame.x, frame.y), (1244., 468.));
         assert_eq!(insets, ChatInsets::default());
         // Narrower, the chat gives way instead of being covered.
         let (frame, insets) = canvas_layout(
+            COLUMN,
             Area {
                 width: 960.,
                 height: 800.,
@@ -1160,9 +1212,10 @@ mod tests {
         );
         assert_eq!(frame.x, 804.);
         assert!(insets.end > 0. && insets.bottom == 0.);
-        assert!(960. - insets.end - PADDING <= frame.x);
+        assert!(960. - insets.end - COLUMN.padding <= frame.x);
         // Too narrow for both, it sits above the composer over the chat.
         let (frame, insets) = canvas_layout(
+            COLUMN,
             Area {
                 width: 700.,
                 height: 800.,
@@ -1188,17 +1241,17 @@ mod tests {
             right: 1168.,
             bottom: 300.,
         };
-        let (left, width, right) = lane(container, Some(card));
+        let (left, width, right) = lane(COLUMN, container, Some(card));
         assert_eq!((left, width, right), (120., 736., 856.));
         // The default corner is under the card, so the player keeps it.
-        let (frame, _) = canvas_layout(container, 150., None, None, PORTRAIT, Some(card));
+        let (frame, _) = canvas_layout(COLUMN, container, 150., None, None, PORTRAIT, Some(card));
         assert!(frame.y >= card.bottom + GAP);
         // A card too tall for that pushes the player beside it.
         let tall = CardSpan {
             bottom: 700.,
             ..card
         };
-        let (frame, _) = canvas_layout(container, 150., None, None, PORTRAIT, Some(tall));
+        let (frame, _) = canvas_layout(COLUMN, container, 150., None, None, PORTRAIT, Some(tall));
         assert_eq!(frame.x + frame.width, card.left - GAP);
     }
 

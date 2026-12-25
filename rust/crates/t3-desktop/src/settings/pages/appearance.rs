@@ -1,16 +1,20 @@
 //! `AppearanceSettingsPanel`: color scheme, themes, interface, typography.
 
-use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    AnyElement, AppContext as _, BorderStyle, Bounds, ContentMask, Context, Corners, Div,
+    FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, Window, canvas, div, point, px, quad, rgb, size,
 };
 use serde_json::Value;
 
 use super::{choices, font_previews};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::widgets::{self, Row};
 use crate::settings::{ConfirmAction, SettingsEvent, SettingsView, page_section, store, title};
+use crate::sidebar::row_layout::Layout;
 use crate::theme::{Appearance, AppearanceMode, Theme};
 use crate::theme_editor::Session;
 use crate::theme_palette as palette;
@@ -22,7 +26,7 @@ fn details_items(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
     let id = SharedString::from("thread-details-items-menu");
     let open = view.open_menu.as_ref() == Some(&id);
     let shown = items::visible_count(cx);
-    let count = format!("{shown} of {} on", items::ITEMS.len());
+    let count = tr!("{} of {} on", _ = shown, _ = items::ITEMS.len());
     let popup = open.then(|| {
         let rows = items::menu_rows(theme, cx, |this: &mut SettingsView, reset, cx| {
             if reset {
@@ -31,7 +35,7 @@ fn details_items(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
             cx.notify();
         });
         gpui_kit::deferred(
-            div().absolute().top(px(36.)).right_0().child(
+            div().absolute().top(dp(36.)).right_0().child(
                 crate::menu::surface(theme)
                     .id("thread-details-items-popup")
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
@@ -45,9 +49,12 @@ fn details_items(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
         .flex_none()
         .child(
             widgets::outline_button("thread-details-menu", None, count, false, theme)
-                .w(px(160.))
+                .w(dp(160.))
                 .justify_between()
-                .child(crate::ui::icon("chevron-down", px(16.), theme.foreground))
+                .child(
+                    crate::ui::icon("chevron-down", dp(16.), theme.foreground)
+                        .mx(dp(widgets::ICON_INSET)),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(id.clone(), cx))),
         )
         .children(popup)
@@ -56,17 +63,6 @@ fn details_items(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
 
 fn hex(value: u32) -> Hsla {
     rgb(value).into()
-}
-
-fn block(x: f32, y: f32, w: f32, h: f32, color: Hsla, radius: f32) -> Div {
-    div()
-        .absolute()
-        .left(px(x))
-        .top(px(y))
-        .w(px(w))
-        .h(px(h))
-        .rounded(px(radius))
-        .bg(color)
 }
 
 /// A theme half's `ThemeCardPreviewColors`: canvas, sidebar, surface, accent surface, message
@@ -111,40 +107,164 @@ fn preview_colors(id: Option<&str>, dark: bool, cx: &mut gpui_kit::App) -> [u32;
     colors
 }
 
-/// `ThemeWireframe`: the miniature app the color scheme cards draw.
-fn preview(colors: [u32; 6]) -> Div {
-    let [bg, sidebar, card, row2, row3, accent] = colors;
-    let (row1, pill) = (card, row3);
-    let text = Hsla::from(rgb(0x80_80_80)).opacity(0.251);
-    let dot_line = |y: f32, color: u32| {
-        [
-            block(5., y, 3., 3., hex(color).opacity(0.55), 2.),
-            block(12., y, 20., 4., text, 4.),
-        ]
+/// Which part of the card a wireframe fills.
+#[derive(Clone, Copy, PartialEq)]
+enum Pane {
+    Whole,
+    Left,
+    Right,
+}
+
+/// `ThemeWireframePane`: the miniature app, every part a share of the card.
+fn paint_wireframe(card: Bounds<Pixels>, colors: [u32; 6], pane: Pane, window: &mut Window) {
+    let [canvas, sidebar, surface, accent, message, action] = colors.map(hex);
+    let line = Hsla::from(rgb(0x7f_7f_7f)).opacity(0.25);
+    let none = gpui_kit::transparent_black();
+    let within = |outer: Bounds<Pixels>, x: f32, y: f32, w: f32, h: f32| {
+        Bounds::new(
+            outer.origin + point(outer.size.width * x, outer.size.height * y),
+            size(outer.size.width * w, outer.size.height * h),
+        )
     };
-    div()
-        .relative()
-        .size_full()
-        .bg(hex(bg))
-        .child(block(0., 0., 54., 138., hex(sidebar), 0.))
-        .child(block(7., 11., 39., 11., hex(row1), 6.))
-        .child(block(7., 30., 39., 10., hex(row2), 6.))
-        .child(block(7., 44., 39., 10., hex(row3), 6.).opacity(0.7))
-        .child(block(7., 58., 39., 10., hex(row3), 6.).opacity(0.5))
-        .child(block(117., 15., 59., 12., hex(pill), 8.))
-        .child(block(66., 39., 83., 7., text, 4.))
-        .child(block(66., 52., 64., 7., text, 4.))
-        .child(
-            block(64., 106., 166., 21., hex(card), 6.)
-                .child(block(4., 8., 54., 5., text, 3.).opacity(0.7))
-                .child(block(150., 5., 12., 12., hex(accent), 6.)),
-        )
-        .child(
-            block(184., 11., 49., 63., hex(card), 8.)
-                .children(dot_line(11., 0x34_d3_99))
-                .children(dot_line(30., accent))
-                .children(dot_line(49., 0xfb_bf_24)),
-        )
+    let half = card.size.width / 2.;
+    let mask = match pane {
+        Pane::Whole => card,
+        Pane::Left => Bounds::new(card.origin, size(half - px(1.), card.size.height)),
+        Pane::Right => Bounds::new(
+            card.origin + point(half + px(1.), px(0.)),
+            size(half - px(1.), card.size.height),
+        ),
+    };
+    // The card clips to its rounded corners; a content mask is square.
+    let (round, square) = (dp(8.) - px(1.), px(0.));
+    let corners = |left: Pixels, right: Pixels| Corners {
+        top_left: left,
+        top_right: right,
+        bottom_right: right,
+        bottom_left: left,
+    };
+    let (sm, md, lg) = (dp(4.), dp(6.), dp(8.));
+    window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+        let mut fill = |bounds: Bounds<Pixels>, corners: Corners<Pixels>, color, edge| {
+            window.paint_quad(quad(
+                bounds,
+                corners.clamp_radii_for_quad_size(bounds.size),
+                color,
+                px(1.),
+                edge,
+                BorderStyle::Solid,
+            ));
+        };
+        fill(card, corners(round, round), canvas, none);
+        let side = within(card, 0., 0., 0.22, 1.);
+        fill(side, corners(round, square), sidebar, none);
+        let edge = Bounds::new(
+            point(side.right() - px(1.), side.top()),
+            size(px(1.), side.size.height),
+        );
+        fill(edge, Corners::default(), line, none);
+        for (y, h, color, edge) in [
+            (0.08, 0.08, surface, line),
+            (0.22, 0.07, accent, none),
+            (0.32, 0.07, message.opacity(0.7), none),
+            (0.42, 0.07, message.opacity(0.5), none),
+        ] {
+            fill(
+                within(card, 0.03, y, 0.16, h),
+                Corners::all(md),
+                color,
+                edge,
+            );
+        }
+        fill(
+            within(card, 0.48, 0.11, 0.24, 0.09),
+            Corners::all(lg),
+            message,
+            none,
+        );
+        fill(
+            within(card, 0.27, 0.28, 0.34, 0.05),
+            Corners::all(sm),
+            line,
+            none,
+        );
+        fill(
+            within(card, 0.27, 0.38, 0.26, 0.05),
+            Corners::all(sm),
+            line,
+            none,
+        );
+
+        let composer = within(card, 0.26, 0.77, 0.68, 0.15);
+        fill(composer, Corners::all(md), surface, line);
+        let row = Bounds::new(
+            composer.origin + point(dp(4.), px(0.)),
+            composer.size - size(dp(8.), px(0.)),
+        );
+        let faint = line.opacity(0.7);
+        fill(
+            within(row, 0., 0.37, 0.34, 0.26),
+            Corners::all(lg),
+            faint,
+            none,
+        );
+        let send = composer.size.height * 0.58;
+        let dot = Bounds::new(
+            point(row.right() - send, row.center().y - send / 2.),
+            size(send, send),
+        );
+        fill(dot, Corners::all(send), action, none);
+
+        let panel = within(card, 0.75, 0.08, 0.2, 0.46);
+        window.paint_drop_shadows(
+            panel,
+            Corners::all(lg),
+            &[crate::ui::css_shadow(
+                gpui_kit::black().opacity(0.14),
+                2.,
+                5.,
+                0.,
+            )],
+        );
+        let mut fill = |bounds: Bounds<Pixels>, radius: Pixels, color, edge| {
+            window.paint_quad(quad(
+                bounds,
+                Corners::all(radius).clamp_radii_for_quad_size(bounds.size),
+                color,
+                px(1.),
+                edge,
+                BorderStyle::Solid,
+            ));
+        };
+        fill(panel, lg, surface, line);
+        for (y, color) in [
+            (0.1, hex(0x34_d3_99)),
+            (0.4, action),
+            (0.7, hex(0xfb_bf_24)),
+        ] {
+            let row = within(panel, 0.11, y, 0.78, 0.2);
+            let dot = row.size.height * 0.26;
+            let top = row.center().y - dot / 2.;
+            let place = Bounds::new(point(row.left(), top), size(dot, dot));
+            fill(place, dot, color.opacity(0.55), none);
+            let mut bar = within(row, 0., 0.35, 0.52, 0.3);
+            bar.origin.x += dot + dp(4.);
+            fill(bar, sm, line, none);
+        }
+    });
+}
+
+/// `ThemeWireframe`: one pane, or the light and the dark one side by side.
+fn wireframe(panes: Vec<(Pane, [u32; 6])>) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            for (pane, colors) in panes {
+                paint_wireframe(bounds, colors, pane, window);
+            }
+        },
+    )
+    .size_full()
 }
 
 fn mode_card(
@@ -162,34 +282,11 @@ fn mode_card(
         preview_colors(halves[0].as_deref(), false, cx),
         preview_colors(halves[1].as_deref(), true, cx),
     ];
-    let light = || preview(colors[0]);
-    let dark = || preview(colors[1]);
-    let shot = match mode {
-        AppearanceMode::Light => light(),
-        AppearanceMode::Dark => dark(),
-        // System: light on the left, dark on the right.
-        AppearanceMode::System => div()
-            .relative()
-            .size_full()
-            .child(div().absolute().inset_0().child(light()))
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(122.))
-                    .right_0()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(-122.))
-                            .w(px(245.))
-                            .h(px(138.))
-                            .child(dark()),
-                    ),
-            ),
-    };
+    let shot = wireframe(match mode {
+        AppearanceMode::Light => vec![(Pane::Whole, colors[0])],
+        AppearanceMode::Dark => vec![(Pane::Whole, colors[1])],
+        AppearanceMode::System => vec![(Pane::Left, colors[0]), (Pane::Right, colors[1])],
+    });
     let unselected_bg = if theme.is_dark() {
         hex(0x11_11_11).opacity(0.6)
     } else {
@@ -203,17 +300,17 @@ fn mode_card(
         .flex()
         .flex_col()
         .flex_1()
-        .h(px(180.))
-        .p(px(9.))
-        .gap(px(6.))
-        .rounded(px(12.))
+        .h(dp(180.))
+        .p_2()
+        .gap(dp(6.))
+        .rounded(dp(12.))
         .border_1()
         .cursor_pointer()
         .when(selected, |card| {
             card.border_2()
-                .p(px(8.))
+                .p(dp(7.))
                 .border_color(theme.ring)
-                .bg(theme.foreground.opacity(0.012))
+                .bg(widgets::fade(theme.accent, 0.3))
         })
         .when(!selected, |card| {
             card.border_color(widgets::fade(theme.border, 0.7))
@@ -226,8 +323,8 @@ fn mode_card(
         .child(
             div()
                 .w_full()
-                .h(px(140.))
-                .rounded(px(8.))
+                .h(dp(140.))
+                .rounded(dp(8.))
                 .border_1()
                 .border_color(widgets::fade(theme.border, 0.6))
                 .overflow_hidden()
@@ -238,7 +335,7 @@ fn mode_card(
                 .w_full()
                 .text_center()
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if selected {
                     theme.foreground
@@ -274,14 +371,23 @@ pub(super) fn orb_image(
     colors: &palette::Colors,
     dark: bool,
 ) -> std::sync::Arc<gpui_kit::RenderImage> {
+    glow_image(colors, dark, 104, 52.)
+}
+
+/// [`orb_image`] in `side` pixels for a circle `width` wide: the blur is 3px at every size.
+fn glow_image(
+    colors: &palette::Colors,
+    dark: bool,
+    side: usize,
+    width: f32,
+) -> std::sync::Arc<gpui_kit::RenderImage> {
     type Cache = std::collections::HashMap<String, std::sync::Arc<gpui_kit::RenderImage>>;
     thread_local! {
         static ORBS: std::cell::RefCell<Cache> = std::cell::RefCell::default();
     }
-    const SIDE: usize = 104;
     let hex = |role: &str| palette::to_hex(palette::color(colors, role)).unwrap_or_default();
     let (canvas, accent, action) = (hex("canvas"), hex("accent"), hex("messageAction"));
-    let key = format!("{dark}{canvas}{accent}{action}");
+    let key = format!("{dark}{width}{canvas}{accent}{action}");
     if let Some(image) = ORBS.with_borrow(|orbs| orbs.get(&key).cloned()) {
         return image;
     }
@@ -309,32 +415,33 @@ pub(super) fn orb_image(
         mix(color, accent, strength)
     };
     // The 1.1 scale spreads the drawing past the clip; the blur softens its own round edge.
-    let mut pixels = vec![[0_f32; 4]; SIDE * SIDE];
+    let mut pixels = vec![[0_f32; 4]; side * side];
     for (index, pixel) in pixels.iter_mut().enumerate() {
-        let part = |at: usize| ((at as f32 + 0.5) / SIDE as f32 - 0.5) / 1.1 + 0.5;
-        let (x, y) = (part(index % SIDE), part(index / SIDE));
+        let part = |at: usize| ((at as f32 + 0.5) / side as f32 - 0.5) / 1.1 + 0.5;
+        let (x, y) = (part(index % side), part(index / side));
         if (x - 0.5).hypot(y - 0.5) <= 0.5 {
             let [r, g, b] = palette::oklab_to_srgb(glow(x, y));
             *pixel = [r, g, b, 1.];
         }
     }
-    let sigma = 3.3 * SIDE as f32 / 52.;
-    let kernel: Vec<f32> = (-20..=20)
+    let sigma = 3.3 * side as f32 / width;
+    let span = (sigma * 3.).ceil() as i32;
+    let kernel: Vec<f32> = (-span..=span)
         .map(|at: i32| (-(at as f32).powi(2) / (2. * sigma * sigma)).exp())
         .collect();
     let total: f32 = kernel.iter().sum();
     for horizontal in [true, false] {
         let from = pixels.clone();
         for (index, pixel) in pixels.iter_mut().enumerate() {
-            let (x, y) = ((index % SIDE) as i32, (index / SIDE) as i32);
+            let (x, y) = ((index % side) as i32, (index / side) as i32);
             let mut sum = [0_f32; 4];
-            for (offset, weight) in (-20..=20).zip(&kernel) {
+            for (offset, weight) in (-span..=span).zip(&kernel) {
                 let (x, y) = if horizontal {
                     (x + offset, y)
                 } else {
                     (x, y + offset)
                 };
-                let side = SIDE as i32;
+                let side = side as i32;
                 if (0..side).contains(&x) && (0..side).contains(&y) {
                     let at = from[(y * side + x) as usize];
                     for (sum, channel) in sum.iter_mut().zip(at) {
@@ -357,7 +464,7 @@ pub(super) fn orb_image(
             ]
         })
         .collect();
-    let buffer = image::RgbaImage::from_raw(SIDE as u32, SIDE as u32, bytes).unwrap_or_default();
+    let buffer = image::RgbaImage::from_raw(side as u32, side as u32, bytes).unwrap_or_default();
     let image = std::sync::Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(buffer)]));
     ORBS.with_borrow_mut(|orbs| orbs.insert(key, image.clone()));
     image
@@ -378,6 +485,63 @@ impl Card {
             Some(saved) => palette::modes(saved),
             None => vec![Appearance::Light, Appearance::Dark],
         }
+    }
+
+    /// `ThemePreviewCircle` 12px wide and without its border: the blur takes most of it.
+    pub fn dot(&self, mode: Appearance, cx: &mut gpui_kit::App) -> Div {
+        let dark = mode == Appearance::Dark;
+        let saved = match (&self.saved, self.id.as_deref()) {
+            (Some(saved), _) => Some(saved.clone()),
+            (None, Some(id)) => palette::definition(id, cx),
+            (None, None) => None,
+        };
+        let colors = saved
+            .and_then(|saved| palette::colors_for(&saved, mode))
+            .unwrap_or_else(|| {
+                let [canvas, accent, action] = if dark {
+                    ["#0a0a0a", "#1c1c1f", "#8b9cff"]
+                } else {
+                    ["#fcfcfc", "#f4f4f5", "#4f46e5"]
+                };
+                [
+                    ("canvas", canvas),
+                    ("accent", accent),
+                    ("messageAction", action),
+                ]
+                .map(|(role, color)| (role.to_owned(), Value::from(color)))
+                .into_iter()
+                .collect()
+            });
+        let (ring, shade) = if dark {
+            (gpui_kit::white().opacity(0.14), 0.18)
+        } else {
+            (gpui_kit::black().opacity(0.1), 0.08)
+        };
+        div()
+            .relative()
+            .flex_none()
+            .size(dp(12.))
+            .rounded_full()
+            .shadow(vec![gpui_kit::BoxShadow {
+                color: gpui_kit::black().opacity(shade),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(2.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(ring),
+            )
+            .child(
+                gpui_kit::img(glow_image(&colors, dark, 36, 12.))
+                    .size_full()
+                    .rounded_full(),
+            )
     }
 
     /// `ThemePreviewCircle`, without its edge.
@@ -452,19 +616,19 @@ pub(super) fn card_actions(
             .flex()
             .items_center()
             .justify_center()
-            .size(px(24.))
-            .rounded(px(6.))
+            .size(dp(24.))
+            .rounded(dp(6.))
             .hover(move |style| style.bg(hover))
             .tip(label)
-            .child(crate::ui::icon(glyph, px(14.), ink))
+            .child(crate::ui::icon(glyph, dp(14.), ink))
     };
     let duplicate = Session {
         editing: None,
         seed: card.id.clone(),
-        name: Some(format!("{} copy", card.label)),
+        name: Some(tr!("{label} copy", label = card.label)),
     };
     let mut actions = div().flex().flex_none().items_center().gap_1().child(
-        action("copy", "copy", "Duplicate theme", theme.muted_foreground).on_click(cx.listener(
+        action("copy", "copy", t("Duplicate theme"), theme.muted_foreground).on_click(cx.listener(
             move |_, _, _, cx| {
                 cx.stop_propagation();
                 cx.emit(SettingsEvent::EditTheme(duplicate.clone()));
@@ -476,10 +640,10 @@ pub(super) fn card_actions(
             editing: Some(id.clone()),
             ..Session::default()
         };
-        let title = format!("Remove “{}”?", card.label);
+        let title = tr!("Remove “{}”?", _ = card.label);
         actions = actions
             .child(
-                action("edit", "pen-line", "Edit theme", theme.muted_foreground).on_click(
+                action("edit", "pen-line", t("Edit theme"), theme.muted_foreground).on_click(
                     cx.listener(move |_, _, _, cx| {
                         cx.stop_propagation();
                         cx.emit(SettingsEvent::EditTheme(edit.clone()));
@@ -490,7 +654,7 @@ pub(super) fn card_actions(
                 action(
                     "export",
                     "upload",
-                    "Export theme file",
+                    t("Export theme file"),
                     theme.muted_foreground,
                 )
                 .on_click(cx.listener(move |_, _, _, cx| {
@@ -503,9 +667,9 @@ pub(super) fn card_actions(
                     "remove",
                     "trash-2",
                     if collection.is_some() {
-                        "Remove themes"
+                        t("Remove themes")
                     } else {
-                        "Remove theme"
+                        t("Remove theme")
                     },
                     theme.muted_foreground,
                 )
@@ -518,8 +682,9 @@ pub(super) fn card_actions(
                     let id = id.clone();
                     cx.emit(SettingsEvent::Confirm {
                         title: title.clone().into(),
-                        description: "You can bring it back anytime by importing its JSON file."
+                        description: t("You can bring it back anytime by importing its JSON file.")
                             .into(),
+                        answer: None,
                         action: ConfirmAction::Run(std::rc::Rc::new(move |_, cx| {
                             remove(&id, cx);
                         })),
@@ -558,13 +723,16 @@ fn theme_card(
             div()
                 .id(SharedString::from(format!("theme-orb-{slug}-{key}")))
                 .relative()
+                .flex()
+                .items_center()
+                .justify_center()
                 .size(px(68.))
                 .flex_none()
                 .cursor_pointer()
                 .tip(if dark {
-                    "Use for dark mode only"
+                    t("Use for dark mode only")
                 } else {
-                    "Use for light mode only"
+                    t("Use for light mode only")
                 })
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();
@@ -572,10 +740,8 @@ fn theme_card(
                 }))
                 .child(
                     div()
-                        .absolute()
-                        .left(px(5.))
-                        .top(px(5.))
-                        .size(px(57.))
+                        .flex_none()
+                        .size(dp(56.))
                         .rounded_full()
                         .border_2()
                         .border_color(theme.background)
@@ -586,9 +752,7 @@ fn theme_card(
                     orb.child(
                         div()
                             .absolute()
-                            .left(px(1.))
-                            .top(px(1.))
-                            .size(px(65.))
+                            .inset_0()
                             .rounded_full()
                             .border_2()
                             .border_color(theme.ring),
@@ -596,9 +760,9 @@ fn theme_card(
                     .child(
                         div()
                             .absolute()
-                            .right(px(2.))
-                            .bottom(px(2.))
-                            .size(px(20.))
+                            .right(dp(2.))
+                            .bottom(dp(2.))
+                            .size(dp(20.))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -606,7 +770,7 @@ fn theme_card(
                             .border_1()
                             .border_color(widgets::fade(theme.border, 0.7))
                             .bg(theme.background)
-                            .child(crate::ui::icon(icon_name, px(12.), theme.foreground)),
+                            .child(crate::ui::icon(icon_name, dp(12.), theme.foreground)),
                     )
                 })
         })
@@ -619,8 +783,7 @@ fn theme_card(
         .flex_col()
         .flex_1()
         .min_w_0()
-        .h(px(126.))
-        .rounded(px(12.))
+        .rounded(dp(12.))
         .border_1()
         .border_color(widgets::fade(theme.border, 0.7))
         .bg(theme.card.opacity(0.6))
@@ -630,8 +793,8 @@ fn theme_card(
             div()
                 .flex()
                 .justify_center()
-                .gap(px(10.))
-                .pt(px(12.))
+                .gap(dp(10.))
+                .pt(dp(12.))
                 .children(orbs),
         )
         .child(
@@ -640,15 +803,15 @@ fn theme_card(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .pl(px(12.))
-                .pr(px(7.))
-                .pt(px(7.))
+                .px(dp(12.))
+                .pt(dp(8.))
+                .pb(dp(12.))
                 .child(
                     div()
                         .min_w_0()
                         .truncate()
                         .text_sm()
-                        .line_height(px(20.))
+                        .line_height(dp(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .child(card.label),
@@ -709,7 +872,7 @@ fn panel_preview(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
     let line = theme.muted_foreground;
     let bar = |width: f32, opacity: f32| {
         div()
-            .h(px(2.))
+            .h(dp(2.))
             .w(gpui_kit::relative(width))
             .rounded_full()
             .bg(line.opacity(opacity))
@@ -717,10 +880,10 @@ fn panel_preview(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
     div()
         .id("panel-animations-preview")
         .flex()
-        .w(px(112.))
-        .h(px(40.))
+        .w(dp(112.))
+        .h(dp(40.))
         .p_1()
-        .rounded(px(8.))
+        .rounded(dp(8.))
         .border_1()
         .border_color(theme.border)
         .bg(theme.background)
@@ -737,8 +900,8 @@ fn panel_preview(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
             div()
                 .h_full()
                 .flex_none()
-                .w(px(if open { 16. } else { 0. }))
-                .rounded(px(6.))
+                .w(dp(if open { 16. } else { 0. }))
+                .rounded(dp(6.))
                 .bg(theme.sidebar),
         )
         .child(
@@ -765,7 +928,7 @@ fn panel_preview(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
                             .flex()
                             .flex_none()
                             .items_center()
-                            .h(px(8.))
+                            .h(dp(8.))
                             .px_2()
                             .border_t_1()
                             .border_color(widgets::fade(theme.border, 0.7))
@@ -784,15 +947,15 @@ fn panel_preview(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsVi
             div()
                 .h_full()
                 .flex_none()
-                .w(px(if open { 20. } else { 0. }))
-                .rounded(px(6.))
+                .w(dp(if open { 20. } else { 0. }))
+                .rounded(dp(6.))
                 .bg(theme.muted),
         )
         .into_any_element()
 }
 
 impl SettingsView {
-    /// A 0..n slider with the web's `output` beside it; commits on release.
+    /// `settings-slider` with its `output` beside it. Every step it is moved applies at once.
     #[allow(clippy::too_many_arguments)]
     fn slider_control(
         &mut self,
@@ -802,6 +965,7 @@ impl SettingsView {
         max: f32,
         step: f32,
         unit: &'static str,
+        label: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -820,11 +984,12 @@ impl SettingsView {
                     &state,
                     window,
                     move |this, _, event: &SliderEvent, _, cx| {
-                        if let SliderEvent::Release(
-                            gpui_kit::component::slider::SliderValue::Single(value),
-                        ) = event
-                        {
-                            this.update(vec![(key, Value::from(value.round() as i64))], cx);
+                        let SliderEvent::Change(SliderValue::Single(value)) = event else {
+                            return;
+                        };
+                        let value = Value::from(value.round() as i64);
+                        if this.value(key, cx) != value {
+                            this.update(vec![(key, value)], cx);
                         }
                     },
                 ));
@@ -843,30 +1008,24 @@ impl SettingsView {
             .flex()
             .items_center()
             .gap_3()
-            .w(px(208.))
+            .w(dp(208.))
             .child(
                 div()
                     .flex_none()
-                    .min_w(px(output_width))
+                    .min_w(dp(output_width))
                     .px_2()
                     .py_1()
-                    .rounded(px(6.))
+                    .rounded(dp(6.))
                     .bg(theme.muted)
                     .text_center()
                     .font_family(crate::prefs::mono_font())
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .child(text),
             )
-            .child(
-                div().flex_1().min_w_0().child(
-                    Slider::new(&state)
-                        .bg(theme.primary)
-                        .text_color(theme.background),
-                ),
-            )
+            .child(widgets::range(&state, label, &theme, window, cx))
             .into_any_element()
     }
 }
@@ -887,7 +1046,7 @@ pub fn render(
     let heading = |text: &'static str| {
         div()
             .text_base()
-            .line_height(px(24.))
+            .line_height(dp(24.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.foreground)
             .child(text)
@@ -897,7 +1056,7 @@ pub fn render(
         .flex()
         .flex_col()
         .gap_3()
-        .child(heading("Color scheme").min_h(px(28.)).px_4())
+        .child(heading(t("Color scheme")).min_h(dp(28.)).px_4())
         .child(modes)
         .child(
             div()
@@ -906,7 +1065,7 @@ pub fn render(
                 .items_center()
                 .justify_between()
                 .px_4()
-                .child(heading("Themes"))
+                .child(heading(t("Themes")))
                 .child(
                     div()
                         .flex()
@@ -915,7 +1074,7 @@ pub fn render(
                             widgets::outline_button(
                                 "theme-create",
                                 Some("paintbrush"),
-                                "Create theme",
+                                t("Create theme"),
                                 true,
                                 theme,
                             )
@@ -932,7 +1091,7 @@ pub fn render(
                             widgets::outline_button(
                                 "theme-add",
                                 Some("plus"),
-                                "Add theme",
+                                t("Add theme"),
                                 true,
                                 theme,
                             )
@@ -976,12 +1135,13 @@ pub fn render(
                     super::theme_collection::card(view, &themes, &owners, theme, cx)
                 });
             }
-            // `repeat(auto-fit, minmax(16rem, 1fr))`: three to a row in the settings pane.
+            // `repeat(auto-fit, minmax(min(100%, 16rem), 1fr))` with `gap-2`.
+            let columns = (((widgets::place() + 8.) / 264.) as usize).max(1);
             let mut rows = div().flex().flex_col().gap_2();
             let mut cards = cards.into_iter().peekable();
             while cards.peek().is_some() {
-                let row: Vec<_> = cards.by_ref().take(3).collect();
-                let blanks = 3 - row.len();
+                let row: Vec<_> = cards.by_ref().take(columns).collect();
+                let blanks = columns - row.len();
                 rows = rows.child(
                     div()
                         .flex()
@@ -994,6 +1154,30 @@ pub fn render(
         })
         .into_any_element();
 
+    let stage = crate::stage::channel(view.session.read(cx));
+    let described = crate::stage::description(stage, theme.appearance, cx);
+    let none = crate::i18n::meaning(0xba30_0074_2703_0d21, "None");
+    let (nightly, dev) = (t("Nightly artwork"), t("Dev artwork"));
+    let pill = ("pill", t("Version pill"));
+    let identified = match stage {
+        Some(crate::stage::Channel::Dev) => choices(&[
+            ("artwork", dev),
+            ("nightly-artwork", nightly),
+            pill,
+            ("none", none),
+        ]),
+        Some(crate::stage::Channel::Nightly) => choices(&[
+            ("artwork", nightly),
+            ("dev-artwork", dev),
+            pill,
+            ("none", none),
+        ]),
+        None => choices(&[
+            ("artwork", none),
+            ("nightly-artwork", nightly),
+            ("dev-artwork", dev),
+        ]),
+    };
     let contrast = view.slider_control(
         "appearance-contrast",
         "appearanceContrast",
@@ -1001,6 +1185,7 @@ pub fn render(
         200.,
         5.,
         "%",
+        t("Contrast"),
         window,
         cx,
     );
@@ -1011,6 +1196,7 @@ pub fn render(
         100.,
         5.,
         "%",
+        t("Glass opacity"),
         window,
         cx,
     );
@@ -1021,12 +1207,13 @@ pub fn render(
         400.,
         25.,
         "ms",
+        t("Panel animation duration"),
         window,
         cx,
     );
     let advanced = vec![
         Row::new(title("panel-animations"))
-            .description("Set how fast panels open and close.")
+            .description(t("Set how fast panels open and close."))
             .reset(view.reset_for("panel-animations", "panelAnimationDurationMs", theme, cx))
             .control(
                 div()
@@ -1037,37 +1224,18 @@ pub fn render(
                     .child(panel),
             )
             .render(theme),
-        // `environmentIdentificationOptions`: debug builds are this client's "Dev" stage
-        // (`sidebar.rs` draws the Dev art), so "artwork" reads as that channel's art.
         view.select_row(
             "environment-identification",
-            if cfg!(debug_assertions) {
-                "Choose how Dev and Nightly environments are identified."
-            } else {
-                "Show Dev or Nightly artwork in the sidebar header."
-            },
+            described,
             "environmentIdentificationMode",
-            if cfg!(debug_assertions) {
-                choices(&[
-                    ("artwork", "Dev artwork"),
-                    ("nightly-artwork", "Nightly artwork"),
-                    ("pill", "Version pill"),
-                    ("none", "None"),
-                ])
-            } else {
-                choices(&[
-                    ("artwork", "None"),
-                    ("nightly-artwork", "Nightly artwork"),
-                    ("dev-artwork", "Dev artwork"),
-                ])
-            },
+            identified,
             160.,
             theme,
             cx,
         ),
         view.switch_row(
             "composer-context",
-            "Keep branch and worktree controls below the composer after a thread starts.",
+            t("Keep branch and worktree controls below the composer after a thread starts."),
             "persistComposerContextStrip",
             theme,
             cx,
@@ -1075,40 +1243,40 @@ pub fn render(
     ];
     let interface = vec![
         Row::new(title("setting-appearance-contrast"))
-            .description("Adjust the contrast of colors and borders across the interface.")
+            .description(t("Adjust the contrast of colors and borders across the interface."))
             .reset(view.reset_for("appearance-contrast", "appearanceContrast", theme, cx))
             .control(contrast)
             .render(theme),
         Row::new(title("setting-glass-opacity"))
-            .description("Higher values make menus, dialogs, and the composer more solid.")
+            .description(t("Higher values make menus, dialogs, and the composer more solid."))
             .reset(view.reset_for("glass-opacity", "glassOpacity", theme, cx))
             .control(glass)
             .render(theme),
         view.select_row(
             "chat-width",
-            "Set how wide messages and the composer can grow on large screens.",
+            t("Set how wide messages and the composer can grow on large screens."),
             "chatWidth",
-            choices(&[("comfortable", "Comfortable"), ("wide", "Wide"), ("full", "Full")]),
+            choices(&[("comfortable", t("Comfortable")), ("wide", t("Wide")), ("full", t("Full"))]),
             160.,
             theme,
             cx,
         ),
         view.select_row(
             "html-preview-width",
-            "Let HTML previews in a chat grow wider than its messages, which stay centered.",
+            t("Let HTML previews in a chat grow wider than its messages, which stay centered."),
             "htmlPreviewWidth",
-            choices(&[("chat", "Match chat"), ("wide", "Wide"), ("full", "Full")]),
+            choices(&[("chat", t("Match chat")), ("wide", t("Wide")), ("full", t("Full"))]),
             160.,
             theme,
             cx,
         ),
         Row::new(title("thread-details-items"))
             .description(
-                "Choose what the thread details card shows. On the card, right-click for this list or drag an item to move it.",
+                t("Choose what the thread details card shows. On the card, right-click for this list or drag an item to move it."),
             )
             .reset(items::customized(cx).then(|| {
                 widgets::reset_button("thread-details-items-reset", theme)
-                    .tip("Reset to default")
+                    .tip(t("Reset to default"))
                     .on_click(cx.listener(|_, _, _, cx| {
                         items::reset(cx);
                         cx.notify();
@@ -1118,25 +1286,36 @@ pub fn render(
             .control(details_items(view, theme, cx))
             .render(theme),
         Row::new(title("sidebar-row-layout"))
-            .description("Choose what sidebar thread cards show, and where.")
+            .description(t("Choose what sidebar thread cards show, and where."))
+            .reset((!Layout::of(cx).is_default()).then(|| {
+                widgets::reset_button("sidebar-row-layout-reset", theme)
+                    .tip(t("Reset to default"))
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        Layout::default().save(cx);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }))
             .control(
-                widgets::outline_button("sidebar-row-layout", None, "Customize", false, theme)
-                    .w(px(160.))
-                    .opacity(0.64),
+                widgets::outline_button("sidebar-row-layout", None, t("Customize"), false, theme)
+                    .w(dp(160.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        super::wizard::open(this, super::row_layout::DIALOG, cx);
+                    })),
             )
             .render(theme),
         view.select_row(
             "effort-display",
-            "Show reasoning effort in the composer as its name, such as High, or as bars.",
+            t("Show reasoning effort in the composer as its name, such as High, or as bars."),
             "effortDisplay",
-            choices(&[("label", "Word"), ("bars", "Bars")]),
+            choices(&[("label", t("Word")), ("bars", t("Bars"))]),
             160.,
             theme,
             cx,
         ),
         view.switch_row(
             "math-rendering",
-            "Typeset LaTeX math, such as $x^2$ or \\[x^2\\], in messages and Markdown previews. The composer keeps TeX source editable.",
+            t("Typeset LaTeX math, such as $x^2$ or \\[x^2\\], in messages and Markdown previews. The composer keeps TeX source editable."),
             "mathRenderingEnabled",
             theme,
             cx,
@@ -1227,7 +1406,7 @@ pub fn render(
             "fontFamilySans",
             "fontSizeInterface",
             "Inter Variable",
-            "Everything outside code blocks and the terminal.",
+            t("Everything outside code blocks and the terminal."),
             sizes(&(12..=20).collect::<Vec<_>>()),
             None,
             window,
@@ -1241,7 +1420,7 @@ pub fn render(
             "fontFamilyComposer",
             "fontSizePrompt",
             &interface_family,
-            "Only the box you write prompts in. Mono works well here.",
+            t("Only the box you write prompts in. Mono works well here."),
             sizes(&(12..=20).collect::<Vec<_>>()),
             Some(preview),
             window,
@@ -1255,7 +1434,7 @@ pub fn render(
             "fontFamilyCode",
             "fontSizeCode",
             "Liberation Mono",
-            "Code blocks, diffs, and file previews.",
+            t("Code blocks, diffs, and file previews."),
             sizes(&(10..=18).collect::<Vec<_>>()),
             Some(preview),
             window,
@@ -1269,7 +1448,7 @@ pub fn render(
             "fontFamilyTerminal",
             "fontSizeTerminal",
             "Liberation Mono",
-            "Terminal output, independent from code blocks and diffs.",
+            t("Terminal output, independent from code blocks and diffs."),
             sizes(&(8..=20).collect::<Vec<_>>()),
             Some(preview),
             window,
@@ -1284,7 +1463,7 @@ pub fn render(
             "fontFamilySans",
             "fontSizeInterface",
             "Inter Variable",
-            "Everything outside code blocks and the terminal.",
+            t("Everything outside code blocks and the terminal."),
             sizes(&(12..=20).collect::<Vec<_>>()),
             Some(preview),
             window,
@@ -1297,11 +1476,11 @@ pub fn render(
         typography.push(font_row(
             view,
             "code-font",
-            Some("Monospace font"),
+            Some(t("Monospace font")),
             "fontFamilyCode",
             "fontSizeCode",
             "Liberation Mono",
-            "Code blocks, diffs, file previews, and the terminal.",
+            t("Code blocks, diffs, file previews, and the terminal."),
             sizes(&(10..=18).collect::<Vec<_>>()),
             Some(preview),
             window,
@@ -1310,16 +1489,16 @@ pub fn render(
     }
     typography.push(view.switch_row(
         "word-wrap",
-        "Wrap long lines in code blocks, diffs, and file previews by default.",
+        t("Wrap long lines in code blocks, diffs, and file previews by default."),
         "wordWrap",
         theme,
         cx,
     ));
     // `FontSmoothingRow` is macOS-only.
     let separate = Row::new(title("separate-fonts"))
-        .description(
+        .description(t(
             "Set the prompt, code, and terminal fonts separately instead of one monospace font.",
-        )
+        ))
         .control(view.switch(
             "separate-fonts",
             advanced_fonts,
@@ -1337,7 +1516,7 @@ pub fn render(
 
     vec![
         appearance,
-        page_section("appearance-interface", "Interface", interface, theme),
-        page_section("typography", "Typography", typography, theme),
+        page_section("appearance-interface", t("Interface"), interface, theme),
+        page_section("typography", t("Typography"), typography, theme),
     ]
 }

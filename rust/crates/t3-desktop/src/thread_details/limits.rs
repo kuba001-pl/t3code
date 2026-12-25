@@ -2,12 +2,14 @@
 
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div,
 };
 use serde_json::Value;
 
 use super::gauges::{Gauge, Tone, rows};
 use super::{Request, ThreadDetails};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::settings::store::client_value;
 use crate::settings::widgets;
 use crate::theme::Theme;
@@ -19,15 +21,15 @@ const MINUTE: i64 = 60_000;
 /// `limitsNotice`: why a login shows no windows.
 pub fn notice(limits: &Value) -> Option<String> {
     if limits["needsUsageAccess"] == true {
-        return Some("Allow usage access to show this agent's limits.".into());
+        return Some(t("Allow usage access to show this agent's limits.").into());
     }
     let unavailable = &limits["unavailable"];
     let fallback = match unavailable["reason"].as_str() {
-        Some("unsupported") => "This account has no subscription limits.",
-        Some("probeFailed") => "Could not read limits.",
+        Some("unsupported") => t("This account has no subscription limits."),
+        Some("probeFailed") => t("Could not read limits."),
         _ => {
             let empty = limits["windows"].as_array().is_none_or(Vec::is_empty);
-            return empty.then(|| "No limits reported.".into());
+            return empty.then(|| t("No limits reported.").into());
         }
     };
     Some(unavailable["message"].as_str().unwrap_or(fallback).into())
@@ -76,9 +78,15 @@ pub fn duration(ms: i64) -> String {
     let minutes = ms.max(0) / MINUTE;
     let (days, hours) = (minutes / 1_440, minutes / 60 % 24);
     match (days, hours) {
-        (1.., _) => format!("{days}d {hours}h"),
-        (_, 1..) => format!("{hours}h {}m", minutes % 60),
-        _ => format!("{}m", if ms > 0 { minutes.max(1) } else { 0 }),
+        (1.., _) => tr!("{days}d {hours}h", days, hours),
+        (_, 1..) => {
+            let minutes = minutes % 60;
+            meant!(0x87bf_9917_a934_9f91, "{hours}h {minutes}m", hours, minutes)
+        }
+        _ => {
+            let minutes = if ms > 0 { minutes.max(1) } else { 0 };
+            meant!(0x8d96_2e28_492f_3fd6, "{minutes}m", minutes)
+        }
     }
 }
 
@@ -94,27 +102,30 @@ fn gauge(window: &Value, account: Option<&str>, show_used: bool, now: i64) -> Ga
         .map(|at| ((length - (at - now) as f64) / length).clamp(0., 1.));
     let time_left = elapsed.map(|elapsed| ((1. - elapsed) * 100.).round());
     let pace = elapsed.map(|elapsed| match used - elapsed * 100. {
-        gap if gap > 5. => "Ahead of pace",
-        gap if gap < -5. => "Under pace",
-        _ => "On pace",
+        gap if gap > 5. => t("Ahead of pace"),
+        gap if gap < -5. => t("Under pace"),
+        _ => t("On pace"),
     });
     let mut details: Vec<String> = account.map(str::to_owned).into_iter().collect();
-    details.extend(
-        (pace.zip(time_left)).map(|(pace, left)| format!("{pace} · {left}% of the window left")),
-    );
+    details.extend((pace.zip(time_left)).map(|(pace, left)| {
+        format!(
+            "{pace} · {}",
+            tr!("{timeLeft}% of the window left", timeLeft = left)
+        )
+    }));
     if let Some((iso, at)) = resets.zip(resets_at).filter(|(_, at)| *at > now) {
-        details.push(format!(
-            "Resets in {} · {}",
-            duration(at - now),
-            time::upcoming(iso)
+        details.push(tr!(
+            "Resets in {duration} · {time}",
+            duration = duration(at - now),
+            time = time::upcoming(iso)
         ));
     }
     let label = window["label"].as_str().unwrap_or_default().to_owned();
     let value = shown(left);
     let headline = if show_used {
-        format!("{label}: {value}% used")
+        tr!("{label}: {used}% used", label, used = value)
     } else {
-        format!("{label}: {left}% left")
+        tr!("{label}: {left}% left", label, left)
     };
     Gauge {
         label: label.into(),
@@ -165,11 +176,11 @@ impl ThreadDetails {
         if let Some(limits) = limits.filter(|limits| limits.is_object() && asks.is_none()) {
             match notice(limits) {
                 Some(notice) if gauges.is_empty() => gauges.push(Gauge {
-                    label: "Limits".into(),
+                    label: t("Limits").into(),
                     fill: None,
                     tone: Tone::Plain,
                     tick: None,
-                    value: "Unavailable".into(),
+                    value: t("Unavailable").into(),
                     headline: notice,
                     details: Vec::new(),
                     opens_usage: true,
@@ -213,22 +224,28 @@ impl ThreadDetails {
 /// `UsageAccessRow`: limits that need the agent's sign-in, which nobody has allowed yet.
 fn set_up(prompt: Prompt, theme: &Theme, cx: &Context<ThreadDetails>) -> AnyElement {
     let ring = crate::dialog::focus_ring(theme);
-    let button = widgets::outline_button("usage-set-up", None, "Set up", true, theme)
-        .h(px(20.))
-        .px(px(5.))
-        .rounded(px(4.))
-        .text_size(px(11.))
-        .tab_index(0)
-        .focus_visible(move |style| style.shadow(vec![ring]))
-        .on_click(cx.listener(move |_, _, _, cx| cx.emit(Request::UsageAccess(prompt.clone()))));
+    let button = widgets::outline_button(
+        "usage-set-up",
+        None,
+        crate::i18n::meaning(0x4dd4_656e_cbf1_e048, "Set up"),
+        true,
+        theme,
+    )
+    .h(dp(20.))
+    .px(dp(5.))
+    .rounded(dp(4.))
+    .text_size(dp(11.))
+    .tab_index(0)
+    .focus_visible(move |style| style.shadow(vec![ring]))
+    .on_click(cx.listener(move |_, _, _, cx| cx.emit(Request::UsageAccess(prompt.clone()))));
     div()
         .flex()
         .h_6()
         .items_center()
         .justify_between()
-        .px(px(10.))
+        .px(dp(10.))
         .text_xs()
-        .child(div().text_color(theme.muted_foreground).child("Limits"))
+        .child(div().text_color(theme.muted_foreground).child(t("Limits")))
         .child(button)
         .into_any_element()
 }

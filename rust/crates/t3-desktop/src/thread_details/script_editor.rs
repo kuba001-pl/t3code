@@ -6,13 +6,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable as _, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    StatefulInteractiveElement, Styled, Subscription, Window, div,
 };
 use serde_json::{Value, json};
 
 use super::commit::textarea_box;
 use super::scripts::{ICONS, command_of, glyph};
 use crate::dialog::{self, Dismissed};
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::session::Session;
 use crate::settings::pages::keybindings::recorded_key;
 use crate::settings::widgets;
@@ -82,7 +84,7 @@ impl ScriptEditor {
         let id = from["id"].as_str().map(str::to_owned);
         let name = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Test")
+                .placeholder(crate::i18n::meaning(0xbeb8_7ea1_e0d7_28a0, "Test"))
                 .default_value(text("name"))
         });
         let preview = cx.new(|cx| {
@@ -166,7 +168,13 @@ impl ScriptEditor {
 
     fn locked(&self, cx: &gpui_kit::App) -> bool {
         let session = self.session.read(cx);
-        session.grants.deny("orchestration:operate")
+        session
+            .grants
+            .deny(if self.project == super::scripts::DEFAULTS {
+                "settings:write"
+            } else {
+                "orchestration:operate"
+            })
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
@@ -179,11 +187,11 @@ impl ScriptEditor {
         let name = self.name.read(cx).value().trim().to_owned();
         let command = self.command.read(cx).value().trim().to_owned();
         let missing = if name.is_empty() {
-            Some("Name is required.")
+            Some(t("Name is required."))
         } else if command.is_empty() {
-            Some("Command is required.")
+            Some(t("Command is required."))
         } else if self.editing && !self.exists(cx) {
-            Some("Script not found.")
+            Some(t("Script not found."))
         } else {
             None
         };
@@ -271,10 +279,10 @@ impl ScriptEditor {
 
     fn icon_picker(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let button = widgets::outline_button_with("script-icon", None, "", false, theme)
-            .w(px(36.))
-            .h(px(32.))
+            .w(dp(36.))
+            .h(dp(32.))
             .px_0()
-            .child(icon(glyph(Some(self.icon)), px(18.), theme.foreground))
+            .child(icon(glyph(Some(self.icon)), dp(18.), theme.foreground))
             .on_hover(cx.listener(|this, hovered: &bool, _, _| this.over_picker = *hovered))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.picker_open = !this.picker_open;
@@ -300,15 +308,15 @@ impl ScriptEditor {
                 .items_center()
                 .gap_2()
                 .p_2()
-                .rounded(px(6.))
+                .rounded(dp(6.))
                 .border_1()
                 .border_color(border)
                 .bg(fill)
                 .text_xs()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .cursor_pointer()
                 .when(!picked, |tile| tile.hover(move |style| style.bg(hover)))
-                .child(icon(glyph(Some(kind)), px(16.), theme.foreground))
+                .child(icon(glyph(Some(kind)), dp(16.), theme.foreground))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.icon = kind;
@@ -335,10 +343,10 @@ impl ScriptEditor {
                             }))
                             .id("script-icons")
                             .absolute()
-                            .top(px(40.))
+                            .top(dp(40.))
                             .left_0()
-                            .w(px(256.))
-                            .p(px(15.))
+                            .w(dp(256.))
+                            .p(dp(15.))
                             .flex()
                             .flex_col()
                             .gap_2()
@@ -373,7 +381,7 @@ impl ScriptEditor {
             .gap_3()
             .px_3()
             .py_2()
-            .rounded(px(6.))
+            .rounded(dp(6.))
             .border_1()
             .map(|row| {
                 if theme.is_dark() {
@@ -384,10 +392,10 @@ impl ScriptEditor {
                 }
             })
             .text_sm()
-            .line_height(px(20.))
+            .line_height(dp(20.))
             .text_color(theme.foreground)
             .when(!enabled, |row| row.opacity(0.6))
-            .child(SWITCHES[index])
+            .child(t(SWITCHES[index]))
             .child(widgets::switch(
                 ("script-switch", index),
                 on,
@@ -410,10 +418,10 @@ fn group(label: &'static str, control: impl IntoElement, theme: &Theme) -> Div {
         // An inline `Label` in a 24px line, with its own 6px margin.
         .child(
             div()
-                .h(px(27.5))
-                .pt(px(5.5))
+                .h(dp(27.5))
+                .pt(dp(5.5))
                 .text_sm()
-                .line_height(px(16.))
+                .line_height(dp(16.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .child(label),
@@ -423,9 +431,9 @@ fn group(label: &'static str, control: impl IntoElement, theme: &Theme) -> Div {
 
 fn hint(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
-        .mt(px(6.))
+        .mt(dp(6.))
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .text_color(theme.muted_foreground)
         .child(text.into())
 }
@@ -439,10 +447,10 @@ pub fn input_box(
 ) -> Div {
     let focused = state.read(cx).focus_handle(cx).is_focused(window);
     let field = widgets::field(theme, None)
-        .h(px(32.))
+        .h(dp(32.))
         .flex_1()
         .min_w_0()
-        .px(px(2.))
+        .px(dp(2.))
         .child(Input::new(state).appearance(false).small().text_sm());
     if focused {
         widgets::focus_ring(field, theme)
@@ -455,7 +463,7 @@ impl Render for ScriptEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         let recording = self.key_focus.is_focused(window);
-        let key_field = widgets::field(&theme, None).h(px(32.)).px(px(11.));
+        let key_field = widgets::field(&theme, None).h(dp(32.)).px(dp(11.));
         let key_field = if recording {
             widgets::focus_ring(key_field, &theme)
         } else {
@@ -465,7 +473,7 @@ impl Render for ScriptEditor {
             Some(key) => div().child(key.clone()),
             None => div()
                 .text_color(theme.foreground.opacity(0.5))
-                .child("Press shortcut"),
+                .child(t("Press shortcut")),
         };
         let key_focus = self.key_focus.clone();
         let key_field = key_field
@@ -488,9 +496,9 @@ impl Render for ScriptEditor {
                     Textarea::new(&state)
                         .appearance(false)
                         .small()
-                        .px(px(3.))
-                        .py(px(3.))
-                        .min_h(px(70.))
+                        .px(dp(3.))
+                        .py(dp(3.))
+                        .min_h(dp(70.))
                         .when_some(height, Textarea::h)
                         .into_any_element()
                 },
@@ -513,7 +521,7 @@ impl Render for ScriptEditor {
             ))
             .child(
                 group("Keybinding", key_field, &theme).child(hint(
-                    "Press a shortcut. Use Backspace to clear. Shortcuts are environment-wide. Projects using the same action share its shortcut.",
+                    t("Press a shortcut. Use Backspace to clear. Shortcuts are environment-wide. Projects using the same action share its shortcut."),
                     &theme,
                 )),
             )
@@ -525,7 +533,7 @@ impl Render for ScriptEditor {
                     &theme,
                 )
                 .child(hint(
-                    "Open this URL in the in-app preview when this action runs.",
+                    t("Open this URL in the in-app preview when this action runs."),
                     &theme,
                 )),
             )
@@ -540,17 +548,17 @@ impl Render for ScriptEditor {
             .children(self.error.clone().map(|error| {
                 div()
                     .text_sm()
-                    .line_height(px(20.))
+                    .line_height(dp(20.))
                     .text_color(theme.destructive)
                     .child(error)
             }));
         let label = match (self.saving, self.editing) {
-            (true, _) => "Saving…",
-            (_, true) => "Save changes",
-            _ => "Save action",
+            (true, _) => t("Saving…"),
+            (_, true) => t("Save changes"),
+            _ => t("Save action"),
         };
         let saving = self.saving || self.locked(cx);
-        let body = crate::settings::lock::area(body, self.locked(cx), true);
+        let body = crate::settings::lock::area("script-body", body, self.locked(cx), true);
         let [delete, cancel, save] = &self.stops;
         let mut stops = vec![
             self.icon_focus.clone(),
@@ -566,21 +574,27 @@ impl Render for ScriptEditor {
         let footer = dialog::bare_footer()
             .when(self.editing, |footer| {
                 footer.child(
-                    dialog::outline_button(false, "script-delete", "Delete", delete, &theme)
-                        .mr_auto()
-                        .text_color(theme.destructive)
-                        .when(saving, |button| button.opacity(0.64))
-                        .when(!saving, |button| {
-                            button.on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(id) = this.id.clone() {
-                                    cx.emit(DeleteScript {
-                                        project: this.project.clone(),
-                                        name: this.name.read(cx).value().to_string(),
-                                        id,
-                                    });
-                                }
-                            }))
-                        }),
+                    dialog::outline_button(
+                        false,
+                        "script-delete",
+                        crate::i18n::meaning(0xf02c_b349_294e_714e, "Delete"),
+                        delete,
+                        &theme,
+                    )
+                    .mr_auto()
+                    .text_color(theme.destructive)
+                    .when(saving, |button| button.opacity(0.64))
+                    .when(!saving, |button| {
+                        button.on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(id) = this.id.clone() {
+                                cx.emit(DeleteScript {
+                                    project: this.project.clone(),
+                                    name: this.name.read(cx).value().to_string(),
+                                    id,
+                                });
+                            }
+                        }))
+                    }),
                 )
             })
             .child(
@@ -597,13 +611,13 @@ impl Render for ScriptEditor {
             id: "script-editor",
             width: 512.,
             title: if self.editing {
-                "Edit Action"
+                t("Edit Action")
             } else {
-                "Add Action"
+                t("Add Action")
             }
             .into(),
             description: Some(
-                "Actions are project-scoped commands you can run from the top bar or keybindings."
+                t("Actions are project-scoped commands you can run from the top bar or keybindings.")
                     .into(),
             ),
             stops,
@@ -675,7 +689,7 @@ impl Session {
             .iter()
             .find(|script| script["id"] == id)
             .and_then(|script| script["name"].as_str())
-            .unwrap_or("Unknown")
+            .unwrap_or(t("Unknown"))
             .to_owned();
         scripts.retain(|script| script["id"] != id);
         let key = crate::keybindings::shortcut_of(&command_of(id), cx);
@@ -684,9 +698,9 @@ impl Session {
             let done = move |_: &mut Self, result: Result<(), String>, cx: &mut Context<Self>| {
                 use crate::toast::{Kind, Toast};
                 let toast = match result {
-                    Ok(()) => Toast::new(Kind::Success, format!("Deleted action \"{name}\"")),
+                    Ok(()) => Toast::new(Kind::Success, tr!("Deleted action \"{name}\"", name)),
                     Err(error) => {
-                        Toast::new(Kind::Error, "Could not delete action").description(error)
+                        Toast::new(Kind::Error, t("Could not delete action")).description(error)
                     }
                 };
                 crate::toast::show(toast, cx);

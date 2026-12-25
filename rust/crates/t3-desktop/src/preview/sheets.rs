@@ -4,13 +4,15 @@ use std::sync::Arc;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px,
+    AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div,
 };
 use t3_preview::protocol::Sheet;
 
 use super::{border, notice, pager, picker, plural};
 use crate::attachments::size_label;
 use crate::files::table::TablePreview;
+use crate::i18n::t;
+use crate::prefs::dp;
 use crate::ui::theme;
 
 pub struct SheetsView {
@@ -58,12 +60,12 @@ impl SheetsView {
 
     fn name(&self, index: usize) -> String {
         let name = self.sheets.get(index).and_then(|sheet| sheet.name.clone());
-        name.unwrap_or_else(|| format!("Sheet {}", index + 1))
+        name.unwrap_or_else(|| tr!("Sheet {number}", number = index + 1))
     }
 }
 
 /// `columnLabel`: A to Z, then AA.
-fn column_label(mut index: u64) -> String {
+pub fn column_label(mut index: u64) -> String {
     let mut label = Vec::new();
     loop {
         label.push(char::from(b'A' + (index % 26) as u8));
@@ -101,7 +103,7 @@ impl Render for SheetsView {
             this.show(this.sheet.saturating_add_signed(by), cx);
         };
         let pager = pager(
-            ["Previous sheet", "Next sheet"],
+            [t("Previous sheet"), t("Next sheet")],
             ends,
             select,
             &theme,
@@ -115,21 +117,23 @@ impl Render for SheetsView {
         let table = self.tables.get(self.sheet).cloned().flatten();
         let rows = table.as_ref().map_or(0, |table| table.read(cx).rows());
         let status = format!(
-            "Sheet {} of {count} · {} · {} · {}",
-            self.sheet + 1,
+            "{} · {} · {} · {}",
+            tr!("Sheet {page} of {count}", page = self.sheet + 1, count),
             plural(rows, "row", "rows"),
             plural(sheet.columns, "column", "columns"),
             size_label(self.size)
         );
         let limits = if sheet.truncated {
-            "Cell values only. Charts, images, and formatting are not shown. Limited to 500 rows and 50 columns."
+            t(
+                "Cell values only. Charts, images, and formatting are not shown. Limited to 500 rows and 50 columns.",
+            )
         } else {
-            "Cell values only. Charts, images, and formatting are not shown."
+            t("Cell values only. Charts, images, and formatting are not shown.")
         };
         let empty = if sheet.truncated {
-            "This sheet has values beyond the previewed columns."
+            t("This sheet has values beyond the previewed columns.")
         } else {
-            "This sheet is empty."
+            t("This sheet is empty.")
         };
         frame
             .child(
@@ -137,13 +141,13 @@ impl Render for SheetsView {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .min_h(px(40.))
+                    .min_h(dp(40.))
                     .px_3()
                     .py_2()
                     .border_b_1()
                     .border_color(border(&theme))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .child(status),
             )

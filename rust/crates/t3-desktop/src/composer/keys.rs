@@ -1,13 +1,14 @@
 //! The composer's shortcuts (`composerShortcuts.ts`), earlier prompts on the arrow keys
 //! (`composerPromptHistory.ts`), and typing that starts outside it (`composerFocusRedirect.ts`).
 
-use gpui_kit::{Context, KeyDownEvent, Window, px};
+use gpui_kit::{Context, KeyDownEvent, Window};
 use t3_client::store::ThreadDetail;
 use t3_client::t3_protocol::common::Actor;
 use t3_client::t3_protocol::thread::TurnItemBody;
 
 use super::Composer;
 use crate::attachments::BOOTSTRAP_PROMPT;
+use crate::prefs::dp;
 use crate::session::Selection;
 
 /// `modelPicker.toggle`, `composer.branch` and the like.
@@ -16,8 +17,23 @@ use crate::session::Selection;
 pub struct Run(pub String);
 
 /// The commands [`Run`] runs.
-pub const COMMANDS: [&str; 6] = [
+pub const COMMANDS: [&str; 21] = [
+    "composer.stash",
+    "composer.increaseEffort",
+    "composer.decreaseEffort",
+    "composer.previousWorktree",
     "modelPicker.toggle",
+    "modelPicker.previousProvider",
+    "modelPicker.nextProvider",
+    "modelPicker.jump.1",
+    "modelPicker.jump.2",
+    "modelPicker.jump.3",
+    "modelPicker.jump.4",
+    "modelPicker.jump.5",
+    "modelPicker.jump.6",
+    "modelPicker.jump.7",
+    "modelPicker.jump.8",
+    "modelPicker.jump.9",
     "composer.host",
     "composer.effort",
     "composer.mode",
@@ -151,7 +167,7 @@ impl Composer {
         let part = if first { before } else { after };
         part.is_empty()
             || !part.contains('\n')
-                && f32::from(crate::ui::text_width(part, px(14.), window)) < self.width - 48.
+                && f32::from(crate::ui::text_width(part, dp(14.), window)) < self.width - 48.
     }
 
     /// Runs one of [`COMMANDS`] that the composer itself answers; false when it is the strip's.
@@ -163,12 +179,14 @@ impl Composer {
     ) -> bool {
         let draft = matches!(self.session.read(cx).selection, Selection::Draft { .. });
         match command {
-            "modelPicker.toggle" | "composer.effort" => {
-                self.set_picker_open(!self.picker_open, window, cx);
-            }
-            "composer.mode" if !draft => {
+            "composer.stash" => self.stash_command(window, cx),
+            "composer.increaseEffort" => self.step_effort(true, window, cx),
+            "composer.decreaseEffort" => self.step_effort(false, window, cx),
+            "modelPicker.toggle" => self.set_picker_open(!self.picker_open, window, cx),
+            "composer.effort" => self.show_effort(window, cx),
+            "composer.mode" => {
                 let (mode, default) = self.runtime_modes(cx);
-                let menu = if mode == default {
+                let menu = if draft || mode == default {
                     if !self.picker_open {
                         self.set_picker_open(true, window, cx);
                     }
@@ -178,7 +196,10 @@ impl Composer {
                 };
                 self.toggle_permissions(&menu, window, cx);
             }
-            _ => return false,
+            _ => match command.strip_prefix("modelPicker.") {
+                Some(command) => self.picker_command(command, window, cx),
+                None => return false,
+            },
         }
         cx.notify();
         true

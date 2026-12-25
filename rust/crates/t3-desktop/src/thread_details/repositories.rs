@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Task, div, px, relative,
+    StatefulInteractiveElement, Styled, Task, div, relative,
 };
 use serde_json::{Value, json};
 use t3_client::StreamEvent;
@@ -17,7 +17,9 @@ use super::{Menu, ThreadDetails, rows};
 use crate::branch_toolbar::VcsStatus;
 use crate::bridge;
 use crate::diff::view::{addition_foreground, compact_count, deletion_foreground};
+use crate::i18n::t;
 use crate::menu;
+use crate::prefs::dp;
 use crate::session::Selection;
 use crate::theme::Theme;
 use crate::toast::{Kind, Toast};
@@ -370,15 +372,15 @@ impl ThreadDetails {
         let in_task_folder = self.task_folder().is_some();
         let empty = (sections.is_empty() && reaches && !self.folder_is_repo(cx)).then(|| {
             div()
-                .px(px(10.))
+                .px(dp(10.))
                 .py_2()
                 .text_xs()
-                .line_height(px(20.))
+                .line_height(dp(20.))
                 .text_color(theme.muted_foreground)
                 .child(if in_task_folder {
-                    "This thread has no repository worktrees yet."
+                    t("This thread has no repository worktrees yet.")
                 } else {
-                    "Repositories appear here once this thread changes them."
+                    t("Repositories appear here once this thread changes them.")
                 })
         });
         let rows: Vec<_> = (sections.iter().enumerate())
@@ -388,11 +390,11 @@ impl ThreadDetails {
             rows::muted("details-repositories-more", theme)
                 .child(
                     rows::label(if show_all {
-                        "Show fewer".to_owned()
+                        t("Show fewer").to_owned()
                     } else {
-                        format!("Show {} more", total - VISIBLE)
+                        tr!("Show {} more", _ = total - VISIBLE)
                     })
-                    .ml(px(26.)),
+                    .ml(dp(26.)),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.repositories.show_all = !this.repositories.show_all;
@@ -431,10 +433,10 @@ impl ThreadDetails {
             None => follow
                 .and_then(|follow| follow.error.clone())
                 .unwrap_or_default(),
-            Some(_) if !is_repo => "Not a Git repository".to_owned(),
+            Some(_) if !is_repo => t("Not a Git repository").to_owned(),
             Some(local) => {
                 let branch = local["refName"].as_str();
-                branch.unwrap_or("Detached HEAD").to_owned()
+                branch.unwrap_or(t("Detached HEAD")).to_owned()
             }
         };
         let tree = local.map(|local| &local["workingTree"]).filter(|_| is_repo);
@@ -477,14 +479,14 @@ impl ThreadDetails {
             "chevron-right"
         };
         let content = |row: gpui_kit::Stateful<gpui_kit::Div>| {
-            row.child(icon(chevron, px(16.), muted).when(!expandable, Styled::invisible))
+            row.child(icon(chevron, dp(16.), muted).when(!expandable, Styled::invisible))
                 .child(
                     div()
                         .flex()
                         .flex_1()
                         .min_w_0()
                         .items_baseline()
-                        .gap(px(6.))
+                        .gap(dp(6.))
                         .child(
                             div()
                                 .flex_none()
@@ -539,8 +541,8 @@ impl ThreadDetails {
         let key = section.key.clone();
         let remove = (unfolded && section.pinned).then(|| {
             rows::muted("details-repository-remove", theme)
-                .child(icon("pin-off", px(16.), muted))
-                .child(rows::label("Remove from this thread"))
+                .child(icon("pin-off", dp(16.), muted))
+                .child(rows::label(t("Remove from this thread")))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let selection = this.session.read(cx).selection.clone();
                     if let Some(pins) = this.repositories.pins.get_mut(&selection) {
@@ -571,12 +573,12 @@ impl ThreadDetails {
     fn picker(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let adding = self.repositories.adding.as_ref();
         let label = match adding {
-            Some(name) => format!("Adding a worktree of {name}..."),
-            None => "Other repositories...".to_owned(),
+            Some(name) => tr!("Adding a worktree of {name}...", name),
+            None => t("Other repositories...").to_owned(),
         };
         let open = self.menu == Some(Menu::Repositories);
         let trigger = rows::muted("details-repositories-add", theme)
-            .child(icon("plus", px(16.), theme.muted_foreground))
+            .child(icon("plus", dp(16.), theme.muted_foreground))
             .child(rows::label(label))
             .when(adding.is_some(), |row| row.opacity(0.64))
             .when(adding.is_none(), |row| {
@@ -601,7 +603,7 @@ impl ThreadDetails {
             div().child(row.opacity(0.64).cursor_default())
         };
         let folders = match &self.repositories.folders {
-            None => return note("Loading repositories...".into()),
+            None => return note(t("Loading repositories...").into()),
             Some(Err(error)) => return note(error.clone()),
             Some(Ok(folders)) => folders,
         };
@@ -620,7 +622,7 @@ impl ThreadDetails {
             .filter(|r| !shown.contains(&r.path))
             .peekable();
         if offered.peek().is_none() {
-            return note("No other repositories".into());
+            return note(t("No other repositories").into());
         }
         div().children(offered.enumerate().map(|(index, repository)| {
             let repository = repository.clone();
@@ -686,7 +688,7 @@ impl ThreadDetails {
                 let task = match answer {
                     Ok(task) => task,
                     Err(failure) => {
-                        let title = format!("Could not add {}", repository.name);
+                        let title = tr!("Could not add {name}", name = repository.name);
                         let toast = Toast::new(Kind::Error, title).description(failure.message);
                         return crate::toast::show(toast, cx);
                     }

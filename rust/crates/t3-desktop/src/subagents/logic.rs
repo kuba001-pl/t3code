@@ -63,10 +63,15 @@ impl Timing {
         let seconds = (end - self.started?).max(0) / 1000;
         let minutes = seconds / 60;
         Some(match minutes {
-            0 => format!("{seconds}s"),
-            1..60 => format!("{minutes}m"),
-            60..600 => format!("{}h {:02}m", minutes / 60, minutes % 60),
-            _ => format!("{}h", minutes / 60),
+            0 => meant!(0x4ece_402a_b422_12cd, "{seconds}s", seconds),
+            1..60 => meant!(0xd982_aa7a_55f9_24d6, "{minutes}m", minutes),
+            60..600 => meant!(
+                0xbd43_ef78_050f_c7b2,
+                "{hours}h {minutes}m",
+                hours = minutes / 60,
+                minutes = format!("{:02}", minutes % 60)
+            ),
+            _ => meant!(0x2880_31de_c534_31e0, "{hours}h", hours = minutes / 60),
         })
     }
 }
@@ -135,14 +140,15 @@ pub fn is_terminal(status: &str) -> bool {
 
 /// `threadRelationshipStatusLabel`.
 pub fn status_label(status: &str) -> &'static str {
+    use crate::i18n::meaning;
     match status {
-        "running" => "Running",
-        "pending" => "Queued",
-        "waiting" => "Waiting",
-        "completed" => "Done",
-        "failed" => "Failed",
-        "cancelled" | "interrupted" => "Stopped",
-        _ => "Idle",
+        "running" => meaning(0x9d59_19ee_0862_8e3e, "Running"),
+        "pending" => meaning(0xe5a4_15ec_6e61_34ad, "Queued"),
+        "waiting" => meaning(0xf138_564b_2bda_6c10, "Waiting"),
+        "completed" => meaning(0x3016_661c_afa0_b0f7, "Done"),
+        "failed" => meaning(0xaf20_2eef_5077_95c9, "Failed"),
+        "cancelled" | "interrupted" => meaning(0x3607_65e3_facc_6595, "Stopped"),
+        _ => meaning(0x63cb_a75f_47f3_e20a, "Idle"),
     }
 }
 
@@ -155,6 +161,28 @@ fn shell_status(shell: &ThreadShell) -> &'static str {
     match shell.activity_run_status.as_ref().and_then(Option::as_ref) {
         Some(status) => normalize(status),
         None => normalize(&run_status(shell)),
+    }
+}
+
+/// The status of a subagent's row in the lineage (`buildThreadRelationshipGraph`): its thread's
+/// once that ran, so a failed task whose thread went on is not failed there.
+pub fn relation_status(
+    agent: Option<&Value>,
+    child: Option<&ThreadShell>,
+    own: &'static str,
+) -> &'static str {
+    let (Some(agent), Some(child)) = (agent, child) else {
+        return own;
+    };
+    let status = text(agent, "status");
+    let live = child
+        .activity_run_status
+        .as_ref()
+        .is_some_and(Option::is_some);
+    if live || (child.latest_run_id.is_some() && !is_active(status)) {
+        shell_status(child)
+    } else {
+        normalize(status)
     }
 }
 
@@ -179,7 +207,7 @@ fn named_threads(agent: &Value) -> impl Iterator<Item = ThreadId> {
 
 /// `partitionProjectionSubagents`: the subagents of runs that still stand, and the threads only
 /// rolled-back runs name.
-fn standing<'a>(runs: &[Run], agents: &'a [Value]) -> (Vec<&'a Value>, HashSet<ThreadId>) {
+pub fn standing<'a>(runs: &[Run], agents: &'a [Value]) -> (Vec<&'a Value>, HashSet<ThreadId>) {
     let rolled_back: HashSet<&str> = runs
         .iter()
         .filter(|run| run.status == RunStatus::RolledBack)
@@ -453,7 +481,7 @@ fn workflow(agent: &Value) -> Option<Workflow> {
                 None => {
                     titles
                         .entry(index)
-                        .or_insert_with(|| format!("Phase {}", index + 1));
+                        .or_insert_with(|| tr!("Phase {number}", number = index + 1));
                 }
             }
         }

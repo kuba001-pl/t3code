@@ -4,12 +4,14 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, div,
 };
 use serde_json::{Value, json};
 
 use super::{Menu, Request, ThreadDetails, rows};
+use crate::i18n::t;
 use crate::menu;
+use crate::prefs::dp;
 use crate::session::{Session, request};
 use crate::settings::store;
 use crate::theme::Theme;
@@ -57,17 +59,20 @@ fn name(script: &Value) -> &str {
 
 /// `projectScriptMenuLabel`.
 fn menu_label(script: &Value) -> String {
-    let when = match (
+    let name = name(script);
+    match (
         flag(script, "runOnWorktreeCreate"),
         flag(script, "runOnSettle"),
     ) {
-        (true, true) => " (setup, on settle)",
-        (true, false) => " (setup)",
-        (false, true) => " (on settle)",
-        (false, false) => "",
-    };
-    format!("{}{when}", name(script))
+        (true, true) => tr!("{name} (setup, on settle)", name),
+        (true, false) => tr!("{name} (setup)", name),
+        (false, true) => tr!("{name} (on settle)", name),
+        (false, false) => name.to_owned(),
+    }
 }
+
+/// In place of a project: the actions every project of the environment starts with.
+pub const DEFAULTS: &str = "";
 
 /// `resolveProjectScripts`: the project's own list, else the environment's defaults.
 pub fn resolve(settings: &Value, project: &str, project_scripts: Option<&Value>) -> Vec<Value> {
@@ -263,9 +268,9 @@ impl ThreadDetails {
         if scripts.is_empty() && imports.is_empty() {
             return Some(
                 rows::row("details-add-script", theme)
-                    .child(icon("plus", px(14.), theme.foreground.opacity(0.64)))
-                    .child(rows::label("Add project script").ml(px(2.)))
-                    .tip("Add project script")
+                    .child(icon("plus", dp(14.), theme.foreground.opacity(0.64)))
+                    .child(rows::label(t("Add project script")).ml(dp(2.)))
+                    .tip(t("Add project script"))
                     .on_click(cx.listener(|this, _, _, cx| this.edit_script(None, cx)))
                     .into_any_element(),
             );
@@ -276,9 +281,9 @@ impl ThreadDetails {
         let (half, hint) = match primary {
             Some(script) => (
                 rows::primary("details-run-script", theme)
-                    .child(icon(glyph(script["icon"].as_str()), px(16.), ink))
+                    .child(icon(glyph(script["icon"].as_str()), dp(16.), ink))
                     .child(rows::label(name(&script).to_owned()))
-                    .tip(format!("Run {}", name(&script)))
+                    .tip(tr!("Run {name}", name = name(&script)))
                     .when_else(
                         watches,
                         |half| half.opacity(0.64).cursor_not_allowed(),
@@ -288,19 +293,22 @@ impl ThreadDetails {
                             }))
                         },
                     ),
-                "Script actions",
+                t("Script actions"),
             ),
             None => (
                 rows::primary("details-run-script", theme)
-                    .child(icon("wrench", px(16.), ink))
-                    .child(rows::label("Actions"))
+                    .child(icon("wrench", dp(16.), ink))
+                    .child(rows::label(crate::i18n::meaning(
+                        0xb611_78c8_78fa_19de,
+                        "Actions",
+                    )))
                     .on_hover(
                         cx.listener(|this, hovered: &bool, _, _| this.over_trigger = *hovered),
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_menu(Menu::Scripts, window, cx);
                     })),
-                "Choose project action",
+                t("Choose project action"),
             ),
         };
         let row = self.split(half, Menu::Scripts, hint, true, theme, cx);
@@ -323,8 +331,8 @@ impl ThreadDetails {
         let ink = theme.muted_foreground.opacity(0.8);
         let lead = |kind: &'static str| {
             div()
-                .mx(px(-2.))
-                .child(icon(kind, px(16.), ink))
+                .mx(dp(-2.))
+                .child(icon(kind, dp(16.), ink))
                 .into_any_element()
         };
         let label = |text: String| div().flex_1().min_w_0().child(menu::Name(text.into()));
@@ -347,9 +355,9 @@ impl ThreadDetails {
                             .flex_none()
                             .items_center()
                             .justify_end()
-                            .h(px(24.))
-                            .min_w(px(24.))
-                            .my(px(-2.))
+                            .h(dp(24.))
+                            .min_w(dp(24.))
+                            .my(dp(-2.))
                             .children(chord.map(|spec| {
                                 div()
                                     .text_xs()
@@ -366,12 +374,12 @@ impl ThreadDetails {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .size(px(24.))
-                                    .rounded(px(6.))
+                                    .size(dp(24.))
+                                    .rounded(dp(6.))
                                     .opacity(0.)
                                     .group_hover(group, |style| style.opacity(1.))
                                     .hover(move |style| style.bg(hover))
-                                    .child(icon("settings", px(14.), theme.foreground))
+                                    .child(icon("settings", dp(14.), theme.foreground))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.edit_script(Some(edit.clone()), cx);
@@ -386,14 +394,14 @@ impl ThreadDetails {
                 .when(!scripts.is_empty(), |body| {
                     body.child(menu::separator(theme))
                 })
-                .child(menu::group_label("From t3.json", theme));
+                .child(menu::group_label(t("Import from t3.json"), theme));
             for (index, script) in imports.iter().enumerate() {
                 let script = script.clone();
                 body = body.child(
                     menu::row(("details-import", index), theme)
                         .child(lead(glyph(script["icon"].as_str())))
                         .child(label(name(&script).to_owned()))
-                        .child(icon("download", px(14.), theme.muted_foreground))
+                        .child(icon("download", dp(14.), theme.muted_foreground))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.import_script(&script, cx);
                         })),
@@ -403,7 +411,7 @@ impl ThreadDetails {
         body.child(
             menu::row("details-new-script", theme)
                 .child(lead("plus"))
-                .child(label("Add project script".into()))
+                .child(label(t("Add project script").into()))
                 .on_click(cx.listener(|this, _, _, cx| this.edit_script(None, cx))),
         )
     }
@@ -432,7 +440,7 @@ impl ThreadDetails {
         let Some(project) = self.project(cx) else {
             return;
         };
-        let title = format!("Failed to import {}.", name(file));
+        let title = tr!("Failed to import {name}.", name = name(file));
         self.session.update(cx, |session, cx| {
             session.save_script(&project, None, script, cx, move |_, result, cx| {
                 if let Err(error) = result {
@@ -489,7 +497,9 @@ impl Session {
     ) {
         let server = self.machine_of_project(project).key;
         let machine = self.machine(server);
-        let patch = if machine.supports("projectSettingsOverrides") {
+        let patch = if project == DEFAULTS {
+            json!({"defaultProjectScripts": scripts})
+        } else if machine.supports("projectSettingsOverrides") {
             let mut own = machine.server_settings["projectSettingsOverrides"][project].clone();
             if !own.is_object() {
                 own = json!({});

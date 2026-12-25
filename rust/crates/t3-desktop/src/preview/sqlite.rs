@@ -11,9 +11,13 @@ use gpui_kit::{
 use t3_preview::protocol::{Kind, Reply, Request, Table};
 
 use super::worker::{Answered, REQUEST_TIME, Worker};
-use super::{border, failure_text, loading, notice, plural, scroll_key, stopped_text, tool};
+use super::{
+    border, explained, failure_text, loading, notice, plural, scroll_key, stopped_text, tool,
+};
 use crate::attachments::size_label;
+use crate::i18n::t;
 use crate::locale;
+use crate::prefs::dp;
 use crate::settings::widgets::{menu_item, select_row_fill, select_step, select_trigger};
 use crate::theme::Theme;
 use crate::ui::theme;
@@ -147,9 +151,9 @@ impl SqliteView {
         let busy = self.busy();
         let trigger = select_trigger("sqlite-table", None, Self::label(table), 0., theme)
             .w_full()
-            .h(px(24.))
+            .h(dp(24.))
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .track_focus(&self.trigger_focus)
             .on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx)));
         let popup = self.picker.then(|| {
@@ -171,7 +175,7 @@ impl SqliteView {
                 .on_click(cx.listener(move |this, _, window, cx| this.pick(index, window, cx)))
             });
             deferred(
-                div().absolute().top(px(28.)).left_0().child(
+                div().absolute().top(dp(28.)).left_0().child(
                     crate::ui::popup(theme)
                         .id("sqlite-tables")
                         .track_focus(&self.picker_focus)
@@ -180,23 +184,23 @@ impl SqliteView {
                             this.picker = false;
                             cx.notify();
                         }))
-                        .max_h(px(320.))
+                        .max_h(dp(320.))
                         .overflow_y_scroll()
                         .p_1()
-                        .min_w(px(160.))
+                        .min_w(dp(160.))
                         .children(rows),
                 ),
             )
             .with_priority(1)
         });
         let range = if table.count == 0 {
-            "0 rows".to_owned()
+            t("0 rows").to_owned()
         } else {
-            format!(
-                "{}–{} of {}",
-                locale::number(self.page * PAGE + 1),
-                locale::number(table.count.min((self.page + 1) * PAGE)),
-                locale::number(table.count)
+            tr!(
+                "{start}–{end} of {total}",
+                start = locale::number(self.page * PAGE + 1),
+                end = locale::number(table.count.min((self.page + 1) * PAGE)),
+                total = locale::number(table.count)
             )
         };
         let (back, next) = (
@@ -209,7 +213,7 @@ impl SqliteView {
             .flex_none()
             .items_center()
             .gap_2()
-            .min_h(px(40.))
+            .min_h(dp(40.))
             .px_3()
             .py_1()
             .border_b_1()
@@ -219,23 +223,27 @@ impl SqliteView {
                 div()
                     .relative()
                     .flex_1()
-                    .min_w(px(128.))
+                    .min_w(dp(128.))
                     .child(trigger)
                     .children(popup),
             )
             .child(
-                tool("sqlite-back", "chevron-left", "Previous rows", back, theme).when(
+                tool(
+                    "sqlite-back",
+                    "chevron-left",
+                    t("Previous rows"),
                     back,
-                    |button| {
-                        button.on_click(cx.listener(move |this, _, _, cx| {
-                            this.load(at, page - 1, cx);
-                        }))
-                    },
-                ),
+                    theme,
+                )
+                .when(back, |button| {
+                    button.on_click(cx.listener(move |this, _, _, cx| {
+                        this.load(at, page - 1, cx);
+                    }))
+                }),
             )
             .child(div().flex_none().child(range))
             .child(
-                tool("sqlite-next", "chevron-right", "Next rows", next, theme).when(
+                tool("sqlite-next", "chevron-right", t("Next rows"), next, theme).when(
                     next,
                     |button| {
                         button.on_click(cx.listener(move |this, _, _, cx| {
@@ -283,7 +291,7 @@ impl SqliteView {
                     row.iter()
                         .take(widths.len())
                         .enumerate()
-                        .map(|(index, text)| cell(index, text).py(px(6.))),
+                        .map(|(index, text)| cell(index, text).py(dp(6.))),
                 )
         });
         let width: f32 = widths.iter().sum();
@@ -299,11 +307,11 @@ impl SqliteView {
             }))
             .flex_1()
             .min_h_0()
-            .px(px(6.))
+            .px(dp(6.))
             .overflow_scroll()
             .track_scroll(&self.scroll)
             .text_xs()
-            .line_height(px(16.))
+            .line_height(dp(16.))
             .child(
                 div()
                     .flex()
@@ -328,7 +336,7 @@ impl SqliteView {
                             div()
                                 .p_6()
                                 .text_color(theme.muted_foreground)
-                                .child("This table is empty."),
+                                .child(t("This table is empty.")),
                         )
                     }),
             )
@@ -358,8 +366,8 @@ fn shown(answer: Answered) -> Rows {
             columns,
             rows,
         },
-        Ok((Reply::Error { failure }, _)) => Rows::Failed(failure.text()),
-        Ok(_) => Rows::Failed("Could not preview this file.".into()),
+        Ok((Reply::Error { failure }, _)) => Rows::Failed(explained(&failure)),
+        Ok(_) => Rows::Failed(t("Could not preview this file.").into()),
         Err(stopped) => Rows::Failed(stopped_text(stopped, Kind::Sqlite)),
     }
 }
@@ -374,12 +382,12 @@ impl Render for SqliteView {
                     .p_6()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("This database has no readable tables."),
+                    .child(t("This database has no readable tables.")),
             );
         };
         let columns = match &self.rows {
             Rows::Shown { columns, .. } => plural(columns.len(), "column", "columns"),
-            _ => "… columns".into(),
+            _ => t("… columns").into(),
         };
         let status = format!(
             "{} · {columns} · {}",
@@ -395,8 +403,9 @@ impl Render for SqliteView {
                 widths,
             } => self.table(columns, rows, widths, &theme, cx),
         };
-        let limits =
-            "Read-only. Up to 50 columns and 1,024 characters per cell. Blob contents are omitted.";
+        let limits = t(
+            "Read-only. Up to 50 columns and 1,024 characters per cell. Blob contents are omitted.",
+        );
         frame
             .child(self.toolbar(table, &theme, cx))
             .child(
@@ -407,7 +416,7 @@ impl Render for SqliteView {
                     .border_b_1()
                     .border_color(border(&theme))
                     .text_xs()
-                    .line_height(px(16.))
+                    .line_height(dp(16.))
                     .text_color(theme.muted_foreground)
                     .child(status),
             )

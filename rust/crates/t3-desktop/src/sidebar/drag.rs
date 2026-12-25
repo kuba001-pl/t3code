@@ -18,7 +18,9 @@ use t3_client::t3_protocol::shell::ThreadShell;
 
 use super::drop::{Item, Marker, Plan, Sections, Target, block_len, target};
 use super::groups::{Rows, fold_key};
-use super::{ROW_RADIUS, Section, Sidebar};
+use super::{Section, Sidebar};
+use crate::i18n::t;
+use crate::prefs::{dp, scaled};
 use crate::session::{DropStep, Session};
 use crate::theme::Theme;
 use crate::thread_list::{self, Group, group, is_pinned};
@@ -46,6 +48,8 @@ pub(super) enum Key {
 pub(super) enum Gesture {
     Pressed(Key, Point<Pixels>),
     Dragging(Box<Drag>),
+    /// Folders own their order: a thread only moves to another project's folder.
+    Carrying(super::folders::Carried),
     /// Escape ended the drag; the release that follows is not a click.
     Cancelled,
 }
@@ -127,22 +131,22 @@ fn heights(items: &[Item], labels: bool, skip: &Range<usize>) -> Vec<Option<f32>
             Item::Marker(marker) => {
                 heading = None;
                 Some(match marker {
-                    Marker::PinnedLabel | Marker::ActiveLabel if labels => LABEL,
-                    Marker::Shelf(_) => SHELF,
+                    Marker::PinnedLabel | Marker::ActiveLabel if labels => scaled(LABEL),
+                    Marker::Shelf(_) => scaled(SHELF),
                     _ => 0.,
                 })
             }
             Item::Group { group, .. } => {
                 heading = Some(group.clone());
-                Some(HEADING)
+                Some(scaled(HEADING))
             }
             Item::Thread { hidden: true, .. } => None,
             Item::Thread { section, group, .. } => Some(if group.is_some() && *group == heading {
-                OUTLINE
+                scaled(OUTLINE)
             } else if is_card(*section) {
-                CARD
+                scaled(CARD)
             } else {
-                SLIM
+                scaled(SLIM)
             }),
         }
     };
@@ -239,9 +243,9 @@ impl Drag {
         let gap = if self.source() == target.section {
             self.block_height()
         } else if self.own_group().is_none() && is_card(target.section) {
-            CARD
+            scaled(CARD)
         } else {
-            SLIM
+            scaled(SLIM)
         };
         let mut shown = Vec::with_capacity(target.items.len());
         for (at, item) in target.items.iter().enumerate() {
@@ -282,7 +286,7 @@ impl Drag {
                     if !self.labels() || listed || lands {
                         continue;
                     }
-                    shown.push((Shown::Item(item), HINT));
+                    shown.push((Shown::Item(item), scaled(HINT)));
                     continue;
                 }
                 _ => {}
@@ -299,7 +303,7 @@ impl Drag {
     /// it can drop in.
     fn ceiling(&self) -> f32 {
         if self.labels() {
-            return LABEL;
+            return scaled(LABEL);
         }
         let active = Item::Marker(Marker::ActiveLabel);
         let label = self.list.items.iter().position(|item| *item == active);
@@ -492,11 +496,14 @@ impl Drag {
             return None;
         }
         Some(match (from, to) {
-            (_, Section::Pinned) => ("pin", "Pin"),
-            (_, Section::Settled) => ("circle-check", "Settle"),
-            (Section::Pinned, _) => ("pin-off", "Unpin"),
-            (Section::Settled, _) => ("undo-2", "Un-settle"),
-            _ => ("alarm-clock-off", "Wake"),
+            (_, Section::Pinned) => ("pin", t("Pin")),
+            (_, Section::Settled) => ("circle-check", t("Settle")),
+            (Section::Pinned, _) => ("pin-off", t("Unpin")),
+            (Section::Settled, _) => ("undo-2", t("Un-settle")),
+            _ => (
+                "alarm-clock-off",
+                crate::i18n::meaning(0x7e90_2de2_e09b_5afc, "Wake"),
+            ),
         })
     }
 }
@@ -528,18 +535,18 @@ impl Lifted {
         div()
             .flex()
             .flex_none()
-            .h(px(20.))
+            .h(dp(20.))
             .items_center()
             .gap_1()
-            .px(px(5.))
-            .rounded(px(4.))
+            .px(dp(5.))
+            .rounded(dp(4.))
             .border_1()
             .border_color(theme.primary.opacity(0.4))
             .bg(theme.primary.opacity(0.1))
-            .text_size(px(11.))
+            .text_size(dp(11.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.primary)
-            .child(icon(glyph, px(12.), theme.primary))
+            .child(icon(glyph, dp(12.), theme.primary))
             .child(label)
             .into_any_element()
     }
@@ -558,14 +565,14 @@ fn boundary(label: &'static str, lit: bool, theme: &Theme) -> AnyElement {
     div()
         .flex()
         .flex_none()
-        .h(px(LABEL))
+        .h(dp(LABEL))
         .pt_1()
-        .pb(px(3.))
-        .mx(px(10.))
+        .pb(dp(3.))
+        .mx(dp(10.))
         .items_center()
         .gap_2()
         .text_xs()
-        .line_height(px(16.))
+        .line_height(dp(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(ink)
         .child(label)
@@ -581,10 +588,10 @@ fn hint(label: &'static str, lit: bool, theme: &Theme) -> AnyElement {
         .flex_none()
         .items_center()
         .justify_center()
-        .h(px(HINT - 1.))
+        .h(dp(HINT - 1.))
         .mb(px(1.))
-        .mx(px(2.))
-        .rounded(ROW_RADIUS)
+        .mx(dp(2.))
+        .rounded(dp(6.))
         .border_1()
         .border_dashed()
         .text_xs()
@@ -776,7 +783,11 @@ impl Sidebar {
         drag.in_pinned = drag.source() == Section::Pinned;
         // The labels appear above the row; the list scrolls by as much, so it stays in place.
         if drag.labels() {
-            drag.scrolled = if drag.in_pinned { LABEL } else { 2. * LABEL };
+            drag.scrolled = if drag.in_pinned {
+                scaled(LABEL)
+            } else {
+                2. * scaled(LABEL)
+            };
             let offset = self.scroll.offset();
             self.scroll
                 .set_offset(point(offset.x, offset.y - px(drag.scrolled)));
@@ -816,9 +827,29 @@ impl Sidebar {
             if (event.position - at).magnitude() < f64::from(ACTIVATION) {
                 return;
             }
+            if crate::prefs::folders() {
+                self.hide_card();
+                self.gesture = Some(match key {
+                    Key::Thread(id) if self.can_carry(&id, cx) => {
+                        Gesture::Carrying(self.aim_carried(&id, event.position, cx))
+                    }
+                    _ => Gesture::Cancelled,
+                });
+                cx.notify();
+                return;
+            }
             self.gesture = self
                 .pick_up(key, at, cx)
                 .map(|drag| Gesture::Dragging(Box::new(drag)));
+        }
+        if let Some(Gesture::Carrying(carried)) = &self.gesture {
+            let thread = carried.thread.clone();
+            self.gesture = Some(Gesture::Carrying(self.aim_carried(
+                &thread,
+                event.position,
+                cx,
+            )));
+            cx.notify();
         }
         if let Some(Gesture::Dragging(drag)) = &mut self.gesture {
             drag.pointer = event.position;
@@ -912,6 +943,13 @@ impl Sidebar {
     /// Whether the release belonged to a drag, and is no click.
     fn released(&mut self, cx: &mut Context<Self>) -> bool {
         let pressed = matches!(self.gesture, Some(Gesture::Pressed(..)));
+        self.gesture = match self.gesture.take() {
+            Some(Gesture::Carrying(carried)) => {
+                self.drop_carried(carried, cx);
+                None
+            }
+            gesture => gesture,
+        };
         let drag = self.end_drag();
         self.gesture = None;
         cx.notify();
@@ -940,18 +978,18 @@ impl Sidebar {
             };
             let pin = |thread: &ThreadId, key: Option<String>| {
                 let fields = key.map_or_else(|| json!({}), |key| json!({ "orderKey": key }));
-                step("thread.pin", thread, fields, "Failed to pin thread")
+                step("thread.pin", thread, fields, t("Failed to pin thread"))
             };
             let place = |session: &Session, (thread, key): (ThreadId, String)| {
                 let threads = &session.shell.threads;
                 // An unpinned member of a pinned group has no key to move; the key pins it.
                 if threads.get(&thread).is_some_and(is_pinned) {
                     let fields = json!({ "orderKey": key });
-                    let failure = "Failed to reorder pinned threads";
+                    let failure = t("Failed to reorder pinned threads");
                     step("thread.pin.reorder", &thread, fields, failure)
                 } else {
                     let mut pin = pin(&thread, Some(key));
-                    pin.failure = "Failed to reorder pinned threads";
+                    pin.failure = t("Failed to reorder pinned threads");
                     pin
                 }
             };
@@ -980,14 +1018,24 @@ impl Sidebar {
                     if let Key::Thread(id) = key {
                         let user = json!({"reason": "user"});
                         for (wanted, kind, fields, failure) in [
-                            (unpin, "thread.unpin", json!({}), "Failed to unpin thread"),
+                            (
+                                unpin,
+                                "thread.unpin",
+                                json!({}),
+                                t("Failed to unpin thread"),
+                            ),
                             (
                                 unsettle,
                                 "thread.unsettle",
                                 user.clone(),
-                                "Failed to un-settle thread",
+                                t("Failed to un-settle thread"),
                             ),
-                            (unsnooze, "thread.unsnooze", user, "Failed to wake thread"),
+                            (
+                                unsnooze,
+                                "thread.unsnooze",
+                                user,
+                                t("Failed to wake thread"),
+                            ),
                         ] {
                             if wanted {
                                 steps.push(step(kind, id, fields, failure));
@@ -996,7 +1044,7 @@ impl Sidebar {
                     }
                     steps.extend(keys.into_iter().map(|(thread, key)| {
                         let fields = json!({ "orderKey": key });
-                        let failure = "Failed to reorder active threads";
+                        let failure = t("Failed to reorder active threads");
                         step("thread.active.reorder", &thread, fields, failure)
                     }));
                 }
@@ -1019,7 +1067,7 @@ impl Sidebar {
                         "group": wire(to.flatten().as_ref()),
                         "expectedGroup": wire(expected.as_ref()),
                     });
-                    let failure = "Failed to update the thread group";
+                    let failure = t("Failed to update the thread group");
                     steps.push(step("thread.group.set", id, fields, failure));
                 }
             }
@@ -1053,6 +1101,13 @@ impl Sidebar {
             .absolute()
             .size_0(),
         )
+    }
+
+    pub(super) fn carried(&self) -> Option<&super::folders::Carried> {
+        match &self.gesture {
+            Some(Gesture::Carrying(carried)) => Some(carried),
+            _ => None,
+        }
     }
 
     pub(super) fn dragging(&self) -> Option<&Drag> {
@@ -1099,16 +1154,26 @@ impl Sidebar {
             let row = match shown {
                 Shown::Gap => div().flex_none().h(px(height)).into_any_element(),
                 Shown::Item(Item::Marker(marker)) => match marker {
-                    Marker::PinnedLabel if labels => {
-                        boundary("Pinned", to == Section::Pinned, theme)
-                    }
-                    Marker::ActiveLabel if labels => {
-                        boundary("Active", to == Section::Active, theme)
-                    }
-                    Marker::ActiveHint if height > 0. => hint("Active", false, theme),
-                    Marker::SettledHint if height > 0. => {
-                        hint("Settled", to == Section::Settled && from != to, theme)
-                    }
+                    Marker::PinnedLabel if labels => boundary(
+                        crate::i18n::meaning(0x1c82_02dc_72ed_807c, "Pinned"),
+                        to == Section::Pinned,
+                        theme,
+                    ),
+                    Marker::ActiveLabel if labels => boundary(
+                        crate::i18n::meaning(0x3b92_53ca_a570_fffe, "Active"),
+                        to == Section::Active,
+                        theme,
+                    ),
+                    Marker::ActiveHint if height > 0. => hint(
+                        crate::i18n::meaning(0x3b92_53ca_a570_fffe, "Active"),
+                        false,
+                        theme,
+                    ),
+                    Marker::SettledHint if height > 0. => hint(
+                        crate::i18n::meaning(0x663f_4b25_5cfd_45d7, "Settled"),
+                        to == Section::Settled && from != to,
+                        theme,
+                    ),
                     Marker::Shelf(section) => {
                         let lit = labels && *section == Section::Settled;
                         let ink = if lit && to == Section::Settled && from != to {
@@ -1144,7 +1209,7 @@ impl Sidebar {
                         .as_ref()
                         .filter(|outline| of == Some(&outline.group.id))
                     {
-                        Some(outline) if height == OUTLINE => {
+                        Some(outline) if height == scaled(OUTLINE) => {
                             self.outline_row(thread, outline, rows, cx)
                         }
                         _ => self.row(thread, *section, rows, cx),
@@ -1154,7 +1219,7 @@ impl Sidebar {
             list.push(row);
         }
         // Kept from the pickup, so a row that lands elsewhere does not move the end.
-        let extra = if labels { EXTRA_RANGE } else { 0. };
+        let extra = if labels { scaled(EXTRA_RANGE) } else { 0. };
         let end = (drag.list.total + extra - bottom).max(0.);
         list.push(div().flex_none().h(px(end)).into_any_element());
         list
@@ -1171,7 +1236,7 @@ impl Sidebar {
                 let members = drag.members(group, *section, rows.session);
                 let outline = self.outline(&members, *section, rows)?;
                 let heading = div()
-                    .rounded(ROW_RADIUS)
+                    .rounded(dp(6.))
                     .bg(theme.sidebar)
                     .shadow_lg()
                     .map(crate::ui::css_blur)
@@ -1195,7 +1260,10 @@ impl Sidebar {
                 id, section, group, ..
             } => {
                 let thread = threads.get(id)?;
-                match group.as_deref().filter(|_| drag.height() == OUTLINE) {
+                match group
+                    .as_deref()
+                    .filter(|_| drag.height() == scaled(OUTLINE))
+                {
                     Some(group) => {
                         let members = drag.members(group, *section, rows.session);
                         let outline = self.outline(&members, *section, rows)?;
@@ -1219,8 +1287,8 @@ impl Sidebar {
                     div()
                         .absolute()
                         .top(px(view.start + drag.lift(view) - view.top))
-                        .left(px(8.))
-                        .right(px(8.))
+                        .left(dp(8.))
+                        .right(dp(8.))
                         .child(block),
                 )
                 .into_any_element(),
