@@ -200,6 +200,7 @@ pub struct RangeHighlight {
     range: Range<usize>,
     background: Hsla,
     ink: Option<Hsla>,
+    underline: bool,
 }
 
 /// What a leaf paints a range in.
@@ -207,6 +208,8 @@ pub struct RangeHighlight {
 pub(crate) struct RangePaint {
     pub(super) background: Hsla,
     pub(super) ink: Option<Hsla>,
+    /// The color is a line under the text instead of behind it.
+    pub(super) underline: bool,
 }
 
 impl RangeHighlight {
@@ -216,7 +219,14 @@ impl RangeHighlight {
             range,
             background: background.into(),
             ink: None,
+            underline: false,
         }
+    }
+
+    /// Draws the color as a line under the text of the range instead of behind it.
+    pub fn underline(mut self) -> Self {
+        self.underline = true;
+        self
     }
 
     /// Draws the text of the range in `ink`.
@@ -773,6 +783,7 @@ impl RangeHighlightFrame {
                         let paint = RangePaint {
                             background: highlight.background,
                             ink: highlight.ink,
+                            underline: highlight.underline,
                         };
                         (key, range, paint)
                     }),

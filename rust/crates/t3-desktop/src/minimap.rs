@@ -39,6 +39,10 @@ fn from_end(list: &ListState) -> Option<Pixels> {
     (left > px(AT_END)).then_some(left)
 }
 
+pub fn is_away(list: &ListState) -> bool {
+    from_end(list).is_some()
+}
+
 /// Shows while the timeline is away from its end.
 pub fn scroll_to_end(model: &Entity<ThreadModel>, theme: &Theme, cx: &App) -> Option<AnyElement> {
     let state = model.read(cx);

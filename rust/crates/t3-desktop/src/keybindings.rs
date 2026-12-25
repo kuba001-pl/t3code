@@ -68,6 +68,7 @@ fn action_name(command: &str) -> Option<&'static str> {
         "thread.copyReference" => "t3::CopyReference",
         "thread.undo" => "t3::UndoThreadAction",
         "editor.openFavorite" => "t3::OpenFavoriteEditor",
+        "composer.dictation" => "voice::Dictate",
         "terminal.toggle" => "terminal::ToggleTerminal",
         "terminal.split" => "terminal::SplitTerminal",
         "terminal.splitVertical" => "terminal::SplitTerminalVertical",
@@ -121,6 +122,7 @@ fn action(command: &str) -> Option<Box<dyn Action>> {
         "thread.copyReference" => Box::new(crate::CopyReference),
         "thread.undo" => Box::new(UndoThreadAction),
         "editor.openFavorite" => Box::new(crate::OpenFavoriteEditor),
+        "composer.dictation" => Box::new(crate::voice::Dictate),
         "terminal.toggle" => Box::new(ToggleTerminal),
         "terminal.split" => Box::new(SplitTerminal),
         "terminal.splitVertical" => Box::new(SplitTerminalVertical),
@@ -498,6 +500,18 @@ pub fn shortcut(command: &str, default: &'static str, cx: &App) -> Option<String
 
 /// Whether exactly the modifiers of `spec` are held.
 pub fn holds_modifiers(spec: &str, held: gpui_kit::Modifiers) -> bool {
+    let wanted = modifiers_of(spec);
+    wanted.modified() && wanted == held
+}
+
+/// Whether `event` lets go of a key of `spec` that is down.
+pub fn lets_go(spec: &str, key: Option<&str>, held: gpui_kit::Modifiers) -> bool {
+    let wanted = modifiers_of(spec);
+    let last = spec.rsplit('+').next();
+    key.is_some_and(|key| last == Some(key)) || !wanted.is_subset_of(&held)
+}
+
+fn modifiers_of(spec: &str) -> gpui_kit::Modifiers {
     let mac = cfg!(target_os = "macos");
     let mut wanted = gpui_kit::Modifiers::default();
     let mut parts: Vec<&str> = spec.split('+').collect();
@@ -512,7 +526,7 @@ pub fn holds_modifiers(spec: &str, held: gpui_kit::Modifiers) -> bool {
             _ => {}
         }
     }
-    !parts.is_empty() && wanted == held
+    wanted
 }
 
 /// Whether `spec` runs `command`, as it does until the server's list says otherwise.

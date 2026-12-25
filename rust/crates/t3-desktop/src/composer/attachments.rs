@@ -282,9 +282,68 @@ pub fn names_threads(id: &str, cx: &App) -> bool {
     DraftStore::names_threads(id, cx)
 }
 
+/// The text of a draft that is not on screen; `None` when its thread is gone.
+pub(super) fn stored_text(key: &str, cx: &mut App) -> Option<String> {
+    let session = &cx.global::<crate::session::SessionHandle>().0;
+    let lives = session.read(cx).shell.threads.contains_key(key);
+    match saved_drafts(cx).get(key) {
+        Some(draft) => Some(draft.text.clone()),
+        None => lives.then(String::new),
+    }
+}
+
+/// Replaces that text. `composer` knows the draft's files.
+pub(super) fn store_text(key: &str, text: String, composer: Option<&Composer>, cx: &mut App) {
+    if stored_text(key, cx).is_none() {
+        return;
+    }
+    saved_drafts(cx).entry(key.to_owned()).or_default().text = text;
+    match composer {
+        Some(composer) => composer.note_away(key, cx),
+        None => note_saved(key, &[], cx),
+    }
+}
+
 /// Drops what an ended edit left behind.
 pub(super) fn forget_draft(key: &str, cx: &mut App) {
     saved_drafts(cx).remove(key);
+}
+
+/// [`Composer::note`] for a draft that is put away.
+fn note_saved(key: &str, files: &[Attachment], cx: &mut App) {
+    let Some(saved) = saved_drafts(cx).get(key) else {
+        return;
+    };
+    let (text, contexts, reply, home, unread) = (
+        saved.text.clone(),
+        saved.terminal_contexts.clone(),
+        saved.reply.clone(),
+        saved.home.clone(),
+        saved.unread.clone(),
+    );
+    let picks = picks::of(key, cx).cloned();
+    if !unread.is_empty() {
+        let stored = Stored {
+            text,
+            contexts,
+            reply,
+            files: unread,
+            home,
+            picks,
+            stashed: None,
+        };
+        DraftStore::put(key, stored, cx);
+        return;
+    }
+    let draft = Draft {
+        text: &text,
+        contexts: &contexts,
+        reply: reply.as_ref(),
+        files,
+        home: home.as_ref(),
+        picks: picks.as_ref(),
+    };
+    DraftStore::note(key, &draft, cx);
 }
 
 fn surface(session: &Session, editing: Option<&super::queued::Editing>) -> Option<Surface> {
@@ -418,41 +477,9 @@ impl Composer {
         }
     }
 
-    /// [`Self::note`] for a draft that is put away.
-    fn note_saved(&self, key: &str, cx: &mut App) {
-        let Some(saved) = saved_drafts(cx).get(key) else {
-            return;
-        };
-        let (text, contexts, reply, home, unread) = (
-            saved.text.clone(),
-            saved.terminal_contexts.clone(),
-            saved.reply.clone(),
-            saved.home.clone(),
-            saved.unread.clone(),
-        );
-        let picks = picks::of(key, cx).cloned();
-        if !unread.is_empty() {
-            let stored = Stored {
-                text,
-                contexts,
-                reply,
-                files: unread,
-                home,
-                picks,
-                stashed: None,
-            };
-            DraftStore::put(key, stored, cx);
-            return;
-        }
-        let draft = Draft {
-            text: &text,
-            contexts: &contexts,
-            reply: reply.as_ref(),
-            files: self.attachments.lists.get(key).map_or(&[], Vec::as_slice),
-            home: home.as_ref(),
-            picks: picks.as_ref(),
-        };
-        DraftStore::note(key, &draft, cx);
+    fn note_away(&self, key: &str, cx: &mut App) {
+        let files = self.attachments.lists.get(key);
+        note_saved(key, files.map_or(&[], Vec::as_slice), cx);
     }
 
     fn save_draft(&mut self, surface: Option<Surface>, cx: &mut App) {
@@ -509,7 +536,7 @@ impl Composer {
     }
 
     /// Where a new attachment goes: the shown question's answer, else the draft.
-    fn attachment_key(&self, cx: &App) -> Option<String> {
+    pub(super) fn attachment_key(&self, cx: &App) -> Option<String> {
         match self.active_question(cx) {
             Some((request, questions, index)) => {
                 Some(format!("question:{request}:{}", questions[index].id))
@@ -859,7 +886,7 @@ impl Composer {
                 saved.push(' ');
             }
             saved.push_str(&text);
-            self.note_saved(key, cx);
+            self.note_away(key, cx);
             return;
         }
         self.insert_reference(&text, window, cx);
@@ -1151,7 +1178,7 @@ impl Composer {
             saved.text = merge(&saved.text);
             saved.terminal_contexts.extend(contexts);
             saved.reply = saved.reply.take().or_else(|| message.reply.clone());
-            self.note_saved(&key, cx);
+            self.note_away(&key, cx);
         } else {
             self.terminal_contexts.extend(contexts);
             self.reply = self.reply.take().or_else(|| message.reply.clone());

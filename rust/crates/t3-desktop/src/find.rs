@@ -20,7 +20,7 @@ use t3_client::t3_protocol::plan;
 use t3_client::t3_protocol::thread::{ProjectedTurnItem, TurnItem, TurnItemBody};
 
 use paint::Spot;
-pub use paint::{Painting, Within, card_text, is_selected, message_text};
+pub use paint::{Painting, Within, card_text, is_selected, message_text, tint};
 use query::Query;
 
 use crate::i18n::t;

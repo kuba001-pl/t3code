@@ -74,6 +74,7 @@ mod project_icon;
 mod pull_requests;
 mod qr;
 mod reactions;
+mod read_aloud;
 mod reply;
 mod right_panel;
 mod saved_views;
@@ -111,6 +112,7 @@ mod timeline;
 mod toast;
 mod ui;
 mod usage;
+mod voice;
 mod welcome;
 mod work_log;
 mod workflows;
@@ -272,6 +274,11 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
         (
             pick("cmd-shift-b", "ctrl-shift-b"),
             "threadPanel.toggle",
+            not_terminal,
+        ),
+        (
+            pick("cmd-shift-d", "ctrl-shift-d"),
+            "composer.dictation",
             not_terminal,
         ),
         (pick("cmd-j", "ctrl-j"), "terminal.toggle", None),

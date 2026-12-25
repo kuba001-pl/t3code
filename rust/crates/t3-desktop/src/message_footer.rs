@@ -239,6 +239,16 @@ pub fn assistant(
                 )
             },
         )
+        .children(
+            (item.base.status != ItemStatus::Running && !text.trim().is_empty())
+                .then(|| {
+                    let machine = session.read(cx).current;
+                    let id =
+                        crate::read_aloud::reply_id(machine, &item.base.thread_id, &item.base.id);
+                    crate::read_aloud::button(id, text, theme, cx)
+                })
+                .flatten(),
+        )
         .child(sent_at(&item.base.updated_at, theme))
 }
 

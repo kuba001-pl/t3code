@@ -601,6 +601,33 @@ pub fn select_trigger(
     width: f32,
     theme: &Theme,
 ) -> Stateful<Div> {
+    select_trigger_with(id, lead, label, None, width, theme)
+}
+
+/// [`select_trigger`] with muted words after its label.
+pub fn select_trigger_with(
+    id: impl Into<ElementId>,
+    lead: Option<AnyElement>,
+    label: impl Into<SharedString>,
+    suffix: Option<SharedString>,
+    width: f32,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    let label = match suffix {
+        None => label.into_any_element(),
+        Some(suffix) => {
+            let text = format!("{label} {suffix}");
+            let faint = gpui_kit::HighlightStyle {
+                color: Some(theme.muted_foreground),
+                ..Default::default()
+            };
+            let range = label.len()..text.len();
+            gpui_kit::StyledText::new(text)
+                .with_highlights([(range, faint)])
+                .into_any_element()
+        }
+    };
     let hover = if theme.is_dark() {
         fade(theme.input, 0.5)
     } else {
@@ -650,7 +677,7 @@ pub fn select_trigger(
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .child(label.into()),
+                        .child(label),
                 ),
         )
         .child(icon("chevron-down", dp(14.), fade(theme.icon_muted, 0.7)).flex_none())

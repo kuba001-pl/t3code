@@ -11,9 +11,11 @@ use std::sync::{OnceLock, RwLock};
 
 mod dates;
 mod key;
+mod languages;
 mod plural;
 pub use dates::*;
 use key::*;
+pub use languages::*;
 
 /// 0 is English, then `LANGUAGES` in order.
 static LANGUAGE: AtomicU8 = AtomicU8::new(0);
@@ -142,6 +144,20 @@ fn system_languages() -> Vec<String> {
         .filter_map(|tag| Some(tag.split(['.', '@']).next()?.to_owned()))
         .filter(|tag| !tag.is_empty())
         .collect()
+}
+
+/// `preferredSpeechLanguages`: the same without their regions.
+pub fn preferred_languages() -> Vec<String> {
+    let short = |tag: String| {
+        tag.split(['-', '_'])
+            .next()
+            .unwrap_or_default()
+            .to_lowercase()
+    };
+    let mut languages: Vec<String> = system_languages().into_iter().map(short).collect();
+    // What a browser adds of its own.
+    languages.push("en".into());
+    languages
 }
 
 /// Takes the setting over and tells whether the language changed.

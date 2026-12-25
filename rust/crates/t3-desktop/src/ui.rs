@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
-    SharedString, Stateful, Styled, Svg, div, px, svg,
+    AnimationExt as _, App, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, Pixels, SharedString, Stateful, Styled, Svg, div, px, svg,
 };
 use t3_client::status::ThreadIndicator;
 
@@ -181,6 +181,21 @@ pub fn icon_button(
                 .hover(move |style| style.bg(hover))
         }
     }
+}
+
+/// `Spinner`: turns once a second, unless the system asks for less motion.
+pub fn spinner(id: impl Into<ElementId>, size: f32, color: Hsla, cx: &App) -> gpui_kit::AnyElement {
+    let glyph = icon("loader-circle", dp(size), color).flex_none();
+    if cx.reduce_motion() {
+        return glyph.into_any_element();
+    }
+    let turn = gpui_kit::Animation::new(std::time::Duration::from_secs(1)).repeat();
+    glyph
+        .with_animation(id, turn, |glyph, delta| {
+            let angle = gpui_kit::percentage(delta);
+            glyph.with_transformation(gpui_kit::Transformation::rotate(angle))
+        })
+        .into_any_element()
 }
 
 /// `ProjectPinButton` in a row of the group `row`: a pinned row always shows its pin, another

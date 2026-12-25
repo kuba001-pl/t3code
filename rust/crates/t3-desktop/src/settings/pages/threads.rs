@@ -764,7 +764,9 @@ impl SettingsView {
         // Text generators write titles and source control text, but never review guides.
         let generates = matches!(
             key,
-            "textGenerationModelSelection" | "sourceControlWriterModelSelection"
+            "textGenerationModelSelection"
+                | "sourceControlWriterModelSelection"
+                | "speechPostProcessingModelSelection"
         );
         if generates {
             for (instance, label, model) in &generators {

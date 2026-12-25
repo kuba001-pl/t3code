@@ -108,6 +108,11 @@ pub struct Workspace {
     pub attachment_preview: Option<Entity<FilePreview>>,
     pub theme_add: Option<Entity<crate::theme_add::ThemeAdd>>,
     pub device_setup: Option<Entity<crate::device_setup::DeviceSetup>>,
+    voice: Entity<crate::voice::Voice>,
+    /// Names the draft that is dictated to while another one shows.
+    voice_indicator: Entity<crate::voice::ui::Indicator>,
+    voice_setup: Entity<crate::voice::setup_dialog::SetupDialog>,
+    _voice_keys: gpui_kit::Subscription,
     /// The sidebar was open when Workflows collapsed it.
     sidebar_before_workflows: bool,
     /// The first-run Welcome page (`/welcome`), over the whole window while it shows.
@@ -142,6 +147,21 @@ impl Workspace {
             || self.device_setup.is_some()
             || self.attachment_preview.is_some()
             || self.confirm.is_some()
+    }
+
+    /// Ends a dictation that lasts as long as its shortcut is held.
+    fn dictation_released(
+        &self,
+        key: Option<&str>,
+        held: gpui_kit::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        if self.voice.read(cx).is_held()
+            && crate::voice::ui::shortcut(cx)
+                .is_none_or(|spec| crate::keybindings::lets_go(&spec, key, held))
+        {
+            self.voice.update(cx, |voice, cx| voice.chord_released(cx));
+        }
     }
 
     /// The shortcuts of the composer and of the strip under a draft's composer.
@@ -229,6 +249,26 @@ impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let session = cx.new(Session::new);
         cx.set_global(crate::session::SessionHandle(session.clone()));
+        let voice = crate::voice::init(&session, cx);
+        crate::read_aloud::init(cx);
+        let here = cx.weak_entity();
+        voice.update(cx, |voice, _| {
+            voice.covered = Some(std::rc::Rc::new(move |cx| {
+                here.upgrade()
+                    .is_some_and(|here| here.read(cx).is_covered())
+            }));
+        });
+        // Before the composer's own look at the keys.
+        let voice_keys = crate::voice::watch_keys(cx);
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.voice.update(cx, |voice, cx| voice.chord_released(cx));
+            }
+        })
+        .detach();
+        let voice_indicator = cx.new(|cx| crate::voice::ui::Indicator::new(voice.clone(), cx));
+        let voice_setup =
+            cx.new(|cx| crate::voice::setup_dialog::SetupDialog::new(voice.clone(), window, cx));
         let composer = cx.new(|cx| Composer::new(session.clone(), window, cx));
         let sidebar = cx.new(|cx| Sidebar::new(session.clone(), window, cx));
         let branch_toolbar = cx.new(|cx| {
@@ -904,6 +944,10 @@ impl Workspace {
             attachment_preview: None,
             theme_add: None,
             device_setup: None,
+            voice,
+            voice_indicator,
+            voice_setup,
+            _voice_keys: voice_keys,
             theme_editor: None,
             issues: None,
             pull_requests: None,
@@ -2447,6 +2491,8 @@ impl Render for Workspace {
             .on_scroll(cx.listener(|this, _, _, cx| this.record_interaction(cx)))
             .capture_key_up(cx.listener(|this, event: &gpui_kit::KeyUpEvent, _, cx| {
                 this.quit_key_up(event, cx);
+                let keys = &event.keystroke;
+                this.dictation_released(Some(&keys.key), keys.modifiers, cx);
             }))
             .capture_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
                 this.record_interaction(cx);
@@ -2483,6 +2529,15 @@ impl Render for Workspace {
                     this.run_composer_command(&run.0, window, cx);
                 }),
             )
+            .on_action(cx.listener(|this, _: &crate::voice::Dictate, window, cx| {
+                let away =
+                    this.is_covered() || this.session.read(cx).page != crate::session::Page::Chat;
+                if this.voice.read(cx).is_busy() {
+                    this.voice.update(cx, |voice, cx| voice.chord(None, cx));
+                } else if !away {
+                    Composer::dictate(&this.composer, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
                 if crate::theme::is_mobile(window) {
                     if this.sidebar_sheet.is_some() {
@@ -2574,6 +2629,7 @@ impl Render for Workspace {
             .on_modifiers_changed(cx.listener(
                 |this, event: &gpui_kit::ModifiersChangedEvent, window, cx| {
                     this.quit_modifiers(event, cx);
+                    this.dictation_released(None, event.modifiers, cx);
                     let mut stack = window.context_stack().into_iter();
                     let taken = this.is_covered()
                         || stack.any(|within| {
@@ -2809,6 +2865,8 @@ impl Render for Workspace {
         )
         .children(self.theme_add.clone())
         .children(self.device_setup.clone())
+        .child(self.voice_setup.clone())
+        .child(self.voice_indicator.clone())
         .children(self.confirm_dialog(cx))
         .child(self.toasts.clone())
         .child(self.announcer.clone())

@@ -76,6 +76,8 @@ pub struct ThreadView {
     triage_copied: Rc<Cell<bool>>,
     minimap: Entity<crate::minimap::Minimap>,
     pub find: Entity<ThreadFind>,
+    /// Keeps the reply that is read aloud in view.
+    follower: Entity<crate::read_aloud::Follower>,
     pub failures: crate::error_banner::State,
     view: gpui_kit::WeakEntity<Self>,
 }
@@ -161,6 +163,8 @@ impl ThreadView {
         let minimap = cx.new(|cx| crate::minimap::Minimap::new(model.clone(), cx));
         let find = cx.new(|cx| ThreadFind::new(session.clone(), model.clone(), cx));
         cx.observe(&find, |_, _, cx| cx.notify()).detach();
+        let follower = cx.new(|cx| crate::read_aloud::Follower::new(model.clone(), cx));
+        cx.observe(&follower, |_, _, cx| cx.notify()).detach();
         Self {
             session,
             model,
@@ -172,6 +176,7 @@ impl ThreadView {
             triage_copied: Rc::default(),
             minimap,
             find,
+            follower,
             failures: crate::error_banner::State::default(),
             view: cx.entity().downgrade(),
             terminal_open: false,
@@ -799,6 +804,7 @@ impl ThreadView {
         let session = self.session.clone();
         let tail = (self.insets.bottom - self.composer_height.get()).max(0.);
         let painting = self.find.read(cx).painting();
+        let follower = self.follower.clone();
         div()
             .relative()
             .flex()
@@ -812,6 +818,7 @@ impl ThreadView {
                         &model_entity,
                         &session,
                         painting.as_ref(),
+                        &follower,
                         tail,
                         window,
                         cx,
@@ -819,6 +826,7 @@ impl ThreadView {
                 })
                 .size_full(),
             )
+            .child(crate::read_aloud::scroll_watch(&self.follower))
             .child(crate::ui::top_fade(theme(cx).background))
             .children(crate::minimap::scroll_to_end(&self.model, theme(cx), cx))
             .into_any_element()
@@ -970,7 +978,8 @@ impl Render for ThreadView {
                         None => self.no_messages(cx),
                     }
                 } else {
-                    self.timeline(model, cx)
+                    crate::read_aloud::Follower::watch(&self.follower, window, cx);
+                    self.timeline(self.model.read(cx), cx)
                 };
                 let failure = self.seen.failure.as_ref();
                 let banner = failure.and_then(|failure| self.failures.draw(failure, &theme, cx));
@@ -1046,6 +1055,7 @@ fn render_row(
     model: &Entity<ThreadModel>,
     session: &Entity<Session>,
     painting: Option<&Rc<Painting>>,
+    follower: &Entity<crate::read_aloud::Follower>,
     // Room under the last row for a device floating over it.
     tail: f32,
     window: &mut Window,
@@ -1055,7 +1065,7 @@ fn render_row(
     let model_entity = model.clone();
     let text = message_text(ix, model.read(cx), session.read(cx)).map(|text| {
         let id = text.id.clone();
-        text.view(id, painting, &theme, window, cx)
+        text.view(id, painting, follower, &theme, window, cx)
     });
     let place = Place {
         row: ix,
@@ -1915,6 +1925,8 @@ struct MessageText {
     entry: String,
     markdown: SharedString,
     sent: bool,
+    /// What read aloud calls a finished reply.
+    reply: Option<SharedString>,
 }
 
 /// The stored text names the guest for the agent; people see the guest's own words.
@@ -1952,6 +1964,7 @@ fn message_text(ix: usize, model: &ThreadModel, session: &Session) -> Option<Mes
                         .into_owned()
                         .into(),
                     sent: true,
+                    reply: None,
                 }
             })
         }
@@ -1962,6 +1975,11 @@ fn message_text(ix: usize, model: &ThreadModel, session: &Session) -> Option<Mes
                 .into_owned()
                 .into(),
             sent: false,
+            reply: Some(crate::read_aloud::reply_id(
+                session.current,
+                &item.base.thread_id,
+                &item.base.id,
+            )),
         }),
         _ => None,
     }
@@ -1972,12 +1990,25 @@ impl MessageText {
         self,
         id: SharedString,
         painting: Option<&Rc<Painting>>,
+        follower: &Entity<crate::read_aloud::Follower>,
         theme: &Theme,
         window: &mut Window,
         cx: &mut App,
-    ) -> Within {
-        let (state, message) =
-            crate::find::message_text(&id, &self.markdown, &self.entry, 0, painting, window, cx);
+    ) -> AnyElement {
+        let reply = self.reply.clone();
+        let marks = reply
+            .as_ref()
+            .and_then(|reply| follower.read(cx).marks(reply, cx));
+        let (state, message) = crate::find::message_text(
+            &id,
+            &self.markdown,
+            &self.entry,
+            0,
+            painting,
+            marks.as_ref(),
+            window,
+            cx,
+        );
         let view = dress(gpui_kit::base::TextView::new(&state), &self.markdown, theme);
         // `.user-message-markdown ol`
         let view = view.when(self.sent, |view| {
@@ -1997,13 +2028,19 @@ impl MessageText {
             view.markdown_extensions(crate::code_block::extensions())
                 .table_actions(crate::table_copy::actions)
         };
-        Within::new(message, view)
+        let drawn = Within::new(message, view).into_any_element();
+        match reply {
+            Some(reply) if marks.is_some() => {
+                crate::read_aloud::on_page(follower, reply, &state, drawn, cx)
+            }
+            _ => drawn,
+        }
     }
 }
 
 fn user_message(
     item: &TurnItem,
-    markdown: Option<Within>,
+    markdown: Option<AnyElement>,
     // The turn "Edit from here" goes back to, and how the prompt joins its neighbours.
     (rewind, place): (Option<u64>, crate::sent_message::Place),
     model: &Entity<ThreadModel>,
@@ -2333,7 +2370,7 @@ pub fn inline_code_style(theme: &Theme) -> StyleRefinement {
 
 fn assistant_message(
     item: &TurnItem,
-    markdown: Option<Within>,
+    markdown: Option<AnyElement>,
     terminal: bool,
     session: &Entity<Session>,
     theme: &Theme,

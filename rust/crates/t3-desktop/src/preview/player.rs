@@ -128,6 +128,7 @@ impl Player {
                 self.from = 0.;
             }
             self.playing = true;
+            crate::read_aloud::pause_for_media(cx);
             self.run(cx);
         }
         cx.notify();

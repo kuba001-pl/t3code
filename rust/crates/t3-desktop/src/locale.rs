@@ -205,6 +205,14 @@ pub fn tenths(value: f64) -> String {
     format!("{value:.1}").replace('.', &words().decimal.to_string())
 }
 
+/// A number with two digits after the point at most.
+pub fn hundredths(value: f64) -> String {
+    let rounded = (value * 100.).round() / 100.;
+    rounded
+        .to_string()
+        .replace('.', &words().decimal.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::of;

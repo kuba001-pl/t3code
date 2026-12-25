@@ -13,6 +13,7 @@ use gpui_kit::{
 };
 
 use super::query::Query;
+use crate::read_aloud::{Marks, colors};
 
 /// The text views drawn while find is open, by message.
 type Texts = Rc<RefCell<HashMap<String, WeakEntity<State>>>>;
@@ -169,23 +170,48 @@ fn source_of(text: &RenderedText, at: usize) -> usize {
 #[derive(Default)]
 struct Painted {
     by: Option<Rc<Painting>>,
+    marks: Option<Marks>,
+    dark: bool,
     text: Option<RenderedText>,
     hits: Rc<[Range<usize>]>,
 }
 
-/// One message's matches, for the code cards inside it.
+/// One message's matches and what is read of it, for the code cards and the formulas inside it.
 pub struct InCard {
-    painting: Rc<Painting>,
+    painting: Option<Rc<Painting>>,
+    marks: Option<Marks>,
     text: RenderedText,
     hits: Rc<[Range<usize>]>,
     /// The selected match, when it is in this message.
     selected: Option<usize>,
 }
 
+/// What read aloud marks in `text`: the block, the word over it, and the word under the pointer.
+fn read_marks(marks: &Marks, text: &RenderedText, dark: bool) -> Vec<RangeHighlight> {
+    if *marks.source != *text.source() {
+        return Vec::new();
+    }
+    let (block, word) = colors(dark);
+    let place = |range: &Range<usize>| text.range_for_source(range.clone());
+    let reading = marks.reading.as_ref();
+    let tint = |range: Option<Range<usize>>, color| {
+        range.and_then(|range| place(&range).map(|range| RangeHighlight::new(range, color)))
+    };
+    let hover = tint(marks.hover.clone(), word).map(RangeHighlight::underline);
+    let parts = [
+        tint(reading.map(|reading| reading.block.clone()), block),
+        tint(reading.map(|reading| reading.word.clone()), word),
+        hover,
+    ];
+    parts.into_iter().flatten().collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint(
     id: &str,
     state: &Entity<State>,
-    painting: &Rc<Painting>,
+    painting: Option<&Rc<Painting>>,
+    marks: Option<&Marks>,
     selected: Option<usize>,
     sideways: Option<&ScrollHandle>,
     window: &mut Window,
@@ -195,27 +221,38 @@ fn paint(
         Painted::default()
     });
     let text = state.read(cx).rendered_text();
+    let dark = crate::ui::theme(cx).is_dark();
     let last = painted.read(cx);
     let is_painted = last.text.as_ref() == Some(&text)
-        && last.by.as_ref().is_some_and(|by| Rc::ptr_eq(by, painting));
+        && match (&last.by, painting) {
+            (Some(by), Some(painting)) => Rc::ptr_eq(by, painting),
+            (None, None) => true,
+            _ => false,
+        }
+        && last.marks.as_ref() == marks
+        && last.dark == dark;
     let found = if is_painted {
         last.hits.clone()
     } else {
         let found: Rc<[Range<usize>]> = painting
-            .query
-            .as_ref()
+            .and_then(|painting| painting.query.as_ref())
             .map_or_else(Vec::new, |query| hits(query, &text))
             .into();
-        let highlights = found.iter().enumerate().map(|(index, range)| {
+        let read = marks.map(|marks| read_marks(marks, &text, dark));
+        let found_marks = found.iter().enumerate().map(|(index, range)| {
             let (background, ink) = Painting::colors(selected == Some(index));
             RangeHighlight::new(range.clone(), background).ink(ink)
         });
+        // Find paints over read aloud where they overlap.
+        let highlights: Vec<_> = read.into_iter().flatten().chain(found_marks).collect();
         state.update(cx, |state, cx| {
             state.set_hit_testable(true, cx);
             // The ranges are the text's own, so they are never refused.
             let _ = state.set_range_highlights(highlights, cx);
         });
-        if let Some(hit) = selected.and_then(|selected| found.get(selected)) {
+        if let Some(hit) = selected.and_then(|selected| found.get(selected))
+            && let Some(painting) = painting
+        {
             *painting.seat.borrow_mut() = Some(Seat {
                 state: state.downgrade(),
                 source: source_of(&text, hit.start),
@@ -224,7 +261,9 @@ fn paint(
         }
         painted.update(cx, |painted, _| {
             *painted = Painted {
-                by: Some(painting.clone()),
+                by: painting.cloned(),
+                marks: marks.cloned(),
+                dark,
                 text: Some(text.clone()),
                 hits: found.clone(),
             };
@@ -232,7 +271,8 @@ fn paint(
         found
     };
     InCard {
-        painting: painting.clone(),
+        painting: painting.cloned(),
+        marks: marks.cloned(),
         text,
         hits: found,
         selected,
@@ -243,7 +283,7 @@ fn unpaint(id: &str, state: &Entity<State>, window: &mut Window, cx: &mut App) {
     let painted = window.use_keyed_state(SharedString::from(format!("{id}/found")), cx, |_, _| {
         Painted::default()
     });
-    if painted.read(cx).by.is_some() {
+    if painted.read(cx).text.is_some() {
         painted.update(cx, |painted, _| *painted = Painted::default());
         state.update(cx, |state, cx| {
             state.set_hit_testable(false, cx);
@@ -268,22 +308,25 @@ pub fn message_text(
     // How many of the entry's matches are above this text.
     before: usize,
     painting: Option<&Rc<Painting>>,
+    marks: Option<&Marks>,
     window: &mut Window,
     cx: &mut App,
 ) -> (Entity<State>, Option<InCard>) {
     let state = text_state(id, source, window, cx);
-    let Some(painting) = painting else {
+    if painting.is_none() && marks.is_none() {
         unpaint(id, &state, window, cx);
         return (state, None);
-    };
-    painting
-        .texts
-        .borrow_mut()
-        .insert(entry.to_owned(), state.downgrade());
-    let selected = (entry == painting.entry)
-        .then(|| painting.occurrence.checked_sub(before))
-        .flatten();
-    let within = paint(id, &state, painting, selected, None, window, cx);
+    }
+    let selected = painting.and_then(|painting| {
+        painting
+            .texts
+            .borrow_mut()
+            .insert(entry.to_owned(), state.downgrade());
+        (entry == painting.entry)
+            .then(|| painting.occurrence.checked_sub(before))
+            .flatten()
+    });
+    let within = paint(id, &state, painting, marks, selected, None, window, cx);
     (state, Some(within))
 }
 
@@ -296,6 +339,30 @@ impl InCard {
         let first = self.hits.partition_point(|hit| hit.start < card.start);
         (card.contains(&hit.start)).then(|| selected - first)
     }
+
+    /// What is read of the code drawn from `source`, in the text `card` its card holds.
+    fn read_in(&self, source: &Range<usize>, card: &str) -> Option<Marks> {
+        let marks = self.marks.as_ref()?;
+        let reading = marks.reading.as_ref()?;
+        let is_read = reading.block.start < source.end && reading.block.end > source.start;
+        let written = marks.source.get(source.clone()).filter(|_| is_read)?;
+        // Both begin with a fence of their own.
+        let (from, to) = (written.find('\n')? + 1, card.find('\n')? + 1);
+        let word = reading.word.start.checked_sub(source.start + from);
+        let word = word.map(|at| to + at..to + at + reading.word.len());
+        let word = word.filter(|word| {
+            let said = marks.source.get(reading.word.clone());
+            said.is_some() && card.get(word.clone()) == said
+        });
+        Some(Marks {
+            source: card.to_owned().into(),
+            reading: Some(crate::read_aloud::Reading {
+                block: 0..card.len(),
+                word: word.unwrap_or_default(),
+            }),
+            hover: None,
+        })
+    }
 }
 
 thread_local! {
@@ -307,6 +374,21 @@ pub fn is_selected(source: Option<Range<usize>>) -> bool {
     MESSAGE.with_borrow(|message| {
         let place = message.as_ref().zip(source);
         place.is_some_and(|(message, source)| message.selected_in(source).is_some())
+    })
+}
+
+/// The tint of what is drawn whole from `source`, such as a formula, while it is read.
+pub fn tint(source: Option<Range<usize>>, cx: &App) -> Option<gpui_kit::Hsla> {
+    let source = source?;
+    MESSAGE.with_borrow(|message| {
+        let reading = message.as_ref()?.marks.as_ref()?.reading.as_ref()?;
+        let meets = |range: &Range<usize>| range.start < source.end && range.end > source.start;
+        let (block, word) = colors(crate::ui::theme(cx).is_dark());
+        if meets(&reading.word) {
+            Some(word)
+        } else {
+            meets(&reading.block).then_some(block)
+        }
     })
 }
 
@@ -325,11 +407,17 @@ pub fn card_text(
         unpaint(id, &state, window, cx);
         return state;
     };
+    let marks = (source.as_ref()).and_then(|source| message.read_in(source, text));
+    if message.painting.is_none() && marks.is_none() {
+        unpaint(id, &state, window, cx);
+        return state;
+    }
     let selected = source.and_then(|source| message.selected_in(source));
     paint(
         id,
         &state,
-        &message.painting,
+        message.painting.as_ref(),
+        marks.as_ref(),
         selected,
         Some(sideways),
         window,

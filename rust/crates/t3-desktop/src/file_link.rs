@@ -9,6 +9,7 @@ use gpui_kit::component::text::{
     InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin,
     markdown_ast,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClickEvent, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div,
@@ -65,6 +66,36 @@ fn candidate(code: &str) -> Option<FileRef> {
         return None;
     }
     Some(reference(code))
+}
+
+/// What a voice says of a file: its name, then the lines a chip shows after it.
+pub type Spoken = (String, Vec<String>);
+
+fn spoken(path: &str) -> Spoken {
+    let found = POSITION.captures(path);
+    let part = |index: usize| {
+        let found = found.as_ref()?.get(index)?;
+        Some(found.as_str().to_owned())
+    };
+    let line = part(1).or_else(|| part(4));
+    let end = part(3).or_else(|| part(6));
+    let at = found.as_ref().and_then(|found| found.get(0));
+    let path = &path[..at.map_or(path.len(), |at| at.start())];
+    let name = path
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path);
+    (name.to_owned(), line.into_iter().chain(end).collect())
+}
+
+pub fn spoken_code(code: &str) -> Option<Spoken> {
+    candidate(code).map(|_| spoken(code.trim()))
+}
+
+pub fn spoken_link(label: &str, url: &str) -> Option<Spoken> {
+    labelled(label, url)?;
+    crate::chips::link_file(url).map(|path| spoken(&path))
 }
 
 /// A path with an optional position, and how its chip names it.
@@ -227,6 +258,9 @@ impl MarkdownPlugin for FileLinks {
             .gap(dp(2.8))
             .font_weight(gpui_kit::FontWeight::MEDIUM)
             .text_color(ink)
+            .when_some(crate::find::tint(node.source_range(), cx), |chip, tint| {
+                chip.bg(tint)
+            })
             .child(crate::chips::file_glyph(&file.path, dp(14.), theme))
             .child(file.label.clone())
             .cursor_pointer()

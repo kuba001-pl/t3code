@@ -624,6 +624,12 @@ pub struct SettingsView {
     /// The highlighted row of the open select, and what its rows do, for the keyboard.
     pub menu_at: Cell<Option<usize>>,
     pub menu_rows: RefCell<Vec<(usize, Action, String)>>,
+    /// The highlight went to a row that may be out of view.
+    menu_reveal: Cell<bool>,
+    select_scroll: ScrollHandle,
+    /// Where each select was drawn last, and how high the window is.
+    select_places: Rc<RefCell<HashMap<SharedString, gpui_kit::Bounds<gpui_kit::Pixels>>>>,
+    window_height: Cell<gpui_kit::Pixels>,
     /// The letters typed into the open select, and when.
     menu_typed: (String, Option<Instant>),
     pub submenus: crate::menu::Submenus,
@@ -660,6 +666,7 @@ pub struct SettingsView {
     pub map: pages::environments_map::State,
     pub links: pages::links::State,
     pub rows: pages::row_layout::Editor,
+    pub voice: pages::voice::State,
     pub leaving: bool,
     /// Only the open dialog shows, over the chat, and closing it closes everything.
     pub alone: bool,
@@ -704,6 +711,9 @@ impl SettingsView {
                 if window.is_window_active() && this.page == Page::Connections {
                     pages::links::window_shown(this, cx);
                 }
+                if window.is_window_active() {
+                    pages::voice::window_shown(this, cx);
+                }
             }),
         ];
         let shown = shown_machine(host.read(cx), None);
@@ -721,6 +731,10 @@ impl SettingsView {
             shut: None,
             menu_at: Default::default(),
             menu_rows: Default::default(),
+            menu_reveal: Cell::new(false),
+            select_scroll: ScrollHandle::new(),
+            select_places: Rc::default(),
+            window_height: Cell::new(px(0.)),
             menu_typed: Default::default(),
             submenus: crate::menu::Submenus::default(),
             inputs: HashMap::new(),
@@ -740,6 +754,7 @@ impl SettingsView {
             map: pages::environments_map::State::default(),
             links: pages::links::State::default(),
             rows: pages::row_layout::Editor::default(),
+            voice: pages::voice::State::default(),
             leaving: false,
             alone: false,
             focus,
@@ -791,6 +806,7 @@ impl SettingsView {
         self.field_subscriptions.clear();
         self.nested_scrolls.clear();
         self.scratch.clear();
+        self.voice = pages::voice::State::default();
     }
 
     /// Runs what a confirmed `SettingsEvent::Confirm` asked about.
@@ -820,6 +836,9 @@ impl SettingsView {
             page
         };
         if self.page != page {
+            if self.page == Page::Voice {
+                pages::voice::leave(cx);
+            }
             self.page = page;
             self.close_editors();
             self.scroll.set_offset(point(px(0.), px(0.)));
@@ -1270,6 +1289,8 @@ impl SettingsView {
         }
         self.menu_at.set(None);
         self.menu_rows.get_mut().clear();
+        self.menu_reveal.set(true);
+        self.select_scroll = ScrollHandle::new();
         self.open_menu = if self.open_menu.as_ref() == Some(&id) {
             None
         } else {
@@ -1349,6 +1370,7 @@ impl SettingsView {
             "down" | "up" | "home" | "end" => {
                 let rows: Vec<usize> = rows.iter().map(|row| row.0).collect();
                 self.menu_at.set(widgets::select_step(&rows, at, key));
+                self.menu_reveal.set(true);
             }
             "enter" | "space" => {
                 let pick = rows
@@ -1379,6 +1401,7 @@ impl SettingsView {
                     rows.iter().map(|row| (row.0, row.2.clone())).collect();
                 if let Some(row) = widgets::select_typed(&rows, at, typed) {
                     self.menu_at.set(Some(row));
+                    self.menu_reveal.set(true);
                 }
             }
         }
@@ -2326,6 +2349,7 @@ fn secret_providers_enabled(settings: &Value) -> bool {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_height.set(window.viewport_size().height);
         let theme = theme(cx).clone();
         if self.alone {
             let dialog = pages::wizard::overlay(self, &theme, window, cx);

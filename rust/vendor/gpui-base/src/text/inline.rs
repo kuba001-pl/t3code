@@ -814,6 +814,9 @@ impl InlineSelectionProjection {
     }
 }
 
+/// How thick the line under an underlined range is.
+const UNDERLINE: Pixels = px(2.);
+
 impl Inline {
     /// Editor seam (design D3): report this leaf's layout and take the
     /// editor's backgrounds. Inert unless the state carries an editor key
@@ -838,6 +841,7 @@ impl Inline {
                                 let paint = RangePaint {
                                     background: color,
                                     ink: None,
+                                    underline: false,
                                 };
                                 (lo - start..hi - start, paint)
                             })
@@ -854,6 +858,7 @@ impl Inline {
                 let paint = RangePaint {
                     background: color,
                     ink: None,
+                    underline: false,
                 };
                 (range, paint)
             }));
@@ -1304,7 +1309,7 @@ impl Inline {
         ))
     }
 
-    /// Paint each range highlight behind the text of its range.
+    /// Paint each range highlight behind or under the text of its range.
     fn paint_range_highlights(&self, text_layout: &TextLayout, window: &mut Window) {
         let glyphs = glyph_boxes(
             text_layout,
@@ -1313,12 +1318,23 @@ impl Inline {
         );
         let origin = text_layout.bounds().origin;
         let line_height = text_layout.line_height();
+        let style = self.text_style.clone();
+        let style = style.unwrap_or_else(|| window.text_style());
+        let font_size = style.font_size.to_pixels(window.rem_size());
         for (range, paint) in &self.range_backgrounds {
             for (row, left, right) in range_boxes(&glyphs, range.clone()) {
+                let row_top = origin.y + line_height * row as f32;
+                let (top, bottom) = if paint.underline {
+                    // Just under the baseline of text in the middle of its row.
+                    let top = row_top + line_height / 2. + font_size * 0.42;
+                    (top, top + UNDERLINE)
+                } else {
+                    (row_top, row_top + line_height)
+                };
                 window.paint_quad(gpui::fill(
                     Bounds::from_corners(
-                        point(origin.x + left, origin.y + line_height * row as f32),
-                        point(origin.x + right, origin.y + line_height * (row + 1) as f32),
+                        point(origin.x + left, top),
+                        point(origin.x + right, bottom),
                     ),
                     paint.background,
                 ));
