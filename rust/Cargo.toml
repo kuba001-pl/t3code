@@ -48,8 +48,8 @@ semicolon_if_nothing_returned = "warn"
 uninlined_format_args = "warn"
 unnested_or_patterns = "warn"
 
-[profile.release]
-lto = "thin"
+# No link-time optimisation in release builds: "fat" takes 23 minutes for `t3` alone and gives an
+# archive 2% smaller and no faster start; "thin" makes the app larger.
 
 [profile.dev]
 # Keep our crates debuggable but make the heavy GPUI graph fast at runtime.
