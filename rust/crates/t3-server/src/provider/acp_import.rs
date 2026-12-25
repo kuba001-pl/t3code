@@ -394,6 +394,12 @@ async fn replayed(
             replay.read(&params["update"]);
         }
     }
+    if !opened.initialize["agentCapabilities"]["sessionCapabilities"]["close"].is_null() {
+        let close = opened
+            .client
+            .request("session/close", json!({"sessionId": native_id}));
+        let _ = tokio::time::timeout(Duration::from_secs(5), close).await;
+    }
     opened.client.shutdown(Duration::from_secs(2)).await;
     Ok(replay.lines)
 }

@@ -1846,6 +1846,10 @@ pub fn decide_message_dispatch(
             "updatedAt": now,
         });
     } else {
+        if provider_thread["providerSessionId"].is_null() {
+            provider_thread["providerSessionId"] =
+                json!(ids::provider_session(&instance_id, thread_id));
+        }
         provider_thread["lastRunOrdinal"] = json!(ordinal);
         if provider_thread.get("pendingBackgroundTasks").is_none() {
             provider_thread["pendingBackgroundTasks"] = json!([]);

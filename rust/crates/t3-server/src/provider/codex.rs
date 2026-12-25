@@ -1435,10 +1435,12 @@ pub(crate) async fn open_session(
 
 /// Why the app-server's connection closed, as its runs and session show it.
 pub(super) async fn exit_message(client: &AcpClient) -> String {
-    format!(
-        "The provider event stream closed unexpectedly: the {}",
-        client.exit_reason().await
-    )
+    let reason = client.exit_reason().await;
+    // Codex's client reads no exit code when a signal ended the app-server.
+    if client.exit_status().contains("after signal") {
+        return super::failure::STREAM_CLOSED.to_owned();
+    }
+    format!("The provider event stream closed unexpectedly: the {reason}")
 }
 
 /// The base `thread/start`/`thread/resume` config (`codexThreadRuntimeParams`).

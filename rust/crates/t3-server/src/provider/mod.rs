@@ -167,7 +167,7 @@ pub(crate) mod vendor_install;
 pub(crate) mod vendor_path;
 pub(crate) mod workspace_snapshots;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -377,6 +377,8 @@ struct Session {
     /// The thread's record while no turn runs, for updates the agent sends then. Held while a
     /// turn settles or opens, so those updates wait for its records.
     idle_thread: tokio::sync::Mutex<Option<IdleThread>>,
+    /// What the agent replayed of its thread as the session loaded, for the first turn.
+    replayed: Mutex<Map<String, Value>>,
     /// The `provider-session` record as last committed.
     payload: Mutex<Value>,
     /// Bumped by every turn start, so an idle stop knows the session stayed idle.
@@ -2068,6 +2070,14 @@ impl Providers {
         turn_thread["updatedAt"] = json!(turn_started);
         // What the agent sent before it took the settings belongs to no turn.
         session.client.caught_up().await;
+        for (field, value) in std::mem::take(&mut *lock(&session.replayed)) {
+            if let (Value::Object(known), Value::Object(value)) = (&mut turn_thread[&field], &value)
+            {
+                known.extend(value.clone());
+            } else {
+                turn_thread[field] = value;
+            }
+        }
         let mut idle_thread = session.idle_thread.lock().await;
         if let Some(idle) = idle_thread.take() {
             if !idle.record["contextUsage"].is_null() {
@@ -2644,6 +2654,11 @@ impl Providers {
             }
             _ => None,
         };
+        let mut replay = VecDeque::new();
+        while let Ok(message) = inbound.try_recv() {
+            replay.push_back(message);
+        }
+        let replayed = replayed_state(&native_id, replay.iter());
         // MCP over ACP and configuration updates are handled here; the rest goes to whichever
         // turn is running.
         let (routed_tx, routed_rx) = mpsc::unbounded_channel();
@@ -2654,7 +2669,10 @@ impl Providers {
             let client = client.clone();
             let bridge = mcp_over_acp.clone();
             tokio::spawn(async move {
-                while let Some(message) = inbound.recv().await {
+                while let Some(message) = match replay.pop_front() {
+                    Some(message) => Some(message),
+                    None => inbound.recv().await,
+                } {
                     match &message {
                         Inbound::Notification { method, params } if method == "mcp/message" => {
                             if let Some(bridge) = bridge.clone() {
@@ -2744,6 +2762,7 @@ impl Providers {
             extra_directories,
             active: Mutex::new(None),
             idle_thread: tokio::sync::Mutex::new(None),
+            replayed: Mutex::new(replayed),
             payload: Mutex::new(payload.clone()),
             turns: AtomicU64::new(0),
             last_activity: Mutex::new(tokio::time::Instant::now()),
@@ -4772,6 +4791,21 @@ fn idle_thread_update(idle: &mut IdleThread, native_id: &str, message: &Inbound)
     )
 }
 
+/// What the history a loading agent replays says of its thread: the first turn shows it.
+fn replayed_state<'a>(
+    native_id: &str,
+    messages: impl Iterator<Item = &'a Inbound>,
+) -> Map<String, Value> {
+    let mut state = Map::new();
+    for message in messages {
+        let metadata = state.get("nativeMetadata").and_then(Value::as_object);
+        if let Some((field, value)) = reported_thread_state(native_id, metadata, message) {
+            state.insert(field.to_owned(), value);
+        }
+    }
+    state
+}
+
 /// The provider thread field a session update changes, and its new value.
 fn reported_thread_state(
     native_id: &str,
@@ -4984,6 +5018,9 @@ async fn open_agent(
         }
         None => None,
     };
+    if reopening == Reopening::History && matches!(resumed, Some(Err(acp::AcpError::Closed))) {
+        opened(&client, Err(acp::AcpError::Closed)).await?;
+    }
     let (native_id, setup) = match resumed {
         Some(Ok(resumed)) => resumed,
         resumed => {
@@ -6048,16 +6085,16 @@ pub(crate) async fn superseded(engine: &Engine, started: &Started) -> bool {
 }
 
 /// A turn whose agent the system killed for memory fails with that instead of the lost connection.
+/// The turn's own failure comes last; a row the adapter wrote before it keeps what it says.
 async fn tell_out_of_memory(thread_id: &str, events: &mut [Event]) {
     let is_failure = |event: &Event| {
         event.kind == "turn-item.updated"
             && event.payload["type"] == "error"
             && event.payload["status"] == "failed"
     };
-    if !events.iter().any(is_failure) || !agent_scope::oom_killed(thread_id).await {
-        return;
-    }
-    for event in events.iter_mut().filter(|event| is_failure(event)) {
+    if let Some(event) = events.iter_mut().rfind(|event| is_failure(event))
+        && agent_scope::oom_killed(thread_id).await
+    {
         event.payload["failure"]["message"] = json!("Killed: out of memory.");
         event.payload["failure"]["code"] = json!("oom_kill");
     }
