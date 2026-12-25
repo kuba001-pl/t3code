@@ -25,7 +25,7 @@ use crate::session::{Machine, OpenSettings, Session};
 use crate::settings::widgets::{kbd, switch, tabbed};
 use crate::theme::{Theme, radius};
 use crate::toast::Toast;
-use crate::ui::{Tipped, icon, provider_icon};
+use crate::ui::{Badge, Tipped, account_icon, icon};
 
 /// The key context `modelPickerOpen` stands for.
 pub const CONTEXT: &str = "ModelPicker";
@@ -989,7 +989,14 @@ impl Composer {
             .enumerate()
             .map(|(index, (provider, opens))| {
                 let id = provider.instance_id.clone();
-                let glyph = provider_icon(&id, session, dp(20.), theme);
+                let lit = tab.as_ref() == Some(&id);
+                let accented = provider.extra.get("accentColor").is_some();
+                let badge = Badge {
+                    reach: 2.,
+                    height: if accented { 12. } else { 14. },
+                    edge: if lit { theme.background } else { theme.popover },
+                };
+                let glyph = account_icon(&id, session, dp(20.), 1., badge, theme);
                 let tip = if ready(provider) {
                     provider_name(provider)
                 } else {
@@ -1166,10 +1173,16 @@ impl Composer {
         let star = (provider.instance_id.clone(), model.slug.clone());
         let accent = theme.accent;
         shell
-            .child(provider_icon(
+            .child(account_icon(
                 &provider.instance_id,
                 session,
                 dp(16.),
+                1.,
+                Badge {
+                    reach: 2.,
+                    height: 12.,
+                    edge: theme.popover,
+                },
                 theme,
             ))
             .child(

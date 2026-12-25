@@ -59,7 +59,7 @@ use crate::session::{DraftRestored, Outgoing, Selection, SelectionChanged, Sessi
 use crate::settings::widgets::ghost_button;
 use crate::subagents::bar::{BarStatus, bar, is_provider_subagent};
 use crate::theme::{Theme, mix, radius, radius_2xl};
-use crate::ui::{Tipped, icon, provider_icon, theme};
+use crate::ui::{Badge, Tipped, account_icon, icon, provider_icon, theme};
 
 /// Whether the stash row stands above the composer.
 pub fn has_stash(cx: &App) -> bool {
@@ -3020,7 +3020,12 @@ impl Render for Composer {
             }))
             .children(
                 selection.as_ref().map(|selection| {
-                    provider_icon(&selection.instance_id, session, dp(16.), &theme)
+                    let badge = Badge {
+                        reach: 2.,
+                        height: 12.,
+                        edge: theme.card,
+                    };
+                    account_icon(&selection.instance_id, session, dp(16.), 1., badge, &theme)
                 }),
             )
             // Name and effort read as one label ("6 Luna Medium"): a word space apart.

@@ -307,6 +307,107 @@ pub fn provider_icon(
     driver_icon(driver, size, theme)
 }
 
+/// Where an account's initials sit on its provider mark, and what they are cut out of.
+#[derive(Clone, Copy)]
+pub struct Badge {
+    /// How far they reach over the mark's right bottom corner.
+    pub reach: f32,
+    pub height: f32,
+    pub edge: Hsla,
+}
+
+/// Whether an account needs its own sign (`shouldShowInstanceBadge`): it has a colour, or another
+/// one of the same provider is on.
+fn is_badged(machine: &crate::session::Machine, instance_id: &str) -> bool {
+    let mut all = machine.providers.iter();
+    let Some(provider) = all.find(|provider| provider.instance_id == instance_id) else {
+        return false;
+    };
+    let agent = |id: &str| {
+        machine.server_settings["providerInstances"][id]["config"]["agentId"]
+            .as_str()
+            .map(str::trim)
+    };
+    let mut same = machine.providers.iter().filter(|other| {
+        other.driver == provider.driver
+            && (other.enabled || !provider.enabled)
+            && (provider.driver != "acpRegistry"
+                || agent(&other.instance_id) == agent(instance_id))
+    });
+    accent_of(provider).is_some() || same.nth(1).is_some()
+}
+
+fn accent_of(provider: &t3_client::t3_protocol::config::ServerProvider) -> Option<Hsla> {
+    let accent = provider.extra.get("accentColor")?.as_str()?;
+    crate::settings::pages::providers::parse_hex(accent)
+}
+
+/// `resolveProviderInstanceDisplayName`.
+fn instance_name(provider: &t3_client::t3_protocol::config::ServerProvider) -> String {
+    let kind = crate::settings::pages::providers::driver_label(&provider.driver);
+    let name = provider.display_name.as_deref().map(str::trim);
+    let name = name.filter(|name| !name.is_empty());
+    match name {
+        Some(name) if name != kind => name.to_owned(),
+        _ if provider.instance_id != provider.driver => {
+            provider.instance_id.replace(['_', '-'], " ")
+        }
+        _ => kind,
+    }
+}
+
+/// The account's name, where several could be meant.
+pub fn account_name(machine: &crate::session::Machine, instance_id: &str) -> Option<String> {
+    let mut all = machine.providers.iter();
+    let provider = all.find(|provider| provider.instance_id == instance_id)?;
+    is_badged(machine, instance_id).then(|| instance_name(provider))
+}
+
+/// An account's provider mark at `opacity`, with its initials where several could be meant.
+pub fn account_icon(
+    instance_id: &str,
+    machine: &crate::session::Machine,
+    size: Pixels,
+    opacity: f32,
+    badge: Badge,
+    theme: &Theme,
+) -> Div {
+    use crate::settings::pages::providers::{accent_foreground, initials};
+    let provider = (machine.providers.iter())
+        .find(|provider| provider.instance_id == instance_id)
+        .filter(|_| is_badged(machine, instance_id));
+    div()
+        .relative()
+        .flex_none()
+        .child(
+            div()
+                .opacity(opacity)
+                .child(provider_icon(instance_id, machine, size, theme)),
+        )
+        .children(provider.map(|provider| {
+            let accent = accent_of(provider);
+            div()
+                .absolute()
+                .right(dp(-badge.reach))
+                .bottom(dp(-badge.reach))
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(dp(badge.height))
+                .min_w(dp(badge.height))
+                .px(dp(2.))
+                .rounded_full()
+                .border_1()
+                .border_color(badge.edge)
+                .bg(accent.unwrap_or(theme.card))
+                .text_size(dp(if badge.height > 12. { 8. } else { 7. }))
+                .line_height(dp(if badge.height > 12. { 8. } else { 7. }))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(accent.map_or(theme.muted_foreground, accent_foreground))
+                .child(initials(&instance_name(provider)))
+        }))
+}
+
 /// `ProviderInstanceIcon` by driver: the bundled marks, then the provider packages' own icons
 /// (`ProviderPackageIcon`, drawn in their colours per theme), else a bot.
 pub fn driver_icon(driver: &str, size: Pixels, theme: &Theme) -> gpui_kit::AnyElement {

@@ -1013,25 +1013,12 @@ fn is_on(settings: &Value, provider: &ServerProvider, project: Option<&ProjectId
             settings["projectSettingsOverrides"][project]["providerInstances"][id]["enabled"]
                 .as_bool()
         });
-    let of_config = instance["config"]["enabled"].as_bool();
     own.unwrap_or_else(|| {
         if instance.is_null() {
-            return matches!(id, "codex" | "claudeAgent");
+            matches!(id, "codex" | "claudeAgent")
+        } else {
+            crate::settings::pages::providers::instance_enabled(instance)
         }
-        let off_at_first = [
-            "cursor",
-            "fx",
-            "kiro",
-            "muse",
-            "pi",
-            "opencode",
-            "antigravity",
-        ];
-        of_config != Some(false)
-            && instance["enabled"]
-                .as_bool()
-                .or(of_config)
-                .unwrap_or_else(|| !off_at_first.iter().any(|driver| instance["driver"] == *driver))
     })
 }
 

@@ -1054,18 +1054,42 @@ fn instance_icon(
         .into_any_element()
 }
 
-/// `providerInstanceInitials`: the first letters of the first two words.
+/// `providerInstanceInitials`: punctuation parts words, an apostrophe inside one does not, and a
+/// single camel-case word parts at its humps.
 pub fn initials(name: &str) -> String {
-    let words: Vec<&str> = name.split_whitespace().collect();
-    match words.as_slice() {
-        [] => String::new(),
-        [one] => one.chars().take(2).collect::<String>().to_uppercase(),
-        [first, second, ..] => format!(
-            "{}{}",
-            first.chars().next().unwrap_or_default(),
-            second.chars().next().unwrap_or_default()
-        )
-        .to_uppercase(),
+    use unicode_segmentation::UnicodeSegmentation as _;
+    let words = |text: &str| -> Vec<String> {
+        text.split_whitespace()
+            .map(|word| word.trim_matches(['\'', '’']).to_owned())
+            .filter(|word| !word.is_empty())
+            .collect()
+    };
+    let parted: String = name
+        .chars()
+        .map(|c| {
+            let symbol = matches!(c, '$' | '+' | '<' | '=' | '>' | '^' | '`' | '|' | '~');
+            let mark = c.is_ascii_punctuation() && !symbol && c != '\''
+                || matches!(c, '–' | '—' | '·' | '•' | '…' | '“' | '”' | '‘' | '«' | '»');
+            if mark { ' ' } else { c }
+        })
+        .collect();
+    let mut parts = words(&parted);
+    if let [one] = parts.as_slice() {
+        let mut humps = String::new();
+        for c in one.chars() {
+            if c.is_uppercase() && humps.ends_with(char::is_lowercase) {
+                humps.push(' ');
+            }
+            humps.push(c);
+        }
+        parts = words(&humps);
+    }
+    match parts.as_slice() {
+        [one] => one.graphemes(true).take(2).collect::<String>().to_uppercase(),
+        parts => (parts.iter().take(2))
+            .filter_map(|word| word.graphemes(true).next())
+            .map(str::to_uppercase)
+            .collect(),
     }
 }
 
@@ -1079,11 +1103,19 @@ pub fn parse_hex(text: &str) -> Option<Hsla> {
         .map(|rgb| gpui_kit::rgb(rgb).into())
 }
 
-/// Black or white text on an accent (`providerAccentForegroundColor`).
+/// Black or white text on an accent, whichever stands out more
+/// (`providerAccentForegroundColor`).
 pub fn accent_foreground(accent: Hsla) -> Hsla {
     let rgb = accent.to_rgb();
-    let luminance = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
-    if luminance > 0.55 {
+    let linear = |value: f32| {
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let luminance = 0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b);
+    if (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) {
         gpui_kit::black()
     } else {
         gpui_kit::white()

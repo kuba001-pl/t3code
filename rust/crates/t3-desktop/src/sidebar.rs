@@ -43,7 +43,7 @@ use crate::theme::{TOPBAR_HEIGHT, Theme};
 use crate::thread_list::{Arrangement, Shelves};
 use crate::thread_menu::Entry;
 use crate::thread_rename::Rename;
-use crate::ui::{Tipped, icon, provider_icon, theme};
+use crate::ui::{Badge, Tipped, account_icon, icon, theme};
 use crate::workspace::navigation::{Go, History};
 use crate::{ToggleSidebar, snooze, time};
 
@@ -1898,19 +1898,22 @@ pub fn sample_items(
         issues: (session.issue_badge(thread, theme))
             .map(|(glyph, tone, text)| link_badge(glyph, tone, text)),
         provider: Some(
-            div()
-                .flex_none()
-                .opacity(0.6)
-                .when(receded, |mark| {
-                    mark.text_color(theme.sidebar_muted_foreground.opacity(0.75))
-                })
-                .child(provider_icon(
-                    &thread.provider_instance_id,
-                    machine,
-                    dp(14.),
-                    theme,
-                ))
-                .into_any_element(),
+            account_icon(
+                &thread.provider_instance_id,
+                machine,
+                dp(14.),
+                0.6,
+                Badge {
+                    reach: 3.,
+                    height: 12.,
+                    edge: theme.card,
+                },
+                theme,
+            )
+            .when(receded, |mark| {
+                mark.text_color(theme.sidebar_muted_foreground.opacity(0.75))
+            })
+            .into_any_element(),
         ),
         time: None,
     }

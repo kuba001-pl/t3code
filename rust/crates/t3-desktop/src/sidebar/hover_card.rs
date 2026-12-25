@@ -171,6 +171,10 @@ fn card(sidebar: &Sidebar, session: &Session, thread: &ThreadShell, theme: &Them
         );
     }
     let mark = provider_icon(&thread.provider_instance_id, machine, dp(12.), theme);
+    let model = match crate::ui::account_name(machine, &thread.provider_instance_id) {
+        Some(account) => format!("{model} · {account}"),
+        None => model,
+    };
     lines.push(line(div().opacity(0.6).child(mark), model, ink));
     if !handed_off.is_empty() {
         let text = tr!("Handed off from {}", _ = handed_off.join(", "));
