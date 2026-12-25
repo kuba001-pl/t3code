@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::child::{GroupChild, next_line};
 use super::lock;
+use crate::agent_scope::{self, Agent};
 
 const WORKER_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 const WORKER_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -208,15 +209,23 @@ impl Worker {
             .map(std::path::PathBuf::from)
             .or(node)
             .unwrap_or_else(|| "node".into());
-        let mut command = Command::new(node);
+        let agent = Agent {
+            shared: true,
+            ..Agent::named("cursor-sdk")
+        };
+        let args = [
+            entry.to_string_lossy().into_owned(),
+            "__cursor-sdk-worker".to_owned(),
+        ];
+        let launch = agent_scope::wrap(&agent, &node.to_string_lossy(), &args, &[]).await;
+        let mut command = Command::new(&launch.command);
         command
-            .arg(entry)
-            .arg("__cursor-sdk-worker")
+            .args(&launch.args)
             .env("ELECTRON_RUN_AS_NODE", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = GroupChild::spawn(&mut command)
+        let mut child = GroupChild::spawn_in(&mut command, launch.unit)
             .map_err(|error| WorkerFailure::new("worker.spawn", error.to_string()))?;
         let stdin = child.inner().stdin.take();
         let stdout = child.inner().stdout.take();

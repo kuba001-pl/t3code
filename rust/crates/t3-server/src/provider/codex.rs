@@ -25,6 +25,7 @@ use super::{
     Event, ProviderError, Providers, canonical_session, failed, instance_entry, lock,
     session_events,
 };
+use crate::agent_scope::Agent;
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::mcp::client_input::ApprovalRequests;
 use crate::mcp::sessions::McpProviderSessionConfig;
@@ -1134,6 +1135,7 @@ impl Sessions {
 
 pub(crate) async fn open_session(
     providers: &Arc<Providers>,
+    thread_id: &str,
     instance_id: &str,
     cwd: &str,
     model: &str,
@@ -1151,10 +1153,17 @@ pub(crate) async fn open_session(
         entry = runtime.entry;
         lease = Some(runtime.lease);
     }
+    let agent = Agent {
+        thread_id: Some(thread_id),
+        shared: true,
+        ..Agent::named("codex")
+    };
     let launch = super::codex_launch::launch(&entry);
     let zone = super::codex_failure::time_zone(&launch.env);
     let server_cwd = providers.engine().config.cwd.clone();
-    let (client, mut inbound) = launch.spawn(&server_cwd, "codex app-server").await?;
+    let (client, mut inbound) = launch
+        .spawn(&server_cwd, "codex app-server", Some(agent))
+        .await?;
     let initialized = tokio::time::timeout(
         Duration::from_secs(120),
         client.request("initialize", initialize_params(true)),

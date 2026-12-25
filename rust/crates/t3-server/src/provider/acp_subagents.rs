@@ -738,8 +738,17 @@ impl AcpTurn {
             .as_deref()
             .map(str::trim)
             .filter(|model| !model.is_empty());
-        if let (Some(model), Some(subagent)) = (model, self.subagents.by_task.get_mut(&task_id)) {
-            subagent.task["model"] = json!(model);
+        let ended = json!(terminal(update.status).then(|| now.clone()));
+        if let Some(subagent) = self.subagents.by_task.get_mut(&task_id) {
+            if let Some(model) = model {
+                subagent.task["model"] = json!(model);
+            }
+            subagent.task["status"] = json!(update.status);
+            if let Some(result) = &update.result {
+                subagent.task["result"] = json!(result);
+            }
+            subagent.task["completedAt"] = ended;
+            subagent.task["updatedAt"] = json!(now);
         }
         if let Some(session) = &update.child_session_id {
             events.extend(self.bind_child_session(&task_id, session, &now));
@@ -766,9 +775,7 @@ impl AcpTurn {
             .result
             .or_else(|| subagent.task["result"].as_str().map(str::to_owned))
             .or_else(|| (!subagent.latest_text.is_empty()).then(|| subagent.latest_text.clone()));
-        subagent.task["status"] = json!(update.status);
         subagent.task["result"] = json!(result);
-        subagent.task["completedAt"] = json!(terminal(update.status).then(|| now.clone()));
         subagent.task["updatedAt"] = json!(now);
         events.extend(self.subagent_events(&task_id));
         events

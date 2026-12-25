@@ -12,6 +12,7 @@ use super::Providers;
 use super::acp::{AcpClient, AcpError, Spawn};
 use super::acp_import;
 use super::acp_registry::operation_error;
+use crate::agent_scope::Agent;
 use crate::orchestration::{ids, str_field};
 use crate::server_config::read_settings;
 
@@ -146,7 +147,9 @@ where
         watch: None,
         jsonrpc_member: true,
         log_label: "acp session manager",
+        agent: Some(Agent::named("acp")),
     })
+    .await
     .map_err(|error| management_failure(operation, &error))?;
     let work = async {
         let initialized = client.request("initialize", initialize_params()).await?;

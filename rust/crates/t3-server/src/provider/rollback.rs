@@ -136,7 +136,14 @@ impl Providers {
                 // `sessions.open` only: the shared app-server serves the thread's next turn.
                 let instance_id =
                     str_field(provider_thread, "providerInstanceId").unwrap_or_default();
-                super::codex::open_session(self, instance_id, target.cwd, target.model).await?;
+                super::codex::open_session(
+                    self,
+                    target.thread_id,
+                    instance_id,
+                    target.cwd,
+                    target.model,
+                )
+                .await?;
                 return Ok((Vec::new(), provider_thread.clone()));
             }
             // Opening the session for the thread prepares its MCP credential (`ensureThreadAttached`).

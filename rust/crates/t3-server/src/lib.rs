@@ -6,6 +6,7 @@
 //! streams with live deltas, projects, the command core (launch, turns, approvals, questions,
 //! interrupt) and ACP providers.
 
+pub mod agent_scope;
 pub mod auth;
 pub mod bootstrap;
 pub mod browser;
@@ -36,6 +37,7 @@ pub mod peer;
 pub mod persistence;
 mod project_http;
 pub mod provider;
+pub mod provider_processes;
 mod request_log;
 pub mod review;
 pub mod rpc;

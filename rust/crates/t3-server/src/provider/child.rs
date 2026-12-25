@@ -8,6 +8,8 @@ use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use tokio::process::{Child, Command};
 
+use crate::agent_scope::Unit;
+
 pub struct GroupChild {
     child: Child,
     pgid: Option<Pid>,
@@ -17,12 +19,20 @@ pub struct GroupChild {
 
 impl GroupChild {
     pub fn spawn(command: &mut Command) -> std::io::Result<Self> {
+        Self::spawn_in(command, None)
+    }
+
+    /// Starts the leader in `unit`, which stops once the leader is gone.
+    pub fn spawn_in(command: &mut Command, unit: Option<Unit>) -> std::io::Result<Self> {
         command.process_group(0).kill_on_drop(true);
         let child = command.spawn()?;
         let pgid = child
             .id()
             .and_then(|id| i32::try_from(id).ok())
             .and_then(Pid::from_raw);
+        if let (Some(unit), Some(pid)) = (unit, pgid) {
+            unit.stop_after(pid.as_raw_nonzero().get());
+        }
         Ok(Self {
             child,
             pgid,
@@ -32,6 +42,10 @@ impl GroupChild {
 
     pub fn inner(&mut self) -> &mut Child {
         &mut self.child
+    }
+
+    pub(super) fn pid(&self) -> Option<i32> {
+        self.pgid.map(|pid| pid.as_raw_nonzero().get())
     }
 
     pub(super) fn signal(&self, signal: Signal) {

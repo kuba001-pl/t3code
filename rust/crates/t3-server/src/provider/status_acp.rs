@@ -16,6 +16,7 @@ use super::acp::{AcpClient, AcpError, Inbound, Spawn};
 use super::acp_flavor::{self, ConfigState, choice_id};
 use super::acp_registry_install as registry;
 use super::acp_sign_in::Confirmed;
+use crate::agent_scope::Agent;
 use crate::config::ServerConfig;
 use crate::orchestration::str_field;
 
@@ -970,7 +971,9 @@ async fn test_session(
         watch: None,
         jsonrpc_member: true,
         log_label: "acp agent",
+        agent: Some(Agent::named("acp")),
     })
+    .await
     .map_err(|error| Failure::of(&error, Vec::new()))?;
     // A newer check can end this one at any point.
     let mut unfinished = super::KillOnDrop(Some(client.clone()));

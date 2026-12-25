@@ -668,7 +668,7 @@ async fn probe_as(instance: &Value, cwd: &Path, managed: bool) -> Value {
             "slashCommands": slash_commands()})
     };
     let (started, spawned_ms) = (Instant::now(), crate::time::now_ms());
-    let Ok((client, _inbound)) = launch.spawn(cwd, "codex probe").await else {
+    let Ok((client, _inbound)) = launch.spawn(cwd, "codex probe", None).await else {
         let binary = &launch.binary;
         let hint = if binary == "codex" {
             "Installing ChatGPT or Codex desktop may not add codex to PATH."
@@ -812,7 +812,7 @@ impl Helpers {
             let mut lease = self.lease(instance_id, &launch);
             let open = || async {
                 let cwd = std::env::current_dir().map_err(AcpError::Spawn)?;
-                let (client, _) = launch.spawn(&cwd, "codex helper").await?;
+                let (client, _) = launch.spawn(&cwd, "codex helper", None).await?;
                 initialize(&client).await?;
                 Ok(client)
             };
@@ -848,7 +848,7 @@ pub(super) async fn scan(
 /// `probeCodexSkillsForCwd`: the same on a process of its own.
 pub(super) async fn scan_once(instance: &Value, cwd: &Path) -> Option<Vec<Value>> {
     let read = async {
-        let (client, _inbound) = probe_launch(instance).spawn(cwd, "codex skills").await?;
+        let (client, _inbound) = probe_launch(instance).spawn(cwd, "codex skills", None).await?;
         let listed = async {
             initialize(&client).await?;
             let params = json!({"cwds": [cwd.display().to_string()]});

@@ -12,6 +12,7 @@ use tokio::process::Command;
 use super::acp::{AcpClient, Spawn};
 use super::acp_flavor::{self, Flavor};
 use super::status::{PROBE_ENV, parse_version};
+use crate::agent_scope::Agent;
 use crate::orchestration::str_field;
 
 /// `VERSION_PROBE_TIMEOUT_MS`.
@@ -316,7 +317,9 @@ async fn probe_kiro_agents(
         watch: None,
         jsonrpc_member: true,
         log_label: "kiro probe",
+        agent: Some(Agent::named("acp")),
     })
+    .await
     .ok()?;
     let result = tokio::time::timeout(AUTH_TIMEOUT, async {
         client

@@ -64,6 +64,7 @@ pub(crate) use claude_modes::mode_limits;
 mod claude_outcome;
 mod claude_output_tail;
 mod claude_probe;
+mod claude_process;
 mod claude_roster;
 mod claude_routes;
 mod claude_skills;
@@ -177,6 +178,7 @@ use tokio::sync::mpsc;
 
 use self::acp::{AcpClient, Inbound};
 use self::acp_adapter::{AcpTurn, PendingRequest, TurnContext};
+use crate::agent_scope::{self, Agent};
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::commands::{self, canonical_provider_thread, checkpoint_capture_effect};
 use crate::orchestration::engine::{CommitError, Engine, Published, Refusal};
@@ -1726,12 +1728,28 @@ impl Providers {
         Box::pin(self.start_with(driver, start, run_id)).await
     }
 
+    /// A scope only answers for the session that launched it, even when the next session shares
+    /// another thread's process.
+    async fn forget_scope(&self, driver: &str, start: &RunStartContext) {
+        let session = str_field(&start.provider_thread, "providerSessionId");
+        let is_live = match session {
+            Some(session) => self.is_live(session).await,
+            None => false,
+        };
+        if !is_live {
+            agent_scope::clear(&start.thread_id).await;
+        } else if matches!(driver, "codex" | "opencode" | "cursor") {
+            agent_scope::clear_own(&start.thread_id).await;
+        }
+    }
+
     async fn start_with(
         self: &Arc<Self>,
         driver: &str,
         start: RunStartContext,
         run_id: &str,
     ) -> Result<(), ProviderError> {
+        self.forget_scope(driver, &start).await;
         match driver {
             "codex" => codex_start::start_turn(self, start, run_id).await,
             "claudeAgent" => claude::start_turn(self, start, run_id).await,
@@ -3436,7 +3454,10 @@ impl Providers {
     /// force stop releases it ([`Self::detach`]). Codex's shared app-server is never killed for
     /// one thread. Whether any process was killed.
     pub async fn kill_thread(&self, thread_id: &str, provider_session_ids: &[String]) -> bool {
-        let mut killed = false;
+        // Without a scope of its own the agent only ends with the session's release.
+        if !agent_scope::kill(thread_id).await {
+            return false;
+        }
         for id in provider_session_ids {
             let session = {
                 let sessions = self.sessions.lock().await;
@@ -3459,15 +3480,11 @@ impl Providers {
                     )
                     .await;
                 }
-                killed = true;
-            } else if self.claude.detach(id).await
-                || self.pi.detach(id).await
-                || self.muse.detach(id).await
-            {
-                killed = true;
+            } else if !self.claude.detach(id).await && !self.pi.detach(id).await {
+                self.muse.detach(id).await;
             }
         }
-        killed
+        true
     }
 
     /// `providerSessions.isLive`.
@@ -4828,7 +4845,12 @@ async fn open_agent(
             watch: None,
             jsonrpc_member: true,
             log_label: "acp agent",
+            agent: Some(Agent {
+                thread_id: agent_scope::thread_in(&env),
+                ..Agent::named("acp")
+            }),
         })
+        .await
     };
     // What an agent that dies or wants a sign-in while its session opens fails it with.
     let opened = async |client: &AcpClient, result: Result<Value, acp::AcpError>| match result {
@@ -5945,6 +5967,23 @@ pub(crate) async fn superseded(engine: &Engine, started: &Started) -> bool {
         .is_some_and(|run| str_field(&run, "activeAttemptId") != Some(attempt_id.as_str()))
 }
 
+/// A turn whose agent the system killed for memory fails with that instead of the lost connection.
+async fn tell_out_of_memory(thread_id: &str, events: &mut [Event]) {
+    let mut failures = events
+        .iter_mut()
+        .filter(|event| event.kind == "turn-item.updated")
+        .map(|event| &mut event.payload)
+        .filter(|item| item["type"] == "error" && item["status"] == "failed")
+        .peekable();
+    if failures.peek().is_none() || !agent_scope::oom_killed(thread_id).await {
+        return;
+    }
+    for item in failures {
+        item["failure"]["message"] = json!("Killed: out of memory.");
+        item["failure"]["code"] = json!("oom_kill");
+    }
+}
+
 /// `RunExecutionService.finalizeRun` after the adapter's own terminal events (`terminal`): the
 /// attempt, the interrupt result, the run and root node settle and the provider thread idles.
 pub(crate) async fn finalize(
@@ -5966,6 +6005,9 @@ pub(crate) async fn finalize_with_reason(
     provider_reason: Option<String>,
 ) -> Vec<Event> {
     let mut events = terminal;
+    if status == "failed" {
+        tell_out_of_memory(&started.thread_id, &mut events).await;
+    }
     let run_status = status;
     let settled_at = now_iso();
     let settle = |mut value: Value| {

@@ -633,7 +633,8 @@ async fn compact_copy(
         &copy_id,
     );
     let (client, inbound) =
-        StreamJsonClient::spawn(&launch.binary, &args, Path::new(&session.cwd), &launch.env)
+        StreamJsonClient::open(&launch.binary, &args, Path::new(&session.cwd), &launch.env, None)
+            .await
             .map_err(|error| unable(error.to_string()))?;
     let (after, at_cut) =
         tokio::time::timeout(COMPACT_TIMEOUT, run_compact(&client, inbound, launch))

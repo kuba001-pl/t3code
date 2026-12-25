@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::child::{GroupChild, next_line};
 use super::lock;
+use crate::agent_scope::{self, Agent};
 
 pub(super) const IDLE_TTL: Duration = Duration::from_secs(30);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -432,13 +433,19 @@ async fn start_attempt(launch: &Launch, env: &[(&str, &str)]) -> Result<Process,
     let config = launch
         .env_value("OPENCODE_CONFIG_CONTENT")
         .unwrap_or_else(|| "{}".to_owned());
-    let mut command = Command::new(&launch.binary);
+    let args = [
+        "serve".to_owned(),
+        "--hostname=127.0.0.1".to_owned(),
+        format!("--port={port}"),
+    ];
+    let agent = Agent {
+        shared: true,
+        ..Agent::named("opencode")
+    };
+    let scoped = agent_scope::wrap(&agent, &launch.binary, &args, &launch.env).await;
+    let mut command = Command::new(&scoped.command);
     command
-        .args([
-            "serve".to_owned(),
-            "--hostname=127.0.0.1".to_owned(),
-            format!("--port={port}"),
-        ])
+        .args(&scoped.args)
         .current_dir(&launch.cwd)
         .envs(launch.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .env("OPENCODE_CONFIG_CONTENT", config)
@@ -446,7 +453,7 @@ async fn start_attempt(launch: &Launch, env: &[(&str, &str)]) -> Result<Process,
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = GroupChild::spawn(&mut command)
+    let mut child = GroupChild::spawn_in(&mut command, scoped.unit)
         .map_err(|error| plain(format!("Failed to spawn OpenCode server process: {error}")))?;
     let stdout = Arc::new(Mutex::new(Some(String::new())));
     let stderr = Arc::new(Mutex::new(Some(String::new())));

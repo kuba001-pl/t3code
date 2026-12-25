@@ -12,6 +12,7 @@ use super::codex::CLIENT_NAME;
 use super::codex_home::Layout;
 use super::codex_managed::is_managed;
 use super::pi_launch::tokenize_cli_args;
+use crate::agent_scope::Agent;
 use crate::orchestration::str_field;
 
 const ARGS_VARIABLE: &str = "T3CODE_CODEX_LAUNCH_ARGS";
@@ -99,6 +100,7 @@ impl Launch {
         &self,
         cwd: &Path,
         log_label: &'static str,
+        agent: Option<Agent<'_>>,
     ) -> Result<(Arc<AcpClient>, mpsc::UnboundedReceiver<Inbound>), AcpError> {
         let mut args = self.args.clone();
         // Strict config rejects the key before Codex 0.154.
@@ -117,7 +119,9 @@ impl Launch {
             watch: None,
             jsonrpc_member: false,
             log_label,
+            agent,
         })
+        .await
     }
 }
 

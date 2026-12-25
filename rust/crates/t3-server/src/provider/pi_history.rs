@@ -448,6 +448,7 @@ pub(super) fn short_lived(
         Path::new(cwd),
         &env,
         &built.env_remove,
+        None,
     )
     .map(|(client, _inbound)| client)
     .map_err(|error| format!("Failed to start Pi: {error}"))

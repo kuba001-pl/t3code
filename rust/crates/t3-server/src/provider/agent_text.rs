@@ -15,6 +15,7 @@ use super::pi_launch::{self, RpcLaunch};
 use super::pi_rpc::PiClient;
 use super::text_generation::{TextRequest, decode_reply};
 use super::{Providers, cursor, cursor_auth, muse_rpc, status};
+use crate::agent_scope::Agent;
 use crate::orchestration::str_field;
 
 const TIMEOUT: Duration = Duration::from_secs(180);
@@ -88,7 +89,7 @@ pub(super) async fn pi(
         }
         .build();
         env.extend(built.env);
-        let (client, events) = PiClient::spawn(binary, &built.args, cwd, &env, &built.env_remove)
+        let (client, events) = PiClient::spawn(binary, &built.args, cwd, &env, &built.env_remove, None)
             .map_err(|_| PI_FAILED.to_owned())?;
         let reply = tokio::time::timeout(
             TIMEOUT,
@@ -217,7 +218,9 @@ pub(super) async fn acp(
         watch: None,
         jsonrpc_member: true,
         log_label: "acp text",
+        agent: Some(Agent::named("acp")),
     })
+    .await
     .map_err(|_| ACP_FAILED.to_owned())?;
     let session = OpenSession::default();
     let work = async {
@@ -402,6 +405,7 @@ pub(super) async fn muse(
             folder.path(),
             &muse_rpc::environment(instance),
             true,
+            None,
         )
         .await
         .map_err(failed)?;

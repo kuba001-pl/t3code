@@ -15,6 +15,8 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use super::child::{GroupChild, next_line};
+use super::claude_process::{self, Tree};
+use crate::agent_scope::{self, Agent};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StreamError {
@@ -42,6 +44,8 @@ pub struct StreamJsonClient {
     pub frames: mpsc::WeakUnboundedSender<Value>,
     /// Ends the frames; what the CLI still sends while it exits is not read.
     closed: tokio::sync::watch::Sender<bool>,
+    /// What the CLI started, where no scope of its own holds it.
+    tree: Option<Arc<Tree>>,
 }
 
 /// The SDK's `Math.random().toString(36).substring(2, 15)`: up to 13 base-36 digits.
@@ -88,7 +92,26 @@ fn signal_name(signal: i32) -> &'static str {
     }
 }
 
+/// Script entries run through node, which a scope cannot be put in front of.
+const SCRIPT_EXTENSIONS: [&str; 5] = [".js", ".mjs", ".tsx", ".ts", ".jsx"];
+
+fn prepare(command: &mut Command, env: &[(String, String)]) {
+    // `mergeClaudeProcessEnvironment`: a claude spawned with a launching Claude Code session's
+    // variables would act as part of that session.
+    for name in super::claude::HOST_SESSION_VARIABLES {
+        command.env_remove(name);
+    }
+    command
+        .env_remove("ELECTRON_RUN_AS_NODE")
+        .env_remove("FORCE_CODE_TERMINAL")
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+}
+
 impl StreamJsonClient {
+    /// A short-lived helper, in the server's own scope.
     pub fn spawn(
         binary: &str,
         args: &[String],
@@ -97,19 +120,44 @@ impl StreamJsonClient {
     ) -> Result<(Arc<Self>, Inbound), StreamError> {
         let mut command = Command::new(binary);
         command.args(args).current_dir(cwd);
-        // `mergeClaudeProcessEnvironment`: a claude spawned with a launching Claude Code
-        // session's variables would act as part of that session.
-        for name in super::claude::HOST_SESSION_VARIABLES {
-            command.env_remove(name);
-        }
-        command
-            .env_remove("ELECTRON_RUN_AS_NODE")
-            .env_remove("FORCE_CODE_TERMINAL")
-            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = GroupChild::spawn(&mut command).map_err(StreamError::Spawn)?;
+        prepare(&mut command, env);
+        let child = GroupChild::spawn(&mut command).map_err(StreamError::Spawn)?;
+        Self::read(child, None)
+    }
+
+    /// A working agent, for `thread_id` when it is the thread's own.
+    pub async fn open(
+        binary: &str,
+        args: &[String],
+        cwd: &Path,
+        env: &[(String, String)],
+        thread_id: Option<&str>,
+    ) -> Result<(Arc<Self>, Inbound), StreamError> {
+        let is_script = SCRIPT_EXTENSIONS.iter().any(|end| binary.ends_with(end));
+        let launch = if is_script {
+            agent_scope::as_it_is(binary, args)
+        } else {
+            let agent = Agent {
+                thread_id,
+                ..Agent::named("claude")
+            };
+            agent_scope::wrap(&agent, binary, args, env).await
+        };
+        let started = claude_process::spawn(
+            &launch.command,
+            &launch.args,
+            cwd,
+            launch.unit,
+            |command| prepare(command, env),
+        );
+        let (child, tree) = started.await.map_err(StreamError::Spawn)?;
+        Self::read(child, tree)
+    }
+
+    fn read(
+        mut child: GroupChild,
+        tree: Option<Arc<Tree>>,
+    ) -> Result<(Arc<Self>, Inbound), StreamError> {
         let stdin = child.inner().stdin.take().ok_or(StreamError::Closed)?;
         let stdout = child.inner().stdout.take().ok_or(StreamError::Closed)?;
         let stderr_tail: Arc<std::sync::Mutex<String>> = Arc::default();
@@ -137,6 +185,7 @@ impl StreamJsonClient {
         let (tx, rx) = mpsc::unbounded_channel();
         let frames = tx.downgrade();
         let reader_waiters = waiters.clone();
+        let reader_tree = tree.clone();
         let (closed, mut closing) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
@@ -153,6 +202,13 @@ impl StreamJsonClient {
                 let Ok(message) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
+                // The result waits for the turn's last look at what the CLI started, so a session
+                // closed on it still ends that job.
+                match (&reader_tree, message["type"].as_str()) {
+                    (Some(tree), Some("result")) => tree.settle().await,
+                    (Some(tree), Some("assistant")) => tree.work(),
+                    _ => {}
+                }
                 if message["type"] == "control_response" {
                     let response = &message["response"];
                     let id = response["request_id"]
@@ -192,12 +248,16 @@ impl StreamJsonClient {
                 stderr_tail,
                 frames,
                 closed,
+                tree,
             }),
             rx,
         ))
     }
 
     pub async fn send(&self, message: &Value) -> Result<(), StreamError> {
+        if let Some(tree) = self.tree.as_ref().filter(|_| message["type"] == "user") {
+            tree.work();
+        }
         let mut line = message.to_string();
         line.push('\n');
         let mut guard = self.stdin.lock().await;
@@ -232,6 +292,10 @@ impl StreamJsonClient {
     /// Ends input and lets the CLI exit on its own; the SDK sends SIGTERM after two seconds and
     /// SIGKILL five later. Its process group goes with it (`spawnClaudeProcessGroup`).
     pub async fn close(&self) {
+        // A job started since the last look is recorded before the CLI is told to exit.
+        if let Some(tree) = &self.tree {
+            tree.refresh().await;
+        }
         self.closed.send_replace(true);
         self.stdin.lock().await.take();
         let mut child = self.child.lock().await;

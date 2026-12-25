@@ -22,6 +22,7 @@ use super::{
     canonical_session, checkpoint_effects, failed, failed_start_terminal, finalize, lock,
     run_settled, session_events,
 };
+use crate::agent_scope::Agent;
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::sink::Event;
 use crate::orchestration::{ids, str_field};
@@ -462,6 +463,10 @@ async fn launch_host(
         &PathBuf::from(cwd),
         &env,
         false,
+        Some(Agent {
+            thread_id: Some(&start.thread_id),
+            ..Agent::named("muse")
+        }),
     )
     .await
 }

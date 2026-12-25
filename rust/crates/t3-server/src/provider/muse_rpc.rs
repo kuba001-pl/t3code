@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use super::acp::{AcpClient, AcpError, Inbound, Spawn};
+use crate::agent_scope::Agent;
 use crate::orchestration::str_field;
 
 /// `createMuseSdkHost`'s default startup deadline.
@@ -88,6 +89,7 @@ impl MuseHost {
         cwd: &Path,
         env: &[(String, String)],
         read_only: bool,
+        agent: Option<Agent<'_>>,
     ) -> Result<Self, String> {
         let (client, inbound) = AcpClient::spawn_with(&Spawn {
             command: binary,
@@ -99,7 +101,9 @@ impl MuseHost {
             watch: None,
             jsonrpc_member: true,
             log_label: "muse",
+            agent,
         })
+        .await
         .map_err(|error| error.to_string())?;
         client.number_requests_from(1);
         let params = json!({"clientInfo": {"name": "t3_code", "title": "T3 Code", "version": "1"},

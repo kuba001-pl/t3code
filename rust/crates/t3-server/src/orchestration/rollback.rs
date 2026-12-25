@@ -298,7 +298,7 @@ pub fn is_restore_isolated(
          ORDER BY thread_id ASC",
         [thread_id],
     )?;
-    let mut checked = std::collections::HashSet::new();
+    let mut checked = HashSet::new();
     for other in &others {
         let other_id = str_field(other, "id").unwrap_or_default();
         let active: bool = connection.query_row(

@@ -15,6 +15,7 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use super::child::{GroupChild, next_line};
+use crate::agent_scope::Unit;
 
 const READ_FAILED: &str = "Pi RPC read failed: pi process closed stdout.";
 
@@ -58,6 +59,7 @@ impl PiClient {
         cwd: &Path,
         env: &[(String, String)],
         env_remove: &[&str],
+        unit: Option<Unit>,
     ) -> std::io::Result<(Arc<Self>, mpsc::UnboundedReceiver<Value>)> {
         let mut command = Command::new(binary);
         command.args(args).current_dir(cwd);
@@ -69,7 +71,7 @@ impl PiClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = GroupChild::spawn(&mut command)?;
+        let mut child = GroupChild::spawn_in(&mut command, unit)?;
         let closed = || std::io::Error::other("Pi's stdio is not available");
         let stdin = child.inner().stdin.take().ok_or_else(closed)?;
         let stdout = child.inner().stdout.take().ok_or_else(closed)?;

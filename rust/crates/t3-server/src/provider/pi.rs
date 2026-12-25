@@ -22,6 +22,7 @@ use super::{
     ProviderError, Providers, RunStartContext, START_FAILED, SteerMessage, begin_run,
     canonical_session, failed, lock, record_failed_start, run_settled, session_events,
 };
+use crate::agent_scope::{self, Agent};
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::engine::CommitError;
 use crate::orchestration::sink::Event;
@@ -893,12 +894,18 @@ async fn open_session(
     let mut env = settings.env;
     env.push(("T3CODE_THREAD_ID".into(), start.thread_id.clone()));
     env.extend(built.env);
+    let agent = Agent {
+        thread_id: Some(&start.thread_id),
+        ..Agent::named("pi")
+    };
+    let launch = agent_scope::wrap(&agent, &settings.binary, &built.args, &env).await;
     let (client, inbound) = PiClient::spawn(
-        &settings.binary,
-        &built.args,
+        &launch.command,
+        &launch.args,
         &PathBuf::from(&start.cwd),
         &env,
         &built.env_remove,
+        launch.unit,
     )
     .map_err(|error| unopened(format!("Failed to start Pi: {error}")))?;
     let now = now_iso();

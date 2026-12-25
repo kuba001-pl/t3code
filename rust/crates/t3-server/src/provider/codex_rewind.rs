@@ -304,7 +304,14 @@ pub(crate) async fn rollback_thread(
     let provider_thread = rewind.provider_thread;
     let instance_id = str_field(provider_thread, "providerInstanceId").unwrap_or_default();
     let session =
-        super::codex::open_session(providers, instance_id, rewind.cwd, rewind.model).await?;
+        super::codex::open_session(
+        providers,
+        rewind.thread_id,
+        instance_id,
+        rewind.cwd,
+        rewind.model,
+    )
+    .await?;
     let native = str_field(&provider_thread["nativeThreadRef"], "nativeId")
         .ok_or_else(|| {
             failed(format!(

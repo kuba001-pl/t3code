@@ -272,7 +272,7 @@ fn discovery_client(
     .build();
     let mut env = env.to_vec();
     env.extend(built.env);
-    let (client, _events) = PiClient::spawn(binary, &built.args, cwd, &env, &built.env_remove)
+    let (client, _events) = PiClient::spawn(binary, &built.args, cwd, &env, &built.env_remove, None)
         .map_err(|error| error.to_string())?;
     Ok(client)
 }

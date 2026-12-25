@@ -16,6 +16,7 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use super::child::{GroupChild, next_line};
+use crate::agent_scope::{self, Agent};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AcpError {
@@ -98,6 +99,8 @@ pub struct Spawn<'a> {
     pub jsonrpc_member: bool,
     /// Prefix for the agent's stderr lines in the server log.
     pub log_label: &'static str,
+    /// The scope it runs in; a helper without one runs in the server's.
+    pub agent: Option<Agent<'a>>,
 }
 
 pub struct AcpClient {
@@ -123,29 +126,15 @@ pub struct AcpClient {
 
 impl AcpClient {
     /// Starts the agent; inbound traffic arrives on the returned channel until it exits.
-    pub fn spawn(
-        command: &str,
-        args: &[String],
-        cwd: &Path,
-    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<Inbound>), AcpError> {
-        Self::spawn_with(&Spawn {
-            command,
-            args,
-            cwd,
-            env: Vec::new(),
-            env_remove: Vec::new(),
-            clean_env: false,
-            watch: None,
-            jsonrpc_member: true,
-            log_label: "acp agent",
-        })
-    }
-
-    pub fn spawn_with(
+    pub async fn spawn_with(
         spec: &Spawn<'_>,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<Inbound>), AcpError> {
-        let mut command = Command::new(spec.command);
-        command.args(spec.args).current_dir(spec.cwd);
+        let launch = match &spec.agent {
+            Some(agent) => agent_scope::wrap(agent, spec.command, spec.args, &spec.env).await,
+            None => agent_scope::as_it_is(spec.command, spec.args),
+        };
+        let mut command = Command::new(&launch.command);
+        command.args(&launch.args).current_dir(spec.cwd);
         if spec.clean_env {
             command.env_clear();
         }
@@ -158,7 +147,7 @@ impl AcpClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = GroupChild::spawn(&mut command).map_err(AcpError::Spawn)?;
+        let mut child = GroupChild::spawn_in(&mut command, launch.unit).map_err(AcpError::Spawn)?;
         let stdin = child.inner().stdin.take().ok_or(AcpError::Closed)?;
         let stdout = child.inner().stdout.take().ok_or(AcpError::Closed)?;
         let refused_access = Arc::new(AtomicBool::new(false));

@@ -363,7 +363,8 @@ impl AcpTurn {
         if self.subagents.profile.is_none() {
             return Vec::new();
         }
-        let Some(mut subagent) = self.subagents.by_task.shift_remove(task_id) else {
+        let taken = self.subagents.by_task.shift_remove_full(task_id);
+        let Some((index, _, mut subagent)) = taken else {
             return Vec::new();
         };
         let mut events = Vec::new();
@@ -379,7 +380,8 @@ impl AcpTurn {
         } else {
             subagent.follow.start();
         }
-        self.subagents.by_task.insert(task_id.to_owned(), subagent);
+        let children = &mut self.subagents.by_task;
+        children.shift_insert(index, task_id.to_owned(), subagent);
         events
     }
 
@@ -407,7 +409,7 @@ impl AcpTurn {
             } else {
                 &mut self.subagents.idle
             };
-            let Some(mut child) = children.remove(&id) else {
+            let Some((index, _, mut child)) = children.shift_remove_full(&id) else {
                 continue;
             };
             let trailing = child.follow.trailing;
@@ -442,7 +444,7 @@ impl AcpTurn {
             } else {
                 &mut self.subagents.idle
             };
-            children.insert(id, child);
+            children.shift_insert(index, id, child);
         }
         (events, moved)
     }
@@ -510,7 +512,7 @@ impl AcpTurn {
             }
         }
         for id in idle.into_iter().filter(|id| at_work.contains(id)) {
-            let child = self.subagents.idle.remove(&id);
+            let child = self.subagents.idle.shift_remove(&id);
             let Some(mut child) = child.or_else(|| self.subagents.by_task.shift_remove(&id)) else {
                 continue;
             };

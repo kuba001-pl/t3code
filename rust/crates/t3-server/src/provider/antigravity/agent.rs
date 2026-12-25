@@ -16,6 +16,7 @@ use super::install::Lease;
 use super::profile::{self, Authorization, Env, Profile};
 use super::runtime::Instance;
 use super::{card, profile_mcp, session_files};
+use crate::agent_scope::{self, Agent};
 
 /// `startupRequestTimeout`.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
@@ -180,7 +181,12 @@ impl Instance {
             watch: Some(watch(on_link)),
             jsonrpc_member: true,
             log_label: "antigravity",
+            agent: Some(Agent {
+                thread_id: launch.env.and_then(agent_scope::thread_in),
+                ..Agent::named("acp")
+            }),
         })
+        .await
         .map_err(|error| StartError::Acp { method: "", error })?;
         Ok(Launched {
             client,

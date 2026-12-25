@@ -380,7 +380,7 @@ async fn consume_codex(instance: &Value, request_id: &str) -> Result<&'static st
     let launch = codex_launch::launch(instance);
     let ask = async {
         let cwd = std::env::current_dir().ok()?;
-        let (client, _inbound) = launch.spawn(&cwd, "codex reset").await.ok()?;
+        let (client, _inbound) = launch.spawn(&cwd, "codex reset", None).await.ok()?;
         let answer = async {
             super::status_codex::initialize(&client).await.ok()?;
             client

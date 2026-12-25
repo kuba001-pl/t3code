@@ -428,8 +428,9 @@ impl<'a> View<'a> {
         else {
             return;
         };
+        let root = self.root;
         for session in self.known() {
-            if self.child(&session).parent.as_deref() == Some(self.root) {
+            if self.child(&session).parent.as_deref() == Some(root) {
                 self.sync_child(&session, &live_id);
             }
         }

@@ -262,7 +262,7 @@ async fn probe_muse_fields(instance: &Value, cwd: &Path) -> Value {
         return fields(true, version.as_deref(), "error", Some(message));
     }
     let catalog = tokio::time::timeout(CATALOG_TIMEOUT, async {
-        let host = muse_rpc::MuseHost::start(&binary, &muse_rpc::read_only_args(), cwd, &env, true)
+        let host = muse_rpc::MuseHost::start(&binary, &muse_rpc::read_only_args(), cwd, &env, true, None)
             .await
             .ok()?;
         let listed = host.client.request("model/list", json!({})).await.ok();
