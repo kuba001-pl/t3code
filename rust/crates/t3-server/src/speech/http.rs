@@ -219,11 +219,11 @@ async fn status(State(state): State<SharedState>, headers: HeaderMap) -> Respons
 
 async fn models(
     State(state): State<SharedState>,
-    Query(query): Query<HashMap<String, String>>,
+    Query(query): Query<Vec<(String, String)>>,
     headers: HeaderMap,
 ) -> Response {
     let answer = async {
-        let benchmarks = || match query.get("benchmarks").map(String::as_str) {
+        let benchmarks = || match once(&query, "benchmarks")? {
             None => Some(false),
             Some("1") => Some(true),
             Some(_) => None,
@@ -234,6 +234,13 @@ async fn models(
         ))
     };
     respond(answer.await)
+}
+
+/// A parameter that may be missing, but not given twice.
+fn once<'a>(query: &'a [(String, String)], name: &str) -> Option<Option<&'a str>> {
+    let mut given = query.iter().filter(|(key, _)| key == name);
+    let first = given.next().map(|(_, value)| value.as_str());
+    given.next().is_none().then_some(first)
 }
 
 fn model_list(state: &SharedState, session: &Session, benchmarks: bool) -> Vec<Value> {
@@ -251,7 +258,9 @@ async fn prepare_model(State(state): State<SharedState>, headers: HeaderMap) -> 
     let answer = async {
         admit(&state, &headers, OPERATE, || Some(())).await?;
         let prepared = state.speech.service.prepare(&state.host.settings).await;
-        prepared.map(|()| no_content()).map_err(refuse)
+        prepared
+            .map(|()| StatusCode::OK.into_response())
+            .map_err(refuse)
     };
     respond(answer.await)
 }
@@ -388,14 +397,16 @@ async fn transcribe(State(state): State<SharedState>, request: Request) -> Respo
 async fn transcribe_in_cloud(
     State(state): State<SharedState>,
     Path(provider): Path<String>,
-    Query(query): Query<HashMap<String, String>>,
+    Query(query): Query<Vec<(String, String)>>,
     request: Request,
 ) -> Response {
     let answer = async {
-        let model = query.get("model");
+        let model = once(&query, "model");
         let provider = Provider::parse(&provider);
-        let check = || provider.is_some() && model.is_none_or(|model| is_model_id(model));
+        let check =
+            || provider.is_some() && model.is_some_and(|model| model.is_none_or(is_model_id));
         let body = admit_audio(&state, request, check).await?;
+        let model = model.flatten();
         let provider = provider.ok_or_else(schema_error)?;
         let (options, encoding, audio) =
             split_request(&body).ok_or_else(|| request_invalid("invalid_audio"))?;
@@ -403,7 +414,7 @@ async fn transcribe_in_cloud(
         let text = state
             .speech
             .cloud
-            .transcribe(provider, samples, &options, model.map(String::as_str))
+            .transcribe(provider, samples, &options, model)
             .await
             .map_err(|error| match error {
                 TranscribeError::InvalidAudio => request_invalid("invalid_audio"),
