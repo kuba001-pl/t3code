@@ -574,9 +574,35 @@ pub(in super::super) async fn open(
         let id = session_id(&setup)?;
         match opening.resume.as_deref() {
             Some(old) if opening.relaunch && old != id => {
-                let resumed = agent
-                    .session(&instance, flavor, &opening, Some(old))
-                    .await?;
+                let resumed = agent.session(&instance, flavor, &opening, Some(old)).await;
+                let resumed = match resumed {
+                    Ok(resumed) => resumed,
+                    // The run goes on in a fresh session (`recoverLostNativeSession`).
+                    Err((
+                        client,
+                        error @ (StartError::Exited(_)
+                        | StartError::Acp {
+                            error: AcpError::Rpc { .. } | AcpError::Closed,
+                            ..
+                        }),
+                    )) => {
+                        let ended = !matches!(
+                            &error,
+                            StartError::Acp {
+                                error: AcpError::Rpc { .. },
+                                ..
+                            }
+                        );
+                        let reason = describe(client.as_deref(), error).await;
+                        eprintln!("provider: agy no longer has session {old}: {reason}");
+                        if ended {
+                            agent = start(&instance, flavor, &opening).await?;
+                        }
+                        let setup = agent.session(&instance, flavor, &opening, None).await?;
+                        return Ok((agent, session_id(&setup)?, setup, false));
+                    }
+                    Err(error) => return Err(error),
+                };
                 if let (Value::Object(setup), Value::Object(resumed)) = (&mut setup, resumed) {
                     setup.extend(resumed);
                 }

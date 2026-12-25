@@ -215,6 +215,15 @@ async fn on_pull_request(
             reply(super::pr_diff::diff_file_contents(state, reference, payload).await)
         }
         "pullRequests.reviewGuide" => reply(super::review_guide::get(state, reference).await),
-        _ => reply(super::review_guide::generate(state, reference).await),
+        _ => {
+            // Only the MCP tool tells a started run from one that was already running.
+            let answer = super::review_guide::generate(state, reference).await;
+            reply(answer.map(|mut answer| {
+                if let Value::Object(fields) = &mut answer {
+                    fields.remove("started");
+                }
+                answer
+            }))
+        }
     }
 }

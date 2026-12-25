@@ -1890,7 +1890,7 @@ impl Providers {
         }
 
         // ACP agents cannot truncate: a rollback left a fresh session the summary must refill.
-        let handoffs = match self
+        let mut handoffs = match self
             .prepare_handoffs(&start, &session.native_id(), false, false)
             .await
         {
@@ -1988,7 +1988,17 @@ impl Providers {
                 )
                 .await
             {
-                Some(replacement) => session = replacement,
+                Some(replacement) => {
+                    session = replacement;
+                    if started.provider_thread["nativeThreadRef"]["nativeId"]
+                        != session.native_id().as_str()
+                    {
+                        self.write_each(handoffs.unsent(&start, run_id)).await?;
+                        handoffs = self
+                            .recover_lost_session(&mut start, &mut started, &session.native_id())
+                            .await?;
+                    }
+                }
                 None => {
                     self.write_each(handoffs.unsent(&start, run_id)).await?;
                     self.fail_relaunched_turn(&started, dead).await;
@@ -2342,6 +2352,64 @@ impl Providers {
         }
     }
 
+    /// `recoverLostNativeSession`: the agent died between turns and its replacement no longer has
+    /// the thread's session, so this run goes on in the fresh one with the conversation retold.
+    async fn recover_lost_session(
+        self: &Arc<Self>,
+        start: &mut RunStartContext,
+        started: &mut Started,
+        native_id: &str,
+    ) -> Result<handoffs::Handoffs, ProviderError> {
+        start.recover = true;
+        start.provider_thread["nativeThreadRef"] = Value::Null;
+        let handoffs = self
+            .prepare_handoffs(start, native_id, false, false)
+            .await?;
+        let thread = &mut started.provider_thread;
+        thread["nativeMetadata"] = json!({"itemIdentityVersion": 2});
+        thread["nativeThreadRef"] = json!(
+            {"driver": started.driver, "nativeId": native_id, "strength": "strong"});
+        thread["nativeConversationHeadRef"] = Value::Null;
+        thread["contextUsage"] = handoffs.context_usage.clone();
+        thread["updatedAt"] = json!(now_iso());
+        *thread = canonical_provider_thread(thread.take());
+        started.attempt["nativeThreadId"] = json!(native_id);
+        let mut events = vec![
+            started
+                .tag(Event::new(
+                    &started.thread_id,
+                    "provider-thread.updated",
+                    &now_iso(),
+                    started.provider_thread.clone(),
+                ))
+                .driver(Some(&started.driver)),
+            started
+                .tag(Event::new(
+                    &started.thread_id,
+                    "run-attempt.updated",
+                    &now_iso(),
+                    started.attempt.clone(),
+                ))
+                .driver(Some(&started.driver)),
+        ];
+        if let Some(item) = &handoffs.recovery_item {
+            let item = Event::new(
+                &started.thread_id,
+                "turn-item.updated",
+                &now_iso(),
+                item.clone(),
+            );
+            events.insert(0, started.tag(item).driver(Some(&started.driver)));
+        }
+        self.engine
+            .write(events, Vec::new())
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        self.write_each(handoffs.marked(start, &started.run_id, "pending"))
+            .await?;
+        Ok(handoffs)
+    }
+
     /// Writes each event on its own, as Node persists handoffs.
     async fn write_each(&self, events: Vec<Event>) -> Result<(), ProviderError> {
         for event in events {
@@ -2605,20 +2673,29 @@ impl Providers {
                 antigravity::live::open(instance, &mut flavor, opening).await?
             }
             _ => {
-                open_agent(
-                    &start.cwd,
-                    &start.workspace.extra_roots,
-                    &flavor,
-                    &context,
-                    env,
-                    resume,
-                    if relaunch {
-                        Reopening::Relaunch
-                    } else {
-                        Reopening::Turn
-                    },
-                )
-                .await?
+                let reopening = if relaunch {
+                    Reopening::Relaunch
+                } else {
+                    Reopening::Turn
+                };
+                let open = |env, resume| {
+                    open_agent(
+                        &start.cwd,
+                        &start.workspace.extra_roots,
+                        &flavor,
+                        &context,
+                        env,
+                        resume,
+                        reopening,
+                    )
+                };
+                match open(env.clone(), resume).await {
+                    Err(ProviderError::ResumeLost(reason)) if relaunch => {
+                        eprintln!("provider: the replaced {driver} agent did not start: {reason}");
+                        open(env, None).await?
+                    }
+                    opened => opened?,
+                }
             }
         };
         let Opened {
@@ -4983,9 +5060,15 @@ async fn open_agent(
         })
         .await
     };
+    // A replacement that cannot take the thread's session over goes on in a fresh one.
+    let may_lose = reopening == Reopening::Relaunch && resume.is_some();
     // What an agent that dies or wants a sign-in while its session opens fails it with.
     let opened = async |client: &AcpClient, result: Result<Value, acp::AcpError>| match result {
         Ok(value) => Ok(value),
+        Err(acp::AcpError::Closed) if may_lose => Err(ProviderError::ResumeLost(format!(
+            "the {}",
+            client.exit_reason().await
+        ))),
         Err(acp::AcpError::Closed) => Err(ProviderError::Known(format!(
             "The provider session could not be opened: the {}",
             client.exit_reason().await
@@ -5090,12 +5173,37 @@ async fn open_agent(
                                 &extra_directories(&initialize),
                             ),
                         )
-                        .await?;
-                    let mut setup = result;
-                    if let (Value::Object(setup), Value::Object(loaded)) = (&mut setup, loaded) {
-                        setup.extend(loaded);
+                        .await;
+                    let loaded = match loaded {
+                        Err(error @ acp::AcpError::Rpc { .. }) if may_lose => {
+                            eprintln!("provider: the agent no longer has session {old}: {error}");
+                            None
+                        }
+                        loaded if may_lose => Some(opened(&client, loaded).await?),
+                        loaded => Some(loaded?),
+                    };
+                    if let Some(loaded) = loaded {
+                        let mut setup = result;
+                        if let (Value::Object(setup), Value::Object(loaded)) = (&mut setup, loaded)
+                        {
+                            setup.extend(loaded);
+                        }
+                        (old, setup)
+                    } else {
+                        let params = flavor.session_params(
+                            json!({"cwd": cwd}),
+                            servers.clone(),
+                            &extra_directories(&initialize),
+                        );
+                        let answer =
+                            signed_in_request(&client, flavor, &initialize, "session/new", params)
+                                .await;
+                        let fresh = opened(&client, answer).await?;
+                        let id = str_field(&fresh, "sessionId")
+                            .ok_or_else(|| failed("session/new returned no sessionId"))?
+                            .to_owned();
+                        (id, fresh)
                     }
-                    (old, setup)
                 }
                 (None, _) => (native_id, result),
             }

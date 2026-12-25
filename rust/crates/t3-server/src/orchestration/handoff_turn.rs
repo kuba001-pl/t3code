@@ -471,6 +471,25 @@ pub fn switch_history(
     )
 }
 
+/// The rows an imported thread had before its first run, while no `/clear` cut them off
+/// (`legacyImportItems`).
+pub fn legacy_import_items(
+    connection: &Connection,
+    thread: &Value,
+    context_boundary: i64,
+) -> rusqlite::Result<Vec<Value>> {
+    if str_field(thread, "historyOrigin") != Some("v1_import") || context_boundary != 0 {
+        return Ok(Vec::new());
+    }
+    payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items
+         WHERE thread_id = ?1 AND run_id IS NULL
+         ORDER BY +ordinal ASC, turn_item_id ASC",
+        [str_field(thread, "id").unwrap_or_default()],
+    )
+}
+
 /// `IdAllocator.contextHandoff`.
 pub fn handoff_id(thread_id: &str, from_instance: &str, to_instance: &str) -> String {
     format!(

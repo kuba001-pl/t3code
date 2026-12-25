@@ -1887,6 +1887,39 @@ pub fn decide_message_dispatch(
             provider_thread["firstRunOrdinal"] = json!(ordinal);
         }
     }
+    let legacy = if fresh || merge.is_some() || !provider_thread["nativeThreadRef"].is_null() {
+        None
+    } else {
+        let records = super::handoff_turn::Records::load(connection, thread_id).map_err(sql)?;
+        let imported = super::handoff_turn::legacy_import_items(
+            connection,
+            &thread,
+            records.context_boundary(),
+        )
+        .map_err(sql)?;
+        let has_completed = records
+            .runs
+            .iter()
+            .any(|run| str_field(run, "status") == Some("completed"));
+        (!has_completed && !imported.is_empty()).then(|| {
+            super::handoff::prepare_legacy_import(
+                thread_id,
+                &ids::run(thread_id, ordinal),
+                &provider_thread_id,
+                &instance_id,
+                &imported,
+                &now,
+            )
+        })
+    };
+    if let Some(legacy) = &legacy {
+        let mut handoff_ids = provider_thread["handoffIds"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        handoff_ids.push(legacy["id"].clone());
+        provider_thread["handoffIds"] = json!(handoff_ids);
+    }
     let driver = str_field(&provider_thread, "driver").map(str::to_owned);
     let creation_source = enum_text(&command.creation_source).unwrap_or_else(|| "web".into());
     let start = RunStart {
@@ -1927,11 +1960,21 @@ pub fn decide_message_dispatch(
     if let Some(merge) = &merge {
         events.extend(merge.events(thread_id, &run, &instance_id, &now));
     }
+    if let Some(legacy) = &legacy {
+        events.push(
+            Event::new(thread_id, "context-handoff.updated", &now, legacy.clone())
+                .run(Some(&run))
+                .instance(Some(&instance_id)),
+        );
+    }
     let mut run_events = start.events(None);
-    if let Some(merge) = &merge
+    if let Some(handoff) = merge
+        .as_ref()
+        .map(|merge| &merge.handoff)
+        .or(legacy.as_ref())
         && let Some(created) = run_events.iter_mut().find(|e| e.kind == "run.created")
     {
-        created.payload["contextHandoffId"] = merge.handoff["id"].clone();
+        created.payload["contextHandoffId"] = handoff["id"].clone();
     }
     if let Some(created) = run_events.iter_mut().find(|e| e.kind == "run.created") {
         stamp_run(connection, command, &creation_source, &mut created.payload)?;

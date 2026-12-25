@@ -43,13 +43,21 @@ pub(super) struct Shells {
     idle_thread: Option<Value>,
     /// How often the list changed.
     changes: u64,
+    /// The worker died under a turn. The list stays as that turn ended with it, so the session's
+    /// release tells the agent what it lost.
+    cut: bool,
 }
 
 impl Shells {
     /// `withBackgroundShells`.
     fn pending(&self) -> Value {
+        self.pending_without(None)
+    }
+
+    fn pending_without(&self, run_id: Option<&str>) -> Value {
         self.running
             .iter()
+            .filter(|shell| run_id != Some(shell.run_id.as_str()))
             .map(|shell| {
                 let mut task =
                     json!({"taskId": shell.id, "kind": "command", "command": shell.command});
@@ -105,6 +113,20 @@ fn detail(command: &str, exit_code: Option<i64>, output_path: Option<&str>) -> S
 impl CursorSession {
     pub(super) fn pending_shells(&self) -> Value {
         lock(&self.shells).pending()
+    }
+
+    /// The list as a turn starts, and as it is by then when the run already started a shell.
+    pub(super) fn opening_shells(&self, run_id: &str) -> (Value, Option<Value>) {
+        let shells = lock(&self.shells);
+        let has_own = shells.running.iter().any(|shell| shell.run_id == run_id);
+        (
+            shells.pending_without(Some(run_id)),
+            has_own.then(|| shells.pending()),
+        )
+    }
+
+    pub(super) fn cut_shells(&self) {
+        lock(&self.shells).cut = true;
     }
 
     pub(super) fn runs_shells(&self) -> bool {
@@ -236,6 +258,11 @@ impl CursorSession {
         providers.continuations.offer(offer);
     }
 
+    /// `stopBackgroundShells`: what discarded runs left running must not wake the thread.
+    pub(super) fn discard_shells(&self, live: &Arc<LiveAgent>) {
+        stop_shells(live, lock(&self.shells).drop_wakes());
+    }
+
     /// `stopBackgroundShells` as the session closes, which waits until the worker did.
     pub(super) async fn end_shells(&self, live: &Arc<LiveAgent>) {
         let ids = lock(&self.shells).drop_wakes();
@@ -269,6 +296,9 @@ pub(super) fn follow(
         let (Some(providers), Some(session)) = (providers.upgrade(), session.upgrade()) else {
             return;
         };
+        if lock(&session.active).is_some() || lock(&session.shells).cut {
+            return;
+        }
         while !session.gone.load(Ordering::SeqCst) {
             {
                 let mut shells = lock(&session.shells);

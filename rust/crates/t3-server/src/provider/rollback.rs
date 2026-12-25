@@ -275,15 +275,19 @@ impl Providers {
             let snapshot = Box::pin(super::opencode::rollback_thread(self, &target)).await?;
             return Ok((Vec::new(), snapshot));
         }
-        if driver == "cursor" {
-            return Err(failed(format!(
-                "Rewinding a {driver} conversation is not supported by this server yet"
-            )));
-        }
         let instance_id = str_field(provider_thread, "providerInstanceId").unwrap_or_default();
         let provider_session_id = str_field(provider_thread, "providerSessionId")
             .map(str::to_owned)
             .unwrap_or_else(|| ids::provider_session(instance_id, target.thread_id));
+        if driver == "cursor" {
+            return Box::pin(super::cursor::rollback_thread(
+                self,
+                &target,
+                target.opening(instance_id),
+                &provider_session_id,
+            ))
+            .await;
+        }
         if driver == "pi" {
             return Box::pin(super::pi::rollback_thread(
                 self,

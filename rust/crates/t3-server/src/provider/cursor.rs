@@ -1354,6 +1354,7 @@ pub(crate) async fn start_turn(
         compacted,
     );
     let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+    let (shells, started_shells) = session.opening_shells(run_id);
     *lock(&session.active) = Some(Arc::new(ActiveTurn {
         provider_turn_id: turn.provider_turn_id().to_owned(),
         run_id: run_id.to_owned(),
@@ -1363,8 +1364,11 @@ pub(crate) async fn start_turn(
     let mut opening = vec![turn.running_turn_event()];
     opening.push(turn.thread_event(
         json!({"providerSessionId": provider_session_id, "status": "active"}),
-        session.pending_shells(),
+        shells,
     ));
+    if let Some(shells) = started_shells {
+        opening.push(turn.thread_event(json!({}), shells));
+    }
     if !notice_servers.is_empty() {
         opening.extend(turn.notice(&blocked_notice(&notice_servers)));
     }
@@ -1384,6 +1388,140 @@ pub(crate) async fn start_turn(
         generation,
     ));
     Ok(())
+}
+
+/// `rollbackThread`: Cursor rewinds its agent to the end of the kept run; with no run kept, a new
+/// agent takes the thread over.
+pub(super) async fn rollback_thread(
+    providers: &Arc<Providers>,
+    target: &super::rollback::RollbackTarget<'_>,
+    start: RunStartContext,
+    provider_session_id: &str,
+) -> Result<(Vec<Event>, Value), ProviderError> {
+    let live_session = providers
+        .cursor
+        .get(provider_session_id)
+        .await
+        .filter(|session| !session.gone.load(Ordering::SeqCst));
+    let mut events = Vec::new();
+    let session = match live_session {
+        Some(session) => session,
+        None => {
+            let session = new_session(&start, provider_session_id);
+            if let Some((credential, _)) = &start.prepare_mcp(providers, true).await {
+                *lock(&session.mcp) = Some(providers.mcp.hold(credential));
+            }
+            providers
+                .cursor
+                .by_session
+                .lock()
+                .await
+                .insert(provider_session_id.to_owned(), session.clone());
+            events = session_events(
+                target.thread_id,
+                DRIVER,
+                start.instance_id(),
+                &canonical_session(session.reported_payload()),
+                true,
+            );
+            session
+        }
+    };
+    let generation = session.turns.fetch_add(1, Ordering::SeqCst) + 1;
+    let rewound = if target.rewind {
+        rewind(providers, target, &start, &session).await
+    } else {
+        Ok(target.provider_thread.clone())
+    };
+    schedule_idle_stop(
+        providers.clone(),
+        session,
+        provider_session_id.to_owned(),
+        generation,
+    );
+    Ok((events, rewound?))
+}
+
+async fn rewind(
+    providers: &Arc<Providers>,
+    target: &super::rollback::RollbackTarget<'_>,
+    start: &RunStartContext,
+    session: &Arc<CursorSession>,
+) -> Result<Value, ProviderError> {
+    let provider_thread = target.provider_thread;
+    let provider_thread_id = str_field(provider_thread, "id").unwrap_or_default();
+    if let Some(active) = lock(&session.active).as_ref() {
+        return Err(failed(format!(
+            "Cannot roll back Grok Build provider thread {provider_thread_id} while turn {} is active.",
+            active.provider_turn_id
+        )));
+    }
+    let store_cwd = provider_thread["nativeMetadata"]["cursorStoreCwd"].as_str();
+    let native = provider_thread["nativeThreadRef"]["nativeId"].as_str();
+    // The kept turns may predate a compaction, so the instructions are sent again.
+    let forget = |live: &Arc<LiveAgent>| {
+        *lock(&session.told) = Some(Told::forgotten(&live.agent_id));
+        *lock(&session.interrupted) = None;
+        *lock(&session.resumed) = None;
+        session.discard_shells(live);
+    };
+    let mut snapshot = provider_thread.clone();
+    snapshot["providerSessionId"] = json!(session.provider_session_id);
+    let mut unreported = Vec::new();
+    if let Some(turn) = target.target_turn {
+        let kept_run = turn["nativeTurnRef"]["nativeId"].as_str().ok_or_else(|| {
+            failed(format!(
+                "Provider turn {} has no Grok Build run id.",
+                str_field(turn, "id").unwrap_or_default()
+            ))
+        })?;
+        let live = open_agent(
+            providers,
+            session,
+            start,
+            native,
+            store_cwd.map(str::to_owned),
+            false,
+            &mut unreported,
+        )
+        .await
+        .map_err(failed)?;
+        live.request(
+            json!({"type": "rewindAfterRun", "runId": kept_run}),
+            "agent.rewind",
+        )
+        .await
+        .map_err(|error| failed(error.detailed_message()))?;
+        forget(&live);
+        close_agent(&providers.cursor.pool, &live).await;
+        lock(&session.live).take();
+    } else {
+        // The first run starts without a checkpoint, so there is nothing to rewind onto.
+        let live = open_agent(
+            providers,
+            session,
+            start,
+            None,
+            None,
+            false,
+            &mut unreported,
+        )
+        .await
+        .map_err(failed)?;
+        forget(&live);
+        snapshot["nativeThreadRef"] =
+            json!({"driver": DRIVER, "nativeId": live.agent_id, "strength": "strong"});
+        snapshot["nativeConversationHeadRef"] = Value::Null;
+        let mut metadata = provider_thread["nativeMetadata"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        metadata.insert("cursorStoreCwd".into(), json!(live.store_cwd));
+        snapshot["nativeMetadata"] = Value::Object(metadata);
+    }
+    snapshot["status"] = json!("idle");
+    snapshot["updatedAt"] = json!(now_iso());
+    Ok(snapshot)
 }
 
 fn schedule_idle_stop(
@@ -1647,6 +1785,9 @@ async fn run_turn(
         });
     }
     // A restart starts the next turn as soon as this one is recorded ended.
+    if !agent.is_alive() {
+        session.cut_shells();
+    }
     *lock(&session.active) = None;
     let restarted = superseded(&engine, &started).await;
     writer.emit(if restarted {
