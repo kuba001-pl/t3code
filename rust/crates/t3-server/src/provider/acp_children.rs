@@ -751,8 +751,10 @@ mod tests {
     use super::*;
 
     fn announced(raw: &Value, kind: &str) -> Value {
-        json!({"sessionId": "root", "update":
-            {"sessionUpdate": UNKNOWN, "originalSessionUpdate": kind, "raw": raw}})
+        let mut update = raw.clone();
+        update["sessionUpdate"] = json!(kind);
+        crate::provider::acp_v2::update(&mut update);
+        json!({"sessionId": "root", "update": update})
     }
 
     #[test]

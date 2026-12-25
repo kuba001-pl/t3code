@@ -1,7 +1,6 @@
 //! Where a resumed Claude session picks up (`claudeResumeSessionAt`), read from its transcript the
 //! way the Agent SDK's `getSessionMessages` does.
 
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -16,6 +15,20 @@ pub(super) const RESUME_PROMPT: &str = "Continue from where you left off.";
 const STOPPED: &str = "[Request interrupted by user]";
 const STOPPED_TOOL: &str = "[Request interrupted by user for tool use]";
 const REFUSED_TOOL: &str = "The user doesn't want to proceed with this tool use.";
+
+/// How the rows begin that Claude writes for a request or call that was cut off.
+const CUT_OFF: [&str; 10] = [
+    "[Request interrupted by user]",
+    "[Request interrupted: the session ended before this agent finished. Nobody asked it to stop.]",
+    "[Agent call interrupted: the process running this conversation stopped before this agent finished, so it returned no result. Nobody asked it to stop.]",
+    "[Request interrupted by user for tool use]",
+    "[Tool call did not complete: the turn was ended to deliver the message that follows. Nothing refused it; re-run it if still needed.]",
+    "[Tool call interrupted: the session ended before this call's result was recorded, so its outcome is unknown. Check whether it took effect before relying on it or running it again.]",
+    "[Tool call result not in this copy: this session was copied from another session before that session recorded this call's result. The call may have finished there, may still be running there, or may never have run. Check whether it took effect before relying on it or running it again.]",
+    "The user doesn't want to take this action right now. STOP what you are doing and wait for the user to tell you how to proceed.",
+    "[Tool call skipped: the turn was stopped before this call ran, by the check whose denial is on another call in this batch. Nothing refused this call and it had no effects; re-run it if still needed.]",
+    "[Tool call skipped: the turn ended to deliver the message that follows before this call ran. Nothing refused it; re-run it if still needed.]",
+];
 
 /// How Claude has to be launched to continue a turn the user stopped.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -170,11 +183,20 @@ fn session_messages(entries: &[Value]) -> Vec<Message<'_>> {
             next = "prompt";
         }
     }
+    let mut known: HashSet<&str> = chain
+        .iter()
+        .chain(&trailing)
+        .map(|entry| uuid(entry))
+        .collect();
     chain
         .into_iter()
         .zip(read)
         .chain(trailing.into_iter().map(|entry| (entry, true)))
-        .filter_map(|(entry, read)| message(entry, read))
+        .filter_map(|(entry, read)| {
+            let message = message(entry, read)?;
+            // A steer that is also there as a message of its own counts once.
+            (message.uuid == uuid(entry) || known.insert(message.uuid)).then_some(message)
+        })
         .collect()
 }
 
@@ -183,27 +205,30 @@ fn is_stop(entry: &Value) -> bool {
     if entry["type"] != "user" {
         return false;
     }
-    let cut = |text: &str| {
-        [
-            "[Request interrupted",
-            "[Agent call interrupted",
-            "[Tool call did not complete",
-            "[Tool call interrupted",
-            "[Tool call result not in this copy",
-        ]
-        .iter()
-        .any(|start| text.starts_with(start))
-    };
+    let cut = |text: &str| CUT_OFF.iter().any(|start| text.starts_with(start));
     match &entry["message"]["content"] {
         Value::String(text) => cut(text),
         Value::Array(blocks) => {
             !blocks.is_empty()
-                && blocks
-                    .iter()
-                    .all(|block| block["type"] == "text" && block["text"].as_str().is_some_and(cut))
+                && blocks.iter().all(|block| {
+                    let text = match block["type"].as_str() {
+                        Some("text") => &block["text"],
+                        Some("tool_result") if block["is_error"] == true => &block["content"],
+                        _ => return false,
+                    };
+                    text.as_str().is_some_and(cut)
+                })
         }
         _ => false,
     }
+}
+
+/// Hidden rows that somebody else wrote to the agent are messages all the same.
+fn is_shown_meta(entry: &Value) -> bool {
+    matches!(
+        entry["origin"]["kind"].as_str(),
+        Some("channel" | "observer" | "observer-activity" | "slack-ping" | "voice-call" | "peer")
+    )
 }
 
 fn message(entry: &Value, read: bool) -> Option<Message<'_>> {
@@ -216,7 +241,7 @@ fn message(entry: &Value, read: bool) -> Option<Message<'_>> {
         let prompt = &attachment["prompt"];
         if !read
             || attachment["type"] != "queued_command"
-            || attachment["isMeta"] == true
+            || (attachment["isMeta"] == true && !is_shown_meta(attachment))
             || !(prompt.is_string() || prompt.is_array())
         {
             return None;
@@ -232,7 +257,7 @@ fn message(entry: &Value, read: bool) -> Option<Message<'_>> {
     let kind = entry["type"]
         .as_str()
         .filter(|kind| matches!(*kind, "user" | "assistant"))?;
-    if entry["isMeta"] == true {
+    if entry["isMeta"] == true && !is_shown_meta(entry) {
         return None;
     }
     Some(Message {
@@ -249,108 +274,187 @@ fn trailing_steers<'a>(entries: &[&'a Value], chain: &[&'a Value]) -> Vec<&'a Va
     let Some(leaf) = chain.last() else {
         return Vec::new();
     };
-    let known: HashSet<&str> = chain
-        .iter()
-        .filter_map(|entry| entry["uuid"].as_str())
-        .collect();
+    let known: HashSet<&str> = chain.iter().map(|entry| uuid(entry)).collect();
+    let by_uuid: HashMap<&str, &Value> =
+        entries.iter().map(|entry| (uuid(entry), *entry)).collect();
+    let parent = |entry: &Value| named(entry, "parentUuid").and_then(|id| by_uuid.get(id).copied());
+    let is_message = |entry: &Value| matches!(entry["type"].as_str(), Some("user" | "assistant"));
+    // What leads to a message outside the conversation belongs to that branch.
+    let mut aside = HashSet::new();
+    for entry in by_uuid.values().filter(|entry| {
+        is_message(entry)
+            && entry["isSidechain"] != true
+            && named(entry, "teamName").is_none()
+            && !known.contains(uuid(entry))
+    }) {
+        let mut above = parent(entry);
+        while let Some(entry) =
+            above.filter(|entry| !known.contains(uuid(entry)) && aside.insert(uuid(entry)))
+        {
+            above = parent(entry);
+        }
+    }
     let mut found = Vec::new();
     let mut next = vec![*leaf];
     let mut seen = HashSet::new();
-    while let Some(parent) = next.pop() {
-        if parent["type"] == "attachment"
-            && parent["attachment"]["type"] == "queued_command"
-            && !std::ptr::eq(parent, *leaf)
-        {
-            found.push(parent);
+    while let Some(entry) = next.pop() {
+        if !std::ptr::eq(entry, *leaf) {
+            if known.contains(uuid(entry)) || !seen.insert(uuid(entry)) {
+                continue;
+            }
+            if entry["type"] == "attachment"
+                && entry["attachment"]["type"] == "queued_command"
+                && !aside.contains(uuid(entry))
+            {
+                found.push(entry);
+            }
         }
-        let children = entries.iter().rev().filter(|entry| {
-            entry["parentUuid"] == parent["uuid"]
-                && !matches!(entry["type"].as_str(), Some("user" | "assistant"))
-                && entry["uuid"]
-                    .as_str()
-                    .is_some_and(|uuid| !known.contains(uuid) && seen.insert(uuid))
-        });
-        next.extend(children.copied().collect::<Vec<_>>());
+        let mut children: Vec<&Value> = entries
+            .iter()
+            .filter(|child| child["parentUuid"] == entry["uuid"] && !is_message(child))
+            .copied()
+            .collect();
+        children.sort_by_key(|child| child["timestamp"].as_str().unwrap_or_default());
+        next.extend(children.into_iter().rev());
     }
     found
+}
+
+/// The results in a transcript by the row of a call they answer.
+struct Results<'a> {
+    of_row: HashMap<&'a str, Vec<&'a Value>>,
+    /// The row with each call; `None` when two replies use one id.
+    owners: HashMap<&'a str, Option<&'a Value>>,
+}
+
+impl<'a> Results<'a> {
+    fn read(entries: &[&'a Value]) -> Self {
+        let mut owners: HashMap<&str, Option<&Value>> = HashMap::new();
+        for entry in entries.iter().filter(|entry| reply_id(entry).is_some()) {
+            for call in block_ids(entry, "tool_use", "id") {
+                let owner = owners.entry(call).or_insert(Some(entry));
+                *owner = owner
+                    .filter(|known| reply_id(known) == reply_id(entry))
+                    .map(|_| *entry);
+            }
+        }
+        let by_uuid: HashMap<&str, &Value> =
+            entries.iter().map(|entry| (uuid(entry), *entry)).collect();
+        let mut of_row: HashMap<&str, Vec<&Value>> = HashMap::new();
+        let results = entries
+            .iter()
+            .filter(|entry| reply_id(entry).is_none() && is_tool_result(entry));
+        for result in results {
+            let is_near = |row: &&Value| {
+                (row["isSidechain"] == true) == (result["isSidechain"] == true)
+                    && row["agentId"] == result["agentId"]
+            };
+            let named_row = result["sourceToolAssistantUUID"]
+                .as_str()
+                .and_then(|row| by_uuid.get(row).copied())
+                .filter(is_near);
+            let rows = result["parentUuid"]
+                .as_str()
+                .into_iter()
+                .chain(named_row.map(uuid))
+                .chain(
+                    block_ids(result, "tool_result", "tool_use_id")
+                        .into_iter()
+                        .filter_map(|call| owners.get(call).copied().flatten())
+                        .filter(is_near)
+                        .map(uuid),
+                );
+            for row in rows {
+                let known = of_row.entry(row).or_default();
+                if !known.iter().any(|known| std::ptr::eq(*known, *result)) {
+                    known.push(result);
+                }
+            }
+        }
+        Self { of_row, owners }
+    }
+}
+
+fn uuid(entry: &Value) -> &str {
+    entry["uuid"].as_str().unwrap_or_default()
+}
+
+fn reply_id(entry: &Value) -> Option<&str> {
+    entry["message"]["id"]
+        .as_str()
+        .filter(|_| entry["type"] == "assistant")
 }
 
 /// Claude writes the calls of one reply as siblings, so a walk up from the newest message misses
 /// all but one of them; they and their results go right after the reply's last known row.
 fn with_parallel_calls<'a>(entries: &[&'a Value], chain: Vec<&'a Value>) -> Vec<&'a Value> {
-    let uuid = |entry: &'a Value| entry["uuid"].as_str().unwrap_or_default();
     let mut known: HashSet<&str> = chain.iter().map(|entry| uuid(entry)).collect();
-    let replies = |rows: &[&'a Value]| {
-        let mut by_reply: HashMap<&'a str, Vec<&'a Value>> = HashMap::new();
-        for entry in rows.iter().filter(|entry| entry["type"] == "assistant") {
-            if let Some(id) = entry["message"]["id"].as_str() {
-                by_reply.entry(id).or_default().push(entry);
-            }
-        }
-        by_reply
-    };
-    let (all, shown) = (replies(entries), replies(&chain));
-    let mut answered: HashSet<&str> = chain
+    let answered: HashSet<&str> = chain
         .iter()
         .flat_map(|entry| block_ids(entry, "tool_result", "tool_use_id"))
         .collect();
+    let mut replies: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for entry in entries {
+        if let Some(id) = reply_id(entry) {
+            replies.entry(id).or_default().push(entry);
+        }
+    }
+    let last_rows: HashMap<&str, &str> = chain
+        .iter()
+        .filter_map(|entry| Some((reply_id(entry)?, uuid(entry))))
+        .collect();
+    let results = Results::read(entries);
+    let position: HashMap<&str, usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (uuid(entry), index))
+        .collect();
     let mut placed: HashMap<&str, Vec<&Value>> = HashMap::new();
-    for entry in &chain {
-        let Some(id) = entry["message"]["id"]
-            .as_str()
-            .filter(|_| entry["type"] == "assistant")
-        else {
-            continue;
-        };
-        let (Some(rows), Some(last)) = (all.get(id), shown.get(id).and_then(|rows| rows.last()))
-        else {
-            continue;
-        };
-        if placed.contains_key(uuid(last)) {
+    let mut done = HashSet::new();
+    for id in chain.iter().filter_map(|entry| reply_id(entry)) {
+        if !done.insert(id) {
             continue;
         }
+        let rows = &replies[id];
         let row_ids: HashSet<&str> = rows.iter().map(|row| uuid(row)).collect();
-        let calls: HashSet<&str> = rows
+        let mut calls: Vec<&Value> = rows
             .iter()
-            .flat_map(|row| block_ids(row, "tool_use", "id"))
-            .collect();
-        let missing = |entry: &&&'a Value| !known.contains(uuid(entry));
-        let mut calls_missed: Vec<&Value> = rows.iter().filter(missing).copied().collect();
-        let mut results: Vec<&Value> = Vec::new();
-        let candidates: Vec<&Value> = entries
-            .iter()
-            .filter(missing)
-            .filter(|entry| is_tool_result(entry))
+            .filter(|row| !known.contains(uuid(row)))
             .copied()
             .collect();
-        for result in &candidates {
-            if named(result, "parentUuid").is_some_and(|parent| row_ids.contains(parent)) {
-                answered.extend(block_ids(result, "tool_result", "tool_use_id"));
-                results.push(result);
-            }
-        }
-        for result in &candidates {
+        let mut seen = HashSet::new();
+        let (mut found, mut distant): (Vec<&Value>, Vec<&Value>) = rows
+            .iter()
+            .filter_map(|row| results.of_row.get(uuid(row)))
+            .flatten()
+            .filter(|result| !known.contains(uuid(result)) && seen.insert(uuid(result)))
+            .partition(|result| row_ids.contains(result["parentUuid"].as_str().unwrap_or("")));
+        distant.sort_by_key(|result| position.get(uuid(result)));
+        let mut now: HashSet<&str> = found
+            .iter()
+            .flat_map(|result| block_ids(result, "tool_result", "tool_use_id"))
+            .collect();
+        for result in distant {
             let ids = block_ids(result, "tool_result", "tool_use_id");
-            if !results.iter().any(|known| std::ptr::eq(*known, *result))
-                && ids
-                    .iter()
-                    .any(|id| calls.contains(id) && !answered.contains(id))
-            {
-                answered.extend(ids);
-                results.push(result);
+            let is_open = |call: &&str| {
+                let owner = results.owners.get(call).copied().flatten();
+                !answered.contains(call)
+                    && !now.contains(call)
+                    && owner.is_some_and(|row| row_ids.contains(uuid(row)))
+            };
+            if ids.iter().any(is_open) {
+                now.extend(ids);
+                found.push(result);
             }
         }
-        let by_time = |a: &&Value, b: &&Value| -> Ordering {
-            let at = |entry: &Value| entry["timestamp"].as_str().unwrap_or_default().to_owned();
-            at(a).cmp(&at(b))
-        };
-        calls_missed.sort_by(by_time);
-        results.sort_by(by_time);
-        calls_missed.extend(results);
-        known.extend(calls_missed.iter().map(|entry| uuid(entry)));
-        placed.insert(uuid(last), calls_missed);
+        let time = |entry: &&'a Value| entry["timestamp"].as_str().unwrap_or_default();
+        calls.sort_by_key(time);
+        found.sort_by_key(time);
+        calls.extend(found);
+        known.extend(calls.iter().map(|entry| uuid(entry)));
+        placed.insert(last_rows[id], calls);
     }
-    let mut whole = Vec::with_capacity(chain.len());
+    let mut whole = Vec::with_capacity(known.len());
     for entry in chain {
         whole.push(entry);
         whole.extend(placed.remove(uuid(entry)).unwrap_or_default());
@@ -429,5 +533,32 @@ mod tests {
             .as_deref(),
             Some("completed")
         );
+    }
+
+    /// p20-temp
+    #[test]
+    #[ignore]
+    fn p20_temp_like_the_sdk() {
+        let dir = Path::new("/tmp/claude-1000/p20-hist");
+        let sdk: serde_json::Map<String, Value> =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("sdk.json")).unwrap()).unwrap();
+        let mut bad = 0;
+        for (id, want) in &sdk {
+            let text = std::fs::read_to_string(dir.join("projects/-w").join(format!("{id}.jsonl")))
+                .unwrap();
+            let entries = parse_lines(&text);
+            let got: Vec<Value> = session_messages(&entries)
+                .iter()
+                .map(|m| json!(format!("{}:{}", m.kind, m.uuid)))
+                .collect();
+            if want.as_array() != Some(&got) {
+                bad += 1;
+                if bad <= 12 {
+                    println!("{id}\n  sdk  {want}\n  rust {}", json!(got));
+                }
+            }
+        }
+        println!("{bad} of {} differ", sdk.len());
+        assert_eq!(bad, 0);
     }
 }
