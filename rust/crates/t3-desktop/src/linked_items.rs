@@ -1179,8 +1179,7 @@ fn resolve(
             None => Err(tr!(
                 "Paste a full URL; this project's host has no known {changeRequest} URL.",
                 changeRequest = t("pull request")
-            )
-            .into()),
+            )),
         },
     )
 }

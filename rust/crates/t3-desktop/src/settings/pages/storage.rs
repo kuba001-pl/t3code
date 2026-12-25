@@ -295,7 +295,7 @@ fn retention(
         let focused = input.read(cx).focus_handle(cx).is_focused(window);
         if !focused && input.read(cx).value().as_ref() != days.to_string() {
             input.update(cx, |input, cx| {
-                input.set_value(days.to_string(), window, cx)
+                input.set_value(days.to_string(), window, cx);
             });
         }
         let step = |name: &'static str, by: i64, cx: &mut Context<SettingsView>| {

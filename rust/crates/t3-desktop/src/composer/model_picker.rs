@@ -98,7 +98,7 @@ enum Cell<'a> {
 }
 
 fn flag(model: &ServerProviderModel, name: &str) -> bool {
-    model.extra.get(name).and_then(|value| value.as_bool()) == Some(true)
+    model.extra.get(name).and_then(serde_json::Value::as_bool) == Some(true)
 }
 
 fn backend(model: &ServerProviderModel) -> Option<&str> {
@@ -307,8 +307,7 @@ impl Composer {
         self.picker.expanded = expanded;
         self.highlight_first(cx);
         // The server looks for newly released models (`refreshModelCatalog`).
-        self.session
-            .update(cx, |session, cx| session.refresh_model_catalog(cx));
+        self.session.update(cx, Session::refresh_model_catalog);
         cx.notify();
     }
 
@@ -326,7 +325,7 @@ impl Composer {
                     .position(|row| Some(&row.key) == current.as_ref())
             })
             .flatten()
-            .or_else(|| rows.iter().position(|row| row.can_pick()));
+            .or_else(|| rows.iter().position(Row::can_pick));
         let key = at.map(|at| rows[at].key.clone());
         self.picker.highlighted = key;
         self.picker.scroll.scroll_to_item(at.unwrap_or(0));
@@ -455,11 +454,7 @@ impl Composer {
     }
 
     /// The rail's tabs under Favorites, and whether each can be opened.
-    fn rail_tabs<'a>(
-        &self,
-        session: &'a Session,
-        cx: &App,
-    ) -> Vec<(&'a ServerProvider, bool)> {
+    fn rail_tabs<'a>(&self, session: &'a Session, cx: &App) -> Vec<(&'a ServerProvider, bool)> {
         session
             .project_providers(cx)
             .map(|provider| (provider, ready(provider) || offers_setup(provider)))
@@ -1740,7 +1735,7 @@ impl Composer {
                     )
                     .children(bolt)
                     .child(label)
-                    .when_some(description, |segment, text| segment.tip(text))
+                    .when_some(description, Tipped::tip)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.set_option(&id, &value, window, cx);
                     }))

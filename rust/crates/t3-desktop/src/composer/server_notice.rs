@@ -268,7 +268,7 @@ impl Composer {
             .id("update-machines-title")
             .relative()
             .cursor_pointer()
-            .hover(|style| style.underline())
+            .hover(Styled::underline)
             .tip(tr!("{title}. View machines", title))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.update_details = !this.update_details;

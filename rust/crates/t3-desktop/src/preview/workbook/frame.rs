@@ -378,6 +378,7 @@ fn paint_box(bounds: Bounds<Pixels>, area: [f32; 4], color: u32, window: &mut Wi
     window.paint_quad(fill(area, rgb(color)));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_label(
     bounds: Bounds<Pixels>,
     [x, y, w, h]: [f32; 4],

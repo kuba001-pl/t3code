@@ -287,7 +287,7 @@ impl BranchToolbar {
                     .update(cx, |composer, cx| composer.focus(window, cx));
             }),
             cx.observe(&session, |this, _, cx| this.sync(cx)),
-            cx.observe_global::<crate::settings::store::ClientSettings>(|this, cx| this.sync(cx)),
+            cx.observe_global::<crate::settings::store::ClientSettings>(BranchToolbar::sync),
             cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.highlight = (!this.query(cx).is_empty()).then_some(0);

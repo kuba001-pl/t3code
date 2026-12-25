@@ -218,7 +218,7 @@ impl Composer {
                                         editing.saving = false;
                                     }
                                     let title = t("Could not move the queued message to the stash");
-                                    say(Kind::Error, title, Some(error.to_string()), cx);
+                                    say(Kind::Error, title, Some(error.clone()), cx);
                                 }
                             })
                         });
@@ -641,6 +641,7 @@ impl Composer {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stash_row(
         &self,
         at: usize,

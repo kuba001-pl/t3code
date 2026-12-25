@@ -491,8 +491,8 @@ impl Sidebar {
     fn start_in_folder(&mut self, key: &str, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         let current = session.current_project(cx);
-        let projects = session.shell.projects.iter();
-        let current = projects.filter(|p| Some(&p.id) == current.as_ref()).next();
+        let mut projects = session.shell.projects.iter();
+        let current = projects.find(|p| Some(&p.id) == current.as_ref());
         let target = (project_groups::groups(session, cx).iter())
             .find(|group| group.key == key)
             .map(|group| group.target(current).id.clone());

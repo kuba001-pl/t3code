@@ -644,9 +644,8 @@ fn scope_count(record: &Value, theme: &Theme) -> gpui_kit::Div {
     } else {
         &record["scopes"]
     };
-    let label = match scopes.as_array().map_or(0, Vec::len) {
-        n => tr!("{count} scopes", count = n),
-    };
+    let count = scopes.as_array().map_or(0, Vec::len);
+    let label = tr!("{count} scopes", count);
     div()
         .underline()
         .text_decoration_color(theme.border)

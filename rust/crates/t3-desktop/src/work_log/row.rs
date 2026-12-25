@@ -286,7 +286,7 @@ impl Entry {
             let known = session.shell.threads.get(&thread);
             let title = known.map(|thread| thread.title.trim().to_owned());
             let title = title.filter(|title| !title.is_empty()).or(returned)?;
-            Some((title, thread.to_string()))
+            Some((title, thread.clone()))
         });
         if let Some((title, _)) = &read {
             label = super::thread_read_label(item, title).concat();
@@ -521,7 +521,7 @@ fn read_label(
                 .child(title)
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    let thread = thread.clone().into();
+                    let thread = thread.clone();
                     session.update(cx, |session, cx| session.select_thread(thread, cx));
                 }),
         )

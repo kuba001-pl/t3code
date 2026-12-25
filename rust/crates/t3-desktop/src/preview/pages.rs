@@ -353,6 +353,7 @@ struct Row {
     failed: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn row(
     index: usize,
     row: Row,

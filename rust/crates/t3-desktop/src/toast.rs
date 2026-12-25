@@ -55,6 +55,9 @@ pub struct Action {
     run: std::rc::Rc<dyn Fn(&mut App)>,
 }
 
+/// A colour of the theme.
+pub type Ink = fn(&Theme) -> Hsla;
+
 #[derive(Clone)]
 pub struct Toast {
     /// A toast with the id of one on screen replaces it (`toastManager.add({ id })`).
@@ -70,7 +73,7 @@ pub struct Toast {
     /// The buttons leave the toast up: what follows is shown in it.
     pub stays: bool,
     /// Drawn instead of the kind's own icon (`leadingIcon`).
-    pub icon: Option<(&'static str, fn(&Theme) -> Hsla)>,
+    pub icon: Option<(&'static str, Ink)>,
 }
 
 impl Toast {

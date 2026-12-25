@@ -336,6 +336,7 @@ pub fn small(
 
 /// `ChatMarkdownImage` standing alone: the picture within `most_high`, a 16:9 frame until it is
 /// there, and why it is not. `gallery` is what a click leafs through.
+#[allow(clippy::too_many_arguments)]
 pub fn framed(
     id: SharedString,
     source: Option<&Source>,

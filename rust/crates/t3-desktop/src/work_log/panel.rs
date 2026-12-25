@@ -162,7 +162,7 @@ pub fn panel(row: &ProjectedTurnItem, fetched: Option<&Fetched>, label: &str, ro
             }
             match fetched {
                 Some(Fetched::Gone) => {
-                    parts.push(Part::Status(t("Output is no longer available.")))
+                    parts.push(Part::Status(t("Output is no longer available.")));
                 }
                 fetched => parts.extend(status(fetched)),
             }

@@ -409,7 +409,7 @@ impl RightPanel {
             let latest = thread.latest_run_id.as_ref()?;
             let run = detail.runs.iter().find(|run| run.id == *latest)?;
             (run.status == RunStatus::Completed && thread.active_run_id.as_ref() != Some(latest))
-                .then(|| latest.to_string())
+                .then(|| latest.clone())
         });
         let (kept, dropped) = detail.map_or_else(Default::default, |detail| {
             logic::standing(&detail.runs, &detail.subagents)

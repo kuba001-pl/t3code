@@ -562,7 +562,7 @@ impl Saves {
         match error {
             Some(error) => {
                 self.failed
-                    .push(tr!("Could not save on {label}: {error}", label, error))
+                    .push(tr!("Could not save on {label}: {error}", label, error));
             }
             None => self.saved.push(label),
         }

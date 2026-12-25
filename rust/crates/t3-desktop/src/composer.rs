@@ -2242,10 +2242,11 @@ impl Composer {
         for row in [
             self.fallback_notice(theme, cx),
             self.limits_notice(theme, cx),
-        ] {
-            if let Some(row) = row {
-                attach(row, plain);
-            }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            attach(row, plain);
         }
         if let Some((row, tint)) = self.clone_notice(theme, cx) {
             attach(row, tint);
@@ -3018,16 +3019,14 @@ impl Render for Composer {
                 let open = !this.picker_open;
                 this.set_picker_open(open, window, cx);
             }))
-            .children(
-                selection.as_ref().map(|selection| {
-                    let badge = Badge {
-                        reach: 2.,
-                        height: 12.,
-                        edge: theme.card,
-                    };
-                    account_icon(&selection.instance_id, session, dp(16.), 1., badge, &theme)
-                }),
-            )
+            .children(selection.as_ref().map(|selection| {
+                let badge = Badge {
+                    reach: 2.,
+                    height: 12.,
+                    edge: theme.card,
+                };
+                account_icon(&selection.instance_id, session, dp(16.), 1., badge, &theme)
+            }))
             // Name and effort read as one label ("6 Luna Medium"): a word space apart.
             .child(
                 div()

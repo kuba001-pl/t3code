@@ -169,7 +169,7 @@ impl<'a> Origin<'a> {
         let named = self.task().and_then(|task| session.task_title(task));
         let summary = match named {
             Some(title) => title.to_owned(),
-            None => crate::chips::with_labels(line.unwrap_or_default().trim()).to_string(),
+            None => crate::chips::with_labels(line.unwrap_or_default().trim()).clone(),
         };
         let muted = theme.muted_foreground;
         let ring = crate::work_log::ring(theme);

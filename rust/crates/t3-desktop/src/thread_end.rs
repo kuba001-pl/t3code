@@ -526,7 +526,7 @@ impl End<'_> {
         let open = !folds || self.model.read(cx).expanded.contains(&fold);
         let header = origin.filter(|_| folds).map(|origin| {
             let session = self.session.read(cx);
-            origin.header(fold, &self.model, session, theme, cx)
+            origin.header(fold, self.model, session, theme, cx)
         });
         let body = div()
             .id(key("queued-body", run))
@@ -563,7 +563,7 @@ impl End<'_> {
                 .px_1()
                 .invisible()
                 .group_hover(GROUP, Styled::visible)
-                .children(origin.and_then(|origin| origin.link(&self.session, theme, cx)))
+                .children(origin.and_then(|origin| origin.link(self.session, theme, cx)))
                 .child(crate::message_footer::sent_at(&message.created_at, theme))
         });
         let mut controls = div()

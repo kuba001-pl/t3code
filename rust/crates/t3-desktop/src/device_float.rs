@@ -329,7 +329,6 @@ fn lane_insets(container: Area, left: f32, width: f32) -> ChatInsets {
 }
 
 /// `resolveChatCanvasLayout` for a player.
-#[expect(clippy::too_many_arguments, reason = "all it is laid out from")]
 fn canvas_layout(
     column: Column,
     container: Area,

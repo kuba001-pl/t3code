@@ -155,8 +155,7 @@ impl Workspace {
         if answered || !self.composer.read(cx).shows_strip(cx) {
             return;
         }
-        self.composer
-            .update(cx, |composer, cx| composer.leave_picker(cx));
+        self.composer.update(cx, Composer::leave_picker);
         self.branch_toolbar.update(cx, |strip, cx| match command {
             "composer.host" => strip.toggle_run_on(window, cx),
             "composer.workspace" if strip.offers_workspaces(cx) => strip.toggle_menu(window, cx),
@@ -846,7 +845,7 @@ impl Workspace {
         let notifier = cx.new(|cx| crate::notify::Notifier::new(session.clone(), window, cx));
         let announcer = crate::announce::Announcer::new(session.clone(), cx);
         cx.observe_in(&session, window, |this, _, window, cx| {
-            this.name_window(window, cx)
+            this.name_window(window, cx);
         })
         .detach();
         cx.observe_global_in::<crate::settings::store::ClientSettings>(window, Self::name_window)

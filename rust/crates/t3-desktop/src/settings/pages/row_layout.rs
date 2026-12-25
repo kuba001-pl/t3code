@@ -342,7 +342,7 @@ fn preview(
             primary.key,
             provider.map_or_else(
                 || "codex".to_owned(),
-                |provider| provider.instance_id.to_string(),
+                |provider| provider.instance_id.clone(),
             ),
             servers.any(|server| Some(server) != first),
         )

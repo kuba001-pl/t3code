@@ -873,7 +873,10 @@ impl Session {
     }
 
     /// The providers that are on in the open thread's or draft's project.
-    pub fn project_providers(&self, cx: &App) -> impl Iterator<Item = &t3_client::t3_protocol::config::ServerProvider> {
+    pub fn project_providers(
+        &self,
+        cx: &App,
+    ) -> impl Iterator<Item = &t3_client::t3_protocol::config::ServerProvider> {
         let project = self.current_project(cx);
         self.providers
             .iter()
@@ -881,7 +884,10 @@ impl Session {
     }
 
     /// Those of them a turn can use.
-    pub fn runnable_providers(&self, cx: &App) -> impl Iterator<Item = &t3_client::t3_protocol::config::ServerProvider> {
+    pub fn runnable_providers(
+        &self,
+        cx: &App,
+    ) -> impl Iterator<Item = &t3_client::t3_protocol::config::ServerProvider> {
         self.project_providers(cx)
             .filter(|provider| provider.installed && !provider.models.is_empty())
     }

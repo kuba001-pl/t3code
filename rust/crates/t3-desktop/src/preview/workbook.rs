@@ -910,7 +910,7 @@ impl Render for WorkbookView {
             .size_full()
             .overflow_hidden()
             .bg(gpui_kit::white())
-            .when_some(self.cursor, |sheet, cursor| sheet.cursor(cursor))
+            .when_some(self.cursor, Styled::cursor)
             .on_key_down(cx.listener(Self::key))
             .on_scroll(cx.listener(Self::wheel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::press))

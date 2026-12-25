@@ -1361,7 +1361,7 @@ impl IssuesView {
                         this.load_detail(true, cx);
                     }
                     Some(Err(error)) => {
-                        failed(t("Could not post the comment"), error.to_string(), cx)
+                        failed(t("Could not post the comment"), error.to_string(), cx);
                     }
                     None => failed(t("Could not post the comment"), String::new(), cx),
                 }
@@ -3178,6 +3178,7 @@ fn link_rows(
 }
 
 /// `ThreadLinkPicker` in a dialog: search, then the active threads.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn link_picker<T: 'static>(
     session: &Entity<Session>,
     server: ServerKey,
@@ -3853,7 +3854,7 @@ impl IssuesView {
                 row.child(
                     edit_button("issue-edit-title", t("Edit title"), "issue-title", theme)
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.start_edit(Edit::Title, window, cx)
+                            this.start_edit(Edit::Title, window, cx);
                         })),
                 )
             })

@@ -331,8 +331,7 @@ fn is_badged(machine: &crate::session::Machine, instance_id: &str) -> bool {
     let mut same = machine.providers.iter().filter(|other| {
         other.driver == provider.driver
             && (other.enabled || !provider.enabled)
-            && (provider.driver != "acpRegistry"
-                || agent(&other.instance_id) == agent(instance_id))
+            && (provider.driver != "acpRegistry" || agent(&other.instance_id) == agent(instance_id))
     });
     accent_of(provider).is_some() || same.nth(1).is_some()
 }

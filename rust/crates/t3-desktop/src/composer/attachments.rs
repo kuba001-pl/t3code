@@ -255,9 +255,10 @@ impl SavedDraft {
         let text = crate::chips::plain_text(&self.text, true);
         let preview = match text.trim().lines().next() {
             Some(line) => line.to_owned(),
-            None => match self.attached + self.terminal_contexts.len() {
-                count => tr!("{count} attachments", count),
-            },
+            None => {
+                let count = self.attached + self.terminal_contexts.len();
+                tr!("{count} attachments", count)
+            }
         };
         Some(DraftRow {
             id: id.to_owned(),

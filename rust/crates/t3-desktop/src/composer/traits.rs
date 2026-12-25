@@ -166,7 +166,9 @@ pub fn of(model: &ServerProviderModel, picked: Option<&[OptionSelection]>) -> Ve
                 }
             }
             ProviderOptionDescriptor::Boolean { id, label, extra } => {
-                let own = extra.get("currentValue").and_then(|value| value.as_bool());
+                let own = extra
+                    .get("currentValue")
+                    .and_then(serde_json::Value::as_bool);
                 Trait {
                     id: id.clone(),
                     label: label.clone(),

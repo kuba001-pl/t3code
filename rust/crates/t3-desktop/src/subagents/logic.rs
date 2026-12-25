@@ -175,7 +175,10 @@ pub fn relation_status(
         return own;
     };
     let status = text(agent, "status");
-    let live = child.activity_run_status.as_ref().is_some_and(Option::is_some);
+    let live = child
+        .activity_run_status
+        .as_ref()
+        .is_some_and(Option::is_some);
     if live || (child.latest_run_id.is_some() && !is_active(status)) {
         shell_status(child)
     } else {

@@ -72,7 +72,7 @@ pub(super) fn marker(line: &str) -> Option<Marker<'_>> {
     };
     let after = &rest[digits + 1..];
     let gap = space(after)?;
-    let check = Some(&after[gap..]).filter(|_| gap > 0).and_then(checkbox);
+    let check = (gap > 0).then(|| &after[gap..]).and_then(checkbox);
     let start = width(indent, 0) + digits + 1;
     let padding = width(&after[..gap], start);
     let end = indent.len() + digits + 1 + gap + check.unwrap_or(0);

@@ -234,8 +234,8 @@ impl Player {
                         let _ = this.update(cx, Self::broke);
                         return;
                     };
-                    let samples = bytes.chunks_exact(2);
-                    let samples = samples.map(|pair| i16::from_le_bytes([pair[0], pair[1]]));
+                    let (samples, _) = bytes.as_chunks::<2>();
+                    let samples = samples.iter().map(|pair| i16::from_le_bytes(*pair));
                     let samples = stretch.push(&samples.collect::<Vec<_>>(), last);
                     complete = last;
                     let _ = this.update(cx, |this, _| {

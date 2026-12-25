@@ -226,7 +226,7 @@ impl Card {
                 let intent = Intent::of(event, cx);
                 opened.update(cx, |session, cx| {
                     if direct {
-                        session.select_thread(thread.clone().into(), cx);
+                        session.select_thread(thread.clone(), cx);
                     } else {
                         session.open_beside(thread.clone(), intent, cx);
                     }
@@ -235,7 +235,7 @@ impl Card {
             .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
                 middle.update(cx, |session, cx| {
                     if direct {
-                        session.select_thread(beside.clone().into(), cx);
+                        session.select_thread(beside.clone(), cx);
                         return;
                     }
                     session.open_beside(beside.clone(), Intent::Alternate, cx);

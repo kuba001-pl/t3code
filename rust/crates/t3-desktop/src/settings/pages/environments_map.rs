@@ -1517,13 +1517,15 @@ fn canvas(
     for (index, _) in graph.links() {
         parts.extend(badge(&scene, index, view, cx));
     }
-    let roving = keyboard
-        .then(|| {
+    let roving = if keyboard {
+        {
             (view.map.roving.as_deref())
                 .filter(|id| layout.rect_of(graph, id).is_some())
                 .unwrap_or(CLIENT)
-        })
-        .unwrap_or_default();
+        }
+    } else {
+        Default::default()
+    };
     for stack in 0..graph.stacks.len() {
         parts.extend(environments_stack::cards(&scene, stack, roving, view, cx));
     }

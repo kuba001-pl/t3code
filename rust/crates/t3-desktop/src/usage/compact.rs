@@ -90,7 +90,7 @@ impl Report {
         let own = match (&name, &account.email) {
             (Some(name), _) => format!("{driver} · {name}"),
             (None, Some(email)) if account.places.is_empty() => redact(email),
-            _ => driver.to_owned(),
+            _ => driver.clone(),
         };
         match &account.plan {
             Some(plan) => format!("{own} · {plan}"),

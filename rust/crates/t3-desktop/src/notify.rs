@@ -27,6 +27,8 @@ use crate::{snooze, time};
 /// `RELEASED_COMPLETION_GRACE_MS`: a final wake can start right after a progress wake.
 const GRACE: Duration = Duration::from_secs(5);
 
+type Looked = (u64, Vec<(ServerKey, bool)>, bool);
+
 /// A thread as it was last seen.
 struct Seen {
     attention: Option<String>,
@@ -162,7 +164,7 @@ pub struct Notifier {
     toasts: Vec<(ThreadId, String)>,
     next_toast: u64,
     /// The rows and the settings last looked at.
-    seen: Option<(u64, Vec<(ServerKey, bool)>, bool)>,
+    seen: Option<Looked>,
     _subscriptions: Vec<Subscription>,
 }
 

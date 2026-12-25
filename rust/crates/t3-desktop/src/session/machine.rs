@@ -1008,11 +1008,9 @@ fn is_on(settings: &Value, provider: &ServerProvider, project: Option<&ProjectId
     if instance["driver"] == "grok" {
         return false;
     }
-    let own = project
-        .and_then(|project| {
-            settings["projectSettingsOverrides"][project]["providerInstances"][id]["enabled"]
-                .as_bool()
-        });
+    let own = project.and_then(|project| {
+        settings["projectSettingsOverrides"][project]["providerInstances"][id]["enabled"].as_bool()
+    });
     own.unwrap_or_else(|| {
         if instance.is_null() {
             matches!(id, "codex" | "claudeAgent")
@@ -1087,7 +1085,9 @@ mod tests {
 
     fn provider(id: &str, driver: &str, models: &[&str]) -> ServerProvider {
         let models: Vec<_> = (models.iter())
-            .map(|slug| json!({"slug": slug, "name": slug, "isCustom": false, "capabilities": null}))
+            .map(
+                |slug| json!({"slug": slug, "name": slug, "isCustom": false, "capabilities": null}),
+            )
             .collect();
         serde_json::from_value(json!({
             "instanceId": id, "driver": driver, "enabled": true, "installed": true,

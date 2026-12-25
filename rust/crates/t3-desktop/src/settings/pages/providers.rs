@@ -1085,7 +1085,11 @@ pub fn initials(name: &str) -> String {
         parts = words(&humps);
     }
     match parts.as_slice() {
-        [one] => one.graphemes(true).take(2).collect::<String>().to_uppercase(),
+        [one] => one
+            .graphemes(true)
+            .take(2)
+            .collect::<String>()
+            .to_uppercase(),
         parts => (parts.iter().take(2))
             .filter_map(|word| word.graphemes(true).next())
             .map(str::to_uppercase)
@@ -1335,7 +1339,10 @@ fn editor(
         status = status.child(super::provider_setup::account_sentence(
             view,
             &format!("{id}-status"),
-            &tr!("Authenticated as {account}", account = super::provider_setup::ACCOUNT),
+            &tr!(
+                "Authenticated as {account}",
+                account = super::provider_setup::ACCOUNT
+            ),
             &email,
             theme,
             cx,

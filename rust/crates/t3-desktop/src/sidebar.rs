@@ -50,6 +50,8 @@ use crate::{ToggleSidebar, snooze, time};
 pub use folders::order_in_folders;
 pub use scope::projects as scoped_projects;
 
+type ShelvesFor = (u64, u64, (Grouping, Value), Option<String>, Arrangement);
+
 pub struct Sidebar {
     session: Entity<Session>,
     search: Entity<InputState>,
@@ -59,7 +61,7 @@ pub struct Sidebar {
     /// The listed threads by shelf, sorted; rebuilt when the shell, the settings or the search
     /// change, or a snooze wakes.
     shelves: Shelves,
-    shelves_for: Option<(u64, u64, (Grouping, Value), Option<String>, Arrangement)>,
+    shelves_for: Option<ShelvesFor>,
     arrangement: Arrangement,
     /// The project folders, while the setting asks for them.
     folders: Vec<folders::Folder>,
@@ -994,10 +996,10 @@ impl Sidebar {
         let id = thread.id.clone();
         label
             .cursor_pointer()
-            .hover(|label| label.underline())
+            .hover(Styled::underline)
             .tip(t("Dismiss Woke notification"))
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation()
+                cx.stop_propagation();
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
@@ -1064,7 +1066,7 @@ impl Sidebar {
                 .child(icon("terminal", dp(14.), running_ink(theme)))
                 .tip(label)
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation()
+                    cx.stop_propagation();
                 })
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();

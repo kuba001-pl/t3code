@@ -111,12 +111,11 @@ impl Composer {
             followed.latest["runId"].as_str()?,
             followed.latest["text"].as_str()?,
         );
-        Some((followed, run, text)).filter(|_| {
-            let session = self.session.read(cx);
-            let detail = session.thread.read(cx).detail.as_ref();
-            matches!(&session.selection, Selection::Thread(id) if *id == followed.thread)
-                && detail.is_some_and(|detail| is_offered(detail, run))
-        })
+        let session = self.session.read(cx);
+        let detail = session.thread.read(cx).detail.as_ref();
+        let here = matches!(&session.selection, Selection::Thread(id) if *id == followed.thread);
+        (here && detail.is_some_and(|detail| is_offered(detail, run)))
+            .then_some((followed, run, text))
     }
 
     /// Offered only where the plain hint would show, so it never hides a pending question.
