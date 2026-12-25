@@ -20,6 +20,7 @@ mod callouts;
 mod chat_header;
 mod chat_images;
 mod chips;
+mod cli_command;
 mod clone_url;
 mod code_block;
 mod composer;
@@ -515,6 +516,7 @@ fn main() -> std::process::ExitCode {
             });
             local_server::start(cx);
             app_update::start(cx);
+            cli_command::start(cx);
             local_server::quit_on_signals(cx);
             open_main_window(cx);
             cx.activate(true);

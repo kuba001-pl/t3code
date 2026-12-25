@@ -1,7 +1,7 @@
 //! Releases of T3 Code: finding one, and unpacking it beside the version that runs.
 //!
 //! A release is one folder with everything in it, packed as `t3-<version>-<target>.tar.zst` by
-//! `rust/scripts/release.sh`. The address they come from is set by `T3CODE_RELEASE_BASE_URL` or
+//! `rust/scripts/release.py`. The address they come from is set by `T3CODE_RELEASE_BASE_URL` or
 //! when the program is built; without one there are no updates. It serves plain files:
 //!
 //! - `<channel>.json` (`stable`, `nightly`, `preview`) and `<version>/release.json`, both a
@@ -13,7 +13,7 @@
 //! to a staging folder, unpacked there, asked whether it runs on this database, flushed to the
 //! disk and marked complete, and only then renamed to `versions/<version>`. Nothing before that
 //! rename is ever started, and nothing after it changes the folder. Which version runs is another
-//! file: `service-state.json` for the service, the `current` link for the desktop app.
+//! file: `service-state.json` for the service, the `app` link for the desktop app.
 
 use std::io::{Seek as _, SeekFrom};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -255,7 +255,10 @@ impl Source {
     /// A release by its version. One that names another version was put in the wrong place.
     pub async fn exact(&self, version: &str) -> Result<Manifest, ReleaseError> {
         let path = format!("{version}/release.json");
-        let manifest = self.manifest(&path).await?;
+        let manifest = self.manifest(&path).await.map_err(|error| match error {
+            ReleaseError::NotFound(_) => ReleaseError::NotFound(format!("t3@{version}")),
+            error => error,
+        })?;
         if manifest.version != version {
             return Err(ReleaseError::Mismatch {
                 name: path,

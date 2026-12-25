@@ -713,6 +713,7 @@ impl ThemeAdd {
 
     /// `[search <text> | sort <index> | install <index> | confirm | file <path>... | json <text> |
     /// add | update | copy | back | scroll <y> | close]`.
+    #[cfg(automation)]
     pub fn automate(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
         let (verb, rest) = command.split_once(' ').unwrap_or((command, ""));
         let index = rest.parse::<usize>().unwrap_or(0);

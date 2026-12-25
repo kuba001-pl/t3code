@@ -11,7 +11,7 @@ The executables have to be built for the release, since they carry its version, 
 updates and the key that checks them:
 
   T3_RELEASE_VERSION=1.2.3 T3_RELEASE_BASE_URL=https://... T3_RELEASE_PUBLIC_KEY=<base64> \\
-    cargo build --release -p t3-server --bin t3 -p t3-desktop
+    cargo build --release --bin t3 --bin t3-desktop
   release.py --public-key <private key, PEM>      prints that public key
 
 What is in the folder, on every platform:

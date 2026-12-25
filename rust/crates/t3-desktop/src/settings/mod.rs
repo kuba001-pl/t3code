@@ -7,6 +7,7 @@ pub mod pages;
 pub use pages::appearance::{Card as ThemeCard, cards as theme_cards, set_halves, use_theme};
 pub use pages::color_picker::{hex_to_hsv, hsv_to_hex};
 pub use pages::diagnostics::{bytes as bytes_text, tracked};
+#[cfg(automation)]
 pub use pages::scheduled_automation;
 pub mod store;
 mod value_source;

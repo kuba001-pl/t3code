@@ -21,9 +21,26 @@ fn standalone(executable: &Path) -> Option<(&Path, &Path)> {
     (named(versions, "versions") && named(runtime, "runtime")).then_some((versions, runtime))
 }
 
-/// `pathSetupCommand`: a command to paste that puts `directory` on PATH; `None` when no start-up
-/// file is safe to name.
-fn path_setup(machine: &Machine, directory: &str) -> Option<String> {
+/// A line for a shell's start-up file.
+pub struct PathSetup {
+    pub file: String,
+    pub line: String,
+}
+
+impl PathSetup {
+    /// `pathSetupCommand`: the same as a command to paste.
+    fn command(&self) -> String {
+        let Self { file, line } = self;
+        let append = format!("printf '\\n%s\\n' '{line}' >> {file}");
+        match file.strip_suffix("/config.fish") {
+            Some(folder) => format!("mkdir -p {folder} && {append}"),
+            None => append,
+        }
+    }
+}
+
+/// `pathSetup`: what puts `directory` on PATH; `None` when no start-up file is safe to name.
+pub fn path_setup(machine: &Machine, directory: &str) -> Option<PathSetup> {
     let plain = |text: &str| {
         !text.is_empty()
             && text
@@ -53,22 +70,25 @@ fn path_setup(machine: &Machine, directory: &str) -> Option<String> {
         "" => Some(default.to_owned()),
         value => (value.starts_with('/') && plain(value)).then(|| value.to_owned()),
     };
-    let append = |file: &str, line: &str| format!("printf '\\n%s\\n' '{line}' >> {file}");
-    let export = format!("export PATH=\"$PATH:{directory}\"");
+    let export = |file: String| PathSetup {
+        file,
+        line: format!("export PATH=\"$PATH:{directory}\""),
+    };
     match machine.shell.rsplit('/').next()? {
         "fish" => {
-            let folder = format!("{}/fish", read_from(&machine.config_home, "~/.config")?);
+            let folder = read_from(&machine.config_home, "~/.config")?;
             // `--path` changes $PATH itself; fish_user_paths would go ahead of the system folders.
-            let line = format!("fish_add_path --append --path {directory}");
-            let append = append(&format!("{folder}/config.fish"), &line);
-            Some(format!("mkdir -p {folder} && {append}"))
+            Some(PathSetup {
+                file: format!("{folder}/fish/config.fish"),
+                line: format!("fish_add_path --append --path {directory}"),
+            })
         }
         "zsh" => {
             let folder = read_from(&machine.zdotdir, "~")?;
-            Some(append(&format!("{folder}/.zshrc"), &export))
+            Some(export(format!("{folder}/.zshrc")))
         }
         // macOS bash reads only the first of three files, so none is safe.
-        "bash" if !machine.mac => Some(append("~/.bashrc", &export)),
+        "bash" if !machine.mac => Some(export("~/.bashrc".to_owned())),
         _ => None,
     }
 }
@@ -171,9 +191,10 @@ fn install(machine: &Machine) -> Outcome {
         OnPath::Ours => println!("Run `t3` to get started."),
         OnPath::None => match path_setup(machine, &bin_dir.to_string_lossy()) {
             None => println!("Add {} to your PATH, then run `t3`.", bin_dir.display()),
-            Some(command) => println!(
-                "{} is not on your PATH yet. Add it with:\n  {command}\nThen open a new terminal and run `t3`.",
-                bin_dir.display()
+            Some(setup) => println!(
+                "{} is not on your PATH yet. Add it with:\n  {}\nThen open a new terminal and run `t3`.",
+                bin_dir.display(),
+                setup.command()
             ),
         },
     }

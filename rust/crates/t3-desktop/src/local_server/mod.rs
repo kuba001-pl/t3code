@@ -18,7 +18,7 @@ use crate::bridge;
 pub use exposure::{
     Exposure, TAILSCALE_HTTPS, has_network_address, read as exposure, select as select_endpoint,
 };
-pub use home::Home;
+pub use home::{Home, last_started_version};
 pub use supervisor::{Access, StartFailure, Status};
 use supervisor::{Command, Launch};
 

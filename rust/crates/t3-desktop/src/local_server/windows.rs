@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 use tokio::sync::watch;
 
-use super::home::last_started_version;
+use super::last_started_version;
 use super::{StartFailure, Status};
 use crate::VERSION;
 use crate::app_update;

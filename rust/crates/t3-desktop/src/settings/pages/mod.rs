@@ -104,6 +104,7 @@ pub fn opened(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
             cx,
         ),
         Page::Licenses => load_licenses(view, cx),
+        Page::About => crate::cli_command::refresh(cx),
         // `scheduledTasks.subscribe`'s first snapshot; a server without it answers with an error.
         Page::Diagnostics => diagnostics::load(view, cx),
         Page::Devices => view.load_stream(

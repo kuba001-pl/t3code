@@ -243,10 +243,14 @@ pub fn about(
     let open_url = |url: &'static str| {
         move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| cx.open_url(url)
     };
-    let app = vec![
+    let command = crate::cli_command::row(title("cli-command"), theme, cx);
+    let mut app = vec![
         version_row(theme, cx)
             .title_element(version_title)
             .render(theme),
+    ];
+    app.extend(command);
+    app.extend([
         Row::new(title("mobile-app"))
             .description(t("Connect to your server from your phone or tablet."))
             .control(
@@ -292,7 +296,7 @@ pub fn about(
                 ),
             )
             .render(theme),
-    ];
+    ]);
     let legal = vec![
         Row::new(title("privacy-policy"))
             .description(

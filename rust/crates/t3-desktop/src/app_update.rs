@@ -17,6 +17,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
 use tokio::sync::mpsc;
 
 use crate::VERSION;
+use crate::cli_command::CommandState;
 use crate::i18n::t;
 use crate::local_server::{self, Home};
 use crate::prefs::dp;
@@ -35,12 +36,13 @@ const RELEASES: &str = "https://github.com/pingdotgg/t3code/releases";
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
-enum Line {
+pub enum Line {
     Supported,
     Found { version: String },
     UpToDate,
     Progress { percent: f64 },
     Installed { version: String },
+    Command { state: CommandState },
     Failed { message: String },
 }
 
@@ -212,7 +214,7 @@ fn channel() -> &'static str {
 }
 
 /// Asks this app's own `t3`; the lines end after one that is an answer.
-fn ask(step: &str, home: &Home, args: &[&str]) -> mpsc::UnboundedReceiver<Line> {
+pub fn ask(step: &str, home: &Home, args: &[&str]) -> mpsc::UnboundedReceiver<Line> {
     let mut command = tokio::process::Command::new(local_server::program());
     command
         .args([COMMAND, step])

@@ -48,6 +48,9 @@ semicolon_if_nothing_returned = "warn"
 uninlined_format_args = "warn"
 unnested_or_patterns = "warn"
 
+[profile.release]
+lto = "thin"
+
 [profile.dev]
 # Keep our crates debuggable but make the heavy GPUI graph fast at runtime.
 debug = "line-tables-only"

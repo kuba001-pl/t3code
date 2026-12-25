@@ -78,6 +78,7 @@ pub struct Workspace {
     focus: gpui_kit::FocusHandle,
     _palette_events: Option<gpui_kit::Subscription>,
     pub activity: Entity<crate::activity::Activity>,
+    #[cfg_attr(not(automation), allow(dead_code))]
     pub notifier: Entity<crate::notify::Notifier>,
     pub announcer: Entity<crate::announce::Announcer>,
     window_title: String,

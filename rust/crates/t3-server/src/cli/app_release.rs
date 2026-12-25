@@ -17,6 +17,8 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::{Pid, getppid, setsid};
 use serde::Serialize;
 
+use super::app_command::{AppCommand, CommandState};
+use super::launcher::Machine;
 use super::service::manager::{compare_versions, is_exact_version};
 use super::service::state::{replace_durably, sync_dir};
 use super::update::{channel_of, refusal};
@@ -42,6 +44,7 @@ enum Line<'a> {
     UpToDate,
     Progress { percent: f64 },
     Installed { version: &'a str },
+    Command { state: CommandState },
     Failed { message: String },
 }
 
@@ -69,6 +72,14 @@ fn point(runtime: &Path, link: &str, version: &str) -> std::io::Result<()> {
     sync_dir(runtime)
 }
 
+/// Whether this program is the app the menu starts, or was before an update.
+fn is_installed(runtime: &Path) -> bool {
+    let own = std::env::current_exe().ok();
+    let versions = super::launcher::real(&runtime.join("versions"));
+    own.is_some_and(|own| versions.is_some_and(|dir| own.starts_with(dir)))
+        && runtime.join(APP).exists()
+}
+
 /// Where updates come from, unless this machine or this copy of the app has none.
 fn source(runtime: &Path, channel: &str) -> Result<Source, String> {
     let policy = managed_policy::load(&managed_policy::path())?;
@@ -91,10 +102,7 @@ fn source(runtime: &Path, channel: &str) -> Result<Source, String> {
             "Automatic updates are disabled by the T3CODE_DISABLE_AUTO_UPDATE setting.".into(),
         );
     }
-    let own = std::env::current_exe().ok();
-    let versions = super::launcher::real(&runtime.join("versions"));
-    let installed = own.is_some_and(|own| versions.is_some_and(|dir| own.starts_with(dir)));
-    if !installed || !runtime.join(APP).exists() {
+    if !is_installed(runtime) {
         return Err("Automatic updates need T3 Code to be installed. Run install.sh from the folder of this release once.".into());
     }
     Ok(source)
@@ -217,6 +225,30 @@ fn adopt(runtime: &Path) -> Result<(), String> {
         .map_err(|error| format!("Could not install T3 Code: {error}."))
 }
 
+/// The `t3` command in the user's terminals: what to do about it, then how it is.
+fn command(home: &Path, step: &str) -> Result<(), String> {
+    let runtime = home.join("runtime");
+    if !is_installed(&runtime) {
+        return Err("The t3 command needs an installed app.".into());
+    }
+    let command = AppCommand {
+        machine: &Machine::this(),
+        runtime: &runtime,
+        state: &home.join("userdata"),
+    };
+    match step {
+        "install" => command.install()?,
+        "uninstall" => command.uninstall()?,
+        "add-to-path" => command.add_to_path()?,
+        "first-launch" => command.first_launch(true)?,
+        "launch" => command.first_launch(false)?,
+        _ => {}
+    }
+    let state = command.state();
+    say(&Line::Command { state });
+    Ok(())
+}
+
 /// `t3 __app-release <step> <home> ...`.
 pub async fn run(args: &[String]) -> Outcome {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -239,6 +271,7 @@ pub async fn run(args: &[String]) -> Outcome {
         ["switch", home, from, to] => {
             switch(&runtime(home), from, to).map_err(|error| error.to_string())
         }
+        ["command", home, step] => command(Path::new(home), step),
         ["adopt", home] => adopt(&runtime(home)),
         _ => return Err(Failure::User(format!("Unknown step of {COMMAND}."))),
     };

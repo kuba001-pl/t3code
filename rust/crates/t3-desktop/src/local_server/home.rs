@@ -52,6 +52,10 @@ impl Home {
         self.state.join("desktop-settings.json")
     }
 
+    pub fn has_settings(&self) -> bool {
+        self.settings_path().exists()
+    }
+
     fn settings_document(&self) -> Map<String, Value> {
         std::fs::read(self.settings_path())
             .ok()
