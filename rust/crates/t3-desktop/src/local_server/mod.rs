@@ -1,6 +1,7 @@
 //! This computer's own server: `t3`, run beside the app as the Electron app runs its one, and
 //! talked to over the same protocol as any other server.
 
+mod exposure;
 mod home;
 mod orphan;
 mod shell;
@@ -14,6 +15,9 @@ use gpui_kit::{App, AsyncApp, Global};
 use tokio::sync::{mpsc, watch};
 
 use crate::bridge;
+pub use exposure::{
+    Exposure, TAILSCALE_HTTPS, has_network_address, read as exposure, select as select_endpoint,
+};
 pub use home::{Home, Settings};
 use supervisor::{Command, Launch};
 pub use supervisor::{Access, StartFailure, Status};
@@ -86,6 +90,14 @@ pub fn renew(cx: &App) {
 
 pub fn home(cx: &App) -> Option<&Home> {
     Some(&cx.try_global::<LocalServer>()?.home)
+}
+
+/// The port of a server that is ready.
+pub fn port(cx: &App) -> Option<u16> {
+    match &*cx.try_global::<LocalServer>()?.status.borrow() {
+        Status::Ready(access) => access.url.port_or_known_default(),
+        _ => None,
+    }
 }
 
 pub fn restart(cx: &App) {

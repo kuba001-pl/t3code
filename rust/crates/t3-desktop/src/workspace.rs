@@ -1491,11 +1491,7 @@ impl Workspace {
                             dialog: crate::dialog::Confirm {
                                 title: title.clone(),
                                 description: Some(description.clone()),
-                                action: answer.map(|label| crate::dialog::Action {
-                                    label,
-                                    destructive: false,
-                                    small: false,
-                                }),
+                                action: *answer,
                                 ..Default::default()
                             },
                             on_confirm: Box::new(move |this, _, cx| {
@@ -2334,15 +2330,15 @@ impl Workspace {
                 div()
                     .flex()
                     .gap_2()
-                    .child(
+                    .children((!self.session.read(cx).saved.own).then(|| {
                         button("forget", "Pair again", ButtonKind::Outline, &theme).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.session.update(cx, |session, cx| {
                                     session.remove_machine(session.current, cx);
                                 });
                             }),
-                        ),
-                    )
+                        )
+                    }))
                     .child(
                         button("retry", t("Retry"), ButtonKind::Primary, &theme).on_click(
                             cx.listener(|this, _, _, cx| {

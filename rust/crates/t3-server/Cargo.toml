@@ -41,6 +41,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 socket2 = "0.6"
 sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
 similar = "2"
 t3-devices = { path = "../t3-devices" }
 t3-speech-native = { path = "../t3-speech-native" }

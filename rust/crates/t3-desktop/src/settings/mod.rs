@@ -501,8 +501,8 @@ pub enum SettingsEvent {
     Confirm {
         title: SharedString,
         description: SharedString,
-        /// Words of the answer, instead of the destructive "Confirm".
-        answer: Option<&'static str>,
+        /// The answer, instead of the destructive "Confirm".
+        answer: Option<crate::dialog::Action>,
         action: ConfirmAction,
     },
     /// Opens the theme editor over the app.
@@ -659,6 +659,7 @@ pub struct SettingsView {
     /// The Environments map: where it is looked at from, and what is picked on it.
     pub map: pages::environments_map::State,
     pub links: pages::links::State,
+    pub own_server: pages::own_server::State,
     pub rows: pages::row_layout::Editor,
     pub leaving: bool,
     /// Only the open dialog shows, over the chat, and closing it closes everything.
@@ -739,6 +740,7 @@ impl SettingsView {
             nested_scrolls: HashMap::new(),
             map: pages::environments_map::State::default(),
             links: pages::links::State::default(),
+            own_server: pages::own_server::State::default(),
             rows: pages::row_layout::Editor::default(),
             leaving: false,
             alone: false,

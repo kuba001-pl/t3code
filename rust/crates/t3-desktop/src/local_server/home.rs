@@ -60,12 +60,17 @@ impl Home {
         Settings::read(&self.settings_document())
     }
 
-    /// Changes one of the settings, leaving the ones this app does not know as they are.
-    pub fn save_setting(&self, name: &str, value: Value) -> std::io::Result<()> {
+    /// Changes some of the settings, leaving the ones this app does not know as they are.
+    pub fn save_settings(&self, changes: Value) -> std::io::Result<()> {
         let mut document = self.settings_document();
-        document.insert(name.to_owned(), value);
+        document.extend(changes.as_object().cloned().unwrap_or_default());
         let text = serde_json::to_vec_pretty(&document)?;
         crate::credentials::write_private(&self.settings_path(), &text)
+    }
+
+    /// The address pairing links use from now on.
+    pub fn choose_endpoint(&self, key: &str) -> std::io::Result<()> {
+        self.save_settings(serde_json::json!({ ENDPOINT: key }))
     }
 
     pub fn owner(&self) -> Option<Owner> {
@@ -75,6 +80,8 @@ impl Home {
     }
 }
 
+pub const ENDPOINT: &str = "defaultAdvertisedEndpointKey";
+
 /// `DesktopAppSettings.ts`: `desktop-settings.json`, as far as it is about the local server.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -82,6 +89,8 @@ pub struct Settings {
     pub network_access: bool,
     pub tailscale_serve: bool,
     pub tailscale_port: u16,
+    /// The address pairing links use, when the user chose one.
+    pub endpoint: Option<String>,
 }
 
 impl Settings {
@@ -97,6 +106,7 @@ impl Settings {
                 .and_then(|port| u16::try_from(port).ok())
                 .filter(|port| *port > 0)
                 .unwrap_or(443),
+            endpoint: (document.get(ENDPOINT).and_then(Value::as_str)).map(str::to_owned),
         }
     }
 }
@@ -265,7 +275,7 @@ mod tests {
         std::fs::create_dir_all(&home.state).unwrap();
         let theirs = r#"{"wslOnly":true,"tailscaleServePort":8443,"localEnvironmentEnabled":3}"#;
         std::fs::write(home.settings_path(), theirs).unwrap();
-        home.save_setting("serverExposureMode", "network-accessible".into())
+        home.save_settings(serde_json::json!({"serverExposureMode": "network-accessible"}))
             .unwrap();
         assert_eq!(
             home.settings(),
@@ -274,6 +284,7 @@ mod tests {
                 network_access: true,
                 tailscale_serve: false,
                 tailscale_port: 8443,
+                endpoint: None,
             }
         );
         assert_eq!(home.settings_document()["wslOnly"], true);

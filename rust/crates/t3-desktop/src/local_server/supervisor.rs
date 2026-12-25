@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 use url::Url;
 
+use super::exposure;
 use super::home::{self, Home, LaunchLock, Settings};
 use super::orphan::{self, Tracked};
 use super::shell::ShellEnvironment;
@@ -162,14 +163,6 @@ fn free_port() -> Option<u16> {
         .find(|port| ["127.0.0.1", "0.0.0.0", "::"].iter().all(|host| free(*port, host)))
 }
 
-/// Network access needs an address another device can use.
-fn has_network_address() -> bool {
-    let addresses = nix::ifaddrs::getifaddrs().into_iter().flatten();
-    addresses
-        .filter_map(|interface| interface.address?.as_sockaddr_in().map(|ip| ip.ip()))
-        .any(|ip| !ip.is_loopback() && !ip.is_link_local())
-}
-
 struct Server {
     child: Child,
     pid: i32,
@@ -190,7 +183,7 @@ impl Server {
         if !launch.program.is_file() {
             return Err(missing());
         }
-        let host = if settings.network_access && has_network_address() {
+        let host = if settings.network_access && exposure::has_network_address() {
             "0.0.0.0"
         } else {
             "127.0.0.1"
@@ -580,7 +573,7 @@ impl Supervisor {
     }
 
     async fn run_once(&mut self, home_free_by: &mut Option<Instant>) -> End {
-        let settings = self.launch.home.settings();
+        let settings = exposure::within_policy(self.launch.home.settings());
         let mut server = match Server::start(
             &self.launch,
             self.port,

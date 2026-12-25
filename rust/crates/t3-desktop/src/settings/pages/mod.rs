@@ -26,6 +26,7 @@ pub mod keybindings;
 pub mod links;
 mod maintenance;
 mod more;
+pub mod own_server;
 pub mod pairing_link;
 mod scheduled_deliveries;
 mod scheduled_editor;
@@ -1086,7 +1087,11 @@ impl SettingsView {
         cx.emit(super::SettingsEvent::Confirm {
             title: title.into(),
             description: description.into(),
-            answer: Some(answer),
+            answer: Some(crate::dialog::Action {
+                label: answer,
+                destructive: false,
+                small: false,
+            }),
             action: super::ConfirmAction::Run(std::rc::Rc::new(then)),
         });
     }
