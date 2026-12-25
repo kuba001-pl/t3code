@@ -40,6 +40,7 @@ use crate::session::{CallFailure, Machine, Page, Selection, Session};
 use crate::settings::widgets::{fade, field_bg, ghost_muted_button, shadow_xs};
 use crate::theme::{TOPBAR_HEIGHT, Theme, radius, radius_2xl};
 use crate::ui::{Tipped, host_mark, icon, theme};
+use crate::voice::field::{Field, Target};
 use t3_client::t3_protocol::common::ThreadId;
 use t3_client::t3_protocol::shell::{ProjectShell, ServerKey, ThreadShell};
 
@@ -236,6 +237,8 @@ pub struct IssuesView {
     loading_older: bool,
     older_task: Option<Task<()>>,
     comment: Entity<TextareaState>,
+    /// Dictation into it.
+    voice: Field,
     sending: bool,
     picker: Option<Entity<InputState>>,
     list_scroll: ScrollHandle,
@@ -278,12 +281,7 @@ impl IssuesView {
 
     fn unread(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search issues")));
-        let comment = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 9)
-                .submit_on_enter(true)
-                .placeholder(t("Leave a comment"))
-        });
+        let comment = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 10));
         let facet_query = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search")));
         let title_draft = cx.new(|cx| InputState::new(window, cx));
         let body_draft = cx.new(|cx| {
@@ -346,13 +344,17 @@ impl IssuesView {
                 &comment,
                 window,
                 |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter { shift: false, .. } => this.send_comment(window, cx),
+                    InputEvent::PressEnter {
+                        secondary: true,
+                        shift: false,
+                    } => this.send_comment(window, cx),
                     InputEvent::Change => cx.notify(),
                     _ => {}
                 },
             ),
         ];
         Self {
+            voice: Field::new(comment.clone(), cx),
             runs_about: cx.new(|_| crate::workflows::RunsAbout::new(session.clone())),
             session,
             alone: false,
@@ -1336,8 +1338,31 @@ impl IssuesView {
         cx.notify();
     }
 
-    /// `issues.comment` with the composer's text (`IssueCommentComposer`).
+    fn can_comment(&self, detail: &Value) -> bool {
+        detail["viewerPermissions"]["comment"].as_bool() == Some(true)
+            && !self.write_denied
+            && detail["writable"].as_bool() != Some(false)
+    }
+
+    fn follow_dictation(&mut self, cx: &mut Context<Self>) {
+        let server = self.machine(cx).key;
+        let takes = (self.panel_open || self.alone)
+            && (self.detail.as_ref()).is_some_and(|detail| self.can_comment(detail));
+        let selected = self.selected.as_ref().filter(|_| takes);
+        let target = selected.map(|reference| Target {
+            owner: format!("issue-comment:{server}:{}", reference.input()).into(),
+            server,
+            project: Some(reference.project_id.clone()),
+        });
+        self.voice.follow(target, cx);
+    }
+
+    /// `issues.comment` with the composer's text and what is still being said
+    /// (`IssueCommentComposer`).
     fn send_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.voice.submit_after(window, cx, Self::send_comment) {
+            return;
+        }
         let body = self.comment.read(cx).value().trim().to_owned();
         if body.is_empty() || self.sending {
             return;
@@ -2452,7 +2477,6 @@ impl IssuesView {
         width: gpui_kit::Pixels,
         theme: &Theme,
         now: i64,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let detail = self.detail.clone().unwrap_or(Value::Null);
@@ -2489,18 +2513,11 @@ impl IssuesView {
             .border_color(theme.border)
             .bg(theme.background)
             .child(tabs)
-            .child(self.panel_body(&detail, theme, now, window, cx))
+            .child(self.panel_body(&detail, theme, now, cx))
             .into_any_element()
     }
 
-    fn panel_body(
-        &self,
-        detail: &Value,
-        theme: &Theme,
-        now: i64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn panel_body(&self, detail: &Value, theme: &Theme, now: i64, cx: &mut Context<Self>) -> Div {
         div()
             .relative()
             .flex_1()
@@ -2514,7 +2531,7 @@ impl IssuesView {
                     .pb(dp(128.))
                     .child(self.detail_body(detail, theme, now, cx)),
             )
-            .child(self.comment_box(detail, theme, window, cx))
+            .child(self.comment_box(detail, theme, cx))
     }
 
     fn section(
@@ -3038,22 +3055,12 @@ impl IssuesView {
     }
 
     /// `IssueCommentComposer`: the chat composer's surface pinned to the panel's bottom.
-    fn comment_box(
-        &self,
-        detail: &Value,
-        theme: &Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let can_comment = detail["viewerPermissions"]["comment"].as_bool() == Some(true)
-            && !self.write_denied
-            && detail["writable"].as_bool() != Some(false);
-        if !can_comment {
+    fn comment_box(&self, detail: &Value, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if !self.can_comment(detail) {
             return div().into_any_element();
         }
-        let empty = self.comment.read(cx).value().trim().is_empty();
-        let _ = window;
-        let send_enabled = !empty && !self.sending;
+        let hints = self.comment.read(cx).value().is_empty() && !self.voice.covers(cx);
+        let send_enabled = self.voice.sends(cx) && !self.sending;
         let send = div()
             .id("issue-comment-send")
             .flex()
@@ -3095,21 +3102,35 @@ impl IssuesView {
                     .border_color(theme.composer_border)
                     .bg(theme.composer)
                     .shadow(shadow_xs(theme))
-                    .child(
-                        div()
-                            .px(dp(10.))
-                            .pt_3()
-                            .pb_1()
+                    .child({
+                        let framed = div()
+                            .relative()
                             .text_sm()
-                            .line_height(dp(24.))
-                            .child(Textarea::new(&self.comment).appearance(false)),
-                    )
+                            .line_height(dp(20.))
+                            .when(hints, |parent| {
+                                let hint = t("Leave a comment");
+                                parent.child(crate::ui::textarea_hint(hint, 14., 12., theme))
+                            })
+                            .child(
+                                Textarea::new(&self.comment)
+                                    .appearance(false)
+                                    .px(dp(14.))
+                                    .pt(dp(12.))
+                                    .pb(dp(4.)),
+                            );
+                        let framed = self.voice.cover(framed, 12., theme, cx);
+                        self.voice.answers_shortcut(framed, self.sending)
+                    })
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
+                            .items_center()
                             .justify_end()
+                            .gap_2()
                             .px(dp(10.))
                             .pb(dp(10.))
+                            .children(self.voice.controls(self.sending, theme, cx))
                             .child(send),
                     ),
             )
@@ -4679,6 +4700,7 @@ pub fn tracker_name(kind: &str) -> String {
 impl Render for IssuesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.write_denied = self.machine(cx).grants.deny("source-control:write");
+        self.follow_dictation(cx);
         let theme = theme(cx).clone();
         let now = crate::time::now();
         let panel = self.panel_open && self.selected.is_some();
@@ -4725,7 +4747,7 @@ impl Render for IssuesView {
                 .flex()
                 .flex_col()
                 .size_full()
-                .child(self.panel_body(&detail, &theme, now, window, cx))
+                .child(self.panel_body(&detail, &theme, now, cx))
                 .children(link_picker);
         }
         let list = div()
@@ -4782,7 +4804,7 @@ impl Render for IssuesView {
             .font_family(crate::prefs::ui_font())
             .child(list)
             .when(share > 0. && self.selected.is_some(), |page| {
-                let panel = self.panel(width, &theme, now, window, cx);
+                let panel = self.panel(width, &theme, now, cx);
                 page.child(crate::motion::sliding(width, share, panel))
             })
             .children(link_picker)

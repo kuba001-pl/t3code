@@ -76,7 +76,7 @@ pub fn rendered_text(source: &str) -> String {
 }
 
 /// The first `units` UTF-16 units of `text`, never half a character.
-fn cut(text: &str, units: usize) -> &str {
+pub(crate) fn cut(text: &str, units: usize) -> &str {
     let mut length = 0;
     let end = text.char_indices().find_map(|(at, c)| {
         length += c.len_utf16();
@@ -86,7 +86,7 @@ fn cut(text: &str, units: usize) -> &str {
 }
 
 /// `normalizeWhitespace`: every run of whitespace as one space.
-fn collapse(text: &str) -> String {
+pub(crate) fn collapse(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut space = false;
     for c in text.chars() {

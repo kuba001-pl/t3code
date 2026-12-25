@@ -25,6 +25,7 @@ use crate::i18n::t;
 use crate::session::checkout::Why;
 use crate::session::pull_routing::PullClient;
 use crate::session::{Machine, Session};
+use crate::voice::field::{Field, Target};
 
 /// A pull request the panel reads (`PullRequestRef`).
 #[derive(Clone, Debug, PartialEq)]
@@ -203,6 +204,8 @@ pub struct PrDetail {
     verdict: &'static str,
     comment: Entity<TextareaState>,
     review: Entity<TextareaState>,
+    /// Dictation into the two.
+    voices: [Field; 2],
     sending: bool,
     picker: Option<Entity<InputState>>,
     code: Option<Entity<crate::diff::DiffPanel>>,
@@ -306,17 +309,10 @@ impl PrDetail {
                     cx.notify();
                 }
             }),
-            cx.subscribe(&comment, |_, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            }),
-            cx.subscribe(&review, |_, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            }),
+            cx.subscribe_in(&comment, window, Self::typed),
+            cx.subscribe_in(&review, window, Self::typed),
         ];
+        let voices = [comment.clone(), review.clone()].map(|input| Field::new(input, cx));
         let guides_enabled = (session.read(cx))
             .machine_of_project(&reference.project_id)
             .server_settings["reviewGuidesEnabled"]
@@ -363,6 +359,7 @@ impl PrDetail {
             verdict: "comment",
             comment,
             review,
+            voices,
             sending: false,
             picker: None,
             code: None,
@@ -560,9 +557,59 @@ impl PrDetail {
         }
     }
 
-    /// `pullRequests.comment` (or a review with `submitReview`) from the composer.
+    fn typed(
+        &mut self,
+        _: &Entity<TextareaState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => cx.notify(),
+            InputEvent::PressEnter {
+                secondary: true,
+                shift: false,
+            } => self.send(false, window, cx),
+            _ => {}
+        }
+    }
+
+    /// Dictation into the field that shows.
+    fn voice(&self) -> &Field {
+        &self.voices[usize::from(self.composer_mode == ComposerMode::Review)]
+    }
+
+    fn follow_dictation(&mut self, cx: &mut Context<Self>) {
+        let shows = self.composer_open.then_some(self.composer_mode);
+        let server = self.machine(cx).key;
+        let reference = &self.reference;
+        let target = |mode, name: &str| {
+            (shows == Some(mode)).then(|| Target {
+                owner: format!("{name}:{server}:{}", reference.input()).into(),
+                server,
+                project: Some(reference.project_id.clone()),
+            })
+        };
+        let [comment, review] = [
+            target(ComposerMode::Comment, "pr-comment"),
+            target(ComposerMode::Review, "pr-review"),
+        ];
+        self.voices[0].follow(comment, cx);
+        self.voices[1].follow(review, cx);
+    }
+
+    /// `pullRequests.comment` (or a review with `submitReview`) from the composer, with what is
+    /// still being said.
     fn send(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
         let review = self.composer_mode == ComposerMode::Review;
+        if self
+            .voice()
+            .submit_after(window, cx, move |this, window, cx| {
+                this.send(close, window, cx);
+            })
+        {
+            return;
+        }
         let field = if review { &self.review } else { &self.comment };
         let body = field.read(cx).value().trim().to_owned();
         if self.sending || (!review && body.is_empty()) {

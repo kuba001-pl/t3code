@@ -225,7 +225,6 @@ fn short(failure: &Failure) -> &'static str {
         Some(Code::MicrophoneBlocked) => t("Mic blocked"),
         Some(Code::MicrophoneMissing) => t("No mic found"),
         Some(Code::DraftUnavailable) => t("Draft unavailable"),
-        Some(Code::Unavailable) => t("Voice input unavailable"),
         Some(Code::StartFailed) => t("Couldn’t start"),
         Some(Code::FinishFailed) => t("Couldn’t finish"),
         Some(Code::TranscriptionFailed) => t("Transcription failed"),

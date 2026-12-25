@@ -2392,6 +2392,10 @@ impl PrDetail {
         let review = self.composer_mode == ComposerMode::Review;
         let field = if review { &self.review } else { &self.comment };
         let empty = field.read(cx).value().trim().is_empty();
+        let voice = self.voice();
+        let (sends, speaks) = (voice.sends(cx), voice.phase(cx).is_busy());
+        let speech = voice.controls(self.sending, theme, cx);
+        let hints = field.read(cx).value().is_empty() && !voice.covers(cx);
         let tabs = (can_comment && !verdicts.is_empty()).then(|| {
             let toggle = |id: &'static str, label: &'static str, mode: ComposerMode| {
                 let active = self.composer_mode == mode;
@@ -2453,13 +2457,19 @@ impl PrDetail {
         let footer = if review {
             let verdict_open = self.menu == Some(Menu::Verdict);
             let (glyph, label) = verdict_presentation(self.verdict);
-            let submittable = self.verdict == "approve" || !empty;
+            let submittable = if speaks {
+                sends
+            } else {
+                self.verdict == "approve" || !empty
+            };
             div()
                 .mt_2()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_end()
                 .gap_2()
+                .children(speech)
                 .when(verdicts.len() > 1, |row| {
                     row.child(
                         div()
@@ -2545,13 +2555,15 @@ impl PrDetail {
                     }),
                 )
         } else {
-            let disabled = empty || sending;
+            let disabled = !sends || sending;
             div()
                 .mt_2()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_end()
                 .gap_2()
+                .children(speech)
                 .children(follow_up.map(|close| {
                     let armed = self.armed == Some("close-with-comment");
                     let label = if close {
@@ -2655,8 +2667,8 @@ impl PrDetail {
                                     .child(icon("x", dp(14.), theme.muted_foreground)),
                             ),
                     )
-                    .child(
-                        div()
+                    .child({
+                        let framed = div()
                             .rounded(radius())
                             .border_1()
                             .border_color(theme.ring)
@@ -2664,7 +2676,7 @@ impl PrDetail {
                             .text_sm()
                             .line_height(dp(20.))
                             .relative()
-                            .when(field.read(cx).value().is_empty(), |parent| {
+                            .when(hints, |parent| {
                                 parent.child(crate::ui::textarea_hint(
                                     if *field == self.comment {
                                         t("Leave a comment")
@@ -2687,8 +2699,10 @@ impl PrDetail {
                                         .when_some(height, Textarea::h)
                                         .into_any_element()
                                 }
-                            })),
-                    )
+                            }));
+                        let framed = voice.cover(framed, 10., theme, cx);
+                        voice.answers_shortcut(framed, self.sending)
+                    })
                     .child(footer),
             );
         div()
@@ -2739,6 +2753,7 @@ impl Render for PrDetail {
         let theme = theme(cx).clone();
         let now = crate::time::now();
         self.update_condensed();
+        self.follow_dictation(cx);
         let detail = self.detail.clone();
         let header = div()
             .flex()

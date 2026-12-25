@@ -4,6 +4,7 @@
 //! into that draft.
 
 pub mod consent;
+pub mod field;
 pub mod microphone;
 mod setup;
 pub mod setup_dialog;
@@ -133,7 +134,6 @@ pub enum Code {
     MicrophoneBlocked,
     MicrophoneMissing,
     DraftUnavailable,
-    Unavailable,
     StartFailed,
     FinishFailed,
     TranscriptionFailed,
@@ -462,17 +462,6 @@ pub struct View<'a> {
 }
 
 impl View<'_> {
-    pub fn none() -> Self {
-        Self {
-            phase: Phase::Idle,
-            failure: None,
-            available: false,
-            busy_elsewhere: false,
-            had_text: false,
-            download: None,
-        }
-    }
-
     /// The level row stands in for an empty draft until the transcript lands.
     pub fn covers_draft(&self) -> bool {
         let shows = Phase::Recording as u8..=Phase::PostProcessing as u8;

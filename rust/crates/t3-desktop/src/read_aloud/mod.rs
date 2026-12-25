@@ -27,7 +27,7 @@ use speech::{Speech, Words};
 use crate::i18n::t;
 use crate::session::SessionHandle;
 use crate::settings::store::client_read;
-use crate::voice::{Levels, call, cloud_name, endpoint, fetch};
+use crate::voice::{Levels, call, cloud_name, endpoint};
 
 /// `READ_ALOUD_LEVEL_INTERVAL_MS`: how often the meter and the clock move.
 const TICK: Duration = Duration::from_millis(50);
