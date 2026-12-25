@@ -18,7 +18,7 @@ pub(crate) fn directory() -> Option<PathBuf> {
 }
 
 const ONNX_RUNTIME: &str = if cfg!(target_os = "macos") {
-    "libonnxruntime.dylib"
+    "libonnxruntime.1.dylib"
 } else if cfg!(windows) {
     "onnxruntime.dll"
 } else {
