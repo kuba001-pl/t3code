@@ -93,6 +93,16 @@ async fn read(
             Inbound::CaughtUp(reached) => {
                 let _ = reached.send(());
             }
+            // The helper offers neither mode, so the agent goes on without an answer.
+            Inbound::Request { id, method, params }
+                if method == "elicitation/create"
+                    && matches!(params["mode"].as_str(), Some("form" | "url")) =>
+            {
+                let mode = params["mode"].as_str().unwrap_or_default();
+                let refusal =
+                    format!("Elicitation mode '{mode}' was not advertised by the client.");
+                let _ = client.respond_error(id, -32602, &refusal).await;
+            }
             Inbound::Request { id, method, .. } => {
                 let (answered, detail) = match method.as_str() {
                     "session/request_permission" => (
@@ -156,8 +166,12 @@ async fn ask(
     prompt: &str,
     reply: &Mutex<Reply>,
 ) -> Result<Result<(), String>, StartError> {
-    helper.initialize(instance).await?;
-    helper.open(instance).await?;
+    let opened = match helper.initialize(instance).await {
+        Ok(()) => helper.open(instance).await,
+        refused => refused,
+    };
+    instance.note_start(&opened);
+    opened?;
     if !is_session_id(&helper.id) {
         return Ok(Err(
             "Antigravity returned an invalid text helper session ID.".to_owned(),
@@ -221,7 +235,6 @@ async fn run(
         detail = rejected => Ok(Err(detail)),
         asked = ask(instance, &mut helper, selection, prompt, &reply) => asked,
     };
-    instance.note_start(&asked);
     let session = lock(&reply).session.clone();
     if !matches!(asked, Ok(Ok(()))) && !session.is_empty() {
         let cancel = client.notify("session/cancel", json!({"sessionId": session}));
