@@ -766,7 +766,7 @@ impl Instance {
             &ConfigState::from_setup(setup),
             cwd,
             seen,
-            super::card::Account {
+            card::Account {
                 count: account,
                 email: email.as_deref(),
             },
