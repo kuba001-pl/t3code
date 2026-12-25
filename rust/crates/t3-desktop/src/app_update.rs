@@ -10,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, AsyncApp, Bounds, Context, Entity, EventEmitter, Global,
     InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, Pixels, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, canvas, div, point, px,
+    StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, canvas, div, point,
 };
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};

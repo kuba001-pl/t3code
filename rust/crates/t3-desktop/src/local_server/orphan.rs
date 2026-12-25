@@ -83,11 +83,11 @@ impl Tracked {
     }
 }
 
-pub fn track(config_dir: &Path, server: u32) -> Option<Tracked> {
+pub fn track(config_dir: &Path, server: i32) -> Option<Tracked> {
     let own = i32::try_from(std::process::id()).ok()?;
     let record = Record {
         app: identify(own)?,
-        server: identify(i32::try_from(server).ok()?)?,
+        server: identify(server)?,
     };
     let path = path(config_dir);
     let text = serde_json::to_vec(&record).ok()?;

@@ -32,16 +32,37 @@ impl Absent for () {
     fn absent() {}
 }
 
-impl Absent for i32 {
-    fn absent() -> Self {
-        -libc::ENODEV
-    }
+/// Signed answers are an error, or a number of frames or bytes that is negative for one.
+macro_rules! no_device {
+    ($($number:ty)*) => { $(impl Absent for $number { fn absent() -> Self { -(libc::ENODEV as $number) } })* };
 }
+no_device!(i32 i64 isize);
 
 macro_rules! zero {
     ($($number:ty)*) => { $(impl Absent for $number { fn absent() -> Self { 0 } })* };
 }
-zero!(i8 u8 i16 u16 u32 i64 u64 usize);
+zero!(i8 u8 i16 u16 u32 u64 usize);
+
+impl<T> Absent for Option<T> {
+    fn absent() -> Self {
+        None
+    }
+}
+
+impl Absent for crate::_snd_pcm_sync_id {
+    fn absent() -> Self {
+        Self { id: [0; 16] }
+    }
+}
+
+impl Absent for libc::timespec {
+    fn absent() -> Self {
+        Self {
+            tv_sec: 0,
+            tv_nsec: 0,
+        }
+    }
+}
 
 impl<T> Absent for *mut T {
     fn absent() -> Self {

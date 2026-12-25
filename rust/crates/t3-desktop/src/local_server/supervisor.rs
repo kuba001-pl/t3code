@@ -640,7 +640,7 @@ impl Supervisor {
                     }
                     None => {
                         server.stop().await;
-                        std::future::pending::<()>().await;
+                        return std::future::pending().await;
                     }
                 },
                 status = server.child.wait() => {

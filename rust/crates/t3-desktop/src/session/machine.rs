@@ -474,13 +474,9 @@ impl Session {
         if own.is_none() {
             saved.retain(|saved| !saved.own);
         } else if !saved.iter().any(|saved| saved.own) {
-            saved.insert(
-                0,
-                SavedEnvironment {
-                    own: true,
-                    ..SavedEnvironment::default()
-                },
-            );
+            let mut this_computer = SavedEnvironment::default();
+            this_computer.own = true;
+            saved.insert(0, this_computer);
         }
         for saved in saved {
             self.add_machine(saved, cx);
