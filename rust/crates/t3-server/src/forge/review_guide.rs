@@ -1,8 +1,13 @@
 //! `PullRequestReviewGuideService`: a guided tour of a pull request, written by a coding agent that
 //! reads its head in a scratch checkout.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 use futures_util::StreamExt;
 use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use super::pr_details as details;
 use super::pr_reads::Ref;
@@ -23,7 +28,8 @@ pub(crate) async fn get(state: &SharedState, reference: &Ref) -> Result<Value, V
     let guide = guide?;
     let detail = detail?;
     let run_key = format!("{}/{}#{}", key.host, key.repository, key.number);
-    let run = guide_runs()
+    let run = guides()
+        .runs
         .lock()
         .expect("guide runs")
         .get(&run_key)
@@ -121,7 +127,7 @@ pub(crate) async fn generate(state: &SharedState, reference: &Ref) -> Result<Val
         ));
     }
     {
-        let mut runs = guide_runs().lock().expect("guide runs");
+        let mut runs = guides().runs.lock().expect("guide runs");
         if let Some(existing) = runs
             .get(&run_key)
             .filter(|run| run["_tag"] == "Running" && run["headSha"] == head.as_str())
@@ -137,13 +143,18 @@ pub(crate) async fn generate(state: &SharedState, reference: &Ref) -> Result<Val
     }
     let (task_state, task_reference, task_running) =
         (state.clone(), reference.clone(), running.clone());
-    tokio::spawn(async move {
+    let mut tasks = guides().tasks.lock().expect("guide tasks");
+    while tasks.try_join_next().is_some() {}
+    tasks.spawn(async move {
         let written = write(&task_state, &task_reference, &locator, &detail).await;
+        if *guides().stopping.borrow() {
+            return;
+        }
         let guide = match written {
             Ok(guide) => put(&task_state, key, &run_key, &task_running, guide).await,
             Err(detail) => Err(detail),
         };
-        let mut runs = guide_runs().lock().expect("guide runs");
+        let mut runs = guides().runs.lock().expect("guide runs");
         if runs.get(&run_key) != Some(&task_running) {
             return;
         }
@@ -163,12 +174,28 @@ pub(crate) async fn generate(state: &SharedState, reference: &Ref) -> Result<Val
     Ok(json!({"guide": stored, "run": running, "currentHeadSha": head, "started": true}))
 }
 
-/// The runs `PullRequestReviewGuideService` holds, by pull request; finished ones are dropped and
-/// failed ones kept.
-fn guide_runs() -> &'static std::sync::Mutex<std::collections::HashMap<String, Value>> {
-    static RUNS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Value>>> =
-        std::sync::OnceLock::new();
-    RUNS.get_or_init(Default::default)
+/// What `PullRequestReviewGuideService` holds.
+struct Guides {
+    /// The runs by pull request; finished ones are dropped and failed ones kept.
+    runs: Mutex<HashMap<String, Value>>,
+    tasks: Mutex<JoinSet<()>>,
+    stopping: watch::Sender<bool>,
+}
+
+fn guides() -> &'static Guides {
+    static GUIDES: OnceLock<Guides> = OnceLock::new();
+    GUIDES.get_or_init(|| Guides {
+        runs: Mutex::default(),
+        tasks: Mutex::default(),
+        stopping: watch::Sender::new(false),
+    })
+}
+
+/// Stops the guides being written, so none leaves its checkout in a project's repository.
+pub(crate) async fn shutdown() {
+    guides().stopping.send_replace(true);
+    let tasks = std::mem::take(&mut *guides().tasks.lock().expect("guide tasks"));
+    tasks.join_all().await;
 }
 
 /// `requireOwnRepository`: where the project's checkout reaches the pull request's repository,
@@ -200,7 +227,7 @@ async fn put(
     running: &Value,
     guide: Value,
 ) -> Result<(), String> {
-    if guide_runs().lock().expect("guide runs").get(run_key) != Some(running) {
+    if guides().runs.lock().expect("guide runs").get(run_key) != Some(running) {
         return Ok(());
     }
     let json = guide.to_string();
@@ -256,7 +283,7 @@ async fn write(
     let root = project.workspace_root;
     let head = detail["headSha"].as_str().unwrap_or_default();
     let mut scratch = Scratch::new(&root);
-    let generated = async {
+    let writing = async {
         let checkout = checkout_head(
             &root,
             &state.config.base_dir.join("worktrees"),
@@ -288,8 +315,12 @@ async fn write(
             state.orchestrator.providers.generate(request),
             read_change(&checkout.path, &checkout.base),
         )
-    }
-    .await;
+    };
+    let mut stopping = guides().stopping.subscribe();
+    let generated = tokio::select! {
+        generated = writing => generated,
+        _ = stopping.wait_for(|stopping| *stopping) => Err(NOT_WRITTEN.to_owned()),
+    };
     scratch.remove().await;
     let (guide, change) = generated?;
     let stops = text::normalize(&guide, &change).ok_or(NOT_WRITTEN)?;

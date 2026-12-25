@@ -17,7 +17,10 @@ impl Pin {
     /// Whether the work still keeps the session. `ends_with_session` work always does, but the
     /// time it took counts.
     pub fn holds(&mut self, heard: Instant, ends_with_session: bool) -> bool {
-        let now = Instant::now();
+        self.holds_at(Instant::now(), heard, ends_with_session)
+    }
+
+    fn holds_at(&mut self, now: Instant, heard: Instant, ends_with_session: bool) -> bool {
         let since = *self.0.get_or_insert(now);
         if since < heard {
             self.0 = Some(now);
@@ -31,19 +34,18 @@ impl Pin {
 mod tests {
     use super::*;
 
-    #[tokio::test(start_paused = true)]
-    async fn silent_work_keeps_a_session_for_four_hours() {
+    #[test]
+    fn silent_work_keeps_a_session_for_four_hours() {
+        let second = Duration::from_secs(1);
+        let start = Instant::now();
         let mut pin = Pin::default();
-        let mut heard = Instant::now();
-        assert!(pin.holds(heard, false));
-        tokio::time::advance(MAX_PIN - Duration::from_secs(1)).await;
-        assert!(pin.holds(heard, false));
+        assert!(pin.holds_at(start, start, false));
+        assert!(pin.holds_at(start + MAX_PIN - second, start, false));
         // A word from the provider restarts the time.
-        heard = Instant::now();
-        tokio::time::advance(Duration::from_secs(2)).await;
-        assert!(pin.holds(heard, false));
-        tokio::time::advance(MAX_PIN).await;
-        assert!(pin.holds(heard, true));
-        assert!(!pin.holds(heard, false));
+        let heard = start + MAX_PIN - second;
+        let again = heard + second * 2;
+        assert!(pin.holds_at(again, heard, false));
+        assert!(pin.holds_at(again + MAX_PIN, heard, true));
+        assert!(!pin.holds_at(again + MAX_PIN, heard, false));
     }
 }

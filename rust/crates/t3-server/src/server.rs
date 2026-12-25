@@ -302,6 +302,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     connect.stop().await;
     // Before the orchestrator, which the engine's steps still call into.
     serving.workflows.shutdown().await;
+    crate::forge::review_guide::shutdown().await;
     orchestrator.shutdown().await;
     serving.host.browser.stop().await;
     if let Some(scopes) = crate::agent_scope::current() {

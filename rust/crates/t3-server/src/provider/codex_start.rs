@@ -296,8 +296,8 @@ impl Starting {
     async fn first_turn(&mut self) -> Result<Opening, Refused> {
         let raw = self.start.raw_text.clone();
         // A note about lost work makes a continuation an ordinary prompt.
-        let continuation = self.resumes
-            || self.start.run["restartContinuationOfRunId"].is_string() && raw == CONTINUE_PROMPT;
+        let restarted = self.start.run["restartContinuationOfRunId"].is_string();
+        let continuation = self.resumes || restarted && raw == CONTINUE_PROMPT;
         let attachments = self.start.attachments.len();
         if attachments == 0 && raw.trim().eq_ignore_ascii_case("/compact") {
             return self.compact().await;
@@ -309,7 +309,7 @@ impl Starting {
         let run_id = self.started.run_id.clone();
         let (continues, events) = self
             .session
-            .continues_restart(&native, &run_id, continuation)
+            .continues_restart(&native, &run_id, continuation && restarted)
             .await
             .map_err(Refused::Other)?;
         self.keep_goal(events).await;
