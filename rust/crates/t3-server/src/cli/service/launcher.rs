@@ -357,7 +357,9 @@ impl<'a> Launcher<'a> {
         }
         if let Some(blocker) = self.disk_space_blocker() {
             if self.serving.take().is_some() || self.children == 0 {
-                say(&format!("{blocker} Waiting for free space before retrying."));
+                say(&format!(
+                    "{blocker} Waiting for free space before retrying."
+                ));
             }
             self.wait(self.waits.disk_space, Timer::DiskSpace(start));
             return Ok(());
@@ -696,7 +698,10 @@ fn bound_log(path: &Path) {
 fn environment(base_dir: &Path) -> std::io::Result<Vec<(String, String)>> {
     const MANAGED: [&str; 4] = ["PATH", "T3CODE_HOME", "T3_BOOT_SERVICE_UNIT", CONTEXT_ENV];
     let mut environment: std::collections::BTreeMap<String, String> = std::env::vars().collect();
-    environment.insert("T3CODE_HOME".into(), base_dir.to_string_lossy().into_owned());
+    environment.insert(
+        "T3CODE_HOME".into(),
+        base_dir.to_string_lossy().into_owned(),
+    );
     let own = match std::fs::read_to_string(base_dir.join(env_file::FILE)) {
         Ok(text) => env_file::parse(&text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),

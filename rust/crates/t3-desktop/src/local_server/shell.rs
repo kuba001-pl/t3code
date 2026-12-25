@@ -96,11 +96,16 @@ impl ShellEnvironment {
     /// Whether a server started with `self` has to start again to see `new`.
     pub fn is_outdated_by(&self, new: &Self) -> bool {
         !self.kept().eq(new.kept())
-            || new.environment.keys().any(|name| !self.environment.contains_key(name))
+            || new
+                .environment
+                .keys()
+                .any(|name| !self.environment.contains_key(name))
     }
 
     pub fn save(&self, state: &Path) {
-        let kept = self.kept().map(|(name, value)| (name.clone(), value.clone()));
+        let kept = self
+            .kept()
+            .map(|(name, value)| (name.clone(), value.clone()));
         let cache = Cache {
             key: key(),
             shell: Self {

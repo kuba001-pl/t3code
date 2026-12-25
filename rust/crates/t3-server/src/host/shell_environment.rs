@@ -138,7 +138,9 @@ async fn ask(names: &[&'static str]) -> (Values, bool) {
             Answer::Values(values) if values.contains_key("PATH") => {
                 return (values, login_shell::user_shells().contains(shell));
             }
-            Answer::Values(_) => eprintln!("[server] Failed to read PATH from login shell {shell}."),
+            Answer::Values(_) => {
+                eprintln!("[server] Failed to read PATH from login shell {shell}.")
+            }
             Answer::TimedOut => {
                 eprintln!("[server] Timed out reading PATH from login shell {shell}.");
                 timeout = TIMEOUT;
@@ -196,7 +198,11 @@ pub fn adopt() {}
 /// answer and asks again beside it.
 pub async fn print() {
     let mut names = vec!["PATH", "DBUS_SESSION_BUS_ADDRESS"];
-    names.extend(SHELL_FIRST.into_iter().filter(|name| *name != "FNM_MULTISHELL_PATH"));
+    names.extend(
+        SHELL_FIRST
+            .into_iter()
+            .filter(|name| *name != "FNM_MULTISHELL_PATH"),
+    );
     names.extend(DESKTOP_IF_UNSET);
     names.extend(ANDROID);
     names.extend(LOCALE);

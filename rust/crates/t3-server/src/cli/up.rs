@@ -12,7 +12,9 @@ use super::invocation::host_cli_hint;
 use super::parser::Args;
 use super::prompt::{Choice, SelectWords, confirm, multi_select};
 use super::service::env_file::ServiceEnv;
-use super::service::manager::{Host, InstallOptions, Installed, Problem, Restarted, compare_versions};
+use super::service::manager::{
+    Host, InstallOptions, Installed, Problem, Restarted, compare_versions,
+};
 use super::service::{reconcile, serves_other_home, service_of};
 use super::setup::{self, Setup};
 use super::{Failure, Outcome};
@@ -282,8 +284,10 @@ pub(super) async fn set_up(args: &Args, access: &Access) -> Outcome {
         } else {
             reconcile(&service, home, options).await
         };
-        const EXPLAINED: [&str; 2] =
-            ["BootServicePrerequisiteError", "BootServiceUnsupportedError"];
+        const EXPLAINED: [&str; 2] = [
+            "BootServicePrerequisiteError",
+            "BootServiceUnsupportedError",
+        ];
         let (change, failed) = match reconciled {
             Ok(change) => (change, None),
             Err(Failure::User(message)) => (None, Some(message)),

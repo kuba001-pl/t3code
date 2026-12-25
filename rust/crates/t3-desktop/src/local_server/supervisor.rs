@@ -159,8 +159,11 @@ fn free_port() -> Option<u16> {
                 )
         }
     };
-    (FIRST_PORT..=u16::MAX)
-        .find(|port| ["127.0.0.1", "0.0.0.0", "::"].iter().all(|host| free(*port, host)))
+    (FIRST_PORT..=u16::MAX).find(|port| {
+        ["127.0.0.1", "0.0.0.0", "::"]
+            .iter()
+            .all(|host| free(*port, host))
+    })
 }
 
 struct Server {
@@ -226,8 +229,14 @@ impl Server {
         }
         let output = Arc::new(Output::default());
         let readers = [
-            child.stdout.take().map(|stream| read(stream, output.clone())),
-            child.stderr.take().map(|stream| read(stream, output.clone())),
+            child
+                .stdout
+                .take()
+                .map(|stream| read(stream, output.clone())),
+            child
+                .stderr
+                .take()
+                .map(|stream| read(stream, output.clone())),
         ];
         Ok(Self {
             child,
@@ -278,14 +287,24 @@ fn read(
 
 /// Waits until the server that was started, and not another one on its port, answers; then signs
 /// in, with `known` when it is still good.
-async fn sign_in(client: reqwest::Client, url: Url, ready: String, sign_in: String, known: Option<Access>) -> Access {
+async fn sign_in(
+    client: reqwest::Client,
+    url: Url,
+    ready: String,
+    sign_in: String,
+    known: Option<Access>,
+) -> Access {
     let challenge = uuid::Uuid::new_v4().to_string();
     let proof = hmac_hex(&ready, &format!("t3-desktop-readiness:{challenge}"));
     let mut address = url.clone();
     address.set_path("/.well-known/t3/desktop-readiness");
     address.set_query(Some(&format!("challenge={challenge}")));
     loop {
-        let answer = client.get(address.clone()).timeout(READY_REQUEST).send().await;
+        let answer = client
+            .get(address.clone())
+            .timeout(READY_REQUEST)
+            .send()
+            .await;
         if let Ok(answer) = answer
             && answer.status().is_success()
             && answer.text().await.is_ok_and(|text| text == proof)
@@ -331,7 +350,9 @@ async fn access(
 
 fn describe_exit(status: &ExitStatus) -> String {
     use std::os::unix::process::ExitStatusExt as _;
-    let signal = status.signal().and_then(|signal| Signal::try_from(signal).ok());
+    let signal = status
+        .signal()
+        .and_then(|signal| Signal::try_from(signal).ok());
     match (status.code(), signal) {
         (Some(code), _) => format!("code={code}"),
         (None, Some(signal)) => format!("killed by {signal}"),
@@ -388,7 +409,10 @@ pub async fn run(
     let cwd = std::env::var_os("HOME").map_or_else(|| "/".into(), PathBuf::from);
     let supervisor = Supervisor {
         shell: ShellEnvironment::cached(&launch.home.state),
-        asking: Some(Box::pin(ShellEnvironment::read(launch.program.clone(), cwd))),
+        asking: Some(Box::pin(ShellEnvironment::read(
+            launch.program.clone(),
+            cwd,
+        ))),
         client: http::client(),
         secrets: Secrets {
             sign_in: secret(),
@@ -444,7 +468,8 @@ impl Supervisor {
                 }
                 End::Restart => continue,
                 End::Exited(status, _) if status.code() == Some(EXIT_HOME_OWNED) => {
-                    let deadline = *home_free_by.get_or_insert_with(|| Instant::now() + HOME_RELEASE);
+                    let deadline =
+                        *home_free_by.get_or_insert_with(|| Instant::now() + HOME_RELEASE);
                     if self.launch_lock.is_none() {
                         self.launch_lock =
                             home::reclaim(&self.launch.home, &self.launch.version).await;
@@ -517,7 +542,10 @@ impl Supervisor {
             if std::fs::metadata(&path).is_ok_and(|log| log.len() > LOG_BYTES) {
                 std::fs::rename(&path, path.with_extension("log.1"))?;
             }
-            let mut log = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+            let mut log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)?;
             std::io::Write::write_all(&mut log, format!("{line}\n").as_bytes())
         };
         if let Err(error) = write() {

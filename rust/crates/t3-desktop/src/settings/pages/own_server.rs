@@ -106,14 +106,18 @@ fn ask_network(_: &mut SettingsView, on: bool, cx: &mut Context<SettingsView>) {
     let (title, text, label, mode) = if on {
         (
             t("Enable network access?"),
-            t("Let your other devices connect to T3 Code over the network. Pair devices to give them access. T3 Code will restart."),
+            t(
+                "Let your other devices connect to T3 Code over the network. Pair devices to give them access. T3 Code will restart.",
+            ),
             t("Restart and enable"),
             "network-accessible",
         )
     } else {
         (
             t("Disable network access?"),
-            t("Devices connected over your local network will disconnect. Existing tunnels, such as T3 Connect or Tailscale HTTPS, keep working. T3 Code will restart."),
+            t(
+                "Devices connected over your local network will disconnect. Existing tunnels, such as T3 Connect or Tailscale HTTPS, keep working. T3 Code will restart.",
+            ),
             t("Restart and disable"),
             "local-only",
         )
@@ -189,10 +193,19 @@ pub fn rows(
     let denied = denial(machine);
     let state = &view.own_server;
     let exposure = state.exposure.clone();
-    let on = exposure.as_ref().map(|exposure| exposure.settings.network_access);
+    let on = exposure
+        .as_ref()
+        .map(|exposure| exposure.settings.network_access);
     let row = Row::new(t("Network access"))
         .status_when(state.error.clone())
-        .control(switch("network-access", on, denied.as_ref(), theme, cx, ask_network));
+        .control(switch(
+            "network-access",
+            on,
+            denied.as_ref(),
+            theme,
+            cx,
+            ask_network,
+        ));
     let row = match &exposure {
         None => row.description(t("Loading…")),
         Some(exposure) if !exposure.settings.network_access => {
@@ -220,7 +233,9 @@ fn reachable(
     let network = exposure.network();
     let chosen = exposure.settings.endpoint.as_deref();
     let Some(endpoint) = local_server::select_endpoint(network.iter().copied(), chosen) else {
-        return div().child(t("Exposed on all interfaces.")).into_any_element();
+        return div()
+            .child(t("Exposed on all interfaces."))
+            .into_any_element();
     };
     let more = network.len() - 1;
     let open = view.unfolded.contains(UNFOLDED);
@@ -240,11 +255,16 @@ fn reachable(
                 .border_color(border)
                 .cursor_pointer()
                 .hover(move |style| style.text_color(hover).border_color(hover))
-                .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(if open {
-                    SharedString::from(t("Hide"))
-                } else {
-                    format!("+{more}").into()
-                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(if open {
+                            SharedString::from(t("Hide"))
+                        } else {
+                            format!("+{more}").into()
+                        }),
+                )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_fold(UNFOLDED, cx)))
         });
     div()
@@ -264,72 +284,76 @@ fn endpoints(
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     let default = exposure.pairing().map(|endpoint| endpoint.key.clone());
-    let rows = exposure.network().into_iter().enumerate().map(|(index, endpoint)| {
-        let is_default = default.as_ref() == Some(&endpoint.key);
-        let key = endpoint.key.clone();
-        let badge = || {
+    let rows = exposure
+        .network()
+        .into_iter()
+        .enumerate()
+        .map(|(index, endpoint)| {
+            let is_default = default.as_ref() == Some(&endpoint.key);
+            let key = endpoint.key.clone();
+            let badge = || {
+                div()
+                    .flex()
+                    .h(dp(24.))
+                    .items_center()
+                    .px(dp(6.))
+                    .rounded(dp(6.))
+                    .border_1()
+                    .border_color(theme.primary.opacity(0.3))
+                    .bg(theme.primary.opacity(0.1))
+                    .text_size(dp(10.))
+                    .text_color(theme.primary)
+                    .child(crate::i18n::meaning(DEFAULT_BADGE, "Default"))
+                    .into_any_element()
+            };
+            let choose = |cx: &mut Context<SettingsView>| {
+                let id = ("endpoint-default", index);
+                widgets::outline_button(id, None, t("Set as default"), true, theme)
+                    .on_click(cx.listener(move |this, _, _, cx| choose_endpoint(this, &key, cx)))
+                    .into_any_element()
+            };
             div()
+                .relative()
                 .flex()
-                .h(dp(24.))
+                .min_h(dp(28.))
                 .items_center()
-                .px(dp(6.))
-                .rounded(dp(6.))
-                .border_1()
-                .border_color(theme.primary.opacity(0.3))
-                .bg(theme.primary.opacity(0.1))
-                .text_size(dp(10.))
-                .text_color(theme.primary)
-                .child(crate::i18n::meaning(DEFAULT_BADGE, "Default"))
-                .into_any_element()
-        };
-        let choose = |cx: &mut Context<SettingsView>| {
-            let id = ("endpoint-default", index);
-            widgets::outline_button(id, None, t("Set as default"), true, theme)
-                .on_click(cx.listener(move |this, _, _, cx| choose_endpoint(this, &key, cx)))
-                .into_any_element()
-        };
-        div()
-            .relative()
-            .flex()
-            .min_h(dp(28.))
-            .items_center()
-            .gap_3()
-            .px_4()
-            .py_3()
-            .when(is_default, |row| {
-                row.child(
+                .gap_3()
+                .px_4()
+                .py_3()
+                .when(is_default, |row| {
+                    row.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_2()
+                            .bottom_2()
+                            .w(dp(4.))
+                            .rounded_r_full()
+                            .bg(theme.primary),
+                    )
+                })
+                .child(
                     div()
-                        .absolute()
-                        .left_0()
-                        .top_2()
-                        .bottom_2()
-                        .w(dp(4.))
-                        .rounded_r_full()
-                        .bg(theme.primary),
+                        .flex_none()
+                        .text_sm()
+                        .line_height(dp(20.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child(endpoint.label),
                 )
-            })
-            .child(
-                div()
-                    .flex_none()
-                    .text_sm()
-                    .line_height(dp(20.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.foreground)
-                    .child(endpoint.label),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .line_height(dp(20.))
-                    .text_color(theme.muted_foreground)
-                    .child(endpoint.url.clone()),
-            )
-            .child(if is_default { badge() } else { choose(cx) })
-            .into_any_element()
-    });
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .line_height(dp(20.))
+                        .text_color(theme.muted_foreground)
+                        .child(endpoint.url.clone()),
+                )
+                .child(if is_default { badge() } else { choose(cx) })
+                .into_any_element()
+        });
     rows.collect()
 }
 
@@ -398,7 +422,9 @@ pub fn dialog(
     let fresh = !view.inputs.contains_key(PORT);
     let input = dialogs::input(view, PORT, "", false, false, theme, window, cx);
     if fresh && let Some(state) = view.inputs.get(PORT).cloned() {
-        state.update(cx, |state, cx| state.set_value(saved.to_string(), window, cx));
+        state.update(cx, |state, cx| {
+            state.set_value(saved.to_string(), window, cx)
+        });
     }
     let typed = dialogs::text(view, PORT);
     let port = typed.trim().parse::<u16>().ok().filter(|port| *port > 0);
@@ -489,7 +515,9 @@ pub fn section(theme: &Theme, cx: &mut Context<SettingsView>) -> Option<AnyEleme
         let (title, text, label) = if on {
             (
                 t("Turn off local environment?"),
-                t("T3 Code will restart without running a server on this computer. Any agents and terminals running here will stop, and other devices will no longer be able to connect to this computer. Your projects, history, and remote environments are unaffected."),
+                t(
+                    "T3 Code will restart without running a server on this computer. Any agents and terminals running here will stop, and other devices will no longer be able to connect to this computer. Your projects, history, and remote environments are unaffected.",
+                ),
                 t("Restart and turn off"),
             )
         } else {
@@ -526,9 +554,7 @@ pub fn section(theme: &Theme, cx: &mut Context<SettingsView>) -> Option<AnyEleme
         .control(switch("local-environment", Some(on), None, theme, cx, turn))
         .render(theme);
     let group = widgets::group(vec![row], theme);
-    Some(
-        widgets::section("this-app", t("This app"), None, None, group, theme).into_any_element(),
-    )
+    Some(widgets::section("this-app", t("This app"), None, None, group, theme).into_any_element())
 }
 
 /// The link another device opens to pair with this computer: through the hosted app when the

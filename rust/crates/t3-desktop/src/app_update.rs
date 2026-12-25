@@ -288,7 +288,10 @@ pub fn start(cx: &mut App) {
         percent: None,
         message: None,
         failed: None,
-        not_applied: updated_flag().is_none().then(|| not_applied(&home)).flatten(),
+        not_applied: updated_flag()
+            .is_none()
+            .then(|| not_applied(&home))
+            .flatten(),
     };
     let updates = cx.new(|cx| AppUpdate {
         state,
@@ -312,7 +315,8 @@ pub fn answer(cx: &mut App) {
         let Some(mut status) = status else {
             return true;
         };
-        let ready = |status: &local_server::Status| matches!(status, local_server::Status::Ready(_));
+        let ready =
+            |status: &local_server::Status| matches!(status, local_server::Status::Ready(_));
         status.wait_for(ready).await.is_ok()
     });
     cx.background_executor()
@@ -555,7 +559,10 @@ fn ring(percent: f64, theme: &Theme) -> impl IntoElement {
             let steps = (part * 64.).ceil().max(2.) as usize;
             for step in 0..=steps {
                 let angle = part * std::f32::consts::TAU * step as f32 / steps as f32;
-                let at = point(center.x + radius * angle.sin(), center.y - radius * angle.cos());
+                let at = point(
+                    center.x + radius * angle.sin(),
+                    center.y - radius * angle.cos(),
+                );
                 if step == 0 {
                     line.move_to(at);
                 } else {
@@ -663,7 +670,10 @@ mod tests {
             not_applied: Some("1.3.0".into()),
         };
         state.fails(Step::Check, "no network".into());
-        assert_eq!((state.status, state.action()), (Status::Error, Action::None));
+        assert_eq!(
+            (state.status, state.action()),
+            (Status::Error, Action::None)
+        );
         assert_eq!(state.tooltip(), "no network");
         state.found("1.2.0".into());
         state.fails(Step::Check, "no network".into());
@@ -671,11 +681,17 @@ mod tests {
         state.becomes(Status::Downloading);
         state.fails(Step::Download, "no space".into());
         assert_eq!(state.action(), Action::Download);
-        assert_eq!(state.tooltip(), "Download failed for 1.2.0. Click to retry.");
+        assert_eq!(
+            state.tooltip(),
+            "Download failed for 1.2.0. Click to retry."
+        );
         state.becomes(Status::Downloaded);
         state.found("1.2.0".into());
         assert_eq!(state.action(), Action::Install);
         state.found("1.3.0".into());
-        assert_eq!(state.tooltip(), "Update 1.3.0 did not apply. Click to retry.");
+        assert_eq!(
+            state.tooltip(),
+            "Update 1.3.0 did not apply. Click to retry."
+        );
     }
 }

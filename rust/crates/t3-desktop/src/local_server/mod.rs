@@ -19,8 +19,8 @@ pub use exposure::{
     Exposure, TAILSCALE_HTTPS, has_network_address, read as exposure, select as select_endpoint,
 };
 pub use home::{Home, Settings};
-use supervisor::{Command, Launch};
 pub use supervisor::{Access, StartFailure, Status};
+use supervisor::{Command, Launch};
 
 /// `BACKEND_QUIT_STOP_TIMEOUT`, and a moment to hear of it.
 const STOP_TIMEOUT: Duration = Duration::from_secs(8);

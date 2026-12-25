@@ -59,12 +59,26 @@ fn v4(interface: &Interface) -> Option<Ipv4Addr> {
 /// Private bridges and adapters of virtual machines, taken only when there is nothing else.
 fn is_host_only(name: &str) -> bool {
     const PREFIXES: [&str; 13] = [
-        "utun", "ipsec", "ppp", "tun", "tap", "wg", "docker", "veth", "virbr", "vmnet", "vboxnet",
-        "VirtualBox", "VMware",
+        "utun",
+        "ipsec",
+        "ppp",
+        "tun",
+        "tap",
+        "wg",
+        "docker",
+        "veth",
+        "virbr",
+        "vmnet",
+        "vboxnet",
+        "VirtualBox",
+        "VMware",
     ];
     let digit = |rest: &str| rest.starts_with(|first: char| first.is_ascii_digit());
     let docker_network = |id: &str| {
-        id.len() == 12 && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        id.len() == 12
+            && id
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     };
     PREFIXES.iter().any(|prefix| name.starts_with(prefix))
         || name.strip_prefix("bridge").is_some_and(digit)
@@ -151,7 +165,9 @@ pub struct Exposure {
 
 impl Exposure {
     pub fn tailscale(&self) -> Option<&Endpoint> {
-        self.endpoints.iter().find(|endpoint| endpoint.key == TAILSCALE_HTTPS)
+        self.endpoints
+            .iter()
+            .find(|endpoint| endpoint.key == TAILSCALE_HTTPS)
     }
 
     /// The addresses shown under Network access.
@@ -176,7 +192,10 @@ pub fn select<'a>(
     endpoints: impl IntoIterator<Item = &'a Endpoint>,
     chosen: Option<&str>,
 ) -> Option<&'a Endpoint> {
-    let usable: Vec<_> = endpoints.into_iter().filter(|endpoint| endpoint.available).collect();
+    let usable: Vec<_> = endpoints
+        .into_iter()
+        .filter(|endpoint| endpoint.available)
+        .collect();
     let find = |wanted: &dyn Fn(&Endpoint) -> bool| {
         usable.iter().copied().find(|endpoint| wanted(endpoint))
     };
@@ -195,12 +214,18 @@ struct Tailscale {
 fn parse_tailscale(text: &str) -> Option<Tailscale> {
     let status: Value = serde_json::from_str(text).ok()?;
     let own = &status["Self"];
-    let name = own["DNSName"].as_str().map(|name| name.trim().trim_end_matches('.'));
+    let name = own["DNSName"]
+        .as_str()
+        .map(|name| name.trim().trim_end_matches('.'));
     let addresses = own["TailscaleIPs"].as_array().into_iter().flatten();
     Some(Tailscale {
         dns_name: name.filter(|name| !name.is_empty()).map(str::to_owned),
-        running: status["BackendState"].as_str().is_none_or(|state| state == "Running"),
-        addresses: addresses.filter_map(|ip| ip.as_str().map(str::to_owned)).collect(),
+        running: status["BackendState"]
+            .as_str()
+            .is_none_or(|state| state == "Running"),
+        addresses: addresses
+            .filter_map(|ip| ip.as_str().map(str::to_owned))
+            .collect(),
     })
 }
 
@@ -222,7 +247,10 @@ async fn tailscale(addresses: &BTreeSet<Ipv4Addr>) -> Option<Tailscale> {
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
-    let answer = timeout(STATUS_TIMEOUT, asked).await.ok().and_then(Result::ok);
+    let answer = timeout(STATUS_TIMEOUT, asked)
+        .await
+        .ok()
+        .and_then(Result::ok);
     let status = answer
         .filter(|answer| answer.status.success())
         .and_then(|answer| parse_tailscale(&String::from_utf8_lossy(&answer.stdout)));
@@ -249,12 +277,15 @@ fn private_endpoints(
     port: u16,
 ) -> Vec<Endpoint> {
     // A stopped Tailscale still reports the addresses it had.
-    let reported = status.filter(|status| status.running).map(|status| &status.addresses);
-    let is_reported = |ip: Ipv4Addr| {
-        reported.is_some_and(|reported| reported.contains(&ip.to_string()))
-    };
+    let reported = status
+        .filter(|status| status.running)
+        .map(|status| &status.addresses);
+    let is_reported =
+        |ip: Ipv4Addr| reported.is_some_and(|reported| reported.contains(&ip.to_string()));
     let runs_here = reported.is_some_and(|reported| !reported.is_empty())
-        || interfaces.iter().any(|interface| is_tailscale(&interface.name, interfaces));
+        || interfaces
+            .iter()
+            .any(|interface| is_tailscale(&interface.name, interfaces));
     let mut seen = BTreeSet::new();
     let mut endpoints = Vec::new();
     for interface in interfaces {
@@ -295,9 +326,15 @@ async fn answers(url: &str, environment: &str) -> bool {
 /// `T3CODE_DESKTOP_HTTPS_ENDPOINTS`: addresses that something else serves this computer on.
 fn custom_endpoints() -> Vec<Endpoint> {
     let named = std::env::var("T3CODE_DESKTOP_HTTPS_ENDPOINTS").unwrap_or_default();
-    let urls = named.split(',').filter_map(|url| Url::parse(url.trim()).ok());
+    let urls = named
+        .split(',')
+        .filter_map(|url| Url::parse(url.trim()).ok());
     urls.map(|url| {
-        let label = if url.scheme() == "https" { "Custom HTTPS" } else { "Custom endpoint" };
+        let label = if url.scheme() == "https" {
+            "Custom HTTPS"
+        } else {
+            "Custom endpoint"
+        };
         Endpoint {
             key: format!("manual:public:{}:{label}", url.scheme()),
             label,
@@ -314,8 +351,11 @@ pub async fn read(home: Home, port: u16, environment: String) -> Exposure {
     let mut settings = within_policy(home.settings());
     let interfaces = interfaces();
     let host = network_host(&interfaces, named_host().as_deref());
-    let shared: BTreeSet<Ipv4Addr> =
-        interfaces.iter().filter_map(v4).filter(|ip| is_shared_space(*ip)).collect();
+    let shared: BTreeSet<Ipv4Addr> = interfaces
+        .iter()
+        .filter_map(v4)
+        .filter(|ip| is_shared_space(*ip))
+        .collect();
     settings.network_access &= host.is_some() || !shared.is_empty();
     let mut endpoints = vec![Endpoint {
         key: "desktop-core:loopback:http".into(),
@@ -378,14 +418,23 @@ mod tests {
         assert_eq!(host(&[docker(), bridge(), card()]).unwrap(), "192.168.1.20");
         assert_eq!(host(&[docker(), bridge()]).unwrap(), "10.0.0.2");
         assert_eq!(host(&[docker()]).unwrap(), "172.18.0.1");
-        assert_eq!(host(&[at("wlan0", "169.254.3.4"), at("wg0", "100.80.1.1")]), None);
-        assert_eq!(network_host(&[card()], Some(" box.lan ")).unwrap(), "box.lan");
+        assert_eq!(
+            host(&[at("wlan0", "169.254.3.4"), at("wg0", "100.80.1.1")]),
+            None
+        );
+        assert_eq!(
+            network_host(&[card()], Some(" box.lan ")).unwrap(),
+            "box.lan"
+        );
 
         // Another VPN's address is offered only while Tailscale is not what runs here.
         let vpn = || at("wg0", "100.90.0.1");
         let labels = |interfaces: &[Interface], status: Option<&Tailscale>| {
             let found = private_endpoints(interfaces, status, 3773);
-            found.iter().map(|endpoint| endpoint.label).collect::<Vec<_>>()
+            found
+                .iter()
+                .map(|endpoint| endpoint.label)
+                .collect::<Vec<_>>()
         };
         assert_eq!(labels(&[vpn()], None), ["VPN IP"]);
         let own = at("tailscale0", "100.80.1.1");

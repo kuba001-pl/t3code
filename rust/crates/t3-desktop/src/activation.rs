@@ -44,7 +44,10 @@ pub fn claim() -> Option<Instance> {
     let lock = match opened {
         Ok(lock) => lock,
         Err(error) => {
-            eprintln!("could not open {}: {error}", dir.join("instance.lock").display());
+            eprintln!(
+                "could not open {}: {error}",
+                dir.join("instance.lock").display()
+            );
             return None;
         }
     };
@@ -72,14 +75,20 @@ fn address() -> Option<PathBuf> {
         None => crate::credentials::config_dir()?,
     };
     let hash = Sha256::digest(state.to_string_lossy().as_bytes());
-    let name: String = hash[..12].iter().map(|byte| format!("{byte:02x}")).collect();
+    let name: String = hash[..12]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let temp = ["TMPDIR", "TMP", "TEMP"].into_iter().find_map(|name| {
         let dir = std::env::var(name).ok().filter(|dir| !dir.is_empty())?;
         std::path::absolute(dir).ok()
     });
     let folder = format!("t3code-{}", nix::unistd::Uid::current());
     let file = format!("{name}.sock");
-    let path = temp.unwrap_or_else(|| "/tmp".into()).join(&folder).join(&file);
+    let path = temp
+        .unwrap_or_else(|| "/tmp".into())
+        .join(&folder)
+        .join(&file);
     let longest = if cfg!(target_os = "linux") { 107 } else { 103 };
     Some(if path.as_os_str().len() > longest {
         Path::new("/tmp").join(folder).join(file)
@@ -103,7 +112,10 @@ fn bind(address: &Path) -> std::io::Result<UnixListener> {
         )));
     }
     std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
-    let staged = folder.join(format!("{}.tmp", &uuid::Uuid::new_v4().simple().to_string()[..12]));
+    let staged = folder.join(format!(
+        "{}.tmp",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    ));
     let listener = UnixListener::bind(&staged)?;
     std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
     std::fs::rename(&staged, address)?;
@@ -121,7 +133,9 @@ async fn serve(address: PathBuf, asked: mpsc::UnboundedSender<Asked>) {
                 return;
             }
         };
-        let own = std::fs::symlink_metadata(&address).map(|found| found.ino()).ok();
+        let own = std::fs::symlink_metadata(&address)
+            .map(|found| found.ino())
+            .ok();
         while let Ok(accepted) = {
             let mut waited = tokio::time::interval(RECLAIM);
             waited.tick().await;
@@ -139,7 +153,9 @@ async fn serve(address: PathBuf, asked: mpsc::UnboundedSender<Asked>) {
             tokio::spawn(answer(accepted.0, asked.clone()));
         }
         // Another app that took the address over keeps it.
-        let there = std::fs::symlink_metadata(&address).map(|found| found.ino()).ok();
+        let there = std::fs::symlink_metadata(&address)
+            .map(|found| found.ino())
+            .ok();
         if there.is_some() && there != own {
             return;
         }
@@ -155,7 +171,11 @@ async fn read_line(stream: &mut UnixStream) -> Option<Result<Vec<u8>, ()>> {
     let mut line = Vec::new();
     let mut chunk = [0; 4096];
     loop {
-        let size = stream.read(&mut chunk).await.ok().filter(|size| *size > 0)?;
+        let size = stream
+            .read(&mut chunk)
+            .await
+            .ok()
+            .filter(|size| *size > 0)?;
         line.extend_from_slice(&chunk[..size]);
         if line.len() > MAX_REQUEST {
             return Some(Err(()));
@@ -174,9 +194,14 @@ async fn answer(mut stream: UnixStream, asked: mpsc::UnboundedSender<Asked>) {
     let invalid = |id: &str, message: &str| failure(id, "invalid-request", message);
     let response = match line.map(|line| serde_json::from_slice::<Value>(&line)) {
         Err(()) => invalid("invalid-request", "The desktop app request is too large."),
-        Ok(Err(_)) => invalid("invalid-request", "The desktop app request is not valid JSON."),
+        Ok(Err(_)) => invalid(
+            "invalid-request",
+            "The desktop app request is not valid JSON.",
+        ),
         Ok(Ok(request)) => {
-            let id = text(&request, "requestId").unwrap_or("invalid-request").to_owned();
+            let id = text(&request, "requestId")
+                .unwrap_or("invalid-request")
+                .to_owned();
             if !is_request(&request) {
                 invalid(&id, "The desktop app request is invalid.")
             } else {
@@ -213,7 +238,10 @@ fn is_request(request: &Value) -> bool {
             Some("open-workspace") => {
                 text(request, "requestId").is_some()
                     && text(request, "workspaceRoot").is_some()
-                    && matches!(request["platform"].as_str(), Some("linux" | "darwin" | "win32"))
+                    && matches!(
+                        request["platform"].as_str(),
+                        Some("linux" | "darwin" | "win32")
+                    )
             }
             _ => false,
         }
@@ -257,13 +285,19 @@ async fn open(
     cx: &mut AsyncApp,
 ) -> Value {
     let id = request["requestId"].as_str().unwrap_or_default();
-    let own = if cfg!(target_os = "macos") { "darwin" } else { std::env::consts::OS };
+    let own = if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        std::env::consts::OS
+    };
     let platform = request["platform"].as_str().unwrap_or_default();
     if platform != own {
         return failure(
             id,
             "platform-mismatch",
-            &format!("The command path is for {platform}, but the desktop app's primary environment uses {own}. Cross-platform path mapping is not supported."),
+            &format!(
+                "The command path is for {platform}, but the desktop app's primary environment uses {own}. Cross-platform path mapping is not supported."
+            ),
         );
     }
     let unavailable = "The desktop app's primary local environment is not connected.";

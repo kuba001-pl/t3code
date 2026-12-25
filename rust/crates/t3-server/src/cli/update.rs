@@ -67,10 +67,16 @@ fn repoint_launchers(
     for path in &launchers {
         // Before it moves, so that no prune meets a launcher it does not know.
         launcher::record(&runtime, path).map_err(|_| {
-            failed(format!("Could not record the t3 launcher at {}.", path.display()))
+            failed(format!(
+                "Could not record the t3 launcher at {}.",
+                path.display()
+            ))
         })?;
         launcher::write_script(path, program, false).map_err(|_| {
-            failed(format!("Could not repoint the t3 launcher at {}.", path.display()))
+            failed(format!(
+                "Could not repoint the t3 launcher at {}.",
+                path.display()
+            ))
         })?;
     }
     Ok(!launchers.is_empty())
@@ -281,7 +287,12 @@ pub async fn run(args: &Args) -> Outcome {
     // An install that was handed over rewrites the unit later.
     if installed != Some(Installed::HandedOff) {
         let unit = service.unit_program();
-        prune(&machine, &config.base_dir, &[current, &target], unit.as_deref());
+        prune(
+            &machine,
+            &config.base_dir,
+            &[current, &target],
+            unit.as_deref(),
+        );
     }
 
     progress.success(&format!("Installed T3 Code {target}"));

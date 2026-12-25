@@ -298,7 +298,7 @@ pub async fn reconcile(
     }
     if status.supported && !status.installed {
         // A new service listens on this machine only, until `t3 up` opens the local network.
-        let mut env = env_file::ServiceEnv::read(&config.base_dir)?;
+        let env = env_file::ServiceEnv::read(&config.base_dir)?;
         if env.get("T3CODE_LAN").is_none() && env.get("T3CODE_HOST").is_none() {
             env.set("T3CODE_LAN", Some("false"))?;
         }

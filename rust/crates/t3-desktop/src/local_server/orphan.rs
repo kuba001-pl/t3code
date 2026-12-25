@@ -111,7 +111,10 @@ pub async fn recover(config_dir: &Path) {
             return;
         }
         if server.is_running() {
-            eprintln!("stopping a server left by an earlier start (pid {})", server.pid);
+            eprintln!(
+                "stopping a server left by an earlier start (pid {})",
+                server.pid
+            );
             let pid = Pid::from_raw(server.pid);
             let _ = kill(pid, Signal::SIGTERM);
             if !server.ends_within(TERMINATE_GRACE).await {

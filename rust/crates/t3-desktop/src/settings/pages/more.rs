@@ -244,7 +244,9 @@ pub fn about(
         move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| cx.open_url(url)
     };
     let app = vec![
-        version_row(theme, cx).title_element(version_title).render(theme),
+        version_row(theme, cx)
+            .title_element(version_title)
+            .render(theme),
         Row::new(title("mobile-app"))
             .description(t("Connect to your server from your phone or tablet."))
             .control(

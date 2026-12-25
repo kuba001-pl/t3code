@@ -12,8 +12,8 @@ use tokio::sync::watch;
 
 use super::home::last_started_version;
 use super::{StartFailure, Status};
-use crate::app_update;
 use crate::VERSION;
+use crate::app_update;
 use crate::i18n::t;
 use crate::prefs::dp;
 use crate::theme::{Theme, radius};
@@ -46,9 +46,8 @@ pub fn follow(mut status: watch::Receiver<Status>, cx: &mut App) {
                         }
                     });
                     let before = before.clone();
-                    let logs = cx.update(|cx| {
-                        super::home(cx).map(|home| home.logs().display().to_string())
-                    });
+                    let logs = cx
+                        .update(|cx| super::home(cx).map(|home| home.logs().display().to_string()));
                     let failed = Failed {
                         failure,
                         before: before.filter(|version| version != VERSION),
@@ -155,7 +154,11 @@ impl Failed {
     fn details(&self) -> String {
         format!(
             "T3 Code {VERSION} ({} {}) could not start.\n{}\n\n{}",
-            if cfg!(target_os = "macos") { "darwin" } else { std::env::consts::OS },
+            if cfg!(target_os = "macos") {
+                "darwin"
+            } else {
+                std::env::consts::OS
+            },
             match std::env::consts::ARCH {
                 "x86_64" => "x64",
                 "aarch64" => "arm64",
@@ -180,11 +183,21 @@ impl Failed {
                 Update::Downloading => {
                     let percent = (update.percent.unwrap_or_default() / 10.).floor() * 10.;
                     let percent = percent.to_string();
-                    return (tr!("Downloading {version} ({percent}%). T3 Code restarts when the download is done.", version, percent), None);
+                    return (
+                        tr!(
+                            "Downloading {version} ({percent}%). T3 Code restarts when the download is done.",
+                            version,
+                            percent
+                        ),
+                        None,
+                    );
                 }
                 Update::Available | Update::Downloaded => {
                     return (
-                        tr!("Version {version} is available. It can contain a fix.", version),
+                        tr!(
+                            "Version {version} is available. It can contain a fix.",
+                            version
+                        ),
                         Some((tr!("Update to {version}", version), Offered::Update)),
                     );
                 }
@@ -199,8 +212,14 @@ impl Failed {
         }
         match &self.before {
             Some(version) => (
-                tr!("Version {version} started correctly on this computer. Download it and install it to go back.", version),
-                Some((tr!("Download {version}", version), Offered::Page(format!("{RELEASES}/tag/v{version}")))),
+                tr!(
+                    "Version {version} started correctly on this computer. Download it and install it to go back.",
+                    version
+                ),
+                Some((
+                    tr!("Download {version}", version),
+                    Offered::Page(format!("{RELEASES}/tag/v{version}")),
+                )),
             ),
             None => (
                 t("Get a different version from the releases page.").into(),
@@ -245,14 +264,24 @@ impl Render for Failed {
                         )
                     })
                     .child(
-                        button("startup-copy", t("Copy details"), ButtonKind::Outline, &theme)
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(details.clone()));
-                            }),
+                        button(
+                            "startup-copy",
+                            t("Copy details"),
+                            ButtonKind::Outline,
+                            &theme,
+                        )
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(details.clone()));
+                        }),
                     )
                     .child(
-                        button("startup-quit", crate::i18n::meaning(0x3637_6190_a4b2_e0fa, "Quit"), ButtonKind::Outline, &theme)
-                            .on_click(|_, _, cx| cx.quit()),
+                        button(
+                            "startup-quit",
+                            crate::i18n::meaning(0x3637_6190_a4b2_e0fa, "Quit"),
+                            ButtonKind::Outline,
+                            &theme,
+                        )
+                        .on_click(|_, _, cx| cx.quit()),
                     ),
             )
             .child(

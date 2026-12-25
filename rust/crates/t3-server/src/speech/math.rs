@@ -46,14 +46,22 @@ impl MathSpeech {
     /// Words for each formula in order; nothing for one that KaTeX cannot parse, which is read
     /// as its TeX.
     pub async fn speak(&self, formulas: &[Formula], language: &str) -> Vec<Option<String>> {
-        let locale = language.split('-').next().unwrap_or_default().to_lowercase();
+        let locale = language
+            .split('-')
+            .next()
+            .unwrap_or_default()
+            .to_lowercase();
         let mut words: HashMap<&Formula, Option<String>> = HashMap::new();
         let mut unknown = Vec::new();
         for formula in formulas {
             if words.contains_key(formula) {
                 continue;
             }
-            let known = self.known().get(&locale).and_then(|known| known.get(formula)).cloned();
+            let known = self
+                .known()
+                .get(&locale)
+                .and_then(|known| known.get(formula))
+                .cloned();
             if known.is_none() {
                 unknown.push(formula.clone());
             }
@@ -71,9 +79,15 @@ impl MathSpeech {
             if known.values().map(HashMap::len).sum::<usize>() > KEPT {
                 known.clear();
             }
-            known.entry(locale).or_default().extend(unknown.into_iter().zip(read));
+            known
+                .entry(locale)
+                .or_default()
+                .extend(unknown.into_iter().zip(read));
         }
-        formulas.iter().map(|formula| words[formula].clone()).collect()
+        formulas
+            .iter()
+            .map(|formula| words[formula].clone())
+            .collect()
     }
 
     fn known(&self) -> std::sync::MutexGuard<'_, Known> {

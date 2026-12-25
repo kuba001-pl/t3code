@@ -1,7 +1,7 @@
 //! What `t3 update` draws while it works (`cli/updateProgress.ts`), on stderr.
 
-use std::cell::RefCell;
 use std::io::{IsTerminal as _, Write as _};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::host::release::Progress;
@@ -9,7 +9,7 @@ use crate::host::release::Progress;
 pub struct UpdateProgress {
     interactive: bool,
     color: bool,
-    drawn: RefCell<Drawn>,
+    drawn: Mutex<Drawn>,
 }
 
 #[derive(Default)]
@@ -44,7 +44,7 @@ impl UpdateProgress {
         Self {
             interactive,
             color: interactive && !is_set("NO_COLOR"),
-            drawn: RefCell::default(),
+            drawn: Mutex::default(),
         }
     }
 
@@ -56,8 +56,12 @@ impl UpdateProgress {
         }
     }
 
+    fn drawn(&self) -> MutexGuard<'_, Drawn> {
+        self.drawn.lock().unwrap_or_else(|lock| lock.into_inner())
+    }
+
     pub fn finish(&self) {
-        let mut drawn = self.drawn.borrow_mut();
+        let mut drawn = self.drawn();
         if std::mem::take(&mut drawn.is_line_open) {
             write(if drawn.is_download { "\n" } else { "\r\x1b[2K" });
         }
@@ -71,7 +75,7 @@ impl UpdateProgress {
         } else {
             write(&format!("{line}\n"));
         }
-        let mut drawn = self.drawn.borrow_mut();
+        let mut drawn = self.drawn();
         drawn.is_line_open = self.interactive;
         drawn.is_download = false;
     }
@@ -92,7 +96,7 @@ impl UpdateProgress {
 
     pub fn report(&self, progress: Progress) {
         let stage = std::mem::discriminant(&progress);
-        if self.drawn.borrow_mut().stage.replace(stage) != Some(stage) {
+        if self.drawn().stage.replace(stage) != Some(stage) {
             self.status(match progress {
                 Progress::Download { .. } => "Downloading...",
                 Progress::Extract => "Extracting T3 Code...",
@@ -103,7 +107,7 @@ impl UpdateProgress {
         let Progress::Download { received, total } = progress else {
             return;
         };
-        let mut drawn = self.drawn.borrow_mut();
+        let mut drawn = self.drawn();
         let is_early = drawn
             .at
             .is_some_and(|at| at.elapsed() < Duration::from_millis(100));
@@ -117,7 +121,9 @@ impl UpdateProgress {
         };
         let columns = columns();
         let line = if total > 0 && columns >= 9 {
-            let percent = usize::try_from(received * 100 / total).unwrap_or(100).min(100);
+            let percent = usize::try_from(received * 100 / total)
+                .unwrap_or(100)
+                .min(100);
             let width = columns.saturating_sub(10).clamp(1, 32);
             let filled = percent * width / 100;
             let mut line = format!(

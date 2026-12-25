@@ -83,8 +83,7 @@ impl Launcher {
         request: &Request,
         answers: impl Fn(&Answer) -> bool,
     ) -> Result<Answer, &'static str> {
-        const GONE: &str =
-            "The service launcher disconnected before acknowledging the request.";
+        const GONE: &str = "The service launcher disconnected before acknowledging the request.";
         let mut socket = self.socket.lock().await;
         let exchange = async {
             let line = serde_json::to_string(request).map_err(|_| GONE)?;
@@ -156,8 +155,8 @@ fn repoint_launchers(base_dir: &Path, version: &str) {
         .chain(on_path)
         .chain(known)
     {
-        let is_ours = !launcher::is_version_executable(&versions, &path)
-            && launcher::owns(&path, &versions);
+        let is_ours =
+            !launcher::is_version_executable(&versions, &path) && launcher::owns(&path, &versions);
         if is_ours && let Err(error) = launcher::write_script(&path, &program, false) {
             eprintln!(
                 "Could not move the t3 command at {} to the updated version: {error}",
@@ -271,7 +270,10 @@ async fn run(
     }
     let updated = update(state, launcher, input, target, progress).await;
     // An accepted update ends with this server; one that was only unpacked may be followed by it.
-    if updated.as_ref().map_or(true, |done| done.get("updateId").is_none()) {
+    if updated
+        .as_ref()
+        .map_or(true, |done| done.get("updateId").is_none())
+    {
         launcher.updating.store(false, Ordering::Relaxed);
     }
     updated
@@ -301,9 +303,9 @@ async fn update(
             .await
     };
     prepared.await.map_err(|error| match error {
-        ReleaseError::NotFound(_) => {
-            refused(format!("No release of t3@{target} was found for this machine."))
-        }
+        ReleaseError::NotFound(_) => refused(format!(
+            "No release of t3@{target} was found for this machine."
+        )),
         error => refused(error),
     })?;
     if input["stageOnly"] == true {

@@ -402,7 +402,9 @@ fn update_pending(recovery: Option<&str>) -> Failure {
         Some(command) => format!(
             "A remote server update is still pending, but its service definition is missing. With the service stopped, run this on the server machine: {command}\nWait for the update to finish or roll back, stop the foreground launcher with Ctrl-C, then retry the install."
         ),
-        None => "A remote server update is still pending. Wait for it to finish, then retry.".into(),
+        None => {
+            "A remote server update is still pending. Wait for it to finish, then retry.".into()
+        }
     };
     Failure::error("BootServiceUpdatePendingError", message)
 }
@@ -960,7 +962,13 @@ WantedBy=default.target
             "loginctl",
             &["enable-linger", "--no-ask-password", &uid],
         )])
-        .map_err(|_| refused(if disabled { Problem::LingerDisabled } else { first }))?;
+        .map_err(|_| {
+            refused(if disabled {
+                Problem::LingerDisabled
+            } else {
+                first
+            })
+        })?;
         // The user manager starts on its own time.
         let mut remaining = self.systemd_prerequisites();
         for _ in 0..10 {
@@ -1008,10 +1016,7 @@ WantedBy=default.target
     pub fn install(&self, options: InstallOptions) -> Result<Installed, Failure> {
         let installed = self.unit_path.exists();
         let restarts = installed && options.start;
-        if restarts
-            && self.host.inside_unit == UNIT_FILE
-            && self.host.platform == Platform::Linux
-        {
+        if restarts && self.host.inside_unit == UNIT_FILE && self.host.platform == Platform::Linux {
             self.hand_off_install(options)?;
             return Ok(Installed::HandedOff);
         }
@@ -1144,14 +1149,21 @@ WantedBy=default.target
         let Some(unit) = self.own_unit() else {
             return Ok(());
         };
-        let Some(found) = PROGRAM.captures(&unit).and_then(|found| found.name("version")) else {
+        let Some(found) = PROGRAM
+            .captures(&unit)
+            .and_then(|found| found.name("version"))
+        else {
             return Ok(());
         };
         let current = found.as_str();
         if is_exact_version(current) && compare_versions(current, version).is_ge() {
             return Ok(());
         }
-        let text = format!("{}{version}{}", &unit[..found.start()], &unit[found.end()..]);
+        let text = format!(
+            "{}{version}{}",
+            &unit[..found.start()],
+            &unit[found.end()..]
+        );
         replace_durably(&self.unit_path, text.as_bytes())?;
         if self.host.platform == Platform::Linux {
             let _ = self.run_steps(&reload_units());

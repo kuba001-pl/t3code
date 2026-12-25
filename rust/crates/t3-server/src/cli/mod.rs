@@ -123,7 +123,9 @@ pub(crate) fn warn(message: &str) {
 /// A supervisor tells these apart from a crash.
 fn exit_code(tag: &str) -> i32 {
     match tag {
-        "ServerAlreadyRunningError" | "BootServiceUpdatingError" => crate::ownership::EXIT_CODE_STATE_DIR_OWNED,
+        "ServerAlreadyRunningError" | "BootServiceUpdatingError" => {
+            crate::ownership::EXIT_CODE_STATE_DIR_OWNED
+        }
         "ManagedPolicyFileError" => crate::host::managed_policy::EXIT_CODE,
         _ => 1,
     }

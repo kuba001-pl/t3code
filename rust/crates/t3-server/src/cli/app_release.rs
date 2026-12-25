@@ -72,7 +72,9 @@ fn point(runtime: &Path, link: &str, version: &str) -> std::io::Result<()> {
 /// Where updates come from, unless this machine or this copy of the app has none.
 fn source(runtime: &Path, channel: &str) -> Result<Source, String> {
     let policy = managed_policy::load(&managed_policy::path())?;
-    let refused = policy.as_ref().and_then(|policy| refusal(&policy.document, channel));
+    let refused = policy
+        .as_ref()
+        .and_then(|policy| refusal(&policy.document, channel));
     if let Some(reason) = refused {
         return Err(reason);
     }
@@ -82,7 +84,8 @@ fn source(runtime: &Path, channel: &str) -> Result<Source, String> {
         }
         error => error.to_string(),
     })?;
-    if std::env::var("T3CODE_DISABLE_AUTO_UPDATE").is_ok_and(|value| value == "1" || value == "true")
+    if std::env::var("T3CODE_DISABLE_AUTO_UPDATE")
+        .is_ok_and(|value| value == "1" || value == "true")
     {
         return Err(
             "Automatic updates are disabled by the T3CODE_DISABLE_AUTO_UPDATE setting.".into(),
@@ -113,7 +116,10 @@ async fn check(runtime: &Path, channel: &str) -> Result<(), String> {
 
 async fn install(runtime: &Path, version: &str, database: &Path) -> Result<(), String> {
     let source = source(runtime, channel_of(version))?;
-    let manifest = source.exact(version).await.map_err(|error| error.to_string())?;
+    let manifest = source
+        .exact(version)
+        .await
+        .map_err(|error| error.to_string())?;
     let shown = std::sync::Mutex::new(-1.0);
     let progress = |progress: Progress| {
         if let Progress::Download { received, total } = progress {
@@ -126,7 +132,9 @@ async fn install(runtime: &Path, version: &str, database: &Path) -> Result<(), S
         }
     };
     let database = database.exists().then_some(database);
-    let installed = source.install(&manifest, runtime, database, &progress).await;
+    let installed = source
+        .install(&manifest, runtime, database, &progress)
+        .await;
     installed.map_err(|error| error.to_string())?;
     say(&Line::Installed { version });
     Ok(())
@@ -175,7 +183,8 @@ fn switch(runtime: &Path, from: &str, to: &str) -> std::io::Result<()> {
         std::thread::sleep(POLL);
     }
     let started_at = crate::time::now_ms();
-    let record = serde_json::json!({ "fromVersion": from, "targetVersion": to, "startedAt": started_at });
+    let record =
+        serde_json::json!({ "fromVersion": from, "targetVersion": to, "startedAt": started_at });
     replace_durably(&runtime.join(RECORD), record.to_string().as_bytes())?;
     let answer = runtime.join(format!(".app-ready-{}", std::process::id()));
     let mut new = app(runtime, to).arg("--updated").arg(&answer).spawn();
@@ -198,7 +207,10 @@ fn adopt(runtime: &Path) -> Result<(), String> {
         .ok_or("This t3 is not in the folder of a release, so there is nothing to install.")?;
     copied.map_err(|error| error.to_string())?;
     let version = crate::server_version();
-    let before = kept(runtime).into_iter().next().filter(|before| before != version);
+    let before = kept(runtime)
+        .into_iter()
+        .next()
+        .filter(|before| before != version);
     before
         .map_or(Ok(()), |before| point(runtime, PREVIOUS, &before))
         .and_then(|()| point(runtime, APP, version))

@@ -31,7 +31,11 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 fn sync_file(path: &Path) -> io::Result<()> {
-    OpenOptions::new().read(true).write(true).open(path)?.sync_all()
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?
+        .sync_all()
 }
 
 /// Runs `cp`, which reads the database without this process opening it: closing a file here
@@ -62,7 +66,11 @@ fn cp(args: &[&std::ffi::OsStr], stop: &AtomicBool) -> bool {
 
 /// Copies a file, sharing its blocks where the file system can.
 fn copy(from: &Path, to: &Path, stop: &AtomicBool) -> io::Result<()> {
-    let share = if cfg!(target_os = "macos") { "-c" } else { "--reflink=auto" };
+    let share = if cfg!(target_os = "macos") {
+        "-c"
+    } else {
+        "--reflink=auto"
+    };
     let done = cp(&[share.as_ref(), from.as_os_str(), to.as_os_str()], stop);
     if !done {
         if stop.load(Ordering::Relaxed) {
@@ -123,7 +131,11 @@ impl<'a> Backup<'a> {
         let from = target(self.database).with_file_name(&name);
         let to = self.root.join(&name);
         // Larger than a block, so no file system keeps it inline.
-        let share = if cfg!(target_os = "macos") { "-c" } else { "--reflink=always" };
+        let share = if cfg!(target_os = "macos") {
+            "-c"
+        } else {
+            "--reflink=always"
+        };
         let cloned = fs::write(&from, vec![7; 64 * 1024]).is_ok()
             && cp(
                 &[share.as_ref(), from.as_os_str(), to.as_os_str()],
@@ -160,7 +172,11 @@ impl<'a> Backup<'a> {
             return Ok(None);
         }
         // What the new server writes makes a shared copy grow apart.
-        let needed = if self.can_clone() { GIB.max(size * 0.1) } else { full };
+        let needed = if self.can_clone() {
+            GIB.max(size * 0.1)
+        } else {
+            full
+        };
         Ok((free < needed).then(|| {
             format!(
                 "Not enough free disk space to back up the database before updating: {:.1} GB needed, {:.1} GB free. Free up disk space and try again. The server was not stopped.",
@@ -224,7 +240,9 @@ impl<'a> Backup<'a> {
             self.publish(&online.staging)
         })();
         if let Err(error) = finished {
-            eprintln!("[service-launcher] Copying the database while the server runs failed; backing it up offline: {error}");
+            eprintln!(
+                "[service-launcher] Copying the database while the server runs failed; backing it up offline: {error}"
+            );
             let _ = fs::remove_dir_all(&online.staging);
         }
     }
@@ -316,7 +334,8 @@ mod tests {
         };
         let read = || -> String {
             let db = rusqlite::Connection::open(&link).unwrap();
-            db.query_row("SELECT v FROM t", [], |row| row.get(0)).unwrap()
+            db.query_row("SELECT v FROM t", [], |row| row.get(0))
+                .unwrap()
         };
         let go = AtomicBool::new(false);
         write("before");

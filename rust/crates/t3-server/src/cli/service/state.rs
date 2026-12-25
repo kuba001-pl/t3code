@@ -112,9 +112,9 @@ impl State {
     /// `None` when there is none; an error when it is not one this version understands.
     pub fn read(base_dir: &Path) -> io::Result<Option<Self>> {
         match fs::read_to_string(Self::path(base_dir)) {
-            Ok(text) => Self::parse(&text).map(Some).ok_or_else(|| {
-                io::Error::other("Service state is invalid or unsupported.")
-            }),
+            Ok(text) => Self::parse(&text)
+                .map(Some)
+                .ok_or_else(|| io::Error::other("Service state is invalid or unsupported.")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
@@ -149,7 +149,11 @@ pub struct Context {
 
 /// What the server asks of the launcher, over the socket it has as its standard input.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(tag = "type", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
 pub enum Request {
     RequestUpdate {
         target_version: String,
@@ -161,7 +165,11 @@ pub enum Request {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(tag = "type", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
 pub enum Reply {
     UpdateAccepted { update_id: String },
     UpdateRejected { reason: String },
@@ -169,7 +177,10 @@ pub enum Reply {
 }
 
 pub fn create_private_dir(dir: &Path) -> io::Result<()> {
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
 }
 
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -225,7 +236,13 @@ fn mac_boot_seconds() -> Option<i64> {
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.split_once("sec = ")?.1.split(',').next()?.trim().parse().ok()
+    text.split_once("sec = ")?
+        .1
+        .split(',')
+        .next()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 impl SelectionLock {
@@ -261,7 +278,8 @@ impl SelectionLock {
                 },
             }
             let held = fs::read_dir(lock).into_iter().flatten().flatten();
-            let abandoned = held.filter(|owner| is_dead(&owner.file_name().to_string_lossy(), boot));
+            let abandoned =
+                held.filter(|owner| is_dead(&owner.file_name().to_string_lossy(), boot));
             for owner in abandoned {
                 let _ = fs::remove_file(owner.path());
             }
@@ -303,7 +321,11 @@ mod tests {
     #[test]
     fn a_record_that_contradicts_its_version_is_refused() {
         let state = |active: &str, status: &str| {
-            let db = if status == "pending" { r#","dbPath":"/db""# } else { "" };
+            let db = if status == "pending" {
+                r#","dbPath":"/db""#
+            } else {
+                ""
+            };
             State::parse(&format!(
                 r#"{{"protocol":4,"activeVersion":"{active}","update":{{"id":"u","fromVersion":"1.0.0","targetVersion":"1.1.0","status":"{status}"{db}}}}}"#
             ))

@@ -23,7 +23,10 @@ impl Home {
     pub fn own() -> Option<Self> {
         let user = std::env::var_os("HOME").map(PathBuf::from);
         let named = std::env::var("T3CODE_HOME").ok();
-        let named = named.as_deref().map(str::trim).filter(|home| !home.is_empty());
+        let named = named
+            .as_deref()
+            .map(str::trim)
+            .filter(|home| !home.is_empty());
         let base = match named {
             Some("~") => user?,
             Some(home) => match home.strip_prefix("~/") {
@@ -135,19 +138,25 @@ pub fn owned_message(owner: Option<&Owner>) -> String {
     match (owner.service_managed, &owner.server_version) {
         (true, Some(version)) => tr!(
             "The T3 Code background service is using this T3 home (PID {pid}, port {port}, version {version}). Stop it with `t3 service uninstall`, passing `--base-dir` with this T3 home, and reopen T3 Code. You can also set a separate T3CODE_HOME and pair with the running server.",
-            pid, port, version
+            pid,
+            port,
+            version
         ),
         (true, None) => tr!(
             "The T3 Code background service is using this T3 home (PID {pid}, port {port}). Stop it with `t3 service uninstall`, passing `--base-dir` with this T3 home, and reopen T3 Code. You can also set a separate T3CODE_HOME and pair with the running server.",
-            pid, port
+            pid,
+            port
         ),
         (false, Some(version)) => tr!(
             "Another T3 Code server (for example `t3 serve`, or one started over SSH) is using this T3 home (PID {pid}, port {port}, version {version}). If a T3 Code app on another machine started it over SSH, that app restarts it: remove or disconnect that SSH environment there, or quit that app. Then stop the server, and reopen T3 Code. You can also set a separate T3CODE_HOME and pair with the running server.",
-            pid, port, version
+            pid,
+            port,
+            version
         ),
         (false, None) => tr!(
             "Another T3 Code server (for example `t3 serve`, or one started over SSH) is using this T3 home (PID {pid}, port {port}). If a T3 Code app on another machine started it over SSH, that app restarts it: remove or disconnect that SSH environment there, or quit that app. Then stop the server, and reopen T3 Code. You can also set a separate T3CODE_HOME and pair with the running server.",
-            pid, port
+            pid,
+            port
         ),
     }
 }
@@ -197,7 +206,9 @@ impl Drop for LaunchLock {
 fn is_newer(version: &str, than: &str) -> bool {
     let number = |version: &str| -> Vec<u64> {
         let core = version.split(['-', '+']).next().unwrap_or_default();
-        core.split('.').map(|part| part.parse().unwrap_or(0)).collect()
+        core.split('.')
+            .map(|part| part.parse().unwrap_or(0))
+            .collect()
     };
     number(version) > number(than)
 }
@@ -222,7 +233,12 @@ async fn makes_way(home: &Home, owner: &Owner, version: &str) -> bool {
     if owner.service_managed || known.is_none_or(|theirs| is_newer(theirs, version)) {
         return false;
     }
-    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default().trim().to_owned();
+    let read = |path: PathBuf| {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
     let launches = std::fs::read_dir(home.base.join("ssh-launch"));
     let recorded = launches.into_iter().flatten().flatten().any(|launch| {
         let folder = launch.path();

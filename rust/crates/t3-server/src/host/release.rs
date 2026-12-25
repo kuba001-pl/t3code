@@ -119,7 +119,10 @@ fn disk(step: &'static str) -> impl Fn(std::io::Error) -> ReleaseError {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Progress {
-    Download { received: u64, total: u64 },
+    Download {
+        received: u64,
+        total: u64,
+    },
     Extract,
     Validate,
     /// It was unpacked before.
@@ -139,9 +142,15 @@ impl Source {
     pub fn configured(policy: Option<&Policy>) -> Result<Self, ReleaseError> {
         let mirror = policy.and_then(|it| it.document["limits"]["updates"]["feedUrl"].as_str());
         let named = std::env::var(BASE_URL_ENV).ok();
-        let named = named.as_deref().map(str::trim).filter(|url| !url.is_empty());
+        let named = named
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty());
         let built_in = option_env!("T3_RELEASE_BASE_URL").filter(|url| !url.is_empty());
-        let base = mirror.or(named).or(built_in).ok_or(ReleaseError::NoAddress)?;
+        let base = mirror
+            .or(named)
+            .or(built_in)
+            .ok_or(ReleaseError::NoAddress)?;
         let key = option_env!("T3_RELEASE_PUBLIC_KEY").unwrap_or_default();
         Self::new(base, key)
     }
@@ -153,7 +162,9 @@ impl Source {
             return Err(ReleaseError::NoKey);
         }
         let mut url = reqwest::Url::parse(base).map_err(|_| ReleaseError::Address)?;
-        let is_here = url.host_str().is_some_and(crate::host_address::is_loopback_name);
+        let is_here = url
+            .host_str()
+            .is_some_and(crate::host_address::is_loopback_name);
         if url.scheme() != "https" && !(url.scheme() == "http" && is_here) {
             return Err(ReleaseError::Address);
         }
@@ -393,10 +404,18 @@ impl Source {
                 return Err(failed(end));
             }
             tokio::time::sleep(wait).await;
-            wait = if received > before { RETRY_BASE } else { wait * 2 };
+            wait = if received > before {
+                RETRY_BASE
+            } else {
+                wait * 2
+            };
         }
         file.flush().await.map_err(&write)?;
-        let digest: String = hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+        let digest: String = hash
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         if !digest.eq_ignore_ascii_case(&archive.sha256) {
             return Err(ReleaseError::Mismatch {
                 name: name.clone(),
@@ -413,7 +432,9 @@ trait SeekToStart {
 
 impl SeekToStart for tokio::fs::File {
     async fn seek_to_start(&mut self) -> std::io::Result<()> {
-        tokio::io::AsyncSeekExt::seek(self, SeekFrom::Start(0)).await.map(drop)
+        tokio::io::AsyncSeekExt::seek(self, SeekFrom::Start(0))
+            .await
+            .map(drop)
     }
 }
 
@@ -452,7 +473,9 @@ impl Staging {
         // One of a process that was killed. The process's id is in the name.
         for entry in std::fs::read_dir(versions).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let owner = name.strip_prefix(STAGING).and_then(|rest| rest.split('-').next());
+            let owner = name
+                .strip_prefix(STAGING)
+                .and_then(|rest| rest.split('-').next());
             let owner = owner.and_then(|pid| pid.parse::<u64>().ok());
             if owner.is_some_and(|pid| !crate::ownership::is_pid_alive(pid)) {
                 let _ = std::fs::remove_dir_all(entry.path());
@@ -484,7 +507,10 @@ fn unpack(packed: &Path, to: &Path) -> std::io::Result<()> {
         let path = entry.path()?.into_owned();
         let odd = || std::io::Error::other(format!("{} is not allowed", path.display()));
         let inside: PathBuf = path.components().skip(1).collect();
-        if !path.components().all(|part| matches!(part, Component::Normal(_))) {
+        if !path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        {
             return Err(odd());
         }
         if inside.as_os_str().is_empty() {
@@ -560,7 +586,10 @@ pub fn install_own(root: &Path) -> Option<Result<PathBuf, ReleaseError>> {
         let folder = staging.0.join("release");
         for file in contents.files.iter().chain([&"CONTENTS.json".to_owned()]) {
             let inside = Path::new(file);
-            if !inside.components().all(|part| matches!(part, Component::Normal(_))) {
+            if !inside
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+            {
                 return Err(ReleaseError::Unreadable(file.clone()));
             }
             let to = folder.join(inside);
@@ -602,7 +631,10 @@ pub async fn preflight(
         )))
     };
     let mut command = tokio::process::Command::new(folder.join("t3"));
-    command.arg(PREFLIGHT).stdin(Stdio::null()).kill_on_drop(true);
+    command
+        .arg(PREFLIGHT)
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
     if let Some(database) = database {
         command.arg(database);
     }
