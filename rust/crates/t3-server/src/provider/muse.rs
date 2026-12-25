@@ -149,6 +149,8 @@ pub struct MuseSession {
     mcp: Mutex<Option<McpLease>>,
     gone: AtomicBool,
     closing: AtomicBool,
+    /// A force stop kills the host; the turn's end waits until it settled the run.
+    killed: AtomicBool,
 }
 
 #[derive(Default)]
@@ -267,6 +269,17 @@ impl Sessions {
             .map(|(_, session)| session)
             .collect();
         futures_util::future::join_all(sessions.iter().map(|session| session.close())).await;
+    }
+
+    /// A force stop kills these sessions' hosts next (`true`), or found nothing to kill.
+    pub async fn expect_kill(&self, provider_session_ids: &[String], expected: bool) {
+        let sessions = self.by_session.lock().await;
+        for session in provider_session_ids
+            .iter()
+            .filter_map(|id| sessions.get(id))
+        {
+            session.killed.store(expected, Ordering::SeqCst);
+        }
     }
 
     pub async fn detach(&self, provider_session_id: &str) -> bool {
@@ -537,6 +550,7 @@ async fn open_session(
         mcp: Mutex::new(None),
         gone: AtomicBool::new(false),
         closing: AtomicBool::new(false),
+        killed: AtomicBool::new(false),
     });
     providers
         .muse
@@ -1310,6 +1324,12 @@ async fn run_turn(
     let failure_rows = std::mem::take(&mut turn.failure_rows);
     let is_broken = broken.is_some();
     let mut terminal = Vec::new();
+    // A force stop kills the host and settles the run at once; what is left follows it.
+    if session.killed.load(Ordering::SeqCst) && !stop_seen {
+        stop_seen = tokio::time::timeout(super::KILL_SETTLE_TIMEOUT, &mut stopped)
+            .await
+            .is_ok();
+    }
     let settled = stop_seen || run_settled(&engine, &started.run_id).await;
     if let Some(rows) = broken {
         fail_host(
@@ -1358,16 +1378,23 @@ async fn fail_host(
     rows: Option<(&Writer, Vec<Event>, bool)>,
 ) {
     let engine = providers.engine();
+    // A force stop released the session, and told so.
+    if engine.is_cut(&turn.ctx.run_id) {
+        return;
+    }
     let stopped = status == "interrupted";
     let threads = vec![session.thread_id.clone()];
     let released_at = now_iso();
     let released =
         super::released_work(engine, threads.clone(), provider_session_id, !stopped).await;
     record(providers, vec![session.status_event("error", detail)]).await;
+    let mut last: Option<(&Writer, Vec<Event>)> = None;
     if let Some((writer, mut rows, settled)) = rows {
-        // A run a command settled keeps the idle thread that command left.
+        // A run a command settled keeps the idle thread that command left; its turn ends last.
         if settled {
             rows.retain(|event| event.kind != "provider-thread.updated");
+            let ends = |event: &Event| event.kind == "provider-turn.updated";
+            last = Some((writer, rows.extract_if(.., |event| ends(event)).collect()));
         }
         writer.emit(rows);
         writer.flush().await;
@@ -1386,6 +1413,9 @@ async fn fail_host(
     } else {
         let closed = vec![session.status_event("error", Some(super::failure::DEFAULT_MESSAGE))];
         super::record_exit(engine, closed, threads, provider_session_id, DRIVER).await;
+    }
+    if let Some((writer, rows)) = last {
+        writer.emit(rows);
     }
     super::end_released(engine, released, released_at).await;
 }

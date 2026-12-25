@@ -89,6 +89,53 @@ pub fn writer_settings(state: &SharedState) -> WriterSettings {
     }
 }
 
+/// `resolveReviewGuideModelSelection`: the guides' own model, else the writer's, else the text
+/// generation model, with the project's settings applied.
+pub fn review_guide_selection(
+    state: &SharedState,
+    settings: &serde_json::Map<String, Value>,
+    project_id: &str,
+) -> Value {
+    let pick = |key: &str| {
+        crate::orchestration::workspace::project_setting(settings, project_id, key)
+            .filter(Value::is_object)
+    };
+    let instance_of = |selection: &Value| {
+        selection["instanceId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let is_generator = |instance: &str| {
+        (settings.get("textGenerators")).is_some_and(|known| known.get(instance).is_some())
+    };
+    let in_project = |instance: &str| {
+        let project = settings
+            .get("projectSettingsOverrides")
+            .and_then(|overrides| overrides.get(project_id));
+        project.and_then(|project| project["providerInstances"][instance]["enabled"].as_bool())
+    };
+    // A model API cannot read a checkout, so it never writes guides.
+    let is_ready = |instance: &str| {
+        let enabled = if is_generator(instance) {
+            selection_enabled(settings, instance)
+        } else {
+            in_project(instance).unwrap_or_else(|| selection_enabled(settings, instance))
+        };
+        enabled && target_usable(state, settings, instance)
+    };
+    pick("reviewGuideModelSelection")
+        .filter(|selection| {
+            let instance = instance_of(selection);
+            !is_generator(&instance) && is_ready(&instance)
+        })
+        .or_else(|| {
+            pick("sourceControlWriterModelSelection")
+                .filter(|selection| is_ready(&instance_of(selection)))
+        })
+        .unwrap_or_else(|| crate::orchestration::titles::title_settings(settings, project_id).0)
+}
+
 /// `resolveTextGenerationSelectionEnabled` without project overrides.
 fn selection_enabled(settings: &serde_json::Map<String, Value>, instance: &str) -> bool {
     if let Some(generator) = settings.get("textGenerators").and_then(|g| g.get(instance)) {
@@ -351,6 +398,7 @@ pub async fn generate_commit_message(
             selection: settings.selection.clone(),
             project_id: settings.project_id.clone().unwrap_or_default(),
             attachments: Vec::new(),
+            investigates_for: None,
         })
         .await
         .map_err(|error| text_generation_error("generateCommitMessage", &error))?;
@@ -694,6 +742,7 @@ pub async fn generate_pr_content(
             selection: settings.selection.clone(),
             project_id: settings.project_id.clone().unwrap_or_default(),
             attachments: Vec::new(),
+            investigates_for: None,
         })
         .await
         .map_err(|error| text_generation_error("generatePrContent", &error))?;

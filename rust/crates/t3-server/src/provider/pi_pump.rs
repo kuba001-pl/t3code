@@ -27,7 +27,6 @@ use crate::time::now_iso;
 
 const SETTLE_PROBE_MAX_ATTEMPTS: u32 = 3;
 const SETTLE_PROBE_RETRY_DELAY: Duration = Duration::from_millis(100);
-const KILL_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pi refuses every prompt while it compacts.
 const COMPACTING_REJECTION: &str = "Cannot submit a prompt while compaction is in progress";
 
@@ -1404,10 +1403,12 @@ impl Pump {
                     live.writer.flush().await;
                     session.end_told.send_replace(true);
                     // The force stop settles the run, and leaves its thread idle, first.
-                    live.settled =
-                        tokio::time::timeout(KILL_SETTLE_TIMEOUT, live.settled_by_command.as_mut())
-                            .await
-                            .is_ok();
+                    live.settled = tokio::time::timeout(
+                        super::KILL_SETTLE_TIMEOUT,
+                        live.settled_by_command.as_mut(),
+                    )
+                    .await
+                    .is_ok();
                     if live.settled {
                         ending
                             .terminal

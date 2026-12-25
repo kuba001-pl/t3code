@@ -1291,7 +1291,7 @@ pub async fn read_pull_request_guide(
         number: target.key.number,
         expected_account_id: None,
     };
-    let result = crate::forge::pr_dispatch::review_guide(state, &reference)
+    let result = crate::forge::review_guide::get(state, &reference)
         .await
         .map_err(|error| {
             let unreadable = error["_tag"] == "PullRequestUnavailableError"

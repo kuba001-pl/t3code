@@ -799,6 +799,8 @@ const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(15);
 const KILL_GRACE: Duration = Duration::from_secs(1);
 /// How long a restart waits for the interrupted turn to end.
+/// How long a killed agent's turn waits for the force stop to settle its run.
+const KILL_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
 const INTERRUPT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct ActiveTurn {
@@ -1784,7 +1786,7 @@ impl Providers {
         let model = start.model().to_owned();
         let mut events = Vec::new();
         let existing = {
-            let mut sessions = self.sessions.lock().await;
+            let sessions = self.sessions.lock().await;
             sessions.get(&provider_session_id).cloned()
         };
         // The agent exited since the last turn: this turn launches its replacement after the run
@@ -3493,17 +3495,20 @@ impl Providers {
     /// app-server is never killed for one thread. Whether any process was killed.
     pub async fn kill_thread(&self, thread_id: &str, provider_session_ids: &[String]) -> bool {
         let pi = self.pi.expect_kill(provider_session_ids).await;
+        self.muse.expect_kill(provider_session_ids, true).await;
         // Without a scope of its own the agent only ends with the session's release.
         let killed = agent_scope::kill(thread_id).await;
         for session in pi {
             session.after_kill(killed).await;
         }
-        if killed {
-            for id in provider_session_ids {
-                self.muse.detach(id).await;
-            }
+        if !killed {
+            self.muse.expect_kill(provider_session_ids, false).await;
+            return false;
         }
-        killed
+        for id in provider_session_ids {
+            self.muse.detach(id).await;
+        }
+        true
     }
 
     /// `providerSessions.isLive`.
