@@ -1946,6 +1946,8 @@ impl Providers {
                 return Err(error);
             }
         };
+        // What was known about an earlier session says nothing about the one opened now.
+        let is_new = start.provider_thread["nativeThreadRef"]["nativeId"].is_null();
         let (mut started, mut begun) = begin_run(
             &start,
             run_id,
@@ -1953,7 +1955,7 @@ impl Providers {
             &provider_session_id,
             &session.native_id(),
             |thread| {
-                if thread.get("nativeMetadata").is_none_or(Value::is_null) {
+                if is_new || thread.get("nativeMetadata").is_none_or(Value::is_null) {
                     thread["nativeMetadata"] = json!({"itemIdentityVersion": 2});
                 }
                 handoffs.shape_running_thread(&start, thread, true);
