@@ -52,7 +52,7 @@ pub fn start(cx: &mut App) {
         program: program(),
         home: home.clone(),
         config_dir,
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: crate::VERSION.into(),
         port: port.and_then(|port| port.trim().parse().ok()),
     };
     let (status, changes) = watch::channel(Status::Starting);

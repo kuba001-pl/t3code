@@ -12,13 +12,13 @@ use tokio::sync::watch;
 
 use super::home::last_started_version;
 use super::{StartFailure, Status};
+use crate::VERSION;
 use crate::i18n::t;
 use crate::prefs::dp;
 use crate::theme::{Theme, radius};
 use crate::ui::{ButtonKind, button};
 
 const RELEASES: &str = "https://github.com/pingdotgg/t3code/releases";
-const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Shows the windows as the server's state asks for them, until a server is ready.
 pub fn follow(mut status: watch::Receiver<Status>, cx: &mut App) {

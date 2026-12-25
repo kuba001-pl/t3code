@@ -219,7 +219,7 @@ pub fn about(
     _window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
-    let version = env!("CARGO_PKG_VERSION");
+    let version = crate::VERSION;
     let version_title = div()
         .flex()
         .items_center()

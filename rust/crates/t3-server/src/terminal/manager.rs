@@ -780,7 +780,7 @@ impl Manager {
             env.push((key.to_owned(), value));
         };
         set(&mut env, "TERM_PROGRAM", "t3code".into());
-        set(&mut env, "TERM_PROGRAM_VERSION", crate::VERSION.into());
+        set(&mut env, "TERM_PROGRAM_VERSION", crate::server_version().into());
         let unset = input["unsetEnv"].as_array().into_iter().flatten();
         for name in unset.filter_map(Value::as_str) {
             env.retain(|(key, _)| key != name);

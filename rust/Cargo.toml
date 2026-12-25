@@ -94,3 +94,5 @@ gpui-pre = { path = "vendor/gpui-pre" }
 # Find in a thread draws a match in its own text colour, and never reads a phrase across two
 # paragraphs or table cells. See vendor/README.md.
 gpui-base = { path = "vendor/gpui-base" }
+# ALSA is opened at run time, so that the desktop app starts on a machine without it.
+alsa-sys = { path = "vendor/alsa-sys" }

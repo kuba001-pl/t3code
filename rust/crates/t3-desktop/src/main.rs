@@ -404,6 +404,12 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
     ]
 }
 
+/// The app's version: the release's, or this source's in any other build.
+pub const VERSION: &str = match option_env!("T3_RELEASE_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 pub fn app_id() -> String {
     std::env::var("T3_DESKTOP_APP_ID").unwrap_or_else(|_| "t3code".into())
 }

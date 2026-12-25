@@ -350,7 +350,7 @@ pub(super) fn row(
         if enabled {
             subtitle = format!("{subtitle} · {version}");
         }
-        let ours = env!("CARGO_PKG_VERSION");
+        let ours = crate::VERSION;
         hint = format!(
             "{hint}\n{}",
             tr!(

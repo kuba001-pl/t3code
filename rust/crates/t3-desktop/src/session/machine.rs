@@ -180,7 +180,7 @@ impl Machine {
             parts.filter(|parts| parts.len() == 3)
         };
         let version = self.server_version()?;
-        (number(version)? < number(env!("CARGO_PKG_VERSION"))?).then_some(version)
+        (number(version)? < number(crate::VERSION)?).then_some(version)
     }
 
     /// The address in use while connected.
