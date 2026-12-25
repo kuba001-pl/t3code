@@ -12,6 +12,7 @@ use tokio::sync::watch;
 
 use super::home::last_started_version;
 use super::{StartFailure, Status};
+use crate::app_update;
 use crate::VERSION;
 use crate::i18n::t;
 use crate::prefs::dp;
@@ -39,6 +40,11 @@ pub fn follow(mut status: watch::Receiver<Status>, cx: &mut App) {
                 // Once it has run, the window with the threads says that it is away.
                 Status::Failing(_) if started || shown.is_some() => {}
                 Status::Failing(failure) => {
+                    cx.update(|cx| {
+                        if let Some(updates) = app_update::of(cx) {
+                            updates.update(cx, |updates, cx| updates.check(cx).detach());
+                        }
+                    });
                     let before = before.clone();
                     let logs = cx.update(|cx| {
                         super::home(cx).map(|home| home.logs().display().to_string())
@@ -93,7 +99,14 @@ async fn open<V: Render + 'static>(
             window_min_size: Some(size(dp(420.).min(dp(width)), dp(320.).min(dp(height)))),
             ..Default::default()
         };
-        gpui_kit::open_window(options, cx, move |_, cx| cx.new(|_| view))
+        gpui_kit::open_window(options, cx, move |_, cx| {
+            cx.new(|cx| {
+                if let Some(updates) = app_update::of(cx) {
+                    cx.observe(&updates, |_, _, cx| cx.notify()).detach();
+                }
+                view
+            })
+        })
     });
     match opened.await {
         Ok((window, _)) => Some(window),
@@ -126,6 +139,11 @@ fn heading(text: SharedString) -> gpui_kit::Div {
         .child(text)
 }
 
+enum Offered {
+    Page(String),
+    Update,
+}
+
 struct Failed {
     failure: StartFailure,
     /// The version that last started here, when it is another one.
@@ -148,19 +166,45 @@ impl Failed {
         )
     }
 
-    /// What to do about it, and the button that does it with the page it opens.
-    fn offer(&self) -> (String, Option<(String, String)>) {
+    /// What to do about it, and the button that does it. A newer version comes before the one that
+    /// last started here, and that one before the releases page; a version that already failed to
+    /// apply would only come back to this window.
+    fn offer(&self, cx: &App) -> (String, Option<(String, Offered)>) {
+        let updates = app_update::of(cx);
+        if let Some(update) = updates.map(|updates| updates.read(cx).state.clone())
+            && (update.version.is_none() || update.version != update.not_applied)
+        {
+            use app_update::Status as Update;
+            let version = update.version.as_deref().unwrap_or_default();
+            match update.status {
+                Update::Downloading => {
+                    let percent = (update.percent.unwrap_or_default() / 10.).floor() * 10.;
+                    let percent = percent.to_string();
+                    return (tr!("Downloading {version} ({percent}%). T3 Code restarts when the download is done.", version, percent), None);
+                }
+                Update::Available | Update::Downloaded => {
+                    return (
+                        tr!("Version {version} is available. It can contain a fix.", version),
+                        Some((tr!("Update to {version}", version), Offered::Update)),
+                    );
+                }
+                Update::Idle | Update::Checking if !self.failure.managed_policy => {
+                    return (t("Checking for a newer version…").into(), None);
+                }
+                _ => {}
+            }
+        }
         if self.failure.managed_policy {
             return (t("Your organization's managed policy stopped T3 Code from starting. Send the details below to your IT administrator.").into(), None);
         }
         match &self.before {
             Some(version) => (
                 tr!("Version {version} started correctly on this computer. Download it and install it to go back.", version),
-                Some((tr!("Download {version}", version), format!("{RELEASES}/tag/v{version}"))),
+                Some((tr!("Download {version}", version), Offered::Page(format!("{RELEASES}/tag/v{version}")))),
             ),
             None => (
                 t("Get a different version from the releases page.").into(),
-                Some((t("Open releases").into(), RELEASES.into())),
+                Some((t("Open releases").into(), Offered::Page(RELEASES.into()))),
             ),
         }
     }
@@ -169,7 +213,7 @@ impl Failed {
 impl Render for Failed {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>().clone();
-        let (text, action) = self.offer();
+        let (text, action) = self.offer(cx);
         let output = self.failure.output.trim();
         let output: SharedString = if output.is_empty() {
             t("The server wrote no output.").into()
@@ -186,10 +230,18 @@ impl Render for Failed {
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .when_some(action, |row, (label, address)| {
+                    .when_some(action, |row, (label, offered)| {
                         row.child(
-                            button("startup-offer", label, ButtonKind::Primary, &theme)
-                                .on_click(move |_, _, cx| cx.open_url(&address)),
+                            button("startup-offer", label, ButtonKind::Primary, &theme).on_click(
+                                move |_, _, cx| match &offered {
+                                    Offered::Page(address) => cx.open_url(address),
+                                    Offered::Update => {
+                                        if let Some(updates) = app_update::of(cx) {
+                                            updates.update(cx, app_update::AppUpdate::update_now);
+                                        }
+                                    }
+                                },
+                            ),
                         )
                     })
                     .child(

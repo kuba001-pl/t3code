@@ -2,6 +2,7 @@
 //! module below runs one group of commands and answers with Node's words and exit codes.
 
 mod app;
+mod app_release;
 mod auth;
 mod connect;
 mod connect_request;

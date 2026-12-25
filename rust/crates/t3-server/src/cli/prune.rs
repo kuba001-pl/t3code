@@ -78,6 +78,7 @@ pub fn prune(
     let runtime = base_dir.join("runtime");
     let versions = runtime.join("versions");
     let mut keep: Vec<String> = keep.iter().map(|&version| version.to_owned()).collect();
+    keep.extend(super::app_release::kept(&runtime));
     let mut finished = Vec::new();
     for entry in std::fs::read_dir(&versions).into_iter().flatten().flatten() {
         let (path, name) = (entry.path(), entry.file_name());

@@ -65,6 +65,7 @@ use crate::timeline::{self, Row, Timeline};
 use crate::work_log::detail::Details;
 pub use arrange::DropStep;
 pub use machine::Machine;
+pub use server_update::channel as release_channel;
 
 /// A command lost with its socket is re-sent (same command id) at most this often
 /// (`commands.ts` `MAX_LOST_TRANSPORT_RESENDS`).

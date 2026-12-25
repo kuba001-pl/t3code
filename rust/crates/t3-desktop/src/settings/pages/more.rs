@@ -244,10 +244,7 @@ pub fn about(
         move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| cx.open_url(url)
     };
     let app = vec![
-        Row::new("")
-            .title_element(version_title)
-            .description(t("Current version of the application."))
-            .render(theme),
+        version_row(theme, cx).title_element(version_title).render(theme),
         Row::new(title("mobile-app"))
             .description(t("Connect to your server from your phone or tablet."))
             .control(
@@ -317,6 +314,41 @@ pub fn about(
         page_section("about", t("App"), app, theme),
         page_section("legal", t("Legal"), legal, theme),
     ]
+}
+
+/// `AboutVersionSection`: the version, and the button for its updates.
+fn version_row(theme: &Theme, cx: &mut Context<SettingsView>) -> Row {
+    use crate::app_update::{Action, Status};
+    let current = t("Current version of the application.");
+    let Some(updates) = crate::app_update::of(cx) else {
+        return Row::new("").description(current);
+    };
+    let state = updates.read(cx).state.clone();
+    let action = state.action();
+    let label = match (action, state.status) {
+        (Action::Download, _) => t("Download"),
+        (Action::Install, _) => t("Install"),
+        (_, Status::Checking) => t("Checking…"),
+        (_, Status::Downloading) => t("Downloading…"),
+        (_, Status::UpToDate) => t("Up to Date"),
+        _ => t("Check for Updates"),
+    };
+    let reason = state.disabled_reason();
+    let description = match (action, &reason) {
+        (Action::None, Some(reason)) => reason.clone(),
+        (Action::None, None) => current.into(),
+        _ => t("Update available.").into(),
+    };
+    let is_locked = action == Action::None && !state.can_check();
+    let button = widgets::outline_button("app-update-check", None, label, true, theme)
+        .when(is_locked, |button| button.opacity(0.64).cursor_default())
+        .when(!is_locked, |button| {
+            button.on_click(move |_, _, cx| {
+                updates.update(cx, |updates, cx| updates.press(false, cx));
+            })
+        })
+        .when(reason.is_none(), |button| button.tip(state.tooltip()));
+    Row::new("").description(description).control(button)
 }
 
 /// `PageEmptyTile`.

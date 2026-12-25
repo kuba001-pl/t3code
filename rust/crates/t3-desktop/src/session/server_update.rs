@@ -66,7 +66,7 @@ pub enum Offer {
 }
 
 /// `cliReleaseChannelOf`.
-fn channel(version: &str) -> &'static str {
+pub fn channel(version: &str) -> &'static str {
     let build = version.split_once('-').map_or("", |(_, build)| build);
     let parts: Vec<&str> = build.split('.').collect();
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());

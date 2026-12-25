@@ -263,6 +263,21 @@ impl Workspace {
             cx.notify();
         })
         .detach();
+        if let Some(updates) = crate::app_update::of(cx) {
+            use crate::app_update::ConfirmRestart;
+            cx.subscribe_in(&updates, window, |this, updates, _: &ConfirmRestart, window, cx| {
+                let dialog = updates.read(cx).restart_dialog();
+                let updates = updates.clone();
+                let on_confirm: Box<ConfirmAction> = Box::new(move |_, _, cx| {
+                    updates.update(cx, crate::app_update::AppUpdate::restart);
+                });
+                this.ask(PendingConfirmArgs { dialog, on_confirm }, window, cx);
+                if let Some(pending) = &this.confirm {
+                    window.focus(&pending.focus.confirm, cx);
+                }
+            })
+            .detach();
+        }
         cx.subscribe_in(&right_panel, window, |this, _, event, window, cx| {
             use crate::right_panel::RightPanelEvent;
             match event {

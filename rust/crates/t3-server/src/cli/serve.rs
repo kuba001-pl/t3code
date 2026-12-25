@@ -181,6 +181,7 @@ pub fn run_worker(args: &[String]) -> Option<i32> {
             Ok(())
         }),
         SERVICE_LAUNCHER => service_launcher(),
+        super::app_release::COMMAND => super::wait(super::app_release::run(args)),
         crate::host::release::PREFLIGHT => {
             crate::host::release::print_preflight(args.first().map(std::path::Path::new));
             Ok(())

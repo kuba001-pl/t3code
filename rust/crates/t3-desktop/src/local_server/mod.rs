@@ -34,7 +34,7 @@ struct LocalServer {
 impl Global for LocalServer {}
 
 /// `t3` in the folder of this executable.
-fn program() -> PathBuf {
+pub fn program() -> PathBuf {
     let own = std::env::current_exe().unwrap_or_default();
     own.with_file_name(format!("t3{}", std::env::consts::EXE_SUFFIX))
 }

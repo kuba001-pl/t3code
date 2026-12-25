@@ -22,6 +22,7 @@ What is in the folder, on every platform:
   node/bin/node           Node, for Workflows and Cursor only, started when they are used
   node-worker/            what it runs
   share/                  the entry and the icons of a Linux application menu
+  install.sh              puts it into the T3 home, where updates go, and into the menu
   licenses/               of everything above
   CONTENTS.json           the version and every file
 
@@ -260,6 +261,8 @@ def build(options):
         place = share / "icons" / "hicolor" / f"{size}x{size}" / "apps"
         place.mkdir(parents=True)
         shutil.copyfile(ROOT / "assets" / f"{icons}-{name}.png", place / f"{APP_ID}.png")
+
+    shutil.copy(RUST / "scripts" / "install.sh", folder / "install.sh")
 
     names = [str(path.relative_to(folder)) for path in files_of(folder)]
     contents = json.dumps({"version": version, "target": target, "files": names}, indent=1)

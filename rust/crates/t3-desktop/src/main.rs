@@ -7,6 +7,7 @@ mod activity;
 mod add_project;
 mod add_to_machine;
 mod announce;
+mod app_update;
 mod approval;
 mod assets;
 mod attachment_view;
@@ -434,7 +435,10 @@ fn open_main_window(cx: &mut App) {
     cx.spawn(async move |cx| {
         let (window, workspace): (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Workspace>) =
             opened.await?;
-        cx.update(|cx| activation::listen(window, workspace.read(cx).session.clone(), cx));
+        cx.update(|cx| {
+            activation::listen(window, workspace.read(cx).session.clone(), cx);
+            app_update::answer(cx);
+        });
         // Debug builds can be driven through `T3_DESKTOP_AUTOMATION` (see `automation.rs`).
         #[cfg(automation)]
         if let Ok(path) = std::env::var("T3_DESKTOP_AUTOMATION") {
@@ -510,6 +514,7 @@ fn main() -> std::process::ExitCode {
                 );
             });
             local_server::start(cx);
+            app_update::start(cx);
             local_server::quit_on_signals(cx);
             open_main_window(cx);
             cx.activate(true);
