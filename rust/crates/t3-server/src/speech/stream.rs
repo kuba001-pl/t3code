@@ -44,7 +44,7 @@ pub(crate) async fn upgrade(
     }
     match upgrade {
         Ok(upgrade) => upgrade.on_upgrade(|socket| run(state, socket)),
-        Err(refused) => refused.into_response(),
+        Err(_) => StatusCode::BAD_REQUEST.into_response(),
     }
 }
 
@@ -235,8 +235,7 @@ async fn run(state: SharedState, socket: WebSocket) {
         () = listen(&mut reader, frames, answered) => End::Gone,
     };
     let close = match end {
-        End::Gone => return,
-        End::Finished => Message::Close(Some(CloseFrame {
+        End::Gone | End::Finished => Message::Close(Some(CloseFrame {
             code: 1000,
             reason: "".into(),
         })),
@@ -251,8 +250,9 @@ async fn run(state: SharedState, socket: WebSocket) {
             }))
         }
     };
-    let _ = session.writer.send(close).await;
     drop(session.stream);
+    // A client that is gone may have left a full connection behind.
+    let _ = tokio::time::timeout(IDLE, session.writer.send(close)).await;
     // Closing with unread audio would reset the connection, and the client would lose the end.
     while let Ok(Some(Ok(_))) = tokio::time::timeout(IDLE, reader.next()).await {}
 }

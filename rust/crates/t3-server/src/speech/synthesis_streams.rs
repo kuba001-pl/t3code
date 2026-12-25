@@ -437,8 +437,10 @@ impl SpeechStreams {
                 };
                 match chunk {
                     Some(chunk) => Some((Ok(chunk), Some((reader, None, sent + 1)))),
-                    // Audio that breaks off must fail the player, not look complete.
+                    // Audio that breaks off must fail the player, not look complete. Hyper drops
+                    // what it has not sent yet when a body fails, so it gets a turn to send first.
                     None if failed => {
+                        tokio::task::yield_now().await;
                         Some((Err(io::Error::other("Speech synthesis failed.")), None))
                     }
                     None => None,

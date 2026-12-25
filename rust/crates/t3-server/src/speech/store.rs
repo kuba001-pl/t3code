@@ -146,9 +146,7 @@ fn identity(model: &ModelFile, info: &fs::Metadata) -> String {
         .modified()
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0.0, |time| {
-            js::round(time.as_secs() as f64 * 1000.0 + f64::from(time.subsec_nanos()) / 1_000_000.0)
-        });
+        .map_or(0, |time| time.as_millis());
     #[cfg(unix)]
     let (device, inode) = {
         use std::os::unix::fs::MetadataExt as _;
