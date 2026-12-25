@@ -93,8 +93,10 @@ impl PcmReader {
             .pending
             .drain(..whole)
             .as_slice()
-            .chunks_exact(2)
-            .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0)
             .collect();
         mono(&samples, self.channels)
     }
@@ -238,8 +240,10 @@ pub(crate) fn wav_audio(bytes: &[u8]) -> Result<Audio, String> {
             }
             let data = &bytes[at + 8..];
             let samples = data[..size.min(data.len())]
-                .chunks_exact(2)
-                .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0)
                 .collect();
             return Ok(Audio {
                 samples,

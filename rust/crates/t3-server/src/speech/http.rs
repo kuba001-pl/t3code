@@ -3,9 +3,8 @@
 use std::collections::HashMap;
 
 use axum::Router;
-use axum::body::{Body, Bytes};
-use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::body::{Body, Bytes, to_bytes};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -24,7 +23,7 @@ use crate::auth::Session;
 use crate::host::settings_update_scopes;
 use crate::http::{
     authenticate, denied, internal_error, json_response, request_invalid, schema_error,
-    scope_required,
+    scope_required, unsupported_media,
 };
 use crate::settings_redaction::is_secret_reference;
 
@@ -74,24 +73,16 @@ pub(crate) fn routes() -> Router<SharedState> {
             post(update_unload_timeout),
         )
         .route("/api/voice/post-process", post(post_process))
-        .layer(DefaultBodyLimit::max(JSON_LIMIT))
-        .merge(
-            Router::new()
-                .route("/api/voice/transcribe", post(transcribe))
-                .route(
-                    "/api/voice/cloud/{provider}/transcribe",
-                    post(transcribe_in_cloud),
-                )
-                .layer(DefaultBodyLimit::max(AUDIO_LIMIT)),
+        .route("/api/voice/transcribe", post(transcribe))
+        .route(
+            "/api/voice/cloud/{provider}/transcribe",
+            post(transcribe_in_cloud),
         )
         // Neither takes a session: the one-time state and the token are the proof.
         .route(CALLBACK_PATH, get(callback))
         .route("/api/voice/synthesis/audio", get(audio))
         .route("/ws/voice", get(super::stream::upgrade))
 }
-
-/// A request as every handler takes it.
-type Upload = Result<Bytes, BytesRejection>;
 
 fn respond(answer: Answer) -> Response {
     answer.unwrap_or_else(|refused| refused)
@@ -124,8 +115,27 @@ async fn admit<T>(
     Ok((session, request))
 }
 
-fn parse(body: &Upload) -> Option<Value> {
-    serde_json::from_slice(body.as_ref().ok()?).ok()
+/// The same for a request with a JSON body.
+async fn admit_json<T>(
+    state: &SharedState,
+    request: Request,
+    scope: &str,
+    decode: impl FnOnce(&Value) -> Option<T>,
+) -> Result<(Session, T), Response> {
+    let (parts, body) = request.into_parts();
+    let session = session(state, &parts.headers).await?;
+    if let Some(refused) = unsupported_media(&parts.headers, "application/json") {
+        return Err(refused);
+    }
+    let body = to_bytes(body, JSON_LIMIT)
+        .await
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE.into_response())?;
+    let request = serde_json::from_slice(&body)
+        .ok()
+        .and_then(|body| decode(&body))
+        .ok_or_else(schema_error)?;
+    require(&session, scope)?;
+    Ok((session, request))
 }
 
 fn ok(body: Value) -> Response {
@@ -190,13 +200,13 @@ fn hide_origin(session: &Session, entry: &mut Value) {
     }
 }
 
-fn model_id(body: &Upload) -> Option<String> {
-    bounded(parse(body)?.get("modelId")?, 1, 160)
+fn model_id(body: &Value) -> Option<String> {
+    bounded(body.get("modelId")?, 1, 160)
 }
 
 /// A file or folder on the environment's own disk.
-fn link_path(body: &Upload) -> Option<String> {
-    bounded(parse(body)?.get("path")?, 1, 4096).filter(|path| !js::trim(path).is_empty())
+fn link_path(body: &Value) -> Option<String> {
+    bounded(body.get("path")?, 1, 4096).filter(|path| !js::trim(path).is_empty())
 }
 
 async fn status(State(state): State<SharedState>, headers: HeaderMap) -> Response {
@@ -250,7 +260,9 @@ async fn unload_model(State(state): State<SharedState>, headers: HeaderMap) -> R
     let answer = async {
         admit(&state, &headers, SETTINGS_WRITE, || Some(())).await?;
         let unloaded = state.speech.service.unload().await;
-        unloaded.map(|()| no_content()).map_err(refuse)
+        unloaded
+            .map(|()| StatusCode::OK.into_response())
+            .map_err(refuse)
     };
     respond(answer.await)
 }
@@ -258,14 +270,12 @@ async fn unload_model(State(state): State<SharedState>, headers: HeaderMap) -> R
 async fn change_model(
     State(state): State<SharedState>,
     Path(action): Path<String>,
-    headers: HeaderMap,
-    body: Upload,
+    request: Request,
 ) -> Response {
     let (speech, settings) = (&state.speech.service, &*state.host.settings);
     let answer = async {
         if action == "link" {
-            let decode = || link_path(&body);
-            let (session, path) = admit(&state, &headers, SETTINGS_WRITE, decode).await?;
+            let (session, path) = admit_json(&state, request, SETTINGS_WRITE, link_path).await?;
             // The request names a path of this machine and the answer shows what is there.
             require(&session, FILESYSTEM_READ)?;
             speech.link_models(settings, &path).await.map_err(refuse)?;
@@ -274,8 +284,7 @@ async fn change_model(
         if !matches!(&*action, "download" | "select" | "cancel" | "remove") {
             return Ok(StatusCode::NOT_FOUND.into_response());
         }
-        let decode = || model_id(&body);
-        let (session, id) = admit(&state, &headers, SETTINGS_WRITE, decode).await?;
+        let (session, id) = admit_json(&state, request, SETTINGS_WRITE, model_id).await?;
         let mut cancelled = None;
         match &*action {
             "download" => cancelled = Some(speech.download(&id).await.map_err(refuse)?),
@@ -292,13 +301,9 @@ async fn change_model(
     respond(answer.await)
 }
 
-async fn update_acceleration(
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-    body: Upload,
-) -> Response {
-    let decode = || {
-        let value = bounded(parse(&body)?.get("acceleration")?, 1, 500)?;
+async fn update_acceleration(State(state): State<SharedState>, request: Request) -> Response {
+    let decode = |body: &Value| {
+        let value = bounded(body.get("acceleration")?, 1, 500)?;
         // `.` of the pattern matches no line end.
         let is_gpu = value.strip_prefix("gpu:").is_some_and(|device| {
             !device.starts_with(['\n', '\r', '\u{2028}', '\u{2029}']) && !device.is_empty()
@@ -306,7 +311,7 @@ async fn update_acceleration(
         (is_gpu || matches!(&*value, "auto" | "cpu")).then_some(value)
     };
     let answer = async {
-        let (_, value) = admit(&state, &headers, SETTINGS_WRITE, decode).await?;
+        let (_, value) = admit_json(&state, request, SETTINGS_WRITE, decode).await?;
         let (speech, settings) = (&state.speech.service, &*state.host.settings);
         let updated = speech.update_acceleration(settings, &value).await;
         updated.map_err(refuse)?;
@@ -315,11 +320,7 @@ async fn update_acceleration(
     respond(answer.await)
 }
 
-async fn update_unload_timeout(
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-    body: Upload,
-) -> Response {
+async fn update_unload_timeout(State(state): State<SharedState>, request: Request) -> Response {
     const TIMEOUTS: [&str; 7] = [
         "never",
         "immediately",
@@ -329,13 +330,12 @@ async fn update_unload_timeout(
         "min_15",
         "hour_1",
     ];
-    let decode = || {
-        let body = parse(&body)?;
+    let decode = |body: &Value| {
         let timeout = body.get("timeout")?.as_str()?;
         TIMEOUTS.into_iter().find(|known| *known == timeout)
     };
     let answer = async {
-        let (_, value) = admit(&state, &headers, SETTINGS_WRITE, decode).await?;
+        let (_, value) = admit_json(&state, request, SETTINGS_WRITE, decode).await?;
         let (speech, settings) = (&state.speech.service, &*state.host.settings);
         let updated = speech.update_unload_timeout(settings, value).await;
         updated.map_err(refuse)?;
@@ -347,17 +347,20 @@ async fn update_unload_timeout(
 /// The recording of an upload. Its length is looked at before the rest of the request.
 async fn admit_audio(
     state: &SharedState,
-    headers: &HeaderMap,
-    body: Upload,
+    request: Request,
     check: impl FnOnce() -> bool,
 ) -> Result<Bytes, Response> {
-    let session = session(state, headers).await?;
-    let length = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|length| length.to_str().ok()?.parse::<u64>().ok());
+    let (parts, body) = request.into_parts();
+    let session = session(state, &parts.headers).await?;
+    if let Some(refused) = unsupported_media(&parts.headers, "application/octet-stream") {
+        return Err(refused);
+    }
+    let length = parts.headers.get(header::CONTENT_LENGTH);
+    let length = length.and_then(|length| length.to_str().ok()?.parse::<u64>().ok());
     if length.is_some_and(|length| length > AUDIO_LIMIT as u64) {
         return Err(request_invalid("invalid_audio"));
     }
+    let body = to_bytes(body, AUDIO_LIMIT).await;
     let body = body.map_err(|_| schema_error())?;
     if !check() {
         return Err(schema_error());
@@ -366,13 +369,9 @@ async fn admit_audio(
     Ok(body)
 }
 
-async fn transcribe(
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-    body: Upload,
-) -> Response {
+async fn transcribe(State(state): State<SharedState>, request: Request) -> Response {
     let answer = async {
-        let body = admit_audio(&state, &headers, body, || true).await?;
+        let body = admit_audio(&state, request, || true).await?;
         let (options, encoding, audio) =
             split_request(&body).ok_or_else(|| request_invalid("invalid_audio"))?;
         let text = state
@@ -390,14 +389,13 @@ async fn transcribe_in_cloud(
     State(state): State<SharedState>,
     Path(provider): Path<String>,
     Query(query): Query<HashMap<String, String>>,
-    headers: HeaderMap,
-    body: Upload,
+    request: Request,
 ) -> Response {
     let answer = async {
         let model = query.get("model");
         let provider = Provider::parse(&provider);
         let check = || provider.is_some() && model.is_none_or(|model| is_model_id(model));
-        let body = admit_audio(&state, &headers, body, check).await?;
+        let body = admit_audio(&state, request, check).await?;
         let provider = provider.ok_or_else(schema_error)?;
         let (options, encoding, audio) =
             split_request(&body).ok_or_else(|| request_invalid("invalid_audio"))?;
@@ -418,14 +416,10 @@ async fn transcribe_in_cloud(
     respond(answer.await)
 }
 
-async fn post_process(
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-    body: Upload,
-) -> Response {
+async fn post_process(State(state): State<SharedState>, request: Request) -> Response {
     let answer = async {
-        let decode = || post_processing::Request::decode(&parse(&body)?);
-        let (_, request) = admit(&state, &headers, OPERATE, decode).await?;
+        let decode = post_processing::Request::decode;
+        let (_, request) = admit_json(&state, request, OPERATE, decode).await?;
         match post_processing::process(&state, request).await {
             Ok(text) => Ok(ok(json!({ "text": text }))),
             Err(failure) => {
@@ -444,7 +438,7 @@ async fn post_process(
 
 /// An internal error with a reason that is safe to show. It comes before the trace.
 async fn with_detail(refused: Response, detail: &str) -> Response {
-    let body = axum::body::to_bytes(refused.into_body(), usize::MAX).await;
+    let body = to_bytes(refused.into_body(), usize::MAX).await;
     let mut body: Map<String, Value> =
         serde_json::from_slice(&body.unwrap_or_default()).unwrap_or_default();
     let at = body.len().saturating_sub(1);
@@ -507,8 +501,7 @@ async fn voices(
     respond(answer.await)
 }
 
-fn synthesis_request(body: &Upload) -> Option<SynthesisRequest> {
-    let body = parse(body)?;
+fn synthesis_request(body: &Value) -> Option<SynthesisRequest> {
     let speed = body.get("speed")?.as_f64()?;
     Some(SynthesisRequest {
         text: bounded(body.get("text")?, 1, MAX_TEXT)?,
@@ -523,12 +516,11 @@ fn synthesis_request(body: &Upload) -> Option<SynthesisRequest> {
 async fn start_speech(
     State(state): State<SharedState>,
     Path(id): Path<String>,
-    headers: HeaderMap,
-    body: Upload,
+    request: Request,
 ) -> Response {
     let answer = async {
-        let decode = || Some((provider_of_voice(&id)?, synthesis_request(&body)?));
-        let (_, (voice, request)) = admit(&state, &headers, OPERATE, decode).await?;
+        let decode = |body: &Value| Some((provider_of_voice(&id)?, synthesis_request(body)?));
+        let (_, (voice, request)) = admit_json(&state, request, OPERATE, decode).await?;
         let token = state.speech.streams.start(voice, request).await;
         let token = token.map_err(|reason| refuse_voice("SpeechSynthesisError", &id, reason))?;
         Ok(ok(json!({ "token": token })))
@@ -536,21 +528,16 @@ async fn start_speech(
     respond(answer.await)
 }
 
-async fn speech_timings(
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-    body: Upload,
-) -> Response {
+async fn speech_timings(State(state): State<SharedState>, request: Request) -> Response {
     let answer = async {
-        let decode = || {
-            let body = parse(&body)?;
+        let decode = |body: &Value| {
             Some((
                 body.get("token")?.as_str()?.to_owned(),
                 count(body.get("after")?)?,
                 optional_count(body.get("levelsAfter"))?,
             ))
         };
-        let (_, (token, after, levels)) = admit(&state, &headers, OPERATE, decode).await?;
+        let (_, (token, after, levels)) = admit_json(&state, request, OPERATE, decode).await?;
         let streams = &state.speech.streams;
         Ok(ok(streams.timings(&token, after, levels).await))
     };
@@ -583,14 +570,9 @@ async fn audio(
         .into_response()
 }
 
-async fn speak_math(
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-    body: Upload,
-) -> Response {
+async fn speak_math(State(state): State<SharedState>, request: Request) -> Response {
     let answer = async {
-        let decode = || {
-            let body = parse(&body)?;
+        let decode = |body: &Value| {
             let formulas = body.get("formulas")?.as_array()?;
             let formulas = formulas
                 .iter()
@@ -604,21 +586,17 @@ async fn speak_math(
                 .filter(|formulas| formulas.len() <= 1000)?;
             Some((formulas, bounded(body.get("language")?, 2, 16)?))
         };
-        let (_, (formulas, language)) = admit(&state, &headers, OPERATE, decode).await?;
+        let (_, (formulas, language)) = admit_json(&state, request, OPERATE, decode).await?;
         let words = state.speech.math.speak(&formulas, &language).await;
         Ok(ok(json!({ "words": words })))
     };
     respond(answer.await)
 }
 
-async fn prepare_voice(
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-    body: Upload,
-) -> Response {
+async fn prepare_voice(State(state): State<SharedState>, request: Request) -> Response {
     let answer = async {
-        let decode = || bounded(parse(&body)?.get("model")?, 0, 160);
-        let (_, model) = admit(&state, &headers, OPERATE, decode).await?;
+        let decode = |body: &Value| bounded(body.get("model")?, 0, 160);
+        let (_, model) = admit_json(&state, request, OPERATE, decode).await?;
         state.speech.local.prepare(&model).await;
         Ok(no_content())
     };
@@ -628,14 +606,12 @@ async fn prepare_voice(
 async fn change_voice(
     State(state): State<SharedState>,
     Path(action): Path<String>,
-    headers: HeaderMap,
-    body: Upload,
+    request: Request,
 ) -> Response {
     let local = &state.speech.local;
     let answer = async {
         if action == "link" {
-            let decode = || link_path(&body);
-            let (session, path) = admit(&state, &headers, SETTINGS_WRITE, decode).await?;
+            let (session, path) = admit_json(&state, request, SETTINGS_WRITE, link_path).await?;
             require(&session, FILESYSTEM_READ)?;
             local.link(&path).await.map_err(refuse_install)?;
             return Ok(ok(local.catalog()));
@@ -643,8 +619,7 @@ async fn change_voice(
         if !matches!(&*action, "download" | "cancel" | "remove") {
             return Ok(StatusCode::NOT_FOUND.into_response());
         }
-        let decode = || model_id(&body);
-        let (session, id) = admit(&state, &headers, SETTINGS_WRITE, decode).await?;
+        let (session, id) = admit_json(&state, request, SETTINGS_WRITE, model_id).await?;
         match &*action {
             "download" => local.download(&id).await.map_err(refuse_install)?,
             "cancel" => local.cancel(&id).await,
@@ -674,13 +649,11 @@ fn require_key_scopes(session: &Session, provider: &str, value: &Value) -> Resul
 async fn set_cloud_key(
     State(state): State<SharedState>,
     Path(provider): Path<String>,
-    headers: HeaderMap,
-    body: Upload,
+    request: Request,
 ) -> Response {
     let answer = async {
-        let decode = || {
+        let decode = |body: &Value| {
             let provider = Provider::parse(&provider)?;
-            let body = parse(&body)?;
             let key = body.get("key")?;
             let key = match key.as_str().map(js::trim) {
                 Some(key) => is_api_key(key).then(|| json!(key))?,
@@ -689,7 +662,8 @@ async fn set_cloud_key(
             };
             Some((provider, key))
         };
-        let (session, (provider, key)) = admit(&state, &headers, SETTINGS_WRITE, decode).await?;
+        let (session, (provider, key)) =
+            admit_json(&state, request, SETTINGS_WRITE, decode).await?;
         let shown = if key.is_string() {
             json!("")
         } else {
@@ -717,21 +691,16 @@ fn is_callback(address: &str) -> bool {
     })
 }
 
-async fn start_sign_in(
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-    body: Upload,
-) -> Response {
+async fn start_sign_in(State(state): State<SharedState>, request: Request) -> Response {
     let answer = async {
-        let decode = || {
-            let body = parse(&body)?;
+        let decode = |body: &Value| {
             let callback = body.get("callbackUrl")?;
             if callback.is_null() {
                 return Some(None);
             }
             bounded(callback, 0, 2048).map(Some)
         };
-        let (session, callback) = admit(&state, &headers, SETTINGS_WRITE, decode).await?;
+        let (session, callback) = admit_json(&state, request, SETTINGS_WRITE, decode).await?;
         require_key_scopes(&session, "openrouter", &json!("key"))?;
         if callback
             .as_deref()
@@ -747,14 +716,9 @@ async fn start_sign_in(
     respond(answer.await)
 }
 
-async fn finish_sign_in(
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-    body: Upload,
-) -> Response {
+async fn finish_sign_in(State(state): State<SharedState>, request: Request) -> Response {
     let answer = async {
-        let decode = || {
-            let body = parse(&body)?;
+        let decode = |body: &Value| {
             let code = js::trim(body.get("code")?.as_str()?);
             let is_code = (1..=4096).contains(&js::length(code));
             Some((
@@ -762,7 +726,7 @@ async fn finish_sign_in(
                 is_code.then(|| code.to_owned())?,
             ))
         };
-        let (_, (attempt, code)) = admit(&state, &headers, SETTINGS_WRITE, decode).await?;
+        let (_, (attempt, code)) = admit_json(&state, request, SETTINGS_WRITE, decode).await?;
         let finished = state.speech.sign_in.finish(&attempt, &code).await;
         finished.map_err(refuse_sign_in)?;
         Ok(no_content())
@@ -770,14 +734,10 @@ async fn finish_sign_in(
     respond(answer.await)
 }
 
-async fn sign_in_status(
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-    body: Upload,
-) -> Response {
+async fn sign_in_status(State(state): State<SharedState>, request: Request) -> Response {
     let answer = async {
-        let decode = || bounded(parse(&body)?.get("state")?, 1, 128);
-        let (_, attempt) = admit(&state, &headers, SETTINGS_WRITE, decode).await?;
+        let decode = |body: &Value| bounded(body.get("state")?, 1, 128);
+        let (_, attempt) = admit_json(&state, request, SETTINGS_WRITE, decode).await?;
         Ok(ok(
             json!({ "status": state.speech.sign_in.status(&attempt) }),
         ))

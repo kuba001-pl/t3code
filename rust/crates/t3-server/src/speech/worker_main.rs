@@ -116,20 +116,23 @@ pub(crate) fn run(args: &[String]) -> i32 {
             });
         }
         "math" => {
-            let mut reader = None;
-            serve(
-                &output,
-                |_| false,
-                |request| {
+            use super::math::Reader;
+            let read = move || {
+                let mut reader = None;
+                let answer = |request: Message| {
                     if reader.is_none() {
-                        reader = Some(super::math::Reader::start()?);
+                        reader = Some(Reader::start()?);
                     }
-                    reader
-                        .as_mut()
-                        .expect("a started reader")
-                        .answer(&request.header)
-                },
-            );
+                    let reader = reader.as_ref().expect("a started reader");
+                    reader.answer(&request.header)
+                };
+                serve(&output, |_| false, answer);
+            };
+            let thread = std::thread::Builder::new().stack_size(Reader::STACK * 2);
+            if let Err(error) = thread.spawn(read).map(std::thread::JoinHandle::join) {
+                eprintln!("t3: a formula reader did not start: {error}");
+                return 1;
+            }
         }
         other => {
             eprintln!("t3: unknown speech worker mode {other}");

@@ -622,10 +622,9 @@ impl CloudSpeech {
                     body["language"] = json!(language);
                 }
                 body["provider"] = json!({ "zdr": true });
-                return self
-                    .http
+                self.http
                     .post("https://openrouter.ai/api/v1/audio/transcriptions")
-                    .json(&body);
+                    .json(&body)
             }
             Provider::ElevenLabs => {
                 form.text("model_id", "scribe_v3");

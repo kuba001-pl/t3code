@@ -102,8 +102,10 @@ fn is_sample(sample: f32) -> bool {
 pub(crate) fn decode_pcm(bytes: &[u8], encoding: Encoding) -> Option<Vec<f32>> {
     let samples: Vec<f32> = match encoding {
         Encoding::Pcm16 if bytes.len().is_multiple_of(2) => bytes
-            .chunks_exact(2)
-            .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0)
             .collect(),
         Encoding::Float32 if bytes.len().is_multiple_of(4) => {
             super::worker::bytes_to_samples(bytes)

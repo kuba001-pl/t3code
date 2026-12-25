@@ -7,9 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use boa_engine::builtins::promise::PromiseState;
-use boa_engine::object::builtins::JsPromise;
-use boa_engine::{Context, JsArgs as _, JsNativeError, JsValue, NativeFunction, Source, js_string};
+use rquickjs::{CatchResultExt as _, Context, Function, Promise, Runtime};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -118,56 +116,39 @@ async fn ask(
 pub(crate) struct Reader(Context);
 
 impl Reader {
+    /// What a deeply nested formula may take. The thread that reads needs somewhat more.
+    pub const STACK: usize = 64 * 1024 * 1024;
+
     pub fn start() -> Result<Self, String> {
         let text = zstd::decode_all(PROGRAMS).map_err(|error| error.to_string())?;
         let programs: HashMap<String, String> =
             serde_json::from_slice(&text).map_err(|error| error.to_string())?;
-        // The worker needs them until it ends.
-        let programs: &'static HashMap<String, String> = Box::leak(Box::new(programs));
-        let mut context = Context::default();
-        let load = NativeFunction::from_copy_closure(move |_, arguments, context| {
-            let name = arguments.get_or_undefined(0).to_string(context)?;
-            programs
-                .get(&name.to_std_string_lossy())
-                .map(|text| JsValue::from(js_string!(text.as_str())))
-                .ok_or_else(|| {
-                    JsNativeError::error()
-                        .with_message(format!("No file {}", name.to_std_string_lossy()))
-                        .into()
-                })
-        });
-        context
-            .register_global_callable(js_string!("load"), 1, load)
-            .and_then(|()| context.eval(Source::from_bytes(SETUP)))
-            .and_then(|_| context.run_jobs())
-            .map_err(|error| error.to_string())?;
+        let runtime = Runtime::new().map_err(|error| error.to_string())?;
+        runtime.set_max_stack_size(Self::STACK);
+        let context = Context::full(&runtime).map_err(|error| error.to_string())?;
+        context.with(|js| {
+            let load = Function::new(js.clone(), move |name: String| {
+                let program = programs.get(&name).cloned();
+                program.ok_or_else(|| rquickjs::Error::from(std::io::Error::other(name)))
+            });
+            load.and_then(|load| js.globals().set("load", load))
+                .and_then(|()| js.eval::<(), _>(SETUP))
+                .catch(&js)
+                .map_err(|error| error.to_string())
+        })?;
         Ok(Self(context))
     }
 
-    pub fn answer(&mut self, request: &Value) -> Result<Message, String> {
-        let words = self.speak(request).map_err(|error| error.to_string())?;
+    pub fn answer(&self, request: &Value) -> Result<Message, String> {
+        let words = self.0.with(|js| {
+            js.globals()
+                .get::<_, Function>("speakAll")
+                .and_then(|speak| speak.call::<_, Promise>((request.to_string(),)))
+                .and_then(|words| words.finish::<String>())
+                .catch(&js)
+                .map_err(|error| error.to_string())
+        })?;
         let words: Value = serde_json::from_str(&words).map_err(|error| error.to_string())?;
         Ok(Message::new(json!({ "words": words })))
-    }
-
-    fn speak(&mut self, request: &Value) -> boa_engine::JsResult<String> {
-        let context = &mut self.0;
-        let speak = context
-            .global_object()
-            .get(js_string!("speakAll"), context)?;
-        let request = JsValue::from(js_string!(request.to_string()));
-        let promise = speak
-            .as_callable()
-            .ok_or_else(|| JsNativeError::typ().with_message("the reader is not loaded"))?
-            .call(&JsValue::undefined(), &[request], context)?;
-        let promise = JsPromise::resolve(promise, context)?;
-        context.run_jobs()?;
-        match promise.state() {
-            PromiseState::Fulfilled(words) => Ok(words.to_string(context)?.to_std_string_lossy()),
-            PromiseState::Rejected(error) => Err(boa_engine::JsError::from_opaque(error)),
-            PromiseState::Pending => Err(JsNativeError::error()
-                .with_message("the rules never loaded")
-                .into()),
-        }
     }
 }
