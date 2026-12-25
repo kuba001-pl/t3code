@@ -116,6 +116,7 @@ fn api(state: SharedState) -> Router {
         .merge(crate::guest::http::routes())
         .merge(crate::observability::routes())
         .merge(crate::project_http::routes())
+        .merge(crate::speech::http::routes())
         .fallback(crate::static_app::handle)
         .method_not_allowed_fallback(crate::static_app::handle)
         .layer(middleware::from_fn_with_state(state.clone(), cors))
@@ -183,6 +184,22 @@ pub(crate) async fn untraced(response: Response) -> Response {
 
 /// What Effect's HttpApi answers for a request that fails its schema.
 /// `HttpApiSchemaError`: Effect's HTTP API answers a request it cannot decode with an empty 400.
+/// The HTTP API's content-type dispatch: a missing type reads as JSON, anything the endpoint
+/// doesn't take is a 415.
+pub(crate) fn unsupported_media(headers: &HeaderMap, wanted: &str) -> Option<Response> {
+    let media = auth::header(headers, "content-type").unwrap_or("application/json");
+    let media = media.split(';').next().unwrap_or_default().trim();
+    let media = media.to_ascii_lowercase();
+    (media != wanted).then(|| {
+        (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            [(header::CONTENT_TYPE, "text/plain")],
+            format!("Unsupported content-type: {media}"),
+        )
+            .into_response()
+    })
+}
+
 pub(crate) fn schema_error() -> Response {
     StatusCode::BAD_REQUEST.into_response()
 }

@@ -247,6 +247,9 @@ fn capabilities() -> Value {
         "freshContext",
         "scheduledTaskThreadModes",
         "scheduledTaskGateScripts",
+        "voiceTranscription",
+        "cloudVoiceTranscription",
+        "voicePcm16",
         "shellThreadFamilies",
         "shellOlderSettled",
         "htmlPreviewTheme",
@@ -266,6 +269,7 @@ fn capabilities() -> Value {
             // Clients seed Live Activities unless told that this server publishes none.
             "agentActivityPublishing" => json!(false),
             "hostPressure" if !cfg!(target_os = "linux") => return None,
+            "voiceTranscription" => json!(crate::speech::can_transcribe()),
             // The browser cannot be started on Windows yet.
             "localServerStop" | "serverBrowser" if cfg!(windows) => return None,
             _ => json!(true),

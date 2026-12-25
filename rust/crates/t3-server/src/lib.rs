@@ -45,6 +45,7 @@ pub mod secrets;
 pub mod server;
 pub mod server_config;
 pub mod settings_redaction;
+pub(crate) mod speech;
 pub mod startup;
 pub mod static_app;
 pub mod tailscale;
@@ -97,6 +98,7 @@ pub struct AppState {
     pub connect: Arc<cloud::Connect>,
     pub discovery: Arc<discovery::Discovery>,
     pub event_loop: Arc<observability::event_loop::EventLoopMonitor>,
+    pub(crate) speech: speech::Speech,
 }
 
 pub type SharedState = Arc<AppState>;

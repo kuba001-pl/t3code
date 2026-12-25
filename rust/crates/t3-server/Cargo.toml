@@ -43,6 +43,7 @@ socket2 = "0.6"
 sha2 = "0.10"
 similar = "2"
 t3-devices = { path = "../t3-devices" }
+t3-speech-native = { path = "../t3-speech-native" }
 t3-protocol.workspace = true
 tempfile = "3"
 # Columns of the `t3` help.
@@ -51,6 +52,13 @@ unicode-width = "0.2"
 toml = { version = "0.8", features = ["preserve_order"] }
 thiserror.workspace = true
 unicode-segmentation = "1"
+# Voice: the exponential and logarithm of V8, and ONNX Runtime 1.31 from a file.
+libm = "0.2"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["api-31", "load-dynamic"] }
+# Voice: spoken text as MP3, and the script engine that reads formulas. t3-preview's boa needs
+# ten times as long for them.
+rump3 = "0.1"
+rquickjs = "0.15"
 tokio = { workspace = true, features = ["signal", "io-util", "io-std", "fs", "process"] }
 uuid.workspace = true
 jiff = "0.2"
