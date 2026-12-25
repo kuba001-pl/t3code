@@ -534,31 +534,4 @@ mod tests {
             Some("completed")
         );
     }
-
-    /// p20-temp
-    #[test]
-    #[ignore]
-    fn p20_temp_like_the_sdk() {
-        let dir = Path::new("/tmp/claude-1000/p20-hist");
-        let sdk: serde_json::Map<String, Value> =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("sdk.json")).unwrap()).unwrap();
-        let mut bad = 0;
-        for (id, want) in &sdk {
-            let text = std::fs::read_to_string(dir.join("projects/-w").join(format!("{id}.jsonl")))
-                .unwrap();
-            let entries = parse_lines(&text);
-            let got: Vec<Value> = session_messages(&entries)
-                .iter()
-                .map(|m| json!(format!("{}:{}", m.kind, m.uuid)))
-                .collect();
-            if want.as_array() != Some(&got) {
-                bad += 1;
-                if bad <= 12 {
-                    println!("{id}\n  sdk  {want}\n  rust {}", json!(got));
-                }
-            }
-        }
-        println!("{bad} of {} differ", sdk.len());
-        assert_eq!(bad, 0);
-    }
 }

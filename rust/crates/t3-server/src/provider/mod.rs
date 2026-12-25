@@ -5756,12 +5756,12 @@ async fn run_turn(
     // unanswered questions and approvals are cancelled (`clearTerminatedBackgroundWork`).
     let gone = matches!(outcome, Err(acp::AcpError::Closed)) && !turn.interrupted;
     let mut events = Vec::new();
+    let mut failed_children = Vec::new();
     if gone {
         if !session.gone.swap(true, Ordering::SeqCst) {
             emit(vec![launch_phase(&session)]);
         }
-        let failed = lock(&session.children).fail(Some(&mut turn), &native_id);
-        events.extend(failed);
+        failed_children = lock(&session.children).fail(Some(&mut turn), &native_id);
         events.extend(turn.fail_open_tools());
         events.extend(turn.end_open_subagents("failed"));
         for mut carried in std::mem::take(&mut *lock(&session.carried)) {
@@ -5773,6 +5773,8 @@ async fn run_turn(
         }
     } else if matches!(outcome, Err(acp::AcpError::Rpc { .. })) && !turn.interrupted {
         events.extend(turn.fail_unstarted_tools());
+    } else if outcome.is_ok() && ends == Some(acp_wake::EndOfWork::State) && failure.is_some() {
+        events.extend(turn.fail_open_tools());
     }
     match status {
         "completed" => events.extend(turn.complete_open_tools()),
@@ -5812,7 +5814,8 @@ async fn run_turn(
         forget_usage(&mut start);
         events.push(turn.compaction_item(&start.provider_turn["startedAt"]));
     }
-    let mut events = turn.without_stored_nodes(events);
+    let events = turn.without_stored_nodes(events);
+    let mut events = [failed_children, events].concat();
     events.extend(agent_mode_changes(&engine, &session, &start.started).await);
     let has_subagents = carries_subagents || turn.has_subagents();
     // Cancelled, refused or failed prompts may have been dropped: their notes go out again.
@@ -5932,6 +5935,11 @@ async fn conclude(
         last: Some(turn.ctx.clone()),
     };
     lock(&session.wake).stopped = turn.interrupted;
+    let leaves_subagents = turn.has_running_subagents()
+        || lock(&session.children).works_under(&session.native_id());
+    session
+        .left_subagents
+        .store(leaves_subagents, Ordering::SeqCst);
     if let Some(live) = &session.agy {
         live.keep(turn, status == "completed");
     } else if lock(&session.wake).ends == Some(acp_wake::EndOfWork::State) {
@@ -5939,10 +5947,6 @@ async fn conclude(
     } else if status == "completed" && turn.has_running_subagents() {
         lock(&session.carried).push(turn);
     }
-    let leaves_subagents = !lock(&session.carried).is_empty();
-    session
-        .left_subagents
-        .store(leaves_subagents, Ordering::SeqCst);
     let mut late = Vec::new();
     while let Ok(message) = inbound.try_recv() {
         if let Inbound::Response { id, .. } = &message {

@@ -396,7 +396,41 @@ impl AcpTurn {
 
     /// Tools an interrupted turn leaves open (`terminalizeOpenRunOwnedItems`).
     pub fn interrupt_open_tools(&mut self) -> Vec<Event> {
-        self.end_open_tools("interrupted", |_| true)
+        let open: Vec<String> = self
+            .tool_order
+            .iter()
+            .filter(|id| {
+                let state = self.tools.get(*id).and_then(|tool| tool.state.as_ref());
+                state.is_some_and(|tool| !tool.ended())
+            })
+            .cloned()
+            .collect();
+        let mut events = Vec::new();
+        for id in open {
+            let subagent = self.tools[&id]
+                .state
+                .as_ref()
+                .and_then(|tool| acp_subagents::update_of(self.ctx.flavor, tool));
+            // A launch says once more what its subagent does; the subagent itself ends apart.
+            events.extend(match subagent {
+                Some(update) => self.launch_subagent(update, true),
+                None => self.write_tool(&id, "interrupted"),
+            });
+        }
+        events
+    }
+
+    fn launch_subagent(
+        &mut self,
+        update: acp_subagents::SubagentUpdate,
+        stopped: bool,
+    ) -> Vec<Event> {
+        let mut events = Vec::new();
+        if self.starts_subagent(&update) {
+            events.extend(self.close_text_for_new_tool());
+        }
+        events.extend(self.emit_subagent(update, stopped));
+        events
     }
 
     /// `terminalizeOpenForegroundTools(context)`: a reply that ended leaves no tool running.
@@ -885,12 +919,7 @@ impl AcpTurn {
             return Vec::new();
         }
         if let Some(update) = subagent {
-            let mut events = Vec::new();
-            if self.starts_subagent(&update) {
-                events.extend(self.close_text_for_new_tool());
-            }
-            events.extend(self.emit_subagent(update, status == "interrupted"));
-            return events;
+            return self.launch_subagent(update, status == "interrupted");
         }
         if shown {
             self.write_tool(&id, status)
