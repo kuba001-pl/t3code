@@ -34,6 +34,13 @@ pub fn process(pid: i32) -> Option<Process> {
 }
 
 /// Returns once the process is gone, without collecting its exit status.
+#[cfg_attr(
+    target_os = "linux",
+    expect(
+        deprecated,
+        reason = "the replacement is unsafe for types that may close their descriptor; an `OwnedFd` cannot"
+    )
+)]
 pub async fn exited(pid: i32) {
     #[cfg(target_os = "linux")]
     if let Some(id) = Pid::from_raw(pid)

@@ -1171,7 +1171,7 @@ fn schedule_idle_stop(
 ) {
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(super::IDLE_TIMEOUT).await;
+            tokio::time::sleep(super::idle::NO_RESUME_TIMEOUT).await;
             if session.turns.load(Ordering::SeqCst) != generation || lock(&session.active).is_some()
             {
                 return;

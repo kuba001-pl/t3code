@@ -115,6 +115,8 @@ pub struct Session {
     own_thread_id: Mutex<Option<String>>,
     lease: Mutex<Option<super::mcp::McpLease>>,
     turns: AtomicU64,
+    /// When the session last ran a turn or OpenCode last reported something of it.
+    last_activity: Mutex<tokio::time::Instant>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
 }
 
@@ -288,10 +290,13 @@ async fn follow(session: Weak<Session>, mut events: mpsc::UnboundedReceiver<Valu
 /// Stops a session no turn used since `generation`.
 fn schedule_idle_stop(session: &Arc<Session>) {
     let generation = session.turns.load(Ordering::SeqCst);
+    *lock(&session.last_activity) = tokio::time::Instant::now();
     let session = Arc::downgrade(session);
     tokio::spawn(async move {
+        let mut pin = super::idle::Pin::default();
+        let mut wait = super::IDLE_TIMEOUT;
         loop {
-            tokio::time::sleep(super::IDLE_TIMEOUT).await;
+            tokio::time::sleep(wait).await;
             let Some(session) = session.upgrade() else {
                 return;
             };
@@ -305,9 +310,17 @@ fn schedule_idle_stop(session: &Arc<Session>) {
             if !idle(&session) {
                 return;
             }
-            // Closing the session would kill background work, or a dev server its agent started.
-            if lock(&session.state).has_background_work()
-                || has_agent_server_for_threads(vec![session.thread_id.clone()]).await
+            let last_activity = *lock(&session.last_activity);
+            let quiet = last_activity.elapsed();
+            if quiet < super::IDLE_TIMEOUT {
+                wait = super::IDLE_TIMEOUT.saturating_sub(quiet);
+                continue;
+            }
+            wait = super::IDLE_TIMEOUT;
+            // Closing the session would kill a dev server its agent started.
+            let serves = has_agent_server_for_threads(vec![session.thread_id.clone()]).await;
+            if (serves || lock(&session.state).has_background_work())
+                && pin.holds(last_activity, serves)
             {
                 continue;
             }
@@ -420,6 +433,7 @@ impl Session {
             own_thread_id: Mutex::default(),
             lease: Mutex::default(),
             turns: AtomicU64::new(0),
+            last_activity: Mutex::new(tokio::time::Instant::now()),
             tasks: Mutex::default(),
         });
         session.keep(tokio::spawn(follow(session.me.clone(), events)));
@@ -488,9 +502,11 @@ impl Session {
             return;
         };
         let loose = lock(&self.state).flush(providers.engine());
-        if !loose.is_empty()
-            && let Err(error) = providers.engine().write(loose, Vec::new()).await
-        {
+        if loose.is_empty() {
+            return;
+        }
+        *lock(&self.last_activity) = tokio::time::Instant::now();
+        if let Err(error) = providers.engine().write(loose, Vec::new()).await {
             eprintln!("opencode: failed to record a session update: {error}");
         }
     }

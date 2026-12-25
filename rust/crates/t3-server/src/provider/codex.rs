@@ -2466,6 +2466,7 @@ async fn release_when_idle(
 ) {
     let thread_id = &started.thread_id;
     let mut unloaded = false;
+    let mut pin = super::idle::Pin::default();
     tokio::time::sleep(super::IDLE_TIMEOUT).await;
     loop {
         if !unloaded && lock(&session.thread_turns).get(thread_id).copied() != generation {
@@ -2492,7 +2493,8 @@ async fn release_when_idle(
         if !lock(&session.turns).is_empty() {
             return;
         }
-        let quiet = lock(&session.last_activity).elapsed();
+        let last_activity = *lock(&session.last_activity);
+        let quiet = last_activity.elapsed();
         if quiet < super::IDLE_TIMEOUT {
             tokio::time::sleep(super::IDLE_TIMEOUT.saturating_sub(quiet)).await;
             continue;
@@ -2503,7 +2505,9 @@ async fn release_when_idle(
             awaited |= child_archive(providers.engine(), thread).await
                 == Some(ChildArchive::AwaitingDelivery);
         }
-        if awaited || session.has_pending_work(None) || has_agent_server_for_threads(bound).await {
+        let is_working =
+            session.has_pending_work(None) || has_agent_server_for_threads(bound).await;
+        if (is_working || awaited) && pin.holds(last_activity, is_working) {
             tokio::time::sleep(super::IDLE_TIMEOUT).await;
             continue;
         }

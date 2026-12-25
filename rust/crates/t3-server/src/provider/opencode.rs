@@ -1153,6 +1153,7 @@ pub(super) fn schedule_idle_release(
     let (providers, session) = (Arc::downgrade(providers), session.me.clone());
     let (thread_id, session_id) = (thread_id.to_owned(), session_id.to_owned());
     tokio::spawn(async move {
+        let mut pin = super::idle::Pin::default();
         loop {
             tokio::time::sleep(super::IDLE_TIMEOUT).await;
             let (Some(providers), Some(session)) = (providers.upgrade(), session.upgrade()) else {
@@ -1161,7 +1162,7 @@ pub(super) fn schedule_idle_release(
             if session.gone.load(Ordering::SeqCst) {
                 return;
             }
-            let quiet = lock(&session.last_activity).elapsed();
+            let last_activity = *lock(&session.last_activity);
             let (all_idle, own_work, any_work) = {
                 let graph = session.graph.lock().await;
                 // The thread's own next turn starts the next wait.
@@ -1175,11 +1176,12 @@ pub(super) fn schedule_idle_release(
                 )
             };
             if all_idle {
-                if quiet < super::IDLE_TIMEOUT || any_work {
+                if last_activity.elapsed() < super::IDLE_TIMEOUT {
                     continue;
                 }
                 let bound = lock(&session.bound).clone();
-                if has_agent_server_for_threads(bound).await {
+                let serves = has_agent_server_for_threads(bound).await;
+                if (serves || any_work) && pin.holds(last_activity, serves) {
                     continue;
                 }
                 release_idle(&providers, &session).await;

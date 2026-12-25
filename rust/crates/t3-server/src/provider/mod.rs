@@ -102,6 +102,7 @@ pub mod cursor_worker;
 pub(crate) mod feedback_upload;
 mod fx_skills;
 mod handoffs;
+mod idle;
 pub mod instructions;
 pub(crate) mod maintenance;
 pub(crate) mod maintenance_runner;
@@ -379,6 +380,10 @@ struct Session {
     payload: Mutex<Value>,
     /// Bumped by every turn start, so an idle stop knows the session stayed idle.
     turns: AtomicU64,
+    /// When the session last ran a turn or its agent last said something.
+    last_activity: Mutex<tokio::time::Instant>,
+    /// How long the session may idle: longer when the agent cannot open it again.
+    idle_timeout: Duration,
     flavor: acp_flavor::Flavor,
     /// `configOptions`, `models` and `modes` as the agent last reported them.
     config: Arc<Mutex<acp_flavor::ConfigState>>,
@@ -2735,6 +2740,14 @@ impl Providers {
             idle_thread: tokio::sync::Mutex::new(None),
             payload: Mutex::new(payload.clone()),
             turns: AtomicU64::new(0),
+            last_activity: Mutex::new(tokio::time::Instant::now()),
+            idle_timeout: if initialize["agentCapabilities"]["loadSession"] == true
+                || !initialize["agentCapabilities"]["sessionCapabilities"]["resume"].is_null()
+            {
+                IDLE_TIMEOUT
+            } else {
+                idle::NO_RESUME_TIMEOUT
+            },
             flavor,
             config,
             delivered: Mutex::new((None, None)),
@@ -2846,6 +2859,7 @@ impl Providers {
                     }
                     None => message,
                 };
+                *lock(&session.last_activity) = tokio::time::Instant::now();
                 match message {
                     Inbound::Request { id, method, params }
                         if lock(&session.wake).takes_requests()
@@ -3689,13 +3703,27 @@ impl Providers {
 
     /// Stops a session that ran no turn since `generation` (`idle_timeout`).
     async fn stop_idle(&self, session: &Arc<Session>, generation: u64) {
-        while session.turns.load(Ordering::Relaxed) == generation
-            && lock(&session.active).is_none()
-            && (session.works_on()
-                || has_agent_server_for_threads(vec![session.thread_id.clone()]).await)
-        {
-            // Closing the session would kill its background work or a dev server it started.
-            tokio::time::sleep(IDLE_TIMEOUT).await;
+        let mut pin = idle::Pin::default();
+        loop {
+            let last_activity = *lock(&session.last_activity);
+            tokio::time::sleep_until(last_activity + session.idle_timeout).await;
+            if session.turns.load(Ordering::Relaxed) != generation
+                || lock(&session.active).is_some()
+            {
+                return;
+            }
+            let last_activity = *lock(&session.last_activity);
+            if last_activity.elapsed() < session.idle_timeout {
+                continue;
+            }
+            // Closing the session would kill a dev server it started, and Antigravity's work.
+            let is_working = session.works_on();
+            let ends_with_session = (is_working && session.agy.is_some())
+                || has_agent_server_for_threads(vec![session.thread_id.clone()]).await;
+            if !(is_working || ends_with_session) || !pin.holds(last_activity, ends_with_session) {
+                break;
+            }
+            tokio::time::sleep(session.idle_timeout).await;
         }
         if session.turns.load(Ordering::Relaxed) != generation || lock(&session.active).is_some() {
             return;
@@ -5767,9 +5795,9 @@ async fn conclude(
     let _ = active.exit_reported.send(true);
     let _ = active.ended.send(true);
     let generation = session.turns.load(Ordering::Relaxed);
+    *lock(&session.last_activity) = tokio::time::Instant::now();
     let (providers, session) = (providers.clone(), session.clone());
     tokio::spawn(async move {
-        tokio::time::sleep(IDLE_TIMEOUT).await;
         providers.stop_idle(&session, generation).await;
     });
 }
@@ -5993,18 +6021,17 @@ pub(crate) async fn superseded(engine: &Engine, started: &Started) -> bool {
 
 /// A turn whose agent the system killed for memory fails with that instead of the lost connection.
 async fn tell_out_of_memory(thread_id: &str, events: &mut [Event]) {
-    let mut failures = events
-        .iter_mut()
-        .filter(|event| event.kind == "turn-item.updated")
-        .map(|event| &mut event.payload)
-        .filter(|item| item["type"] == "error" && item["status"] == "failed")
-        .peekable();
-    if failures.peek().is_none() || !agent_scope::oom_killed(thread_id).await {
+    let is_failure = |event: &Event| {
+        event.kind == "turn-item.updated"
+            && event.payload["type"] == "error"
+            && event.payload["status"] == "failed"
+    };
+    if !events.iter().any(is_failure) || !agent_scope::oom_killed(thread_id).await {
         return;
     }
-    for item in failures {
-        item["failure"]["message"] = json!("Killed: out of memory.");
-        item["failure"]["code"] = json!("oom_kill");
+    for event in events.iter_mut().filter(|event| is_failure(event)) {
+        event.payload["failure"]["message"] = json!("Killed: out of memory.");
+        event.payload["failure"]["code"] = json!("oom_kill");
     }
 }
 
