@@ -37,6 +37,7 @@ pub mod child;
 pub mod command_output;
 pub mod document_text;
 pub(crate) mod failure;
+mod installation_gate;
 mod rollback;
 pub(crate) use native_fork::is_compaction_run;
 pub use rollback::RollbackTarget;
@@ -853,6 +854,8 @@ pub struct Providers {
     muse: muse::Sessions,
     cursor: cursor::Sessions,
     opencode: opencode::Sessions,
+    /// Keeps CLI starts and CLI updates apart.
+    pub(crate) installations: installation_gate::InstallationGate,
     /// Provider status probes for the config's provider list.
     pub status: Arc<status::Status>,
     /// Thread-bound credentials for T3's own MCP server.
@@ -1464,6 +1467,7 @@ impl Providers {
             muse: muse::Sessions::default(),
             cursor: cursor::Sessions::default(),
             opencode: opencode::Sessions::default(),
+            installations: installation_gate::InstallationGate::default(),
             status,
             mcp: Arc::default(),
             closing: AtomicBool::new(false),
@@ -1900,7 +1904,7 @@ impl Providers {
                 return Err(error);
             }
         };
-        let (started, mut begun) = begin_run(
+        let (mut started, mut begun) = begin_run(
             &start,
             run_id,
             driver,
@@ -2078,6 +2082,9 @@ impl Providers {
             }
         }
         let turn_thread = canonical_provider_thread(turn_thread);
+        for field in ["contextUsage", "nativeMetadata"] {
+            started.provider_thread[field] = turn_thread[field].clone();
+        }
         events.push(
             started
                 .tag(Event::new(
@@ -2569,6 +2576,7 @@ impl Providers {
         model: &str,
         relaunch: bool,
     ) -> Result<(Arc<Session>, Value), ProviderError> {
+        let _installed = self.installations.hold(instance_id).await;
         let mut flavor = self.flavor(driver, instance_id).await?;
         let credential = start
             .prepare_mcp(self, false)

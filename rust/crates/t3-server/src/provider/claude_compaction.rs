@@ -632,6 +632,7 @@ async fn compact_copy(
         scope.effort(model, options).as_deref(),
         &copy_id,
     );
+    let _installed = providers.installations.hold(&source.instance_id).await;
     let (client, inbound) = StreamJsonClient::open(
         &launch.binary,
         &args,

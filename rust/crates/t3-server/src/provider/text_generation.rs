@@ -320,6 +320,7 @@ impl Providers {
         }
         let driver = crate::orchestration::commands::instance_driver(&settings, &chosen);
         let entry = super::instance_entry(&self.engine.config, &chosen);
+        let _installed = self.installations.hold(&chosen).await;
         match driver.as_str() {
             "codex" => {
                 let snapshot = super::status::cached_snapshot(&config.caches_dir(), &chosen);

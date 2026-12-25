@@ -634,7 +634,7 @@ async fn run(
     } else {
         expected_branch
     };
-    let settings = writer::writer_settings(state);
+    let settings = writer::writer_settings(state, input).await;
     let mut branch_step = json!({"status": "skipped_not_requested"});
     let mut pre_resolved = None;
     if feature_branch {

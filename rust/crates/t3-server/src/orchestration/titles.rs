@@ -336,7 +336,17 @@ pub fn title_settings(
             .or_else(|| settings.get(key))
             .cloned()
     };
-    let selection = pick("textGenerationModelSelection").unwrap_or_else(|| {
+    // A model of a provider the project turned off is no choice of the project.
+    let own = project
+        .and_then(|project| project.get("textGenerationModelSelection"))
+        .filter(|selection| {
+            let instance = selection["instanceId"].as_str().unwrap_or_default();
+            selection.is_object() && generation_enabled(settings, project_id, instance)
+        });
+    let selection = own
+        .or_else(|| settings.get("textGenerationModelSelection"))
+        .cloned();
+    let selection = selection.unwrap_or_else(|| {
         json!({"instanceId": "codex", "model": "gpt-6-luna",
             "options": [{"id": "reasoningEffort", "value": "low"}]})
     });
@@ -344,6 +354,21 @@ pub fn title_settings(
         .and_then(|value| value.as_str().map(|text| text.trim().to_owned()))
         .unwrap_or_default();
     (selection, instructions)
+}
+
+/// `resolveTextGenerationSelectionEnabled`: a model API's own switch, else the provider's in the
+/// project.
+pub(crate) fn generation_enabled(
+    settings: &serde_json::Map<String, Value>,
+    project_id: &str,
+    instance: &str,
+) -> bool {
+    match settings.get("textGenerators").and_then(|g| g.get(instance)) {
+        Some(generator) => generator["enabled"].as_bool() != Some(false),
+        None => {
+            crate::server_config::project_instance_enabled(settings, Some(project_id), instance)
+        }
+    }
 }
 
 /// `failureMessage`: the last line of the generation error, at most 300 UTF-16 units.

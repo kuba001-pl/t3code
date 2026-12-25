@@ -511,6 +511,7 @@ async fn open_session(
     let instance_id = start.instance_id().to_owned();
     // Native realpath also corrects filesystem case, which Muse validates.
     let cwd = canonical(&start.cwd);
+    let _installed = providers.installations.hold(&instance_id).await;
     let host = launch_host(providers, start, &cwd).await.map_err(|error| {
         let error = failed(format!("Muse SDK start failed: {error}"));
         super::open_failure(DRIVER, provider_session_id, error)

@@ -1158,6 +1158,11 @@ pub(crate) async fn open_session(
     cwd: &str,
     model: &str,
 ) -> Result<Arc<CodexSession>, ProviderError> {
+    let is_open = (providers.codex.by_instance.lock().await).contains_key(instance_id);
+    let _installed = match is_open {
+        true => None,
+        false => Some(providers.installations.hold(instance_id).await),
+    };
     let mut sessions = providers.codex.by_instance.lock().await;
     if let Some(session) = sessions.get(instance_id) {
         *lock(&session.last_activity) = tokio::time::Instant::now();

@@ -900,6 +900,7 @@ async fn open_session(
     if start.interaction_mode == "plan" {
         return Err(failed("Pi does not support dedicated Plan mode"));
     }
+    let _installed = providers.installations.hold(start.instance_id()).await;
     if let Some(broken) = providers.status.refuse_broken(start.instance_id()).await {
         return Err(ProviderError::Known(broken));
     }

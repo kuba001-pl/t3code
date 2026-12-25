@@ -243,6 +243,7 @@ async fn open(
     let settings = crate::vcs::writer::WriterSettings {
         selection: Value::Null,
         project_id: None,
+        thread_id: None,
         mode: String::new(),
         custom_instructions: String::new(),
         follow_templates: false,

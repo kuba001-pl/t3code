@@ -394,36 +394,6 @@ fn needs_opencode_restart(snapshots: &[Value]) -> bool {
     })
 }
 
-/// `installationGate.update`: waits until no run of these instances is starting or running.
-async fn drain(providers: &Providers, instance_ids: &[String]) {
-    let engine = providers.engine().clone();
-    let mut commits = engine.subscribe();
-    loop {
-        let ids = instance_ids.to_vec();
-        let busy = engine
-            .read(move |connection| {
-                let mut statement = connection.prepare(
-                    "SELECT COUNT(*) FROM orchestration_v2_projection_runs
-                     WHERE status IN ('starting', 'running')
-                       AND json_extract(payload_json, '$.providerInstanceId') = ?1",
-                )?;
-                let mut total = 0i64;
-                for id in &ids {
-                    total += statement.query_row([id], |row| row.get::<_, i64>(0))?;
-                }
-                Ok(total)
-            })
-            .await
-            .unwrap_or(0);
-        if busy == 0 {
-            return;
-        }
-        if commits.recv().await.is_err() {
-            return;
-        }
-    }
-}
-
 /// Runs the update command with its output tail as progress (`runProviderMaintenanceCommand`).
 async fn run_command(
     update: &UpdateAction,
@@ -756,7 +726,7 @@ async fn run_update(
                 .is_some_and(|update| update.lock_key == lock_key)
         })
         .await;
-        drain(providers, &sharing).await;
+        let _held = providers.installations.update(&sharing).await;
         let current = capabilities_for(providers, instance_id, provider, true).await;
         if self::lock_key(&current) != Some(lock_key)
             || target_key(provider, &current) != target_key(provider, &fresh)

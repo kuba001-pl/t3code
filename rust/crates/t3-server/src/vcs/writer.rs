@@ -3,10 +3,13 @@
 //! and `TextGenerationOperations.fromRunner`), generated through the configured text generation
 //! model.
 
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 
 use crate::SharedState;
 use crate::orchestration::title_prompt::{js_trim, limit_section, policy_instruction};
+use crate::orchestration::titles::{generation_enabled, title_settings};
+use crate::orchestration::workspace::project_setting;
 use crate::provider::text_generation::{GenError, TextRequest};
 
 use super::driver::{self, Opts};
@@ -22,6 +25,8 @@ const REPO_CHANGE_REQUESTS: &str = "Follow the repository's established change r
 pub struct WriterSettings {
     pub selection: Value,
     pub project_id: Option<String>,
+    /// The thread that made the change, for the pull request's text.
+    pub thread_id: Option<String>,
     pub mode: String,
     pub custom_instructions: String,
     pub follow_templates: bool,
@@ -34,28 +39,61 @@ pub struct Policy {
     pub change_request_instructions: Option<String>,
 }
 
-/// `projectSettingsFor` + the writer model choice in `runStackedAction`.
-pub fn writer_settings(state: &SharedState) -> WriterSettings {
-    let settings = state.host.settings.get_hydrated();
-    let text_selection = settings
-        .get("textGenerationModelSelection")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let selection = match settings.get("sourceControlWriterModelSelection") {
-        Some(writer) if writer.is_object() => {
-            let instance = writer["instanceId"].as_str().unwrap_or_default();
-            if selection_enabled(&settings, instance) && target_usable(state, &settings, instance) {
-                writer.clone()
-            } else {
-                text_selection
-            }
+/// The project whose overrides a git action runs with (`projectSettingsFor`): the thread's, else
+/// the one named, else the open project at the checkout. `None` while no project overrides anything.
+async fn settings_project(
+    state: &SharedState,
+    settings: &serde_json::Map<String, Value>,
+    input: &Value,
+) -> Option<String> {
+    let overridden = settings
+        .get("projectSettingsOverrides")
+        .and_then(Value::as_object)
+        .is_some_and(|projects| {
+            projects
+                .values()
+                .any(|project| project.as_object().is_some_and(|keys| !keys.is_empty()))
+        });
+    if !overridden {
+        return None;
+    }
+    let text = |key: &str| input[key].as_str().map(str::to_owned);
+    let (thread, named, root) = (text("threadId"), text("projectId"), text("cwd"));
+    let read = state.orchestrator.engine.read(move |connection| {
+        let one = |sql: &str, id: &str| {
+            connection
+                .query_row(sql, [id], |row| row.get::<_, Option<String>>(0))
+                .optional()
+                .map(Option::flatten)
+        };
+        if let Some(thread) = &thread
+            && let Some(project) = one(
+                "SELECT project_id FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+                thread,
+            )?
+        {
+            return Ok(Some(project));
         }
-        _ => text_selection,
-    };
-    let style = settings
-        .get("sourceControlWritingStyle")
-        .cloned()
-        .unwrap_or(Value::Null);
+        if named.is_some() {
+            return Ok(named);
+        }
+        one(
+            "SELECT project_id FROM projection_projects
+             WHERE workspace_root = ?1 AND deleted_at IS NULL LIMIT 1",
+            root.as_deref().unwrap_or_default(),
+        )
+    });
+    read.await.ok().flatten()
+}
+
+/// `projectSettingsFor` + the writer model choice in `runStackedAction`.
+pub async fn writer_settings(state: &SharedState, input: &Value) -> WriterSettings {
+    let settings = state.host.settings.get_hydrated();
+    let project_id = settings_project(state, &settings, input).await;
+    let project = project_id.as_deref().unwrap_or_default();
+    let selection = writer_selection(state, &settings, project);
+    let style =
+        project_setting(&settings, project, "sourceControlWritingStyle").unwrap_or(Value::Null);
     let (mode, custom, follow) = match &style {
         // The legacy form: a plain instructions string.
         Value::String(text) => {
@@ -82,69 +120,62 @@ pub fn writer_settings(state: &SharedState) -> WriterSettings {
     };
     WriterSettings {
         selection,
-        project_id: None,
+        project_id,
+        thread_id: input["threadId"].as_str().map(str::to_owned),
         mode,
         custom_instructions: custom,
         follow_templates: follow,
     }
 }
 
-/// `resolveReviewGuideModelSelection`: the guides' own model, else the writer's, else the text
-/// generation model, with the project's settings applied.
+/// A model setting whose provider is ready in the project. A project's `null` stands for "none"
+/// and hides the server's choice.
+fn ready_selection(
+    state: &SharedState,
+    settings: &serde_json::Map<String, Value>,
+    project_id: &str,
+    key: &str,
+) -> Option<Value> {
+    let selection = settings
+        .get("projectSettingsOverrides")
+        .and_then(|overrides| overrides.get(project_id)?.get(key))
+        .or_else(|| settings.get(key))
+        .filter(|selection| selection.is_object())?;
+    let instance = selection["instanceId"].as_str().unwrap_or_default();
+    (generation_enabled(settings, project_id, instance) && target_usable(state, settings, instance))
+        .then(|| selection.clone())
+}
+
+/// `resolveSourceControlWriterModelSelection`: the writer's own model, else the text generation
+/// model, with the project's settings applied.
+fn writer_selection(
+    state: &SharedState,
+    settings: &serde_json::Map<String, Value>,
+    project_id: &str,
+) -> Value {
+    ready_selection(
+        state,
+        settings,
+        project_id,
+        "sourceControlWriterModelSelection",
+    )
+    .unwrap_or_else(|| title_settings(settings, project_id).0)
+}
+
+/// `resolveReviewGuideModelSelection`: the guides' own model, else the writer's. A model API
+/// cannot read a checkout, so it never writes guides by its own setting.
 pub fn review_guide_selection(
     state: &SharedState,
     settings: &serde_json::Map<String, Value>,
     project_id: &str,
 ) -> Value {
-    let pick = |key: &str| {
-        crate::orchestration::workspace::project_setting(settings, project_id, key)
-            .filter(Value::is_object)
-    };
-    let instance_of = |selection: &Value| {
-        selection["instanceId"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let is_generator = |instance: &str| {
-        (settings.get("textGenerators")).is_some_and(|known| known.get(instance).is_some())
-    };
-    let in_project = |instance: &str| {
-        let project = settings
-            .get("projectSettingsOverrides")
-            .and_then(|overrides| overrides.get(project_id));
-        project.and_then(|project| project["providerInstances"][instance]["enabled"].as_bool())
-    };
-    // A model API cannot read a checkout, so it never writes guides.
-    let is_ready = |instance: &str| {
-        let enabled = if is_generator(instance) {
-            selection_enabled(settings, instance)
-        } else {
-            in_project(instance).unwrap_or_else(|| selection_enabled(settings, instance))
-        };
-        enabled && target_usable(state, settings, instance)
-    };
-    pick("reviewGuideModelSelection")
+    let generators = settings.get("textGenerators");
+    ready_selection(state, settings, project_id, "reviewGuideModelSelection")
         .filter(|selection| {
-            let instance = instance_of(selection);
-            !is_generator(&instance) && is_ready(&instance)
+            let instance = selection["instanceId"].as_str().unwrap_or_default();
+            generators.is_none_or(|known| known.get(instance).is_none())
         })
-        .or_else(|| {
-            pick("sourceControlWriterModelSelection")
-                .filter(|selection| is_ready(&instance_of(selection)))
-        })
-        .unwrap_or_else(|| crate::orchestration::titles::title_settings(settings, project_id).0)
-}
-
-/// `resolveTextGenerationSelectionEnabled` without project overrides.
-fn selection_enabled(settings: &serde_json::Map<String, Value>, instance: &str) -> bool {
-    if let Some(generator) = settings.get("textGenerators").and_then(|g| g.get(instance)) {
-        return generator["enabled"].as_bool() != Some(false);
-    }
-    settings
-        .get("providerInstances")
-        .and_then(|instances| instances.get(instance))
-        .is_none_or(|instance| instance["enabled"].as_bool() != Some(false))
+        .unwrap_or_else(|| writer_selection(state, settings, project_id))
 }
 
 /// `isTextGenerationTargetUsable`.

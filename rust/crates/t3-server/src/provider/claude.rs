@@ -1573,6 +1573,7 @@ async fn open_session(
     scope: &Arc<Scope>,
     continues: bool,
 ) -> Result<Arc<ClaudeSession>, ProviderError> {
+    let _installed = providers.installations.hold(start.instance_id()).await;
     let base = launch_base(&instance_entry(
         &providers.engine().config,
         start.instance_id(),
@@ -2317,6 +2318,10 @@ pub(crate) async fn start_turn(
         },
     };
     let mut turn = ClaudeTurn::new(ctx);
+    // The reader between turns works on this registry until it let go of the stream; the turn
+    // counter already moved, so none starts again.
+    session.turn_wanted.notify_waiters();
+    drop(session.inbound.lock().await);
     turn.subagents = std::mem::take(&mut *lock(&session.subagents));
     turn.subagents.transcripts = {
         super::claude_fork::config_dir(&base.env).map(|config_dir| {

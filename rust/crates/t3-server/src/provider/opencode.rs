@@ -1289,11 +1289,19 @@ impl Sessions {
         model: &str,
         provider_session_id: &str,
     ) -> Result<Arc<OcSession>, ProviderError> {
+        let is_open = |sessions: &HashMap<String, Arc<OcSession>>| {
+            sessions
+                .get(provider_session_id)
+                .filter(|session| !session.gone.load(Ordering::SeqCst))
+                .cloned()
+        };
+        if let Some(session) = is_open(&*self.by_id.lock().await) {
+            return Ok(session);
+        }
+        let _installed = providers.installations.hold(instance_id).await;
         let mut sessions = self.by_id.lock().await;
-        if let Some(session) = sessions.get(provider_session_id)
-            && !session.gone.load(Ordering::SeqCst)
-        {
-            return Ok(session.clone());
+        if let Some(session) = is_open(&sessions) {
+            return Ok(session);
         }
         if let Some(stale) = sessions.remove(provider_session_id) {
             stale.close().await;

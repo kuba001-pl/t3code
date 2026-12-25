@@ -201,6 +201,7 @@ impl Sessions {
         if let Some(live) = self.get(id).await {
             return Ok((live, false));
         }
+        let _installed = providers.installations.hold(opening.instance_id()).await;
         let session = Session::open(providers, launch, opening, id)
             .await
             .map_err(|error| super::open_failure(DRIVER, id, error))?;

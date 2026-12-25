@@ -52,8 +52,9 @@ const DEFAULT_DISABLED_DRIVERS: [&str; 7] = [
     "antigravity",
 ];
 
-fn display_name(driver: &str) -> &str {
-    match driver {
+/// `PROVIDER_DISPLAY_NAMES`.
+pub fn driver_name(driver: &str) -> Option<&'static str> {
+    Some(match driver {
         "antigravity" => "Antigravity",
         "codex" => "Codex",
         "claudeAgent" => "Claude",
@@ -65,8 +66,12 @@ fn display_name(driver: &str) -> &str {
         "acpRegistry" => "ACP Registry",
         "pi" => "Pi",
         "opencode" => "OpenCode",
-        other => other,
-    }
+        _ => return None,
+    })
+}
+
+fn display_name(driver: &str) -> &str {
+    driver_name(driver).unwrap_or(driver)
 }
 
 /// `settings.json`: the sparse (non-default) settings the Node server persists.
