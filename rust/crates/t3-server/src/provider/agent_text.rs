@@ -89,8 +89,9 @@ pub(super) async fn pi(
         }
         .build();
         env.extend(built.env);
-        let (client, events) = PiClient::spawn(binary, &built.args, cwd, &env, &built.env_remove, None)
-            .map_err(|_| PI_FAILED.to_owned())?;
+        let (client, events) =
+            PiClient::spawn(binary, &built.args, cwd, &env, &built.env_remove, None)
+                .map_err(|_| PI_FAILED.to_owned())?;
         let reply = tokio::time::timeout(
             TIMEOUT,
             ask_pi(&client, events, selection, thinking, &request.prompt),

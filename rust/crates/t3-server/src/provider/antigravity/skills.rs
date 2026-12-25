@@ -95,9 +95,7 @@ fn frontmatter(contents: &str, file: &str) -> Option<(String, Option<String>)> {
         Frontmatter::default()
     } else {
         serde_saphyr::from_str(yaml)
-            .or_else(|_| {
-                serde_saphyr::from_str(&super::super::claude_skills::quote_colons(yaml))
-            })
+            .or_else(|_| serde_saphyr::from_str(&super::super::claude_skills::quote_colons(yaml)))
             .ok()?
     };
     let name = parsed
@@ -143,7 +141,9 @@ impl Filter {
         filter
             .include
             .extend(entry.include_only.clone().filter(|names| !names.is_empty()));
-        filter.exclude.extend(entry.exclude.iter().flatten().cloned());
+        filter
+            .exclude
+            .extend(entry.exclude.iter().flatten().cloned());
         filter
     }
 }
@@ -246,7 +246,11 @@ impl Scan {
         let Some((name, description)) = frontmatter(&contents, &file) else {
             return Ok(());
         };
-        if self.found.iter().any(|known| known["name"] == name.as_str()) {
+        if self
+            .found
+            .iter()
+            .any(|known| known["name"] == name.as_str())
+        {
             return Ok(());
         }
         let mut skill = json!({"name": name});
@@ -281,7 +285,10 @@ impl Scan {
         };
         if info.is_file() && mode == Mode::Named {
             self.spend(1)?;
-            if folder.parent().is_some_and(|parent| filter.passes(&file_name(parent))) {
+            if folder
+                .parent()
+                .is_some_and(|parent| filter.passes(&file_name(parent)))
+            {
                 self.add(folder, scope, plugin)?;
             }
             return Ok(());
@@ -459,7 +466,11 @@ pub(super) fn discover(cwd: &Path, user_home: &Path, profile: &Path) -> Scanned<
     for (folder, scope, mode) in [
         (gemini.join("config/skills"), "user", Mode::Directory),
         (cwd.join(".gemini/skills"), "project", Mode::Directory),
-        (gemini.join("antigravity-cli/skills"), "user", Mode::Directory),
+        (
+            gemini.join("antigravity-cli/skills"),
+            "user",
+            Mode::Directory,
+        ),
         (cwd.join(".agents/skills"), "project", Mode::AgentRoot),
         (cwd.join(".agent/skills"), "project", Mode::AgentRoot),
     ] {
@@ -488,11 +499,17 @@ mod tests {
     #[test]
     fn names_are_text_and_a_plain_colon_is_no_error() {
         assert_eq!(
-            frontmatter("---\nname: 2048\ndescription: Use when: asked\n---", "SKILL.md"),
+            frontmatter(
+                "---\nname: 2048\ndescription: Use when: asked\n---",
+                "SKILL.md"
+            ),
             Some(("2048".into(), Some("Use when: asked".into())))
         );
         assert_eq!(frontmatter("---\nname: ' a'\n---", "SKILL.md"), None);
-        assert_eq!(frontmatter("------", "skill.md"), Some(("skill".into(), None)));
+        assert_eq!(
+            frontmatter("------", "skill.md"),
+            Some(("skill".into(), None))
+        );
     }
 
     #[test]
@@ -513,7 +530,10 @@ mod tests {
             "cwd/.agents/skills.json",
             r#"{"inherits": [{"path": "more.json", "exclude": ["two"]}]}"#,
         );
-        write("profile/config/plugins/p/plugin.json", r#"{"disabled": true}"#);
+        write(
+            "profile/config/plugins/p/plugin.json",
+            r#"{"disabled": true}"#,
+        );
         write("profile/config/plugins/p/skills/s/SKILL.md", &skill("s"));
         let names = || {
             let at = |path: &str| root.path().join(path);
@@ -524,7 +544,10 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(names(), [r#""a" "user""#, r#""one" "project""#]);
-        write("profile/config/config.json", r#"{"plugins": {"p": {"enabled": true}}}"#);
+        write(
+            "profile/config/config.json",
+            r#"{"plugins": {"p": {"enabled": true}}}"#,
+        );
         assert_eq!(names().len(), 3);
     }
 }

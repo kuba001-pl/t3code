@@ -15,12 +15,12 @@ mod acp_devin;
 mod acp_elicitation;
 pub mod acp_flavor;
 mod acp_forms;
+pub(crate) mod acp_import;
 mod acp_kimi;
 mod acp_kiro;
 pub(crate) mod acp_permission;
 pub(crate) mod acp_registry;
 pub(crate) mod acp_registry_install;
-pub(crate) mod acp_import;
 pub(crate) mod acp_registry_manage;
 mod acp_sign_in;
 mod acp_subagents;
@@ -431,13 +431,8 @@ struct Session {
     accepts_http_mcp: bool,
     /// The user's HTTP servers last said to be skipped (`noticedSkippedMcpServers`).
     skipped_mcp_notice: Mutex<String>,
-    /// Force stop killed the agent: its turn waits for the force stop's settlement instead of
-    /// failing the run.
-    force_stopped: AtomicBool,
     /// The agent process exited and its `launch` phase was recorded.
     gone: AtomicBool,
-    /// Flips once a force stop released the killed session (recorded it stopped).
-    released: tokio::sync::watch::Sender<bool>,
 }
 
 impl Session {
@@ -818,8 +813,6 @@ struct ActiveTurn {
     answered: tokio::sync::Notify,
     /// Flips once the turn's terminal events are written (`interruptAndAwaitTerminal`).
     ended: tokio::sync::watch::Sender<bool>,
-    /// The turn wrote what it reports before a force stop settles the run.
-    exit_reported: tokio::sync::watch::Sender<bool>,
     /// Commands the agent said it waits for, or no longer does (`awaitBackgroundTasks`).
     waits: mpsc::UnboundedSender<BackgroundWait>,
 }
@@ -1792,13 +1785,6 @@ impl Providers {
         let mut events = Vec::new();
         let existing = {
             let mut sessions = self.sessions.lock().await;
-            // An agent a force stop killed and left unreleased is replaced.
-            if sessions
-                .get(&provider_session_id)
-                .is_some_and(|session| session.force_stopped.load(Ordering::SeqCst))
-            {
-                sessions.remove(&provider_session_id);
-            }
             sessions.get(&provider_session_id).cloned()
         };
         // The agent exited since the last turn: this turn launches its replacement after the run
@@ -1856,7 +1842,8 @@ impl Providers {
             .iter()
             .position(|event: &Event| event.kind == "provider-session.attached")
             .map(|at| events[at].clone());
-        if background_compaction::nothing_to_compact(self, &start, run_id, attached.clone()).await? {
+        if background_compaction::nothing_to_compact(self, &start, run_id, attached.clone()).await?
+        {
             return Ok(());
         }
         // A fork's first run forks the source's session (`loadProviderThread`).
@@ -1971,9 +1958,10 @@ impl Providers {
                 Err(error) => {
                     let (message, is_unsent) = match error {
                         acp_flavor::ConfigureError::ModelRejected => (model_refused(&model), true),
-                        acp_flavor::ConfigureError::Acp(error) => {
-                            (START_FAILED.to_owned(), matches!(error, acp::AcpError::Closed))
-                        }
+                        acp_flavor::ConfigureError::Acp(error) => (
+                            START_FAILED.to_owned(),
+                            matches!(error, acp::AcpError::Closed),
+                        ),
                     };
                     if is_unsent {
                         self.write_each(handoffs.unsent(&start, run_id)).await?;
@@ -2155,7 +2143,6 @@ impl Providers {
             answered: tokio::sync::Notify::new(),
             pending: Mutex::new(HashMap::new()),
             ended: tokio::sync::watch::channel(false).0,
-            exit_reported: tokio::sync::watch::channel(false).0,
             waits: wait_tx,
         });
         let (mut replays, mut offered) = (0, false);
@@ -2193,9 +2180,9 @@ impl Providers {
             offered,
             compact_command: ((session.flavor.kind.is_registry() || session.agy.is_some())
                 && start.attachments.is_empty())
-                .then(|| start.raw_text.trim())
-                .filter(|text| text.split_whitespace().next() == Some("/compact"))
-                .map(str::to_owned),
+            .then(|| start.raw_text.trim())
+            .filter(|text| text.split_whitespace().next() == Some("/compact"))
+            .map(str::to_owned),
         };
         session.turns.fetch_add(1, Ordering::Relaxed);
         if let Some(live) = session.agy.clone() {
@@ -2796,9 +2783,7 @@ impl Providers {
             image_prompts: initialize["agentCapabilities"]["promptCapabilities"]["image"] == true,
             accepts_http_mcp: initialize["agentCapabilities"]["mcpCapabilities"]["http"] == true,
             skipped_mcp_notice: Mutex::new(String::new()),
-            force_stopped: AtomicBool::new(false),
             gone: AtomicBool::new(false),
-            released: tokio::sync::watch::channel(false).0,
             steers_with_prompt: flavor_kind == acp_flavor::FlavorKind::Fx
                 && acp_flavor::fx_steers(&initialize),
             compacts: flavor_kind == acp_flavor::FlavorKind::Kiro
@@ -2946,18 +2931,13 @@ impl Providers {
                     .filter(|live| Weak::ptr_eq(&Arc::downgrade(live), &routed))
                     .cloned();
                 if let Some(session) = exited {
-                    // A force stop releases the session itself once it settled the run.
-                    if !session.force_stopped.load(Ordering::SeqCst) {
-                        sessions.remove(&routed_session_id);
-                        drop(sessions);
-                        providers
-                            .gone
-                            .lock()
-                            .await
-                            .insert(routed_session_id.clone(), session.clone());
-                    } else {
-                        drop(sessions);
-                    }
+                    sessions.remove(&routed_session_id);
+                    drop(sessions);
+                    providers
+                        .gone
+                        .lock()
+                        .await
+                        .insert(routed_session_id.clone(), session.clone());
                     if let Some(bridge) = &session.mcp_over_acp {
                         bridge.dispose().await;
                     }
@@ -2973,9 +2953,7 @@ impl Providers {
                         if let Some(live) = &session.agy {
                             events.extend(live.end_work("failed"));
                             let mut idle = session.idle_thread.lock().await;
-                            events.extend(
-                                idle.as_mut().and_then(antigravity::live::forget_tasks),
-                            );
+                            events.extend(idle.as_mut().and_then(antigravity::live::forget_tasks));
                             *lock(&session.wake) = acp_wake::Wake {
                                 ends: Some(acp_wake::EndOfWork::Settled),
                                 ..Default::default()
@@ -3510,41 +3488,22 @@ impl Providers {
     }
 
     /// Force stop's `agentScope.kill`: the agent processes serving only `thread_id` among
-    /// `provider_session_ids` are killed at once; an ACP session is recorded stopped when the
-    /// force stop releases it ([`Self::detach`]). Codex's shared app-server is never killed for
-    /// one thread. Whether any process was killed.
+    /// `provider_session_ids` are killed at once. Pi and Muse notice their process's end before
+    /// the run settles; the others are released afterwards ([`Self::release`]). Codex's shared
+    /// app-server is never killed for one thread. Whether any process was killed.
     pub async fn kill_thread(&self, thread_id: &str, provider_session_ids: &[String]) -> bool {
+        let pi = self.pi.expect_kill(provider_session_ids).await;
         // Without a scope of its own the agent only ends with the session's release.
-        if !agent_scope::kill(thread_id).await {
-            return false;
+        let killed = agent_scope::kill(thread_id).await;
+        for session in pi {
+            session.after_kill(killed).await;
         }
-        for id in provider_session_ids {
-            let session = {
-                let sessions = self.sessions.lock().await;
-                match sessions.get(id) {
-                    Some(session) if session.thread_id == thread_id => Some(session.clone()),
-                    _ => None,
-                }
-            };
-            // The session stays until the force stop releases it, after settling the run.
-            if let Some(session) = session {
-                session.force_stopped.store(true, Ordering::SeqCst);
-                let active = lock(&session.active).clone();
-                session.client.kill().await;
-                // Its turn reports the dead agent before the force stop settles the run.
-                if let Some(active) = active {
-                    let mut reported = active.exit_reported.subscribe();
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        reported.wait_for(|reported| *reported),
-                    )
-                    .await;
-                }
-            } else if !self.claude.detach(id).await && !self.pi.detach(id).await {
+        if killed {
+            for id in provider_session_ids {
                 self.muse.detach(id).await;
             }
         }
-        true
+        killed
     }
 
     /// `providerSessions.isLive`.
@@ -3644,7 +3603,12 @@ impl Providers {
 
     /// Whether an Antigravity turn runs a command such a wait can mean; `None` for others.
     async fn antigravity_wait(&self, provider_session_id: &str, awaited: bool) -> Option<bool> {
-        let session = self.sessions.lock().await.get(provider_session_id).cloned()?;
+        let session = self
+            .sessions
+            .lock()
+            .await
+            .get(provider_session_id)
+            .cloned()?;
         session.agy.as_ref()?;
         let Some(active) = lock(&session.active).clone() else {
             return Some(false);
@@ -3907,16 +3871,54 @@ impl Providers {
             }
             if let Some(session) = session {
                 session.close().await;
-                // Force stop's release (`releaseEntry`, `manual_shutdown`).
-                if session.force_stopped.load(Ordering::SeqCst) {
-                    self.record_stopped(&session).await;
-                    let _ = session.released.send(true);
-                }
             }
         }
         end_released(&self.engine, released, released_at).await;
         if revoke_mcp {
             self.mcp.clear(thread_id, None);
+        }
+    }
+
+    /// Whether a force stop has this session to release: it is open, or its agent exited without
+    /// the session being released.
+    pub async fn holds_session(&self, provider_session_id: &str) -> bool {
+        self.is_live(provider_session_id).await
+            || self.gone.lock().await.contains_key(provider_session_id)
+    }
+
+    /// Whether the dead agent's own end settles its turn (`Pi`, `Muse`): the others are
+    /// released before they tell it.
+    pub async fn reports_kill(&self, provider_session_id: &str) -> bool {
+        let id = provider_session_id.to_owned();
+        self.pi.live_ids().await.contains(&id) || self.muse.live_ids().await.contains(&id)
+    }
+
+    /// `releaseUnlessBusy` for a force stop (`manual_shutdown`): the session goes away whole, with
+    /// its process, and is recorded stopped on every thread it served.
+    pub async fn release(&self, provider_session_id: &str) {
+        let id = provider_session_id;
+        let session = self.sessions.lock().await.remove(id);
+        let dead = self.gone.lock().await.remove(id);
+        let is_acp = session.is_some() || dead.is_some();
+        for session in session.into_iter().chain(dead) {
+            let released_at = now_iso();
+            let threads = vec![session.thread_id.clone()];
+            let released = released_work(&self.engine, threads, id, false).await;
+            session.close().await;
+            self.record_stopped(&session).await;
+            end_released(&self.engine, released, released_at).await;
+        }
+        if is_acp {
+            return;
+        }
+        if self.codex.release(id).await
+            || self.claude.detach(id).await
+            || self.pi.detach(id).await
+            || self.muse.detach(id).await
+            || self.cursor.detach(id).await
+            || self.opencode.release(id).await
+        {
+            self.record_released(vec![id.to_owned()]).await;
         }
     }
 
@@ -3999,6 +4001,11 @@ impl Providers {
         released.extend(self.muse.release_instance(instance_id).await);
         released.extend(self.cursor.release_instance(instance_id).await);
         released.extend(self.opencode.release_instance(instance_id).await);
+        self.record_released(released).await;
+    }
+
+    /// The release records of sessions that are gone already.
+    async fn record_released(&self, released: Vec<String>) {
         if released.is_empty() {
             return;
         }
@@ -4118,12 +4125,21 @@ enum Batch {
 
 struct GateState {
     engine: Arc<Engine>,
+    run_id: String,
     filter: streaming::Filter,
     placed: HashSet<String>,
     tx: mpsc::UnboundedSender<Batch>,
 }
 
 type Gate = Arc<Mutex<GateState>>;
+
+impl GateState {
+    /// Closing the sessions ends their ingestion first, and the shutdown reconcile settles the
+    /// runs; a force stop settles its run and releases the session itself.
+    fn is_closed(&self) -> bool {
+        self.engine.stopping.load(Ordering::SeqCst) || self.engine.is_cut(&self.run_id)
+    }
+}
 
 /// A streaming assistant or reasoning item, whose snapshots the filter may hold.
 fn streamed_item(event: &Event) -> Option<&str> {
@@ -4206,11 +4222,12 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    pub fn new(engine: Arc<Engine>, mode: streaming::Mode) -> Self {
+    pub fn new(engine: Arc<Engine>, started: &Started) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let gate = Arc::new(Mutex::new(GateState {
             engine: engine.clone(),
-            filter: streaming::Filter::new(mode),
+            run_id: started.run_id.clone(),
+            filter: streaming::Filter::new(started.streaming),
             placed: HashSet::new(),
             tx,
         }));
@@ -4266,8 +4283,7 @@ fn send(
     let now = epoch.elapsed().as_secs_f64() * 1000.0;
     let mut gate = lock(gate);
     let gate = &mut *gate;
-    // Closing the sessions ends their ingestion first; the shutdown reconcile settles the runs.
-    if gate.engine.stopping.load(Ordering::SeqCst) {
+    if gate.is_closed() {
         return;
     }
     let due = gate.filter.next_idle_flush_at();
@@ -4329,7 +4345,7 @@ async fn idle_flushes(gate: Gate, epoch: tokio::time::Instant, wake: Arc<tokio::
                 let now = epoch.elapsed().as_secs_f64() * 1000.0;
                 let mut gate = lock(&gate);
                 let events = gate.filter.take_idle_flushes(now);
-                if !events.is_empty() {
+                if !events.is_empty() && !gate.is_closed() {
                     let _ = gate.tx.send(Batch::Write(events, Vec::new()));
                 }
             }
@@ -4421,7 +4437,8 @@ fn settled_status(status: Option<&str>) -> bool {
 
 /// Resolves once a command settles the run while its provider turn is still starting: Stop
 /// found no provider turn and settled the run itself (Node also cancels the start effect), so
-/// the turn must stop. Subscribes before reading, so a commit in between is not missed.
+/// the turn must stop. Subscribes before reading, so a commit in between is not missed. A run a
+/// force stop cut never resolves: its session is released instead.
 pub(crate) fn settled_by_command(
     engine: &Arc<Engine>,
     run_id: &str,
@@ -4430,33 +4447,25 @@ pub(crate) fn settled_by_command(
     let engine = engine.clone();
     let run_id = run_id.to_owned();
     async move {
-        if run_settled(&engine, &run_id).await {
-            return;
-        }
-        loop {
-            match commits.recv().await {
-                Ok(published) => {
-                    let Published::Thread { events, .. } = &*published else {
-                        continue;
-                    };
-                    let settles = events.iter().any(|stored| {
+        let mut settled = run_settled(&engine, &run_id).await;
+        while !settled {
+            settled = match commits.recv().await {
+                Ok(published) => match &*published {
+                    Published::Thread { events, .. } => events.iter().any(|stored| {
                         stored.event.kind == "run.updated"
                             && str_field(&stored.event.payload, "id") == Some(run_id.as_str())
                             && settled_status(str_field(&stored.event.payload, "status"))
-                    });
-                    if settles {
-                        return;
-                    }
-                }
+                    }),
+                    _ => false,
+                },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    if run_settled(&engine, &run_id).await {
-                        return;
-                    }
+                    run_settled(&engine, &run_id).await
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    std::future::pending::<()>().await;
-                }
-            }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+        }
+        if !settled || engine.is_cut(&run_id) {
+            std::future::pending::<()>().await;
         }
     }
 }
@@ -4981,8 +4990,7 @@ async fn open_agent(
     let mut initialize = opened(&client, answer).await?;
     let mut servers = context.session_servers(&initialize);
     let extra_directories = |initialize: &Value| {
-        if initialize["agentCapabilities"]["sessionCapabilities"]["additionalDirectories"]
-            .is_null()
+        if initialize["agentCapabilities"]["sessionCapabilities"]["additionalDirectories"].is_null()
         {
             Vec::new()
         } else {
@@ -4991,18 +4999,14 @@ async fn open_agent(
     };
     let reopen_method = |initialize: &Value| {
         let can_load = initialize["agentCapabilities"]["loadSession"] == true;
-        if !can_load
-            && !initialize["agentCapabilities"]["sessionCapabilities"]["resume"].is_null()
+        if !can_load && !initialize["agentCapabilities"]["sessionCapabilities"]["resume"].is_null()
         {
             "session/resume"
         } else {
             "session/load"
         }
     };
-    let resumed = match resume
-        .as_ref()
-        .filter(|_| reopening != Reopening::Relaunch)
-     {
+    let resumed = match resume.as_ref().filter(|_| reopening != Reopening::Relaunch) {
         Some(native_id) => {
             let method = reopen_method(&initialize);
             let params = flavor.session_params(
@@ -5075,8 +5079,7 @@ async fn open_agent(
                         )
                         .await?;
                     let mut setup = result;
-                    if let (Value::Object(setup), Value::Object(loaded)) = (&mut setup, loaded)
-                    {
+                    if let (Value::Object(setup), Value::Object(loaded)) = (&mut setup, loaded) {
                         setup.extend(loaded);
                     }
                     (old, setup)
@@ -5236,7 +5239,7 @@ async fn run_turn(
     mut prompt_parts: Option<AcpPrompt>,
 ) {
     let engine = providers.engine.clone();
-    let writer = Writer::new(engine.clone(), start.started.streaming);
+    let writer = Writer::new(engine.clone(), &start.started);
     let emit = |events: Vec<Event>| writer.emit(events);
     let mut turn = AcpTurn::new(start.ctx.clone()).with_session(session.work.clone());
     let carries_subagents =
@@ -5557,7 +5560,10 @@ async fn run_turn(
             {
                 emit(vec![event]);
             } else {
-                handle_inbound(&providers, &mut turn, &active, &session, &native_id, message, &emit).await;
+                handle_inbound(
+                    &providers, &mut turn, &active, &session, &native_id, message, &emit,
+                )
+                .await;
                 if std::mem::take(&mut turn.compacted) {
                     forget_usage(&mut start);
                 }
@@ -5612,8 +5618,7 @@ async fn run_turn(
         writer.finish(Vec::new(), Vec::new()).await;
         return;
     }
-    let force_stopped = session.force_stopped.load(Ordering::SeqCst);
-    // The agent process is gone (crashed or force stopped): its open tools fail and its
+    // The agent process is gone: its open tools fail and its
     // unanswered questions and approvals are cancelled (`clearTerminatedBackgroundWork`).
     let gone = matches!(outcome, Err(acp::AcpError::Closed)) && !turn.interrupted;
     let mut events = Vec::new();
@@ -5685,15 +5690,22 @@ async fn run_turn(
         events,
         model: None,
         usage: json!({"usageScope": "main_agent", "hasSubagents": has_subagents, "usageStatus": "unavailable"}),
-        errored: outcome.is_err(),
-        gone,
-        force_stopped,
         settled_by_stop,
     };
     if took_notes && let Some(parts) = prompt_parts {
         session.note_delivered(parts);
     }
-    conclude(&providers, &session, &active, &mut inbound, writer, start, turn, ending).await;
+    conclude(
+        &providers,
+        &session,
+        &active,
+        &mut inbound,
+        writer,
+        start,
+        turn,
+        ending,
+    )
+    .await;
 }
 
 /// How a turn ended, for [`conclude`].
@@ -5705,11 +5717,6 @@ struct Ending {
     /// The model that answered, when the agent tells.
     model: Option<String>,
     usage: Value,
-    /// The prompt got no answer.
-    errored: bool,
-    /// The agent process went away.
-    gone: bool,
-    force_stopped: bool,
     settled_by_stop: bool,
 }
 
@@ -5732,10 +5739,7 @@ async fn conclude(
         mut events,
         model,
         usage,
-        errored,
-        gone,
-        force_stopped,
-        mut settled_by_stop,
+        settled_by_stop,
     } = ending;
     // The adapter's terminal provider-turn update.
     let completed_at = now_iso();
@@ -5774,32 +5778,6 @@ async fn conclude(
     ];
     if let Some(failure) = failure {
         terminal.push(turn.failure_item(failure));
-    }
-    // A force-stopped agent's turn ends before the force stop settles the run; its failure row
-    // follows the settlement.
-    if errored && !settled_by_stop && force_stopped {
-        if gone {
-            let mut failed_turn = terminal[0].clone();
-            failed_turn.id = ids::event();
-            events.push(failed_turn);
-            writer.emit(std::mem::take(&mut events));
-            writer.flush().await;
-            terminal.retain(|event| event.kind != "provider-thread.updated");
-        }
-        let _ = active.exit_reported.send(true);
-        let stopped = settled_by_command(&engine, &start.started.run_id);
-        settled_by_stop = tokio::time::timeout(Duration::from_secs(10), stopped)
-            .await
-            .is_ok();
-        // The force stop releases the session right after settling; the failure row follows.
-        if gone && settled_by_stop {
-            let mut released = session.released.subscribe();
-            let _ = tokio::time::timeout(
-                Duration::from_secs(5),
-                released.wait_for(|released| *released),
-            )
-            .await;
-        }
     }
     let mut idle_thread = session.idle_thread.lock().await;
     *lock(&session.active) = None;
@@ -5857,7 +5835,6 @@ async fn conclude(
         eprintln!("provider: failed to record an idle agent's update: {error}");
     }
     drop(idle_thread);
-    let _ = active.exit_reported.send(true);
     let _ = active.ended.send(true);
     let generation = session.turns.load(Ordering::Relaxed);
     *lock(&session.last_activity) = tokio::time::Instant::now();

@@ -47,7 +47,9 @@ fn is_loaded(plugin: &Path, enabled: Option<bool>) -> bool {
         return false;
     }
     for segments in super::skills::PLUGIN_MANIFESTS {
-        let path = segments.iter().fold(plugin.to_owned(), |path, part| path.join(part));
+        let path = segments
+            .iter()
+            .fold(plugin.to_owned(), |path, part| path.join(part));
         let Ok(text) = fs::read_to_string(path) else {
             continue;
         };
@@ -106,7 +108,9 @@ pub(crate) async fn wait(profile: &Path, log_file: &Path) {
         return;
     };
     let log = String::from_utf8_lossy(&log);
-    let port = PORT.captures(&log).and_then(|port| port[1].parse::<u16>().ok());
+    let port = PORT
+        .captures(&log)
+        .and_then(|port| port[1].parse::<u16>().ok());
     let Some(port) = port.filter(|port| *port > 0) else {
         return;
     };
@@ -129,8 +133,14 @@ pub(crate) async fn wait(profile: &Path, log_file: &Path) {
         let answer = request.send().await.ok()?.error_for_status().ok()?;
         let answer: Value = answer.json().await.ok()?;
         let mut settled = HashSet::new();
-        for state in answer.get("states").map_or(Some(&Vec::new()), Value::as_array)? {
-            let (name, status) = (state["spec"]["serverName"].as_str()?, state["status"].as_str()?);
+        for state in answer
+            .get("states")
+            .map_or(Some(&Vec::new()), Value::as_array)?
+        {
+            let (name, status) = (
+                state["spec"]["serverName"].as_str()?,
+                state["status"].as_str()?,
+            );
             if matches!(
                 status,
                 "MCP_SERVER_STATUS_READY"

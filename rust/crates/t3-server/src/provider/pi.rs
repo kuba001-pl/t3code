@@ -39,6 +39,7 @@ pub(super) const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const SHORT_TIMEOUT: Duration = Duration::from_secs(2);
 /// `PI_IDLE_CACHE_WARMING_MS`: Pi stays up while its prompt cache is warm.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const KILL_TOLD_TIMEOUT: Duration = Duration::from_secs(5);
 /// `PI_INHERIT_MODEL_SLUG`: the model Pi itself defaults to.
 const INHERIT_MODEL: &str = "default";
 pub(super) const THINKING_LEVELS: &[&str] =
@@ -201,6 +202,9 @@ pub struct PiSession {
     pub(super) working: AtomicBool,
     /// T3 asked Pi to exit (`stopRequested`).
     pub(super) stop_requested: AtomicBool,
+    /// A force stop kills the process, and settles the run once `end_told` flips.
+    pub(super) killed: AtomicBool,
+    pub(super) end_told: tokio::sync::watch::Sender<bool>,
     pub(super) gone: AtomicBool,
     /// The exit is recorded.
     pub(super) ended: tokio::sync::watch::Sender<bool>,
@@ -394,6 +398,19 @@ impl Sessions {
         taken.into_iter().map(|(id, _)| id).collect()
     }
 
+    /// A force stop is about to kill these sessions' processes.
+    pub async fn expect_kill(&self, provider_session_ids: &[String]) -> Vec<Arc<PiSession>> {
+        let sessions = self.by_session.lock().await;
+        let taken: Vec<_> = provider_session_ids
+            .iter()
+            .filter_map(|id| sessions.get(id).cloned())
+            .collect();
+        for session in &taken {
+            session.killed.store(true, Ordering::SeqCst);
+        }
+        taken
+    }
+
     /// `provider-session.detach`: a Pi session serves one thread.
     pub async fn detach(&self, provider_session_id: &str) -> bool {
         let Some(session) = self.by_session.lock().await.remove(provider_session_id) else {
@@ -498,6 +515,17 @@ impl PiSession {
     async fn wait_ended(&self) {
         let mut ended = self.ended.subscribe();
         let _ = tokio::time::timeout(Duration::from_secs(10), ended.wait_for(|ended| *ended)).await;
+    }
+
+    /// Waits until the killed Pi told its end; its turn goes on once the force stop settled the
+    /// run.
+    pub(super) async fn after_kill(&self, killed: bool) {
+        if !killed {
+            self.killed.store(false, Ordering::SeqCst);
+            return;
+        }
+        let mut told = self.end_told.subscribe();
+        let _ = tokio::time::timeout(KILL_TOLD_TIMEOUT, told.wait_for(|told| *told)).await;
     }
 
     pub(super) async fn close(&self) {
@@ -953,6 +981,8 @@ async fn open_session(
         registered: AtomicBool::new(false),
         working: AtomicBool::new(false),
         stop_requested: AtomicBool::new(false),
+        killed: AtomicBool::new(false),
+        end_told: tokio::sync::watch::Sender::new(false),
         gone: AtomicBool::new(false),
         ended: tokio::sync::watch::Sender::new(false),
     });

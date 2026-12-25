@@ -217,9 +217,9 @@ impl Children {
     }
 
     fn is_completed(&self, turn_id: &str) -> bool {
-        self.turns.iter().any(|settled| {
-            settled.is_completed && settled.turn.ctx.provider_turn_id == turn_id
-        })
+        self.turns
+            .iter()
+            .any(|settled| settled.is_completed && settled.turn.ctx.provider_turn_id == turn_id)
     }
 
     /// A turn ended. It stays while children write to its cards.
@@ -262,7 +262,10 @@ impl Children {
         }
         let mut view = View::new(self, live, root);
         for session in view.known() {
-            if view.card_status(&session).is_some_and(|status| !terminal(&status)) {
+            if view
+                .card_status(&session)
+                .is_some_and(|status| !terminal(&status))
+            {
                 if let Some(child) = view.children.sessions.get_mut(&session) {
                     child.result = None;
                 }
@@ -295,7 +298,8 @@ impl Children {
 
     /// `stoppedRunQuarantine`: whether an update a stopped agent still sends is a child's.
     pub fn owns(&self, root: &str, params: &Value) -> bool {
-        str_field(params, "sessionId").is_some_and(|session| session != root) || said(params).is_some()
+        str_field(params, "sessionId").is_some_and(|session| session != root)
+            || said(params).is_some()
     }
 }
 
@@ -553,7 +557,9 @@ impl<'a> View<'a> {
         let session = str_field(params, "sessionId").unwrap_or_default();
         self.child(session);
         let owner = self.children.owner_of(session);
-        let card = owner.as_ref().and_then(|owner| self.children.card_of(owner));
+        let card = owner
+            .as_ref()
+            .and_then(|owner| self.children.card_of(owner));
         let has_ended = owner
             .and_then(|owner| self.card_status(&owner))
             .is_some_and(|status| terminal(&status));

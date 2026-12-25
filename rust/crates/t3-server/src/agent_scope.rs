@@ -167,8 +167,7 @@ enum Status {
 fn classify(state: &ScopeState) -> Status {
     if state.result == "oom-kill" {
         Status::OomKilled
-    } else if state.load_state != "loaded"
-        || matches!(&*state.active_state, "inactive" | "failed")
+    } else if state.load_state != "loaded" || matches!(&*state.active_state, "inactive" | "failed")
     {
         Status::Gone
     } else if state.active_state == "deactivating"
@@ -339,7 +338,11 @@ fn info(message: &str) {
 
 fn owned_slice(state_dir: &Path) -> String {
     let hash = Sha256::digest(state_dir.to_string_lossy().as_bytes());
-    let hash: String = hash.iter().take(6).map(|byte| format!("{byte:02x}")).collect();
+    let hash: String = hash
+        .iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     format!("app-t3code-agents-{hash}.slice")
 }
 
@@ -509,7 +512,10 @@ impl AgentScope {
     /// Old agents keep their scopes when the server is killed, and the restarted server resumes
     /// their sessions. They stop first, so two copies of one session never work in one worktree.
     async fn stop_leftover_agents(&self, ctl: &str) {
-        let shared_home = self.processes.as_ref().is_some_and(|p| p.has_other_live_owner);
+        let shared_home = self
+            .processes
+            .as_ref()
+            .is_some_and(|p| p.has_other_live_owner);
         if shared_home {
             return;
         }
@@ -696,12 +702,14 @@ impl AgentScope {
             return;
         };
         let state = self.read_scope(systemd, &unit).await;
-        let still_used = state.is_none_or(|state| {
-            matches!(classify(&state), Status::Running | Status::Stopping)
-        });
+        let still_used = state
+            .is_none_or(|state| matches!(classify(&state), Status::Running | Status::Stopping));
         {
             let mut scopes = lock(&self.scopes);
-            if scopes.get(&thread_id).is_none_or(|tracked| tracked.unit != unit) {
+            if scopes
+                .get(&thread_id)
+                .is_none_or(|tracked| tracked.unit != unit)
+            {
                 return;
             }
             let Some(tracked) = scopes.shift_remove(&thread_id) else {
@@ -814,7 +822,8 @@ impl AgentScope {
         }
         // cgroup.kill (Linux 5.14+) kills the whole tree at once; systemd's kill is the fallback.
         let group = values.get("ControlGroup").copied().unwrap_or_default();
-        if !group.is_empty() && std::fs::write(self.group_dir(group).join("cgroup.kill"), "1").is_ok()
+        if !group.is_empty()
+            && std::fs::write(self.group_dir(group).join("cgroup.kill"), "1").is_ok()
         {
             return true;
         }
@@ -1116,10 +1125,16 @@ exec "$@"
             let target = *words.last().unwrap();
             match words[1] {
                 "stop" | "kill" | "reset-failed" => {
-                    assert!(target == own || mine.iter().any(|unit| unit == target), "{call}");
+                    assert!(
+                        target == own || mine.iter().any(|unit| unit == target),
+                        "{call}"
+                    );
                 }
                 "set-property" => {
-                    assert!([AGENT_SLICE, AGENTS_PARENT_SLICE].contains(&words[3]), "{call}");
+                    assert!(
+                        [AGENT_SLICE, AGENTS_PARENT_SLICE].contains(&words[3]),
+                        "{call}"
+                    );
                 }
                 _ => assert!(words[1] == "show" || words[0] == "run", "{call}"),
             }
@@ -1177,7 +1192,10 @@ exec "$@"
         );
         assert_eq!(
             memory_limits(8 * GIB, false),
-            ["MemoryHigh=infinity".to_owned(), format!("MemoryMax={}", 6 * GIB)]
+            [
+                "MemoryHigh=infinity".to_owned(),
+                format!("MemoryMax={}", 6 * GIB)
+            ]
         );
     }
 }

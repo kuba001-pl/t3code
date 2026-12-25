@@ -442,7 +442,13 @@ impl AcpTurn {
         }
     }
 
-    pub(super) fn child_event(&self, thread: &str, kind: &'static str, node: &str, payload: Value) -> Event {
+    pub(super) fn child_event(
+        &self,
+        thread: &str,
+        kind: &'static str,
+        node: &str,
+        payload: Value,
+    ) -> Event {
         Event::new(thread, kind, &now_iso(), payload)
             .run(Some(&self.ctx.run_id))
             .node(Some(node))
@@ -782,7 +788,11 @@ impl AcpTurn {
     }
 
     fn open_child_tools(&self, task_id: &str) -> Vec<(String, ToolState)> {
-        let tools = self.subagents.by_task.get(task_id).map(|it| it.tools.values());
+        let tools = self
+            .subagents
+            .by_task
+            .get(task_id)
+            .map(|it| it.tools.values());
         tools
             .into_iter()
             .flatten()

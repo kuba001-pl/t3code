@@ -1476,6 +1476,18 @@ impl Sessions {
         true
     }
 
+    /// The session closes, with every thread it serves.
+    pub async fn release(&self, provider_session_id: &str) -> bool {
+        if self.v1.detach(provider_session_id).await {
+            return true;
+        }
+        let Some(session) = self.by_id.lock().await.remove(provider_session_id) else {
+            return false;
+        };
+        session.close().await;
+        true
+    }
+
     /// `closeInstance`: the instance's OpenCode sessions close; their ids, for the release
     /// records.
     pub async fn release_instance(&self, instance_id: &str) -> Vec<String> {

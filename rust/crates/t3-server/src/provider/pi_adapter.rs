@@ -1246,9 +1246,7 @@ mod tests {
 
     #[test]
     fn an_extension_that_goes_back_leaves_only_the_prompts_before() {
-        let user = |id: &str, parent: Option<&str>| {
-            json!({"id": id, "parentId": parent, "type": "message", "message": {"role": "user"}})
-        };
+        let user = |id: &str, parent: Option<&str>| json!({"id": id, "parentId": parent, "type": "message", "message": {"role": "user"}});
         let mut listing = json!({"entries": [
             user("a", None), user("b", Some("a")), user("c", Some("a")),
         ], "leafId": "c"});

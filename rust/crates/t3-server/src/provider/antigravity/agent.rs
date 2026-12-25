@@ -106,7 +106,10 @@ async fn ask(
     let answer = match limit {
         None => answered.await,
         Some(limit) => tokio::time::timeout(limit, answered).await.map_err(|_| {
-            StartError::transport(method, format!("{method} timed out waiting for RPC response"))
+            StartError::transport(
+                method,
+                format!("{method} timed out waiting for RPC response"),
+            )
         })?,
     };
     match answer {
@@ -281,7 +284,9 @@ impl Instance {
     /// Ends with the model the session started with.
     async fn learn_thinking(&self, session: &Helper) {
         let configurer = session.configurer();
-        let options = super::super::lock(&session.client.config).config_options.clone();
+        let options = super::super::lock(&session.client.config)
+            .config_options
+            .clone();
         let model = options.iter().find(|option| option["id"] == "model");
         let Some(current) = model.and_then(|model| model["currentValue"].as_str()) else {
             return;
@@ -296,8 +301,14 @@ impl Instance {
             return;
         }
         for model in others.into_iter().chain([current]) {
-            if configurer.set_option("model", json!(model), false).await.is_ok() {
-                let options = super::super::lock(&session.client.config).config_options.clone();
+            if configurer
+                .set_option("model", json!(model), false)
+                .await
+                .is_ok()
+            {
+                let options = super::super::lock(&session.client.config)
+                    .config_options
+                    .clone();
                 self.models_changed(&options, card::Seen::Fresh);
             }
         }
@@ -386,12 +397,16 @@ impl Helper {
     }
 
     pub(super) fn cwd(&self) -> &Path {
-        self.folder.as_ref().map_or(Path::new("/"), |folder| folder.path())
+        self.folder
+            .as_ref()
+            .map_or(Path::new("/"), |folder| folder.path())
     }
 
     pub(super) async fn initialize(&mut self, instance: &Instance) -> Result<(), StartError> {
         if let Some(held) = &self.held {
-            self.initialize = instance.handshake(&self.client, held, helper_params()).await?;
+            self.initialize = instance
+                .handshake(&self.client, held, helper_params())
+                .await?;
         }
         Ok(())
     }
@@ -402,7 +417,10 @@ impl Helper {
         let params = json!({"cwd": self.cwd().display().to_string(), "mcpServers": []});
         let opened = instance.session(&self.client, &self.initialize, "session/new", params);
         self.setup = opened.await?;
-        self.id = self.setup["sessionId"].as_str().unwrap_or_default().to_owned();
+        self.id = self.setup["sessionId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         Ok(())
     }
 
@@ -515,9 +533,8 @@ pub(super) async fn code_login(
         while let Ok(Some(line)) = lines.next_line().await {
             let line = line.trim();
             if line.starts_with("https://accounts.google.com/") {
-                on_link(line).map_err(|_| {
-                    failed("Antigravity returned an invalid Google sign-in link.")
-                })?;
+                on_link(line)
+                    .map_err(|_| failed("Antigravity returned an invalid Google sign-in link."))?;
             }
         }
         Ok(())

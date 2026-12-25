@@ -138,7 +138,9 @@ fn callback(pending: &Authorization, text: &str) -> Result<url::Url, SetupError>
         || callback.origin() != expected.origin()
         || callback.path() != expected.path()
         || !callback.username().is_empty()
-        || callback.password().is_some_and(|password| !password.is_empty())
+        || callback
+            .password()
+            .is_some_and(|password| !password.is_empty())
         || callback.fragment().is_some_and(|hash| !hash.is_empty())
     {
         return Err(foreign());
@@ -158,8 +160,14 @@ fn callback(pending: &Authorization, text: &str) -> Result<url::Url, SetupError>
         ));
     }
     let issuers = all("iss");
-    if issuers.len() > 1 || issuers.iter().any(|issuer| issuer != "https://accounts.google.com") {
-        return Err(invalid("The redirect URL is not a Google sign-in response."));
+    if issuers.len() > 1
+        || issuers
+            .iter()
+            .any(|issuer| issuer != "https://accounts.google.com")
+    {
+        return Err(invalid(
+            "The redirect URL is not a Google sign-in response.",
+        ));
     }
     Ok(callback)
 }
@@ -481,7 +489,10 @@ impl SignIn {
             .as_mut()
             .filter(|flow| flow.id == flow_id && flow.owner == owner)
             .ok_or_else(|| {
-                setup(operation, "This sign-in is no longer active in this client.")
+                setup(
+                    operation,
+                    "This sign-in is no longer active in this client.",
+                )
             })?;
         if crate::time::now_ms() >= flow.expires_at {
             return Err(setup(operation, EXPIRED));
@@ -623,7 +634,10 @@ impl SignIn {
             let limit = Duration::from_secs(90);
             let result = tokio::time::timeout(limit, sign_in.run_logout(&instance, stop)).await;
             let result = result.unwrap_or_else(|_| {
-                Err(StartError::setup("logout", "Antigravity sign-out timed out."))
+                Err(StartError::setup(
+                    "logout",
+                    "Antigravity sign-out timed out.",
+                ))
             });
             let mut inner = lock(&sign_in.inner);
             if inner.operation == Operation::Logout {
@@ -770,12 +784,16 @@ mod tests {
             state: "s1".into(),
         };
         let is_ok = |url: &str| callback(&pending, url).is_ok();
-        assert!(is_ok("http://127.0.0.1:4100/?state=s1&code=c&iss=https://accounts.google.com"));
+        assert!(is_ok(
+            "http://127.0.0.1:4100/?state=s1&code=c&iss=https://accounts.google.com"
+        ));
         assert!(is_ok("http://127.0.0.1:4100/?state=s1&error=access_denied"));
         assert!(!is_ok("http://127.0.0.1:4101/?state=s1&code=c"));
         assert!(!is_ok("http://localhost:4100/?state=s1&code=c"));
         assert!(!is_ok("http://127.0.0.1:4100/?state=s2&code=c"));
         assert!(!is_ok("http://127.0.0.1:4100/?state=s1&code=c&error=e"));
-        assert!(!is_ok("http://127.0.0.1:4100/?state=s1&code=c&iss=https://evil.example"));
+        assert!(!is_ok(
+            "http://127.0.0.1:4100/?state=s1&code=c&iss=https://evil.example"
+        ));
     }
 }

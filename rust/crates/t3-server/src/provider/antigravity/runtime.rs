@@ -24,8 +24,8 @@ use super::install::{Executable, Installation, Source, serves_t3};
 use super::profile::{Auth, Env};
 use super::sign_in::SignIn;
 use super::{session_files, skills, usage};
-use crate::orchestration::native_child_work::profile_dir;
 use crate::config::ServerConfig;
+use crate::orchestration::native_child_work::profile_dir;
 
 /// `USAGE_REFRESH_INTERVAL_MS`: each read launches agy.
 const USAGE_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -247,7 +247,8 @@ impl Instance {
         let mut latest = self.installation.latest();
         latest.mark_unchanged();
         tokio::spawn(async move {
-            let versions = |state: &Value| (state["version"].clone(), state["installedVersion"].clone());
+            let versions =
+                |state: &Value| (state["version"].clone(), state["installedVersion"].clone());
             let mut known = None;
             loop {
                 let changed = tokio::select! {
@@ -508,8 +509,7 @@ impl Instance {
         let is_path_enough = observation
             .as_ref()
             .is_some_and(|observation| observation.path_compatible);
-        let can_install =
-            self.installation.supported && self.binary.is_empty() && !is_path_enough;
+        let can_install = self.installation.supported && self.binary.is_empty() && !is_path_enough;
         let Some(fields) = snapshot.as_object_mut() else {
             return snapshot;
         };
@@ -586,13 +586,9 @@ impl Instance {
             .iter()
             .flatten()
             .any(|home| home.join(".local/bin/agy") == real);
-        let can_write = |path: &Path| {
-            rustix::fs::access(path, rustix::fs::Access::WRITE_OK).is_ok()
-        };
-        if packaged
-            || !is_standalone
-            || !can_write(&real)
-            || !real.parent().is_some_and(can_write)
+        let can_write =
+            |path: &Path| rustix::fs::access(path, rustix::fs::Access::WRITE_OK).is_ok();
+        if packaged || !is_standalone || !can_write(&real) || !real.parent().is_some_and(can_write)
         {
             return manual(&shown);
         }
@@ -708,12 +704,18 @@ impl Instance {
             return;
         }
         let mut read = lock(&self.usage);
-        let is_recent = read.last.is_some_and(|last| last.elapsed() < USAGE_INTERVAL);
+        let is_recent = read
+            .last
+            .is_some_and(|last| last.elapsed() < USAGE_INTERVAL);
         if read.clearing > 0 || (throttled && is_recent) {
             return;
         }
         read.last = Some(Instant::now());
-        if read.running.as_ref().is_some_and(|task| !task.is_finished()) {
+        if read
+            .running
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
             return;
         }
         let instance = self.clone();
@@ -887,15 +889,22 @@ impl Instance {
             _ if error.wants_sign_in() => {
                 "Sign in to Antigravity in provider settings before refreshing models.".to_owned()
             }
-            StartError::Setup(SetupError { operation, detail, .. })
-                if matches!(operation.as_str(), "configure" | "resolve" | "start" | "runtime") =>
+            StartError::Setup(SetupError {
+                operation, detail, ..
+            }) if matches!(
+                operation.as_str(),
+                "configure" | "resolve" | "start" | "runtime"
+            ) =>
             {
                 detail
             }
             StartError::Acp {
                 error: super::super::acp::AcpError::Rpc { data, .. },
                 ..
-            } if data["details"].as_str().is_some_and(|text| text.contains(SOCKS)) => {
+            } if data["details"]
+                .as_str()
+                .is_some_and(|text| text.contains(SOCKS)) =>
+            {
                 format!("{REFRESH_FAILED} Antigravity reported: {SOCKS}")
             }
             _ => REFRESH_FAILED.to_owned(),

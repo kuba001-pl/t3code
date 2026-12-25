@@ -11,7 +11,8 @@ use super::super::acp::{AcpClient, AcpError, Inbound};
 use super::super::acp_adapter::AcpTurn;
 use super::super::acp_flavor::{Flavor, McpContext};
 use super::super::{
-    IdleThread, KillOnDrop, Opened, ProviderError, Session, canonical_provider_thread, failure, lock,
+    IdleThread, KillOnDrop, Opened, ProviderError, Session, canonical_provider_thread, failure,
+    lock,
 };
 use super::agent::{Held, Launch, Launched, StartError};
 use super::card::Seen;
@@ -110,7 +111,9 @@ impl Live {
                 })
             }
             Inbound::Notification { method, mut params } if method == "session/update" => {
-                let session = str_field(&params, "sessionId").unwrap_or_default().to_owned();
+                let session = str_field(&params, "sessionId")
+                    .unwrap_or_default()
+                    .to_owned();
                 let update = &mut params["update"];
                 {
                     let mut state = lock(&self.state);
@@ -251,7 +254,10 @@ impl Live {
                 task(owners.find(|owner| owner.released.contains(id))?, id)
             });
         let earlier: Vec<Value> = earlier.collect();
-        own.into_iter().map(|(_, task)| task).chain(earlier).collect()
+        own.into_iter()
+            .map(|(_, task)| task)
+            .chain(earlier)
+            .collect()
     }
 
     /// The user stopped everything: what agy still says of it is dropped.
@@ -292,7 +298,11 @@ impl Live {
 
     fn next_read(&self) -> Option<tokio::time::Instant> {
         let state = lock(&self.state);
-        state.owners.iter().filter_map(AcpTurn::next_child_read).min()
+        state
+            .owners
+            .iter()
+            .filter_map(AcpTurn::next_child_read)
+            .min()
     }
 
     fn read_children(&self) -> Vec<Event> {
@@ -306,7 +316,10 @@ impl Live {
 }
 
 /// Reads the last replies of subagents that reported to their parent before they were written.
-pub(super) fn read_trailing(session: &Arc<Session>, engine: Arc<crate::orchestration::engine::Engine>) {
+pub(super) fn read_trailing(
+    session: &Arc<Session>,
+    engine: Arc<crate::orchestration::engine::Engine>,
+) {
     let session = Arc::downgrade(session);
     tokio::spawn(async move {
         loop {
@@ -475,7 +488,10 @@ impl Agent {
         resume: Option<&str>,
     ) -> Result<Value, (Option<Arc<AcpClient>>, StartError)> {
         let (method, params) = match resume {
-            Some(id) => ("session/resume", json!({"sessionId": id, "cwd": opening.cwd})),
+            Some(id) => (
+                "session/resume",
+                json!({"sessionId": id, "cwd": opening.cwd}),
+            ),
             None => ("session/new", json!({"cwd": opening.cwd})),
         };
         let params = flavor.session_params(params, self.servers.clone(), &self.extra_directories);
@@ -487,10 +503,12 @@ impl Agent {
 }
 
 fn session_id(setup: &Value) -> Result<String, (Option<Arc<AcpClient>>, StartError)> {
-    str_field(setup, "sessionId").map(str::to_owned).ok_or_else(|| {
-        let error = StartError::transport("session/new", "session/new returned no sessionId");
-        (None, error)
-    })
+    str_field(setup, "sessionId")
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            let error = StartError::transport("session/new", "session/new returned no sessionId");
+            (None, error)
+        })
 }
 
 /// The commands sent so far tell whether agy runs goals, which the session's record says.

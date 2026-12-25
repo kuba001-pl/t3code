@@ -1047,9 +1047,9 @@ pub(crate) async fn start_turn(
         .map(str::to_owned);
     // The session still holding a stopped request replays it on this turn itself.
     let holds = |turn: &str| {
-        lock(&session.interrupted)
-            .as_ref()
-            .is_some_and(|held| held.run_id == turn && Some(held.agent.as_str()) == native.as_deref())
+        lock(&session.interrupted).as_ref().is_some_and(|held| {
+            held.run_id == turn && Some(held.agent.as_str()) == native.as_deref()
+        })
     };
     let mut cut_turns = match &native {
         Some(_) => providers.cut_turns(&start).await?,
@@ -1401,7 +1401,8 @@ fn schedule_idle_stop(
             }
             // Closing the session would kill its shells, or a dev server its agent started.
             if !session.runs_shells()
-                && !has_agent_server_for_threads(vec![session.thread_id.clone()]).await {
+                && !has_agent_server_for_threads(vec![session.thread_id.clone()]).await
+            {
                 break;
             }
         }
@@ -1464,7 +1465,7 @@ async fn run_turn(
     generation: u64,
 ) {
     let engine = providers.engine().clone();
-    let writer = Writer::new(engine.clone(), started.streaming);
+    let writer = Writer::new(engine.clone(), &started);
     let stopped = super::settled_by_command(&engine, &started.run_id);
     tokio::pin!(stopped);
     let mut stop_seen = false;

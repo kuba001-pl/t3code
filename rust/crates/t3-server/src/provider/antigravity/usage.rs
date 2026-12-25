@@ -21,7 +21,9 @@ const SIGN_IN: &str = "Sign in with Google to see Antigravity limits.";
 const FAILED: &str = "Could not read Antigravity limits. Refresh provider status to retry.";
 
 fn token(profile: &Path) -> PathBuf {
-    profile.join("antigravity-acp").join("antigravity-oauth-token")
+    profile
+        .join("antigravity-acp")
+        .join("antigravity-oauth-token")
 }
 
 fn copied_token(profile: &Path) -> PathBuf {
@@ -63,14 +65,18 @@ fn limits(output: &str, checked_at: &str) -> Value {
             && groups.iter().all(|group| {
                 is_text(&group["name"])
                     && (group["buckets"].is_null() || group["buckets"].is_array())
-                    && group["buckets"].as_array().into_iter().flatten().all(|bucket| {
-                        bucket["id"].is_string()
-                            && ["name", "window", "reset_time"]
-                                .iter()
-                                .all(|key| is_text(&bucket[key]))
-                            && (bucket["remaining_fraction"].is_null()
-                                || bucket["remaining_fraction"].is_number())
-                    })
+                    && group["buckets"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .all(|bucket| {
+                            bucket["id"].is_string()
+                                && ["name", "window", "reset_time"]
+                                    .iter()
+                                    .all(|key| is_text(&bucket[key]))
+                                && (bucket["remaining_fraction"].is_null()
+                                    || bucket["remaining_fraction"].is_number())
+                        })
             })
     }) else {
         return failed();
@@ -100,7 +106,9 @@ fn limits(output: &str, checked_at: &str) -> Value {
                 "label": format!("{} · {label}", named(&group["name"], "Antigravity")),
                 "usedPercent": used});
             // An untouched bucket names 1970: its window has not started.
-            let reset = bucket["reset_time"].as_str().and_then(crate::time::parse_iso);
+            let reset = bucket["reset_time"]
+                .as_str()
+                .and_then(crate::time::parse_iso);
             if let Some(reset) = reset.filter(|reset| *reset > 0) {
                 entry["resetsAt"] = json!(crate::time::format_iso(reset));
             }
@@ -145,7 +153,10 @@ async fn read(instance: &Instance) -> Result<Value, std::io::Error> {
     }
     let home = instance.profile.join("usage-home");
     if let Some(folder) = copy.parent() {
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(folder)?;
     }
     if has_token {
         // Copied every time: the read follows the sign-in of now, not of an older account.

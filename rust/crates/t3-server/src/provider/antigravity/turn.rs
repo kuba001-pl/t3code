@@ -4,8 +4,8 @@
 //! (`followPrompt`, `finalizeTurn` and what runs between them in Node's ACP adapter).
 
 use std::collections::HashSet;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -19,11 +19,11 @@ use super::super::acp_tools::ToolState;
 use super::super::app_context::Offer;
 use super::super::failure::Failure;
 use super::super::{
-    AcpPrompt, ActiveTurn, BUSY_PROMPT_RETRY, BackgroundWait, CANCEL_TIMEOUT, Ending, PromptSteer, Providers,
-    Session, StopAnswer, TurnStart, Writer, acp_subagents, acp_wake, agent_mode_changes, conclude,
-    forget_usage, handle_inbound, launch_phase, lock, permission_answer, settled_by_command,
-    skipped_mcp_servers_notice, steer_item_update, superseded, takes_notes, thread_state_update,
-    used_tokens,
+    AcpPrompt, ActiveTurn, BUSY_PROMPT_RETRY, BackgroundWait, CANCEL_TIMEOUT, Ending, PromptSteer,
+    Providers, Session, StopAnswer, TurnStart, Writer, acp_subagents, acp_wake, agent_mode_changes,
+    conclude, forget_usage, handle_inbound, launch_phase, lock, permission_answer,
+    settled_by_command, skipped_mcp_servers_notice, steer_item_update, superseded, takes_notes,
+    thread_state_update, used_tokens,
 };
 use super::live::{self, Live};
 use super::outcome::{Hidden, Outcome, Watch};
@@ -304,7 +304,7 @@ pub(in super::super) async fn run(
     prompt: Option<AcpPrompt>,
 ) {
     let engine = providers.engine.clone();
-    let writer = Writer::new(engine.clone(), start.started.streaming);
+    let writer = Writer::new(engine.clone(), &start.started);
     let mut turn = AcpTurn::new(start.ctx.clone()).with_session(session.work.clone());
     turn.context_used = used_tokens(&start.turn_thread);
     live.adopt(&mut turn);
@@ -347,8 +347,14 @@ pub(in super::super) async fn run(
     };
     // Stop that found no provider turn settles the run itself; the turn then stops at once.
     let stopped = settled_by_command(&engine, &run_id);
-    run.follow(prompt, inputs.interrupts, inputs.steers, inputs.waits, stopped)
-        .await;
+    run.follow(
+        prompt,
+        inputs.interrupts,
+        inputs.steers,
+        inputs.waits,
+        stopped,
+    )
+    .await;
 }
 
 impl Run {
@@ -361,8 +367,7 @@ impl Run {
         stopped: impl Future<Output = ()>,
     ) {
         tokio::pin!(stopped);
-        if let Some(notice) =
-            skipped_mcp_servers_notice(&self.providers, &self.session, &self.turn)
+        if let Some(notice) = skipped_mcp_servers_notice(&self.providers, &self.session, &self.turn)
         {
             self.emit(vec![notice]);
         }
@@ -814,15 +819,19 @@ impl Run {
         } else if has_output && !is_command_progress {
             self.reply_open = true;
         }
-        if has_output && !matches!(kind, "tool_call_update" | "plan" | "plan_update" | "plan_removed")
+        if has_output
+            && !matches!(
+                kind,
+                "tool_call_update" | "plan" | "plan_update" | "plan_removed"
+            )
         {
             let recovered = self.turn.end_retry("completed");
             self.emit(recovered);
         }
         let steers = self.waiting_steers();
-        let boundary = self
-            .boundary
-            .session_update(update, has_output, is_tool && known_call, steers);
+        let boundary =
+            self.boundary
+                .session_update(update, has_output, is_tool && known_call, steers);
         self.apply(boundary).await;
         if let Some(event) = thread_state_update(&mut self.start, &self.root, false, &message) {
             self.emit(vec![event]);
@@ -1124,11 +1133,11 @@ impl Run {
                 return;
             };
             let before = std::mem::replace(&mut silence.tokens, tokens);
-            let advanced = silence.tokens.iter().flatten().any(|token| {
-                before
-                    .as_ref()
-                    .is_none_or(|before| !before.contains(token))
-            });
+            let advanced = silence
+                .tokens
+                .iter()
+                .flatten()
+                .any(|token| before.as_ref().is_none_or(|before| !before.contains(token)));
             if !self.inbound.is_empty() || holds || advanced || is_busy {
                 self.last_progress = now_ms();
             } else {
@@ -1235,7 +1244,9 @@ impl Run {
         self.resend_at = None;
         if let Some(message_id) = &message_id {
             let reply = self.turn.last_reply();
-            let is_open = reply.as_ref().is_some_and(|reply| !self.turn.is_final(reply));
+            let is_open = reply
+                .as_ref()
+                .is_some_and(|reply| !self.turn.is_final(reply));
             let waits = self.waiting_steers().pending;
             let boundary = self
                 .boundary
@@ -1578,9 +1589,6 @@ impl Run {
             events,
             model,
             usage,
-            errored,
-            gone,
-            force_stopped: self.session.force_stopped.load(Ordering::SeqCst),
             settled_by_stop: self.settled_by_stop,
         };
         if !self.retire && !gone {

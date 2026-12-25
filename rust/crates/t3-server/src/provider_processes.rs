@@ -45,8 +45,7 @@ pub async fn exited(pid: i32) {
     #[cfg(target_os = "linux")]
     if let Some(id) = Pid::from_raw(pid)
         && let Ok(fd) = rustix::process::pidfd_open(id, rustix::process::PidfdFlags::NONBLOCK)
-        && let Ok(fd) =
-            tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE)
+        && let Ok(fd) = tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE)
     {
         let _ = fd.readable().await;
         return;
@@ -111,13 +110,18 @@ pub async fn marked(processes: Vec<Process>, marker: &str) -> Vec<Process> {
         return processes;
     }
     let ids = |pids: &mut dyn Iterator<Item = i32>| {
-        pids.map(|pid| pid.to_string()).collect::<Vec<_>>().join(",")
+        pids.map(|pid| pid.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
     };
     let all = ids(&mut processes.iter().map(|process| process.pid));
     // It appends each process's environment to its arguments.
     let listed = ps(&["-E", "-ww", "-o", "pid=,command=", "-p", &all]).await;
     let found = marked_in(&processes, &listed, marker);
-    let launchd = ids(&mut found.iter().filter(|(_, root)| root.parent == 1).map(|(_, root)| root.pid));
+    let launchd = ids(&mut found
+        .iter()
+        .filter(|(_, root)| root.parent == 1)
+        .map(|(_, root)| root.pid));
     let programs = if launchd.is_empty() {
         String::new()
     } else {
@@ -228,7 +232,11 @@ struct Owner<'a> {
 }
 
 /// A rename keeps a starting server from seeing a partial write.
-fn write_record(dir: &Path, owner: &Owner<'_>, cli: Option<&Process>) -> std::io::Result<Registration> {
+fn write_record(
+    dir: &Path,
+    owner: &Owner<'_>,
+    cli: Option<&Process>,
+) -> std::io::Result<Registration> {
     let id = uuid::Uuid::new_v4().to_string();
     let started = |process: &Process| format!("{}:{}", owner.boot, process.started);
     let processes: Vec<Value> = cli

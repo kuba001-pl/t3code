@@ -1061,6 +1061,24 @@ impl Sessions {
         }
     }
 
+    /// The shared app-server stops, with every thread it serves.
+    pub async fn release(&self, provider_session_id: &str) -> bool {
+        let Some(session) = self.find(provider_session_id).await else {
+            return false;
+        };
+        let instance_id = {
+            let sessions = self.by_instance.lock().await;
+            sessions
+                .iter()
+                .find(|(_, live)| Arc::ptr_eq(live, &session))
+                .map(|(id, _)| id.clone())
+        };
+        match instance_id {
+            Some(id) => !self.release_instance(&id).await.is_empty(),
+            None => false,
+        }
+    }
+
     /// `closeInstance`: the instance's shared app-server stops; its id, for the release records.
     pub async fn release_instance(&self, instance_id: &str) -> Vec<String> {
         let Some(session) = self.by_instance.lock().await.remove(instance_id) else {

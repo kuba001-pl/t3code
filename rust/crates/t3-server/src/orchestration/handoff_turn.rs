@@ -157,7 +157,10 @@ impl Records {
     /// whether the provider kept its request.
     fn cut_turn(&self, ordinal: i64, provider_thread: &Value) -> Option<(&Value, &Value)> {
         let stopped = |record: &Value| {
-            matches!(str_field(record, "status"), Some("cancelled" | "interrupted"))
+            matches!(
+                str_field(record, "status"),
+                Some("cancelled" | "interrupted")
+            )
         };
         let earlier = self.runs.iter().rev().filter(|run| {
             run["ordinal"].as_i64() < Some(ordinal)

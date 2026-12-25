@@ -135,7 +135,8 @@ async fn watch_antigravity(status: &super::status::Status) -> mpsc::Receiver<Vec
     let mut vendor = watch_vendor(status.vendors.antigravity());
     let (tx, rx) = mpsc::channel(64);
     tokio::spawn(async move {
-        let (Some(mut of_vendor), Some(mut of_managed)) = (vendor.recv().await, managed.recv().await)
+        let (Some(mut of_vendor), Some(mut of_managed)) =
+            (vendor.recv().await, managed.recv().await)
         else {
             return;
         };
@@ -321,21 +322,20 @@ pub(crate) async fn install(
     let antigravity = status.antigravity.installation();
     let failed = |error: InstallError| install_error(instance_id, &error);
     match tag {
-        "provider.install.start" => {
-            match require_route(providers, instance_id, "install", true)? {
-                Route::Codex => codex.start().await,
-                Route::Vendor(vendor, env) => vendor.start(env, None).await,
-                Route::Antigravity(env) => start_antigravity(status, env).await,
-            }
-            .map_err(failed)
+        "provider.install.start" => match require_route(providers, instance_id, "install", true)? {
+            Route::Codex => codex.start().await,
+            Route::Vendor(vendor, env) => vendor.start(env, None).await,
+            Route::Antigravity(env) => start_antigravity(status, env).await,
         }
+        .map_err(failed),
         "provider.install.cancel" => {
             let operation = str_field(input, "operationId").unwrap_or_default();
             match require_route(providers, instance_id, "cancel-install", false)? {
                 Route::Codex => codex.cancel(operation).await,
                 Route::Vendor(vendor, _) => vendor.cancel(operation).await,
                 // The script's install refuses only the ids it does not own.
-                Route::Antigravity(_) => match status.vendors.antigravity().cancel(operation).await {
+                Route::Antigravity(_) => match status.vendors.antigravity().cancel(operation).await
+                {
                     Err(_) => antigravity.cancel(operation).await,
                     cancelled => cancelled,
                 },

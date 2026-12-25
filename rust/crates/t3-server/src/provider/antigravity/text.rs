@@ -71,9 +71,8 @@ fn is_untouched(folder: &Path) -> std::io::Result<bool> {
 
 fn is_session_id(id: &str) -> bool {
     id.len() == 36
-        && uuid::Uuid::parse_str(id).is_ok_and(|id| {
-            id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122
-        })
+        && uuid::Uuid::parse_str(id)
+            .is_ok_and(|id| id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122)
 }
 
 /// What the agent said so far, and the session it may say it in.
@@ -123,7 +122,8 @@ async fn read(
                 let update = &params["update"];
                 match update["sessionUpdate"].as_str() {
                     Some("tool_call" | "tool_call_update") => {
-                        return "Antigravity attempted tool work during text generation.".to_owned();
+                        return "Antigravity attempted tool work during text generation."
+                            .to_owned();
                     }
                     Some("agent_message_chunk") if update["content"]["type"] == "text" => {
                         let mut reply = lock(reply);
@@ -160,7 +160,7 @@ async fn ask(
     helper.open(instance).await?;
     if !is_session_id(&helper.id) {
         return Ok(Err(
-            "Antigravity returned an invalid text helper session ID.".to_owned()
+            "Antigravity returned an invalid text helper session ID.".to_owned(),
         ));
     }
     lock(reply).session.clone_from(&helper.id);
@@ -256,9 +256,7 @@ impl Instance {
         let task = async {
             tokio::time::timeout(TIMEOUT, run(self, selection, prompt))
                 .await
-                .unwrap_or_else(|_| {
-                    Ok(Err("Antigravity text generation timed out.".to_owned()))
-                })
+                .unwrap_or_else(|_| Ok(Err("Antigravity text generation timed out.".to_owned())))
         };
         match self.sign_in.with_process(task).await {
             Ok(answer) => answer,

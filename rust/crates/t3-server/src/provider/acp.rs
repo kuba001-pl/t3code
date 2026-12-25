@@ -171,7 +171,10 @@ impl AcpClient {
                 let mut reader = BufReader::new(stderr);
                 let mut buffer = Vec::new();
                 while let Some(line) = next_line(&mut reader, &mut buffer).await {
-                    match watch.as_ref().map_or(Seen::Pass, |watch| watch(&line, true)) {
+                    match watch
+                        .as_ref()
+                        .map_or(Seen::Pass, |watch| watch(&line, true))
+                    {
                         Seen::Pass => {}
                         Seen::Taken => continue,
                         Seen::SignIn => {
@@ -218,7 +221,10 @@ impl AcpClient {
                 }
             };
             while let Some(line) = next_line(&mut reader, &mut buffer).await {
-                match watch.as_ref().map_or(Seen::Pass, |watch| watch(&line, false)) {
+                match watch
+                    .as_ref()
+                    .map_or(Seen::Pass, |watch| watch(&line, false))
+                {
                     Seen::Pass => {}
                     Seen::Taken => continue,
                     Seen::SignIn => {

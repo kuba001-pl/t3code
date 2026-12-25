@@ -111,7 +111,14 @@ async fn check_version(
     failed: &str,
     broken: &str,
 ) -> Result<Option<String>, Value> {
-    match run(binary, &["--version"], env, probe_limit(env, provider, VERSION_TIMEOUT)).await {
+    match run(
+        binary,
+        &["--version"],
+        env,
+        probe_limit(env, provider, VERSION_TIMEOUT),
+    )
+    .await
+    {
         Err(RunError::Missing) => Err(with_message(
             probe(false, None, "error", json!({"status": "unknown"})),
             missing,
@@ -533,9 +540,7 @@ async fn probe_fx_backend(
     env.push(("FX_PROVIDER".to_owned(), id.to_owned()));
     env.push(("FX_MODEL".to_owned(), "default".to_owned()));
     let limit = probe_limit(&env, "FX", AUTH_TIMEOUT);
-    let output = run(binary, &["status", "--json"], &env, limit)
-        .await
-        .ok();
+    let output = run(binary, &["status", "--json"], &env, limit).await.ok();
     if let Some(output) = &output
         && output.code != 0
     {

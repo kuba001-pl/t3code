@@ -995,16 +995,12 @@ impl Configurer<'_> {
                     .await
                     .map(|()| true)
             }
-            FlavorKind::Generic
-            | FlavorKind::Claude
-            | FlavorKind::Devin
-            | FlavorKind::Copilot if model.is_empty() => {
+            FlavorKind::Generic | FlavorKind::Claude | FlavorKind::Devin | FlavorKind::Copilot
+                if model.is_empty() =>
+            {
                 Ok(true)
             }
-            FlavorKind::Generic
-            | FlavorKind::Claude
-            | FlavorKind::Devin
-            | FlavorKind::Copilot => {
+            FlavorKind::Generic | FlavorKind::Claude | FlavorKind::Devin | FlavorKind::Copilot => {
                 self.apply_catalog_model(flavor, model).await
             }
         };
@@ -1059,7 +1055,9 @@ impl Configurer<'_> {
         let may_pick = |mode: &Value| {
             if flavor.kind == FlavorKind::Antigravity {
                 let own = selection.runtime_mode;
-                let limit = limit.filter(|limit| runtime_mode_above(own, limit)).unwrap_or(own);
+                let limit = limit
+                    .filter(|limit| runtime_mode_above(own, limit))
+                    .unwrap_or(own);
                 return limit == "full-access"
                     || mode
                         .as_str()

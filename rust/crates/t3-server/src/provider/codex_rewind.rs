@@ -303,8 +303,7 @@ pub(crate) async fn rollback_thread(
 ) -> Result<Value, ProviderError> {
     let provider_thread = rewind.provider_thread;
     let instance_id = str_field(provider_thread, "providerInstanceId").unwrap_or_default();
-    let session =
-        super::codex::open_session(
+    let session = super::codex::open_session(
         providers,
         rewind.thread_id,
         instance_id,

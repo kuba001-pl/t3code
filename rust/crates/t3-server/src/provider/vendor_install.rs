@@ -23,7 +23,13 @@ type Env = Vec<(String, String)>;
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
 /// The fallback's fields a client acts on; a change to any of them makes a finished operation stale.
-const SHOWN: [&str; 5] = ["operationId", "phase", "version", "installedVersion", "canRemove"];
+const SHOWN: [&str; 5] = [
+    "operationId",
+    "phase",
+    "version",
+    "installedVersion",
+    "canRemove",
+];
 
 struct Vendor {
     driver: &'static str,
@@ -174,8 +180,8 @@ impl VendorInstall {
                 found = managed.compatible_path(env) => found,
                 () = asked(stop) => return Err(Stop::Cancelled),
             };
-            let found =
-                found.ok_or_else(|| failed("verify", "No compatible Antigravity CLI is on PATH."))?;
+            let found = found
+                .ok_or_else(|| failed("verify", "No compatible Antigravity CLI is on PATH."))?;
             return Ok(Installed {
                 path: found.path,
                 version: found.version,
@@ -304,7 +310,10 @@ impl VendorInstall {
             Err(Stop::Failed(_)) => {}
         }
         let message = format!("Running the {name} installer.");
-        self.update(operation, json!({"phase": "downloading", "message": message}));
+        self.update(
+            operation,
+            json!({"phase": "downloading", "message": message}),
+        );
         let installed = match self.run_script(env, stop).await {
             Ok(()) => {
                 let message = format!("Checking the new {name} CLI.");
@@ -330,7 +339,12 @@ impl VendorInstall {
 
     /// Once the managed runtime changes, this result is stale: going idle shows the runtime's own
     /// state again.
-    fn follow_managed(self: &Arc<Self>, operation: String, managed: Arc<Installation>, seen: Value) {
+    fn follow_managed(
+        self: &Arc<Self>,
+        operation: String,
+        managed: Arc<Installation>,
+        seen: Value,
+    ) {
         let install = self.clone();
         let task = tokio::spawn(async move {
             let mut changes = managed.changes();

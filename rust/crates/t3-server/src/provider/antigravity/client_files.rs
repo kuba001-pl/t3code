@@ -37,7 +37,10 @@ fn locate(cwd: Option<&Path>, roots: &[PathBuf], path: &str) -> Option<PathBuf> 
     // The deepest existing folder, so a link above missing ones cannot lead out.
     let real = loop {
         if let Ok(real) = std::fs::canonicalize(&candidate) {
-            break missing.iter().rev().fold(real, |path, name| path.join(name));
+            break missing
+                .iter()
+                .rev()
+                .fold(real, |path, name| path.join(name));
         }
         let absent = std::fs::symlink_metadata(&candidate)
             .is_err_and(|error| matches!(error.kind(), ErrorKind::NotFound));

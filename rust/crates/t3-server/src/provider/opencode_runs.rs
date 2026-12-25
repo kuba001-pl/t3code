@@ -49,9 +49,8 @@ impl RunOutput {
             let _ = late.send(Late::Events(batch));
             return;
         }
-        let streaming = self.started.streaming;
         self.writer
-            .get_or_insert_with(|| Writer::new(engine.clone(), streaming))
+            .get_or_insert_with(|| Writer::new(engine.clone(), &self.started))
             .emit(batch);
     }
 
@@ -132,7 +131,7 @@ async fn settle_run(engine: Arc<Engine>, ending: Ending, mut late: mpsc::Unbound
     while let Some(message) = late.recv().await {
         match message {
             Late::Events(events) => writer
-                .get_or_insert_with(|| Writer::new(engine.clone(), started.streaming))
+                .get_or_insert_with(|| Writer::new(engine.clone(), &started))
                 .emit(events),
             Late::Flush(done) => {
                 if let Some(writer) = &writer {

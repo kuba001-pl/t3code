@@ -73,8 +73,12 @@ fn delivered(content: &str) -> Option<String> {
         let rest = &content[at + OPEN.len()..];
         let body = rest.trim_start();
         let blank = &rest[..rest.len() - body.len()];
-        (blank.contains('\n') && body.starts_with("[Message]"))
-            .then(|| body.split("</SYSTEM_MESSAGE>").next().unwrap_or(body).trim())
+        (blank.contains('\n') && body.starts_with("[Message]")).then(|| {
+            body.split("</SYSTEM_MESSAGE>")
+                .next()
+                .unwrap_or(body)
+                .trim()
+        })
     });
     let inner = tagged.or_else(|| {
         content
@@ -210,7 +214,13 @@ fn tool(id: &str, name: &str, args: &Value, result: Option<&Step>, finalize: boo
             );
             let cwd = field(
                 input,
-                &["Cwd", "WorkingDirectory", "working_dir", "workingDir", "cwd"],
+                &[
+                    "Cwd",
+                    "WorkingDirectory",
+                    "working_dir",
+                    "workingDir",
+                    "cwd",
+                ],
             );
             let title = summary
                 .clone()
@@ -269,7 +279,11 @@ fn tool(id: &str, name: &str, args: &Value, result: Option<&Step>, finalize: boo
         }
         "read_url_content" | "fetch_url" => {
             let url = field(input, &["Url", "url", "URL"]);
-            ("fetch", own_title(), vec![raw_input, raw_output, located(&url)])
+            (
+                "fetch",
+                own_title(),
+                vec![raw_input, raw_output, located(&url)],
+            )
         }
         _ => {
             let title = if name.starts_with("mcp_") {
@@ -362,8 +376,10 @@ fn entries(
                 let thinking = step.thinking.as_deref().map(str::trim).unwrap_or_default();
                 if !thinking.is_empty() {
                     let kind = Kind::Reasoning {
-                        title: label
-                            .map_or_else(|| "Thinking".into(), |label| format!("{label} · Thinking")),
+                        title: label.map_or_else(
+                            || "Thinking".into(),
+                            |label| format!("{label} · Thinking"),
+                        ),
                         text: capped(thinking, REASONING_CAP),
                         running: !finalize && step.is_running(),
                     };
@@ -439,7 +455,9 @@ pub(crate) fn read(
             continue;
         };
         let launch = record.launches.get(index);
-        let role = launch.map(|launch| launch.role.as_str()).unwrap_or_default();
+        let role = launch
+            .map(|launch| launch.role.as_str())
+            .unwrap_or_default();
         let id = child.conversation_id.as_str();
         let label = batch.then_some(if role.is_empty() { id } else { role });
         let prompt = launch.map_or(request.launch.prompt.as_str(), |launch| &launch.prompt);
@@ -503,7 +521,13 @@ mod tests {
             (Some("ls"), Some("completed"), false)
         );
         assert_eq!(call.data["rawOutput"], "files");
-        assert!(matches!(&read[3].kind, Kind::Tool { interrupted: true, .. }));
+        assert!(matches!(
+            &read[3].kind,
+            Kind::Tool {
+                interrupted: true,
+                ..
+            }
+        ));
         assert_eq!(read[4].kind, Kind::User("go on".into()));
     }
 }

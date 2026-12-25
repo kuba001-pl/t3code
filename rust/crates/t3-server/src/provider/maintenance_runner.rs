@@ -23,7 +23,8 @@ const PROGRESS_MAX_LENGTH: usize = 200;
 const PARTIAL_LINE_MAX_LENGTH: usize = 4_096;
 const OPENCODE_SERVER_RESTART_MESSAGE: &str =
     "OpenCode CLI updated. Restart the configured local OpenCode server to use the new version.";
-const UNVERIFIED: &str = "Could not verify the latest provider version. Check the network connection and try again.";
+const UNVERIFIED: &str =
+    "Could not verify the latest provider version. Check the network connection and try again.";
 const INCOMPATIBLE: &str = "The latest provider version is incompatible with this T3 Code release. Review provider settings.";
 const CHANGED: &str = "Provider installation changed. Refresh and try again.";
 
@@ -749,12 +750,12 @@ async fn run_update(
     let result = if let Some(command) = &command {
         running("Waiting for running provider work to finish.");
         let sharing = siblings(providers, instance_id, provider, false, |capabilities| {
-        capabilities
-            .update
-            .as_ref()
-            .is_some_and(|update| update.lock_key == lock_key)
-    })
-    .await;
+            capabilities
+                .update
+                .as_ref()
+                .is_some_and(|update| update.lock_key == lock_key)
+        })
+        .await;
         drain(providers, &sharing).await;
         let current = capabilities_for(providers, instance_id, provider, true).await;
         if self::lock_key(&current) != Some(lock_key)
@@ -780,11 +781,13 @@ async fn run_update(
         // A managed install lands beside the runtime that open sessions hold, so nothing waits.
         running("Installing the latest version");
         let installed = managed.finish(|message| running(message)).await;
-        installed.map_err(|error| error.detail).map(|()| CommandResult {
-            stdout: String::new(),
-            stderr: String::new(),
-            exit_code: Some(0),
-        })
+        installed
+            .map_err(|error| error.detail)
+            .map(|()| CommandResult {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: Some(0),
+            })
     } else {
         return finish("failed", INCOMPATIBLE, None);
     };

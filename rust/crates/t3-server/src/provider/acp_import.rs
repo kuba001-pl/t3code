@@ -326,8 +326,7 @@ impl Replay {
         let source = str_field(update, "messageId")
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
-        let starts_new =
-            self.role != Some(role) || (source.is_some() && self.message_id != source);
+        let starts_new = self.role != Some(role) || (source.is_some() && self.message_id != source);
         if starts_new {
             self.number += 1;
             self.message_id = None;
@@ -382,9 +381,10 @@ async fn replayed(
     env.extend(context.process_env.iter().cloned());
     env.extend(super::claude_acp_env(&flavor, &env));
     let resume = Some(native_id.to_owned());
-    let mut opened = super::open_agent(cwd, &[], &flavor, &context, env, resume, Reopening::History)
-        .await
-        .map_err(|error| error.to_string())?;
+    let mut opened =
+        super::open_agent(cwd, &[], &flavor, &context, env, resume, Reopening::History)
+            .await
+            .map_err(|error| error.to_string())?;
     let mut replay = Replay::default();
     while let Ok(message) = opened.inbound.try_recv() {
         if let Inbound::Notification { method, params } = message

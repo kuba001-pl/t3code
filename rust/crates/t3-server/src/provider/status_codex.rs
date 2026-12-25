@@ -836,13 +836,7 @@ pub(super) async fn cli_version(
     cwd: &Path,
     env: &[(String, String)],
 ) -> Result<(bool, Option<String>), std::io::Error> {
-    run_version(
-        binary,
-        cwd,
-        env,
-        probe_limit(env, "CODEX", VERSION_TIMEOUT),
-    )
-    .await
+    run_version(binary, cwd, env, probe_limit(env, "CODEX", VERSION_TIMEOUT)).await
 }
 
 fn scan_limit(instance: &Value) -> Duration {
@@ -874,7 +868,9 @@ pub(super) async fn scan(
 /// `probeCodexSkillsForCwd`: the same on a process of its own.
 pub(super) async fn scan_once(instance: &Value, cwd: &Path) -> Option<Vec<Value>> {
     let read = async {
-        let (client, _inbound) = probe_launch(instance).spawn(cwd, "codex skills", None).await?;
+        let (client, _inbound) = probe_launch(instance)
+            .spawn(cwd, "codex skills", None)
+            .await?;
         let listed = async {
             initialize(&client).await?;
             let params = json!({"cwds": [cwd.display().to_string()]});
@@ -915,8 +911,7 @@ pub(super) async fn probe_usage(
     });
     let failed = |message: &str| unavailable(&checked_at, "probeFailed", Some(message));
     let mut auth = Map::new();
-    let (account, has_config, usage) = match tokio::time::timeout_at(started + limit, read).await
-    {
+    let (account, has_config, usage) = match tokio::time::timeout_at(started + limit, read).await {
         Ok(Ok(read)) => read,
         Ok(Err(error)) => return Some((failed(&usage_failure(&error)), auth)),
         Err(_) => return Some((failed(NO_USAGE_ANSWER), auth)),

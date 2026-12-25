@@ -43,7 +43,10 @@ pub(super) async fn spawn(
 ) -> std::io::Result<(GroupChild, Option<Arc<Tree>>)> {
     let folder = tempfile::Builder::new().prefix("t3-claude-").tempdir()?;
     let pipe = folder.path().join("alive");
-    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR)?;
+    nix::unistd::mkfifo(
+        &pipe,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )?;
     let mut command = Command::new("/bin/sh");
     command.args(["-c", WATCH_SCRIPT, "t3-claude"]).arg(&pipe);
     // Relative to the server's folder; the `./` keeps CDPATH out of it.
@@ -336,7 +339,8 @@ mod tests {
     #[tokio::test]
     async fn jobs_that_left_the_group_end_with_the_cli() {
         let dir = tempfile::tempdir().unwrap();
-        let script = "setsid -f sh -c 'echo $$ > job; exec sleep 300'; echo $$ > cli; exec sleep 300";
+        let script =
+            "setsid -f sh -c 'echo $$ > job; exec sleep 300'; echo $$ > cli; exec sleep 300";
         let args = ["-c".to_owned(), script.to_owned()];
         let (mut child, tree) = spawn("/bin/sh", &args, dir.path(), None, |_| {})
             .await

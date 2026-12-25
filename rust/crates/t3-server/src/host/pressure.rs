@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
-use super::host_resources::{CGROUP_ROOT, Cpu, disk_space, read, read_cpu, read_cpu_limit, server_cgroup};
+use super::host_resources::{
+    CGROUP_ROOT, Cpu, disk_space, read, read_cpu, read_cpu_limit, server_cgroup,
+};
 use crate::SharedState;
 use crate::agent_scope::{self, ControlGroups};
 

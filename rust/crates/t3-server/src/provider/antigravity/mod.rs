@@ -33,21 +33,20 @@ use super::acp::AcpError;
 use super::acp_flavor::Configurer;
 use super::status_flavors::compare_versions;
 
+pub(super) use children::{Follow, update_of as subagent_update};
+pub(crate) use profile::{BROWSER_COMMAND, browser_line};
+pub(super) use prompt::attachment_blocks;
 pub(super) use protocol::{
     AskForm, approval_card, approval_options, asks, normalize_tool, question, question_answer,
 };
-pub(super) use prompt::attachment_blocks;
-pub(super) use children::{Follow, update_of as subagent_update};
 pub(crate) use runtime::{Instance, Instances, runs_goals};
-pub(crate) use profile::{BROWSER_COMMAND, browser_line};
 
 /// `antigravitySteersWithPrompt`: from this release agy reads a prompt sent mid-turn as a steer.
 const FIRST_STEERED: &str = "1.5.0";
 
 pub(super) fn steers(initialize: &Value) -> bool {
-    static VERSION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?:v|agy_acp_server_)?(\d+\.\d+\.\d+)").expect("regex")
-    });
+    static VERSION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:v|agy_acp_server_)?(\d+\.\d+\.\d+)").expect("regex"));
     let version = initialize["agentInfo"]["version"].as_str();
     version
         .and_then(|version| VERSION.captures(version.trim()))

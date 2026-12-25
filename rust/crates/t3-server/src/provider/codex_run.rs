@@ -207,7 +207,7 @@ impl Run {
 
     async fn open(&mut self) -> Loop {
         let engine = self.providers.engine().clone();
-        let writer = Writer::new(engine.clone(), self.started.streaming);
+        let writer = Writer::new(engine.clone(), &self.started);
         // The opening turn ends its thread's startup phase.
         {
             let mut phase = lock(&self.session.phase);

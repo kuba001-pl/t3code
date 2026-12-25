@@ -262,7 +262,8 @@ impl Wake {
             .iter()
             .flat_map(super::claude_subagents::settled_tool_uses)
             .collect();
-        let has = |ids: &HashSet<String>, id: &Value| id.as_str().is_some_and(|id| ids.contains(id));
+        let has =
+            |ids: &HashSet<String>, id: &Value| id.as_str().is_some_and(|id| ids.contains(id));
         let kept = retired.into_iter().filter(|frame| {
             frame["type"] == "system"
                 && frame["subtype"] == "task_started"
@@ -303,7 +304,9 @@ impl Wake {
         held.retain(|frame| {
             !is_settled(&frame["parent_tool_use_id"])
                 && !(frame["type"] == "system"
-                    && frame["task_id"].as_str().is_some_and(|id| tasks.contains(id)))
+                    && frame["task_id"]
+                        .as_str()
+                        .is_some_and(|id| tasks.contains(id)))
         });
         if held.len() != before {
             self.reframed(held, &tasks);

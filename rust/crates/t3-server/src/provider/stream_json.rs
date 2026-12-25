@@ -143,13 +143,10 @@ impl StreamJsonClient {
             };
             agent_scope::wrap(&agent, binary, args, env).await
         };
-        let started = claude_process::spawn(
-            &launch.command,
-            &launch.args,
-            cwd,
-            launch.unit,
-            |command| prepare(command, env),
-        );
+        let started =
+            claude_process::spawn(&launch.command, &launch.args, cwd, launch.unit, |command| {
+                prepare(command, env)
+            });
         let (child, tree) = started.await.map_err(StreamError::Spawn)?;
         Self::read(child, tree)
     }

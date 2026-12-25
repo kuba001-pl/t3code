@@ -784,12 +784,18 @@ pub(crate) async fn start_turn(
 ) -> Result<(), ProviderError> {
     let instance_id = start.instance_id().to_owned();
     let model = start.model().to_owned();
-    let session = open_session(providers, &start.thread_id, &instance_id, &start.cwd, &model)
-        .await
-        .map_err(|error| {
-            let id = super::session_id_for("codex", &instance_id, "");
-            super::open_failure("codex", &id, error)
-        })?;
+    let session = open_session(
+        providers,
+        &start.thread_id,
+        &instance_id,
+        &start.cwd,
+        &model,
+    )
+    .await
+    .map_err(|error| {
+        let id = super::session_id_for("codex", &instance_id, "");
+        super::open_failure("codex", &id, error)
+    })?;
     let client = session.client();
     let compaction = background_compaction(providers);
     let models = cached_models(providers, &instance_id);

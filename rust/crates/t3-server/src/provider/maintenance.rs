@@ -1558,8 +1558,7 @@ fn latest_versions() -> &'static Mutex<LatestVersions> {
 
 /// One lookup per key at a time, so concurrent snapshots share an answer.
 fn key_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-        OnceLock::new();
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     lock(LOCKS.get_or_init(Mutex::default))
         .entry(key.to_owned())
         .or_default()

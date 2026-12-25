@@ -225,7 +225,11 @@ impl Providers {
         let read = move |connection: &rusqlite::Connection| {
             let records = Records::load(connection, &thread_id)?;
             let cut = records.cut_turns(ordinal, &provider_thread);
-            let native = |turn: &Value| turn["nativeTurnRef"]["nativeId"].as_str().map(str::to_owned);
+            let native = |turn: &Value| {
+                turn["nativeTurnRef"]["nativeId"]
+                    .as_str()
+                    .map(str::to_owned)
+            };
             Ok(cut.iter().filter_map(|(_, turn)| native(turn)).collect())
         };
         Ok(self.engine.read(read).await?)
@@ -283,7 +287,8 @@ impl Providers {
             let updated = str_field(handoff, "updatedAt").and_then(crate::time::parse_iso);
             let delivery = &handoff["delivery"];
             if delivery["status"] != "inline"
-                || delivery["nativeThreadId"] != start.provider_thread["nativeThreadRef"]["nativeId"]
+                || delivery["nativeThreadId"]
+                    != start.provider_thread["nativeThreadRef"]["nativeId"]
                 || !(owner.is_some() || started.is_some() && updated >= started)
             {
                 continue;

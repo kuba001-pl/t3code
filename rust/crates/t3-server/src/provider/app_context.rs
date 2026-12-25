@@ -74,7 +74,9 @@ impl Ledger {
         if is_command || notes.is_empty() {
             return None;
         }
-        let texts = notes.iter().map(|note| (note.key.clone(), note.text.clone()));
+        let texts = notes
+            .iter()
+            .map(|note| (note.key.clone(), note.text.clone()));
         held.extend(texts);
         self.offers += 1;
         self.offered = Some((self.offers, held));

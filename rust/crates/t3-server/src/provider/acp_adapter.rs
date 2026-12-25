@@ -19,8 +19,8 @@ use super::acp_flavor::FlavorKind;
 use super::acp_permission::{self, Disposition};
 use super::acp_subagents::{self, Subagents};
 use super::acp_tools::{self, Pace, ToolState};
-use super::antigravity;
 use super::acp_updates::{COMPACTION_PREFIX, PlanContent, SessionWork};
+use super::antigravity;
 use super::failure::Failure;
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
@@ -114,19 +114,14 @@ pub struct PendingRequest {
 #[derive(Clone)]
 pub enum PendingKind {
     /// `execute`: the approval is for running a command.
-    Approval {
-        options: Vec<Value>,
-        execute: bool,
-    },
+    Approval { options: Vec<Value>, execute: bool },
     Question {
         form: Form,
         /// Antigravity's own shape of the form.
         asked: Option<antigravity::AskForm>,
     },
     /// A question Antigravity asks as a permission request.
-    Choice {
-        params: Value,
-    },
+    Choice { params: Value },
 }
 
 /// A model request the agent tries again.
@@ -1110,11 +1105,20 @@ impl AcpTurn {
 
     /// Whether an Antigravity permission request shows a card: a question, or an approval.
     pub(super) fn needs_answer(&self, params: &Value) -> bool {
-        let tracked = self.tool(params["toolCall"]["toolCallId"].as_str().unwrap_or_default());
+        let tracked = self.tool(
+            params["toolCall"]["toolCallId"]
+                .as_str()
+                .unwrap_or_default(),
+        );
         let params = acp_permission::with_tracked_call(params, tracked);
         let options = params["options"].as_array().cloned().unwrap_or_default();
         antigravity::question(&params).is_some()
-            || !self.allows(&params, tracked, params["toolCall"]["kind"].as_str(), &options)
+            || !self.allows(
+                &params,
+                tracked,
+                params["toolCall"]["kind"].as_str(),
+                &options,
+            )
     }
 
     /// `elicitation/create` in form mode; `None` declines a form that cannot be asked.
@@ -1148,14 +1152,22 @@ impl AcpTurn {
         transport_id: Value,
         params: &Value,
     ) -> Option<(PendingRequest, Vec<Event>)> {
-        let call = params["toolCall"]["toolCallId"].as_str().unwrap_or_default();
+        let call = params["toolCall"]["toolCallId"]
+            .as_str()
+            .unwrap_or_default();
         let params = acp_permission::with_tracked_call(params, self.tool(call));
         let question = antigravity::question(&params)?;
         let session = params["sessionId"].as_str().unwrap_or_default();
         let native_item_id = format!("{session}:question:{call}");
         let call = call.to_owned();
         let kind = PendingKind::Choice { params };
-        Some(self.ask(transport_id, &native_item_id, &call, json!([question]), kind))
+        Some(self.ask(
+            transport_id,
+            &native_item_id,
+            &call,
+            json!([question]),
+            kind,
+        ))
     }
 
     /// `beginUserInputRequest`.
@@ -1534,9 +1546,7 @@ fn request_failure(kind: FlavorKind, code: i64, message: &str) -> Value {
         | FlavorKind::Generic
         | FlavorKind::Claude
         | FlavorKind::Devin
-        | FlavorKind::Copilot => {
-            provider_failure(message, Some(code.to_string()))
-        }
+        | FlavorKind::Copilot => provider_failure(message, Some(code.to_string())),
         FlavorKind::Fx | FlavorKind::Antigravity if code == -32000 => {
             provider_failure(super::failure::SIGN_IN, None)
         }
@@ -1550,9 +1560,7 @@ pub fn unfinished_message(stop_reason: Option<&str>) -> Option<&'static str> {
         "refusal" => Some(
             "The agent refused this request. The agent's next turn won't include this message or its reply.",
         ),
-        "max_tokens" => {
-            Some("The agent stopped because its reply reached the output token limit.")
-        }
+        "max_tokens" => Some("The agent stopped because its reply reached the output token limit."),
         "max_turn_requests" => {
             Some("The agent stopped because it reached its request limit for this turn.")
         }

@@ -729,7 +729,10 @@ mod tests {
             legacy_family(&listed, "gemini-3.8-flash-high"),
             Some("gemini-3.8-flash")
         );
-        assert_eq!(legacy_family(&listed, "gemini-3.8-flash"), Some("gemini-3.8"));
+        assert_eq!(
+            legacy_family(&listed, "gemini-3.8-flash"),
+            Some("gemini-3.8")
+        );
         assert_eq!(legacy_family(&listed, "gemini-40"), None);
     }
 }

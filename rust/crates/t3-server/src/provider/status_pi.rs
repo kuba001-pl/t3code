@@ -272,8 +272,9 @@ fn discovery_client(
     .build();
     let mut env = env.to_vec();
     env.extend(built.env);
-    let (client, _events) = PiClient::spawn(binary, &built.args, cwd, &env, &built.env_remove, None)
-        .map_err(|error| error.to_string())?;
+    let (client, _events) =
+        PiClient::spawn(binary, &built.args, cwd, &env, &built.env_remove, None)
+            .map_err(|error| error.to_string())?;
     Ok(client)
 }
 
@@ -289,9 +290,7 @@ pub(super) async fn scan(instance: &Value, cwd: &Path) -> Option<(Vec<Value>, Ve
     let env = probe_env(instance);
     let limit = probe_limit(&env, "PI", DISCOVERY_TIMEOUT);
     let client = discovery_client(binary, &arguments, &env, cwd, false).ok()?;
-    let commands = client
-        .request(json!({"type": "get_commands"}), limit)
-        .await;
+    let commands = client.request(json!({"type": "get_commands"}), limit).await;
     client.terminate().await;
     Some(discovered_commands(Some(&commands.ok()?)))
 }

@@ -39,7 +39,9 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(1_800);
 /// `resolveProviderProbeTimeoutMs`: the instance's `T3CODE_<PROVIDER>_PROBE_TIMEOUT_MS`, which can
 /// only extend a deadline.
 pub(super) fn probe_timeout(default: Duration, chosen: Option<&str>) -> Duration {
-    let chosen: f64 = chosen.and_then(|text| text.trim().parse().ok()).unwrap_or_default();
+    let chosen: f64 = chosen
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or_default();
     let is_longer = chosen > default.as_millis() as f64 && chosen <= f64::from(i32::MAX);
     if chosen.fract() == 0.0 && is_longer {
         Duration::from_millis(chosen as u64)
@@ -49,11 +51,7 @@ pub(super) fn probe_timeout(default: Duration, chosen: Option<&str>) -> Duration
 }
 
 /// [`probe_timeout`] with what the instance's environment, or else the server's, sets.
-pub(super) fn probe_limit(
-    env: &[(String, String)],
-    provider: &str,
-    default: Duration,
-) -> Duration {
+pub(super) fn probe_limit(env: &[(String, String)], provider: &str, default: Duration) -> Duration {
     let name = format!("T3CODE_{provider}_PROBE_TIMEOUT_MS");
     let chosen = env
         .iter()

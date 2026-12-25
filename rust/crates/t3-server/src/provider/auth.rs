@@ -575,7 +575,9 @@ pub(crate) async fn handle(
                     "This provider does not accept this sign-in interaction.",
                 )),
                 Controller::Antigravity(instance) => {
-                    instance.sign_in.respond(owner, flow_id, interaction, response)
+                    instance
+                        .sign_in
+                        .respond(owner, flow_id, interaction, response)
                 }
             }
             .map_err(wire)
@@ -652,8 +654,10 @@ pub(crate) async fn try_handle_prompt_command(
     sent_by_person: bool,
 ) -> Result<bool, SetupError> {
     let is_logout_prompt = |controller: &Controller| {
-        matches!(controller, Controller::Cursor(_) | Controller::Antigravity(_))
-            && !has_attachments
+        matches!(
+            controller,
+            Controller::Cursor(_) | Controller::Antigravity(_)
+        ) && !has_attachments
             && crate::orchestration::title_prompt::js_trim(text) == "/logout"
     };
     let Lookup::Controller(found) = lookup(providers, instance_id) else {

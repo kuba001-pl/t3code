@@ -121,11 +121,7 @@ fn update(task_id: &str, subagent: &Subagent, status: &'static str) -> SubagentU
 impl AcpTurn {
     /// Gives the turn the agent's records and the idle subagents of the turns before it, which it
     /// may find at work again.
-    pub(super) fn follow_children(
-        &mut self,
-        profile: PathBuf,
-        idle: IndexMap<String, Subagent>,
-    ) {
+    pub(super) fn follow_children(&mut self, profile: PathBuf, idle: IndexMap<String, Subagent>) {
         self.subagents.profile = Some(profile);
         self.subagents.idle = idle;
     }
@@ -163,7 +159,10 @@ impl AcpTurn {
     }
 
     pub(super) fn next_child_read(&self) -> Option<Instant> {
-        self.subagents.all().filter_map(|child| child.follow.next).min()
+        self.subagents
+            .all()
+            .filter_map(|child| child.follow.next)
+            .min()
     }
 
     fn transcript(
@@ -174,7 +173,10 @@ impl AcpTurn {
     ) -> transcript::Transcript {
         let batch = |subagent: &Subagent| Batch {
             title: subagent.task["title"].as_str().map(str::to_owned),
-            prompt: subagent.task["prompt"].as_str().unwrap_or_default().to_owned(),
+            prompt: subagent.task["prompt"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
         };
         let Some(profile) = &self.subagents.profile else {
             return transcript::Transcript::default();
@@ -205,12 +207,7 @@ impl AcpTurn {
 
     /// `drainSubagentTranscript`: what the child wrote since the last read, and whether that was
     /// anything.
-    fn drain(
-        &self,
-        task_id: &str,
-        subagent: &mut Subagent,
-        finalize: bool,
-    ) -> (Vec<Event>, bool) {
+    fn drain(&self, task_id: &str, subagent: &mut Subagent, finalize: bool) -> (Vec<Event>, bool) {
         let read = self.transcript(task_id, subagent, finalize);
         let mut events = Vec::new();
         if let Some(model) = read.model
@@ -315,7 +312,14 @@ impl AcpTurn {
             Kind::Assistant(text) => {
                 subagent.messages.insert(native_id.clone(), text.clone());
                 subagent.latest_text.clone_from(text);
-                return self.child_message_at(subagent, &native_id, "assistant", text, ordinal, &at);
+                return self.child_message_at(
+                    subagent,
+                    &native_id,
+                    "assistant",
+                    text,
+                    ordinal,
+                    &at,
+                );
             }
             Kind::User(text) => {
                 return self.child_message_at(subagent, &native_id, "user", text, ordinal, &at);
@@ -374,8 +378,7 @@ impl AcpTurn {
             if matches!(status, "idle" | "completed") && !subagent.follow.replied() {
                 subagent.follow.trailing = true;
                 subagent.follow.step = 0;
-                subagent.follow.next =
-                    Some(Instant::now() + Duration::from_millis(TRAILING_MS[0]));
+                subagent.follow.next = Some(Instant::now() + Duration::from_millis(TRAILING_MS[0]));
             }
         } else {
             subagent.follow.start();
@@ -399,7 +402,9 @@ impl AcpTurn {
             due.sort();
             due
         };
-        let own = due(&self.subagents.by_task).into_iter().map(|id| (id, true));
+        let own = due(&self.subagents.by_task)
+            .into_iter()
+            .map(|id| (id, true));
         let idle = due(&self.subagents.idle).into_iter().map(|id| (id, false));
         let mut events = Vec::new();
         let mut moved = false;
@@ -526,7 +531,9 @@ impl AcpTurn {
             child.follow.last_is_reply.clear();
             child.follow.execution.clear();
             if let Some(session) = &child.child_session_id {
-                self.subagents.by_session.insert(session.clone(), id.clone());
+                self.subagents
+                    .by_session
+                    .insert(session.clone(), id.clone());
             }
             self.subagents.by_task.insert(id.clone(), child);
             events.extend(self.set_child_status(&id, "running"));
@@ -547,7 +554,11 @@ impl AcpTurn {
 
     /// The turn ends: children still at work go on in the agent as idle ones, or end with it.
     pub(super) fn settle_children(&mut self, status: &'static str) -> Vec<Event> {
-        let status = if status == "completed" { "idle" } else { status };
+        let status = if status == "completed" {
+            "idle"
+        } else {
+            status
+        };
         let children = self.subagents.by_task.iter();
         let mut open: Vec<String> = children
             .filter(|(_, child)| at_work(child))

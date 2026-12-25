@@ -113,9 +113,8 @@ impl Workspaces {
             || (provider["installed"] != true && provider["status"] == "error");
         let mut held = lock(&self.held);
         let snapshots = held.entry(instance_id.to_owned()).or_default();
-        snapshots.retain(|held| {
-            !is_unusable && !seen.iter().any(|seen| seen["cwd"] == held["cwd"])
-        });
+        snapshots
+            .retain(|held| !is_unusable && !seen.iter().any(|seen| seen["cwd"] == held["cwd"]));
         snapshots.extend(seen.iter().cloned());
         if !is_unusable {
             let excess = snapshots.len().saturating_sub(MAX_PER_PROVIDER);
@@ -516,10 +515,7 @@ impl OnDemand {
 
 /// `server.refreshProviders`: what the client asked to have checked again, and the providers
 /// it wants back. Fails with a `ProviderSetupError` when a model list cannot be read again.
-pub async fn refresh_providers(
-    state: &SharedState,
-    payload: &Value,
-) -> Result<Vec<Value>, Value> {
+pub async fn refresh_providers(state: &SharedState, payload: &Value) -> Result<Vec<Value>, Value> {
     let registry = &state.orchestrator.providers;
     let status = &registry.status;
     if payload["modelCatalogOnly"] == true {
@@ -537,7 +533,10 @@ pub async fn refresh_providers(
         }
     };
     if payload["limitsOnly"] == true {
-        tokio::join!(sources, status.refresh_limits(instance_id, payload["fresh"] == true));
+        tokio::join!(
+            sources,
+            status.refresh_limits(instance_id, payload["fresh"] == true)
+        );
         return Ok(Vec::new());
     }
     if payload["refreshModels"] == true {

@@ -1226,7 +1226,7 @@ async fn run_turn(
     held: Vec<(String, Value)>,
 ) {
     let engine = providers.engine().clone();
-    let writer = Writer::new(engine.clone(), started.streaming);
+    let writer = Writer::new(engine.clone(), &started);
     let mut inbound = session.inbound.lock().await;
     let stopped = super::settled_by_command(&engine, &started.run_id);
     tokio::pin!(stopped);
@@ -1310,6 +1310,7 @@ async fn run_turn(
     let failure_rows = std::mem::take(&mut turn.failure_rows);
     let is_broken = broken.is_some();
     let mut terminal = Vec::new();
+    let settled = stop_seen || run_settled(&engine, &started.run_id).await;
     if let Some(rows) = broken {
         fail_host(
             &providers,
@@ -1318,7 +1319,7 @@ async fn run_turn(
             &mut turn,
             finished.status,
             finished.detail.as_deref(),
-            Some((&writer, rows)),
+            Some((&writer, rows, settled)),
         )
         .await;
     } else {
@@ -1326,7 +1327,7 @@ async fn run_turn(
     }
     terminal.extend(failure_rows);
     started.provider_thread = turn.shared.thread.clone();
-    if stop_seen || run_settled(&engine, &started.run_id).await {
+    if settled || run_settled(&engine, &started.run_id).await {
         writer.finish(terminal, Vec::new()).await;
     } else {
         terminal = finalize(&engine, &started, finished.status, terminal).await;
@@ -1354,7 +1355,7 @@ async fn fail_host(
     turn: &mut MuseTurn,
     status: &str,
     detail: Option<&str>,
-    rows: Option<(&Writer, Vec<Event>)>,
+    rows: Option<(&Writer, Vec<Event>, bool)>,
 ) {
     let engine = providers.engine();
     let stopped = status == "interrupted";
@@ -1363,7 +1364,11 @@ async fn fail_host(
     let released =
         super::released_work(engine, threads.clone(), provider_session_id, !stopped).await;
     record(providers, vec![session.status_event("error", detail)]).await;
-    if let Some((writer, rows)) = rows {
+    if let Some((writer, mut rows, settled)) = rows {
+        // A run a command settled keeps the idle thread that command left.
+        if settled {
+            rows.retain(|event| event.kind != "provider-thread.updated");
+        }
         writer.emit(rows);
         writer.flush().await;
     }

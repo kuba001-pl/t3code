@@ -1647,10 +1647,15 @@ async fn open_session(
     }
     env.push(("CLAUDE_AGENT_SDK_VERSION".into(), AGENT_SDK_VERSION.into()));
     env.push(("CLAUDE_CODE_SDK_READS_SESSION_STATE".into(), "1".into()));
-    let (client, inbound) =
-        StreamJsonClient::open(&base.binary, &args, &PathBuf::from(&start.cwd), &env, Some(&start.thread_id))
-            .await
-            .map_err(|error| failed(error.to_string()))?;
+    let (client, inbound) = StreamJsonClient::open(
+        &base.binary,
+        &args,
+        &PathBuf::from(&start.cwd),
+        &env,
+        Some(&start.thread_id),
+    )
+    .await
+    .map_err(|error| failed(error.to_string()))?;
     let has = |capability: &str| {
         prepared
             .as_ref()
@@ -3048,7 +3053,7 @@ async fn run_turn(
     generation: u64,
 ) {
     let engine = providers.engine().clone();
-    let writer = Writer::new(engine.clone(), started.streaming);
+    let writer = Writer::new(engine.clone(), &started);
     let client = session.client.clone();
     // The turn counter already moved, so a reader that has not started waiting yet stops too.
     session.turn_wanted.notify_waiters();

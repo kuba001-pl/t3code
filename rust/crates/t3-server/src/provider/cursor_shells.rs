@@ -51,7 +51,8 @@ impl Shells {
         self.running
             .iter()
             .map(|shell| {
-                let mut task = json!({"taskId": shell.id, "kind": "command", "command": shell.command});
+                let mut task =
+                    json!({"taskId": shell.id, "kind": "command", "command": shell.command});
                 let description = shell.command.trim();
                 if !description.is_empty() {
                     task["description"] = json!(description);
