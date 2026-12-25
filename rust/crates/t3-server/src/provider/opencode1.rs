@@ -174,6 +174,13 @@ impl Sessions {
         self.by_id.lock().await.keys().cloned().collect()
     }
 
+    /// `hasPendingBackgroundWork`; `None` when there is no such session.
+    pub async fn has_background_work(&self, provider_session_id: &str) -> Option<bool> {
+        let session = self.by_id.lock().await.get(provider_session_id).cloned()?;
+        let works = lock(&session.state).has_background_work();
+        Some(works)
+    }
+
     pub async fn is_live(&self, provider_session_id: &str) -> bool {
         self.by_id.lock().await.contains_key(provider_session_id)
     }

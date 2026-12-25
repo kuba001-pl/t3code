@@ -131,6 +131,7 @@ struct Delivered {
 /// An execution OpenCode started on its own, held until T3 starts a run for it.
 struct Wake {
     message_id: String,
+    held: super::continuations::Held,
     events: Vec<Value>,
     running: bool,
     after: Option<String>,
@@ -250,7 +251,7 @@ pub(super) struct Graph {
     /// Session records go out ahead of the events of the same step, as Node persists them.
     first: Vec<(u64, Event)>,
     out: Vec<(u64, Event)>,
-    offers: Vec<(u64, Value)>,
+    offers: Vec<(u64, super::continuations::Offer)>,
     replaying: Option<WakeMarks>,
 }
 
@@ -418,6 +419,15 @@ impl Graph {
             .iter()
             .filter_map(|session| self.node(session))
             .any(|node| self.owes_work(node))
+    }
+
+    /// Whether a session of this T3 thread runs background work.
+    pub(super) fn thread_has_background(&self, thread_id: &str) -> bool {
+        self.nodes.iter().any(|node| {
+            node.app_thread_id == thread_id
+                && node.subagent.is_none()
+                && self.has_background(&node.session_id)
+        })
     }
 
     /// `hasPendingBackgroundWork` for the whole provider session.
@@ -1354,7 +1364,7 @@ impl Graph {
         let _announced: Vec<_> = self
             .offers
             .iter()
-            .filter_map(|(_, command)| command["threadId"].as_str())
+            .filter_map(|(_, offer)| offer.command["threadId"].as_str())
             .map(|thread| providers.continuations.announce(thread))
             .collect();
         let mut events = std::mem::take(&mut self.first);
@@ -1370,11 +1380,11 @@ impl Graph {
             batch.push(event);
         }
         self.emit_batch(providers, current, batch).await;
-        for (root, command) in std::mem::take(&mut self.offers) {
+        for (root, offer) in std::mem::take(&mut self.offers) {
             if let Some(root) = self.roots.get(&root) {
                 root.flush().await;
             }
-            providers.continuations.offer(command);
+            providers.continuations.offer(offer);
         }
     }
 
@@ -2045,8 +2055,10 @@ impl Graph {
             ids::enc(&thread_id),
             ids::uuid()
         );
+        let held = super::continuations::Held::default();
         node.wakes.push(Wake {
             message_id: message_id.clone(),
+            held,
             events: Vec::new(),
             running: true,
             after,
@@ -2072,7 +2084,9 @@ impl Graph {
             "creationSource": "provider",
         });
         let root = node.root.unwrap_or_default();
-        self.offers.push((root, command));
+        if let Some(wake) = node.wakes.last() {
+            self.offers.push((root, wake.held.offer(command)));
+        }
     }
 
     /// `onReport`: what OpenCode tells its agent about background work that ended.

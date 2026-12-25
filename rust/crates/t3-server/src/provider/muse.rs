@@ -157,6 +157,17 @@ pub struct Sessions {
 }
 
 impl Sessions {
+    /// The sessions with a running child or a held turn (`hasPendingBackgroundWork`).
+    pub async fn busy_ids(&self) -> Vec<String> {
+        self.by_session
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, session)| session.busy.load(Ordering::SeqCst))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     async fn get(&self, provider_session_id: &str) -> Option<Arc<MuseSession>> {
         self.by_session
             .lock()
@@ -824,7 +835,7 @@ pub(crate) async fn start_turn(
     let held = previous
         .as_mut()
         .filter(|_| !compact)
-        .and_then(|turn| turn.shared.wake.take());
+        .and_then(|turn| turn.shared.take_wake());
     let native_id = held
         .as_ref()
         .filter(|_| continuation)
@@ -1404,8 +1415,8 @@ async fn listen_idle(providers: &Arc<Providers>, session: &Arc<MuseSession>, mut
     let mut inbound = session.inbound.lock().await;
     *lock(&session.idle_commands) = Some(commands_tx);
     let failure = loop {
-        if let Some(command) = turn.shared.offer.take() {
-            providers.continuations.offer(command);
+        if let Some(offer) = turn.shared.offer.take() {
+            providers.continuations.offer(offer);
         }
         session.busy.store(turn.shared.busy(), Ordering::SeqCst);
         tokio::select! {
@@ -1453,7 +1464,7 @@ async fn listen_idle(providers: &Arc<Providers>, session: &Arc<MuseSession>, mut
         return;
     }
     // `failHost` without a turn: the next one starts another host for this session.
-    turn.shared.wake = None;
+    turn.shared.take_wake();
     let mut events = vec![session.status_event("error", Some(&failure))];
     // A run whose work has all ended stopped hearing its provider.
     if turn.shared.busy() {
@@ -1753,14 +1764,14 @@ fn handle(
         return Ok(());
     }
     let turn_id = str_field(params, "turnId");
-    let held = |turn: &MuseTurn| turn.shared.wake.as_ref().map(|wake| wake.native_id.clone());
+    let held = |turn: &MuseTurn| turn.shared.wake().map(|wake| wake.native_id.clone());
     if method == "turn/started"
         && let Some(turn_id) = turn_id
         && (turn.ended || turn_id != turn.native_id)
         && held(turn).as_deref() != Some(turn_id)
     {
         if turn.ended {
-            if turn.shared.wake.is_none() {
+            if turn.shared.wake().is_none() {
                 turn.hold_wake(turn_id);
             }
         } else if !turn.compact {
@@ -1770,7 +1781,7 @@ fn handle(
     // Muse compacts the latest run, which can be the held wake; its compaction item ends this turn.
     let compaction =
         !turn.ended && turn.compact && item.is_some_and(|item| item["kind"] == "compaction");
-    if !compaction && let Some(wake) = turn.shared.wake.as_mut() {
+    if !compaction && let Some(wake) = turn.shared.wake_mut() {
         let event_turn = turn_id.or_else(|| item.and_then(|item| str_field(item, "turnId")));
         if event_turn == Some(wake.native_id.as_str()) {
             wake.events.push((method.to_owned(), params.clone()));

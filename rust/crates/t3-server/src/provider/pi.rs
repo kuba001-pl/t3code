@@ -212,6 +212,17 @@ pub struct Sessions {
 }
 
 impl Sessions {
+    /// The sessions with work that outlives its turn (`hasPendingBackgroundWork`).
+    pub async fn busy_ids(&self) -> Vec<String> {
+        self.by_session
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, session)| session.working.load(Ordering::SeqCst))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     pub async fn respond(
         &self,
         provider_session_id: &str,

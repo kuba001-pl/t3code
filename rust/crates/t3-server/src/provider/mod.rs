@@ -96,6 +96,7 @@ pub(crate) mod continuations;
 pub mod cursor;
 pub mod cursor_adapter;
 mod cursor_auth;
+mod cursor_shells;
 mod cursor_skills;
 mod cursor_subagents;
 pub mod cursor_worker;
@@ -1703,7 +1704,10 @@ impl Providers {
         if let Some(codex) = self.codex.find(session).await {
             return codex.has_pending_work(native);
         }
-        self.claude.has_background_work(session).await
+        if let Some(works) = self.opencode.works_in(session, native).await {
+            return works;
+        }
+        self.runs_background_work(session).await
     }
 
     /// `loadProviderThread` after a failed resume: a fresh native session takes over the thread.
@@ -3167,6 +3171,7 @@ impl Providers {
         provider_turn_id: &str,
     ) -> Result<(), ProviderError> {
         let deadline = tokio::time::Instant::now() + STOP_CONFIRM_TIMEOUT;
+        self.cursor.stop_shells(provider_session_id).await;
         self.interrupt(provider_session_id, provider_thread_id, provider_turn_id)
             .await?;
         if !self
@@ -3371,10 +3376,14 @@ impl Providers {
             .lock()
             .await
             .iter()
-            .filter(|(_, session)| lock(&session.active).is_some())
+            .filter(|(_, session)| lock(&session.active).is_some() || session.works_on())
             .map(|(id, _)| id.clone())
             .collect();
         busy.extend(self.claude.busy_ids(thread_id).await);
+        busy.extend(self.opencode.busy_ids(thread_id).await);
+        busy.extend(self.cursor.busy_ids().await);
+        busy.extend(self.muse.busy_ids().await);
+        busy.extend(self.pi.busy_ids().await);
         busy.extend(self.codex.busy_ids(&self.engine, thread_id).await);
         busy
     }
@@ -3387,7 +3396,15 @@ impl Providers {
                 .lock()
                 .await
                 .get(provider_session_id)
-                .is_some_and(|session| lock(&session.active).is_some())
+                .is_some_and(|session| lock(&session.active).is_some() || session.works_on())
+            || self.runs_other_work(provider_session_id).await
+    }
+
+    async fn runs_other_work(&self, provider_session_id: &str) -> bool {
+        let id = provider_session_id.to_owned();
+        self.cursor.busy_ids().await.contains(&id)
+            || self.muse.busy_ids().await.contains(&id)
+            || self.pi.busy_ids().await.contains(&id)
     }
 
     /// `providerTurnControl.interruptAndAwaitTerminal`: cancels the turn and returns once its
@@ -3564,6 +3581,15 @@ impl Providers {
             None if let Some(matched) = self
                 .opencode
                 .await_background_tasks(&session, thread_id, task_ids, awaited, needs_user_action)
+                .await =>
+            {
+                let (tx, answer) = tokio::sync::oneshot::channel();
+                let _ = tx.send((matched, None));
+                answer
+            }
+            None if let Some(matched) = self
+                .cursor
+                .await_background_tasks(self, &session, task_ids, awaited, needs_user_action)
                 .await =>
             {
                 let (tx, answer) = tokio::sync::oneshot::channel();

@@ -26,7 +26,7 @@ use crate::time::now_iso;
 
 /// How long an interrupted run gets to report its end before the turn is ended for it.
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
-const WORKER_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const WORKER_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 const T3_MCP_SERVER: &str = "t3-code";
 /// `CURSOR_AGENT_SETTING_SOURCES`.
 const SETTING_SOURCES: [&str; 5] = ["project", "user", "team", "mdm", "plugins"];
@@ -130,7 +130,7 @@ struct Interrupted {
 }
 
 /// One open Cursor agent in the worker (`CursorLiveAgent` with the process runner's session).
-struct LiveAgent {
+pub(super) struct LiveAgent {
     worker: Arc<Worker>,
     session_id: u64,
     agent_id: String,
@@ -147,24 +147,34 @@ impl LiveAgent {
         frame["sessionId"] = json!(self.session_id);
         self.worker.request(frame, method).await
     }
+
+    pub(super) async fn stop_shell(&self, id: &str) {
+        let frame = json!({"type": "stopBackgroundShell", "shellId": id});
+        let _ = self.request(frame, "shell.stop").await;
+    }
 }
 
-enum Command {
+pub(super) enum Command {
     Interrupt,
+    /// The background shells changed.
+    Shells,
     Steer {
         text: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
 }
 
-struct ActiveTurn {
+pub(super) struct ActiveTurn {
     provider_turn_id: String,
-    commands: mpsc::UnboundedSender<Command>,
+    pub(super) run_id: String,
+    pub(super) commands: mpsc::UnboundedSender<Command>,
+    /// Cursor reported the turn's end, though the run may still settle.
+    pub(super) ended: AtomicBool,
 }
 
 pub struct CursorSession {
-    thread_id: String,
-    instance_id: String,
+    pub(super) thread_id: String,
+    pub(super) instance_id: String,
     provider_session_id: String,
     payload: Mutex<Value>,
     live: Mutex<Option<Arc<LiveAgent>>>,
@@ -175,10 +185,11 @@ pub struct CursorSession {
     resumed: Mutex<Option<String>>,
     blocked: Mutex<BTreeSet<String>>,
     startup_phase: Mutex<Option<String>>,
-    active: Mutex<Option<Arc<ActiveTurn>>>,
+    pub(super) active: Mutex<Option<Arc<ActiveTurn>>>,
+    pub(super) shells: Mutex<super::cursor_shells::Shells>,
     turns: AtomicU64,
     mcp: Mutex<Option<McpLease>>,
-    gone: AtomicBool,
+    pub(super) gone: AtomicBool,
 }
 
 #[derive(Default)]
@@ -188,7 +199,7 @@ pub struct Sessions {
 }
 
 impl Sessions {
-    async fn get(&self, provider_session_id: &str) -> Option<Arc<CursorSession>> {
+    pub(super) async fn get(&self, provider_session_id: &str) -> Option<Arc<CursorSession>> {
         self.by_session
             .lock()
             .await
@@ -198,6 +209,17 @@ impl Sessions {
 
     pub async fn live_ids(&self) -> Vec<String> {
         self.by_session.lock().await.keys().cloned().collect()
+    }
+
+    /// The sessions with shells left running (`hasPendingBackgroundWork`).
+    pub async fn busy_ids(&self) -> Vec<String> {
+        self.by_session
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, session)| session.runs_shells())
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     pub async fn interrupt(&self, provider_session_id: &str, provider_turn_id: &str) -> bool {
@@ -303,7 +325,7 @@ impl Sessions {
 }
 
 impl CursorSession {
-    fn live(&self) -> Option<Arc<LiveAgent>> {
+    pub(super) fn live(&self) -> Option<Arc<LiveAgent>> {
         lock(&self.live).clone()
     }
 
@@ -312,6 +334,7 @@ impl CursorSession {
         self.gone.store(true, Ordering::SeqCst);
         let live = lock(&self.live).take();
         if let Some(live) = live {
+            self.end_shells(&live).await;
             close_agent(pool, &live).await;
         }
         lock(&self.mcp).take();
@@ -763,6 +786,12 @@ async fn open_agent(
     match opened {
         Ok(live) => {
             *lock(&session.live) = Some(live.clone());
+            super::cursor_shells::follow(
+                Arc::downgrade(providers),
+                Arc::downgrade(session),
+                live.clone(),
+                live.worker.listen_shells(live.session_id),
+            );
             Ok(live)
         }
         Err(error) => {
@@ -958,6 +987,7 @@ fn new_session(start: &RunStartContext, provider_session_id: &str) -> Arc<Cursor
         blocked: Mutex::new(BTreeSet::new()),
         startup_phase: Mutex::new(None),
         active: Mutex::new(None),
+        shells: Mutex::default(),
         turns: AtomicU64::new(0),
         mcp: Mutex::new(None),
         gone: AtomicBool::new(false),
@@ -1236,6 +1266,7 @@ pub(crate) async fn start_turn(
             options["mcpServers"] = Value::Object(turn_servers);
         }
         let native = matches!(resume, Some(Resume::Native(_)));
+        session.shells_belong_to(run_id);
         match send(&agent, &prepared.message, options, compacted, native).await {
             Ok(run) => break Ok((run, prepared, tools, compacted)),
             Err(error) => {
@@ -1325,12 +1356,14 @@ pub(crate) async fn start_turn(
     let (commands_tx, commands_rx) = mpsc::unbounded_channel();
     *lock(&session.active) = Some(Arc::new(ActiveTurn {
         provider_turn_id: turn.provider_turn_id().to_owned(),
+        run_id: run_id.to_owned(),
         commands: commands_tx,
+        ended: AtomicBool::new(false),
     }));
     let mut opening = vec![turn.running_turn_event()];
     opening.push(turn.thread_event(
         json!({"providerSessionId": provider_session_id, "status": "active"}),
-        json!([]),
+        session.pending_shells(),
     ));
     if !notice_servers.is_empty() {
         opening.extend(turn.notice(&blocked_notice(&notice_servers)));
@@ -1366,8 +1399,9 @@ fn schedule_idle_stop(
             {
                 return;
             }
-            // Closing the session would kill a dev server its agent started.
-            if !has_agent_server_for_threads(vec![session.thread_id.clone()]).await {
+            // Closing the session would kill its shells, or a dev server its agent started.
+            if !session.runs_shells()
+                && !has_agent_server_for_threads(vec![session.thread_id.clone()]).await {
                 break;
             }
         }
@@ -1444,12 +1478,20 @@ async fn run_turn(
         };
         tokio::select! {
             item = run.items.recv() => match item {
-                Some(RunItem::Delta(update)) => writer.emit(turn.on_update(&update)),
+                Some(RunItem::Delta(update)) => {
+                    writer.emit(turn.on_update(&update));
+                    if let Some(active) = lock(&session.active).as_ref() {
+                        active.ended.store(turn.turn_ended, Ordering::SeqCst);
+                    }
+                }
                 Some(RunItem::StartupPhase(_)) => {}
                 Some(RunItem::Done(result)) => break result,
                 None => break Err(WorkerFailure::new("run.wait", "Cursor SDK session was closed.")),
             },
             Some(command) = commands.recv() => match command {
+                Command::Shells => {
+                    writer.emit(vec![turn.thread_event(json!({}), session.pending_shells())]);
+                }
                 Command::Interrupt => {
                     if !turn.interrupted {
                         turn.interrupted = true;
@@ -1561,13 +1603,14 @@ async fn run_turn(
         let instance_id = started.instance_id.clone();
         tokio::spawn(async move { status.refresh_usage(&instance_id).await });
     }
+    let (shells, shells_seen) = session.settled_shells();
     let ended = turn.finish(
         status,
         failure,
         context_usage,
         prompt_dropped,
         &run_ordinal,
-        json!([]),
+        shells,
     );
     if turn.summary_completed {
         *lock(&session.told) = Some(Told::forgotten(&turn.agent_id));
@@ -1629,6 +1672,9 @@ async fn run_turn(
         let terminal = finalize(&engine, &started, status, terminal).await;
         writer.finish(terminal, checkpoint_effects(&started)).await;
     }
+    session
+        .shells_outlive_turn(&providers, turn.thread.clone(), shells_seen)
+        .await;
     schedule_idle_stop(providers, session, provider_session_id, generation);
 }
 

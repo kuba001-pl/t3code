@@ -1244,6 +1244,36 @@ impl Sessions {
         self.by_id.lock().await.get(provider_session_id).cloned()
     }
 
+    /// The shared sessions that still run background work of this thread
+    /// (`hasPendingBackgroundWorkForThread`).
+    pub async fn busy_ids(&self, thread_id: &str) -> Vec<String> {
+        let sessions: Vec<(String, Arc<OcSession>)> = {
+            let sessions = self.by_id.lock().await;
+            sessions
+                .iter()
+                .map(|(id, session)| (id.clone(), session.clone()))
+                .collect()
+        };
+        let mut busy = Vec::new();
+        for (id, session) in sessions {
+            if session.graph.lock().await.thread_has_background(thread_id) {
+                busy.push(id);
+            }
+        }
+        busy
+    }
+
+    /// Whether the native session still runs background work; `None` when the provider session
+    /// is not an OpenCode one.
+    pub async fn works_in(&self, provider_session_id: &str, native: Option<&str>) -> Option<bool> {
+        if let Some(works) = self.v1.has_background_work(provider_session_id).await {
+            return Some(works);
+        }
+        let session = self.by_id.lock().await.get(provider_session_id).cloned()?;
+        let graph = session.graph.lock().await;
+        Some(native.is_some_and(|native| graph.has_background(native)))
+    }
+
     pub async fn live_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.by_id.lock().await.keys().cloned().collect();
         ids.extend(self.v1.live_ids().await);
