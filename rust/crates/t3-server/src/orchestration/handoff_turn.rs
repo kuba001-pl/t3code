@@ -143,6 +143,25 @@ impl Records {
             .collect()
     }
 
+    /// Whether a prompt reached the native conversation `native` before (`nativeThreadHasTurns`).
+    /// Attempts from before native ids were recorded count while no newer one was accepted.
+    pub fn has_native_turns(&self, provider_thread: &Value, native: &str) -> bool {
+        let accepted_ids = self.accepted_attempt_ids();
+        let accepted: Vec<Option<&str>> = self
+            .attempts
+            .iter()
+            .filter(|attempt| {
+                attempt["providerThreadId"] == provider_thread["id"]
+                    && str_field(attempt, "id").is_some_and(|id| accepted_ids.contains(id))
+            })
+            .map(|attempt| str_field(attempt, "nativeThreadId"))
+            .collect();
+        accepted.contains(&Some(native))
+            || (!accepted.is_empty()
+                && accepted.iter().all(Option::is_none)
+                && native_id(provider_thread) == Some(native))
+    }
+
     /// The runs and provider turns of the stops before `ordinal` whose request the provider may not
     /// have kept, the latest first. Each counts only if the provider dropped the one after it, since
     /// a session carries a stopped request into its next turn.

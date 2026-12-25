@@ -20,6 +20,7 @@ use super::{
     superseded_events,
 };
 use crate::host::local_servers::has_agent_server_for_threads;
+use crate::orchestration::handoff_turn::Records;
 use crate::orchestration::sink::Event;
 use crate::orchestration::{ids, str_field};
 use crate::time::now_iso;
@@ -1162,13 +1163,30 @@ pub(crate) async fn start_turn(
         .map_err(|error| failed(error.to_string()))?;
 
     // A conversation this process has not sent to was told on its first run.
-    let delivered = lock(&session.told)
+    let known = lock(&session.told)
         .clone()
-        .filter(|told| told.agent == agent.agent_id)
-        .unwrap_or_else(|| Told {
-            orchestration: start.provider_turn_ordinal > 1 && !start.recover,
-            ..Told::forgotten(&agent.agent_id)
-        });
+        .filter(|told| told.agent == agent.agent_id);
+    let delivered = match known {
+        Some(known) => known,
+        None => {
+            let (thread_id, provider_thread, native) = (
+                start.thread_id.clone(),
+                start.provider_thread.clone(),
+                agent.agent_id.clone(),
+            );
+            let has_turns = engine
+                .read(move |connection| {
+                    let records = Records::load(connection, &thread_id)?;
+                    Ok(records.has_native_turns(&provider_thread, &native))
+                })
+                .await
+                .map_err(|error| failed(error.to_string()))?;
+            Told {
+                orchestration: has_turns,
+                ..Told::forgotten(&agent.agent_id)
+            }
+        }
+    };
     let interrupted = lock(&session.interrupted)
         .clone()
         .filter(|previous| previous.agent == agent.agent_id);
