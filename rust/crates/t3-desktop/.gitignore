@@ -1,0 +1,2 @@
+# The repository ignores every `build/`; this one is the source of the build script.
+!/build/
