@@ -155,9 +155,11 @@ impl Rights {
         locked.any(covers).then(|| words.clone())
     }
 
-    fn why_not(&self, path: &str) -> Option<SharedString> {
+    /// Whether the setting can be changed, and why not where that is known.
+    fn of_setting(&self, path: &str) -> (bool, Option<SharedString>) {
         let refused = || self.refused.map(SharedString::from);
-        self.locked(path).map(SharedString::from).or_else(refused)
+        let locked = self.locked(path).map(SharedString::from);
+        (self.edits, locked.or_else(refused))
     }
 }
 
@@ -165,7 +167,7 @@ impl Rights {
 fn guarded(
     id: SharedString,
     control: gpui_kit::Stateful<gpui_kit::Div>,
-    why_not: Option<SharedString>,
+    (usable, why_not): (bool, Option<SharedString>),
     then: impl Fn(&mut SettingsView, &mut Context<SettingsView>) + 'static,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
@@ -176,6 +178,7 @@ fn guarded(
             .child(control.opacity(0.64).cursor_default())
             .tip(why_not)
             .into_any_element(),
+        None if !usable => control.opacity(0.64).cursor_default().into_any_element(),
         None => control
             .on_click(cx.listener(move |this, _, _, cx| then(this, cx)))
             .into_any_element(),
@@ -365,7 +368,7 @@ pub(super) fn render(
             false,
             theme,
         );
-        let why_not = rights.why_not("mcpServers");
+        let why_not = rights.of_setting("mcpServers");
         let open = |this: &mut SettingsView, cx: &mut Context<SettingsView>| {
             mcp_server::open(this, &Mode::Add, cx);
         };
@@ -885,7 +888,7 @@ fn actions_of(
             .into_any_element()
     });
     let more = config.map(|config| {
-        let why_not = rights.why_not(&format!("mcpServers.{name}"));
+        let why_not = rights.of_setting(&format!("mcpServers.{name}"));
         more_menu(view, &name, server, config, why_not, theme, cx)
     });
     div()
@@ -903,12 +906,12 @@ fn more_menu(
     name: &str,
     server: &Value,
     config: &Value,
-    why_not: Option<SharedString>,
+    why_not: (bool, Option<SharedString>),
     theme: &Theme,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
     let menu = SharedString::from(format!("mcp-more-{name}"));
-    let open = why_not.is_none() && view.open_menu.as_ref() == Some(&menu);
+    let open = why_not.0 && why_not.1.is_none() && view.open_menu.as_ref() == Some(&menu);
     let hover = theme.accent;
     let trigger = div()
         .id(menu.clone())
@@ -1434,7 +1437,7 @@ fn found_action(
         State::Off => {
             let button = widgets::outline_button(key, None, state.words(), false, theme);
             let left: Vec<String> = listed.iter().filter(|off| **off != name).cloned().collect();
-            let why_not = rights.refused.map(SharedString::from);
+            let why_not = (rights.edits, rights.refused.map(SharedString::from));
             let turn_on = move |this: &mut SettingsView, cx: &mut Context<SettingsView>| {
                 this.update_machines(json!({"disabledAgentMcpServers": left}), cx);
             };
@@ -1447,7 +1450,7 @@ fn found_action(
                 let name = mcp_server::suggested(text_of(&server, "name"), &taken);
                 mcp_server::open(this, &Mode::Import(&name, &server), cx);
             };
-            guarded(why, button, rights.why_not("mcpServers"), import, cx)
+            guarded(why, button, rights.of_setting("mcpServers"), import, cx)
         }
     }
 }

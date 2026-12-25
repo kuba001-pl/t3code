@@ -33,7 +33,7 @@ pub struct Failure {
 
 impl Failure {
     pub fn of(session: &Session) -> Option<Self> {
-        let local = session.failure();
+        let local = session.thread_failure();
         let (thread, id) = match &session.selection {
             Selection::Thread(id) => (session.shell.threads.get(id), id),
             Selection::Draft { id, .. } => (None, id),

@@ -2787,11 +2787,11 @@ impl Render for Workspace {
         let waiting = !session.has_several_machines() && session.client().is_none();
         match session.failure() {
             error if session.needs_pairing() => {
-                let error = session.pairing.error.clone().or(error.cloned());
+                let error = session.pairing.error.clone().or(error);
                 let busy = session.pairing.busy;
                 root.child(self.pairing_screen(error, busy, cx))
             }
-            Some(message) if waiting => root.child(self.failed_screen(message.clone(), cx)),
+            Some(message) if waiting => root.child(self.failed_screen(message, cx)),
             _ if self.welcome_open && session.client().is_some() => {
                 root.child(self.welcome.clone())
             }

@@ -60,8 +60,7 @@ pub struct Source {
     /// What read aloud calls the reply.
     reply: SharedString,
     state: WeakEntity<State>,
-    /// In the reply's text as it is drawn, and in its markdown.
-    drawn: Range<usize>,
+    /// In the reply's markdown.
     source: Range<usize>,
     /// Where the pointer let go, for text whose place is not known.
     released: Point<Pixels>,
@@ -335,7 +334,7 @@ impl Quotes {
             &reply.thread,
             &reply.message,
             text.as_str(),
-            drawn.clone(),
+            drawn,
         );
         let Some(quote) = quote else {
             return;
@@ -347,7 +346,6 @@ impl Quotes {
             source: Source {
                 reply: id,
                 state: state.downgrade(),
-                drawn,
                 source,
                 released: to,
             },

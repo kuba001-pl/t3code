@@ -600,7 +600,7 @@ impl Session {
     }
 
     /// What went wrong last on the open thread or draft.
-    pub fn failure(&self) -> Option<&SharedString> {
+    pub fn thread_failure(&self) -> Option<&SharedString> {
         let (Selection::Thread(id) | Selection::Draft { id, .. }) = &self.selection else {
             return None;
         };
