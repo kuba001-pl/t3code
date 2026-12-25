@@ -102,11 +102,15 @@ fn checks_count(checks: &[Value]) -> Option<String> {
     let waiting = count(&["action-required"]);
     let running = count(&["pending"]);
     if failed > 0 {
-        Some(tr!("{count} failed", count = failed))
+        Some(meant!(
+            0xb769_9bf8_ae45_69c3,
+            "{count} failed",
+            count = failed
+        ))
     } else if waiting > 0 {
         Some(tr!("{count} awaiting action", count = waiting))
     } else {
-        (running > 0).then(|| tr!("{count} running", count = running))
+        (running > 0).then(|| meant!(0x7a10_1ace_b804_5610, "{count} running", count = running))
     }
 }
 
