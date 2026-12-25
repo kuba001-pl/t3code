@@ -159,12 +159,12 @@ impl CursorSession {
             shells.changes != seen
         };
         if changed {
-            self.publish_shells(providers).await;
+            self.publish_shells(providers, false).await;
         }
     }
 
     /// `publishBackgroundShells`.
-    async fn publish_shells(&self, providers: &Providers) {
+    async fn publish_shells(&self, providers: &Providers, stopped: bool) {
         let active = lock(&self.active).clone();
         if let Some(active) = active
             && active.commands.send(Command::Shells).is_ok()
@@ -174,10 +174,15 @@ impl CursorSession {
         let thread = {
             let mut shells = lock(&self.shells);
             let pending = shells.pending();
+            let stopped = stopped || shells.stopped_runs.contains(&shells.run_id);
             let Some(thread) = shells.idle_thread.as_mut() else {
                 return;
             };
             thread["pendingBackgroundTasks"] = pending;
+            // No wake follows a shell that was stopped, so nothing would end this state again.
+            if stopped {
+                thread["status"] = json!("idle");
+            }
             thread["updatedAt"] = json!(now_iso());
             thread.clone()
         };
@@ -216,13 +221,14 @@ impl CursorSession {
                     needs_user_action: false,
                 });
             }
-            self.publish_shells(providers).await;
+            self.publish_shells(providers, false).await;
             return;
         }
         let Some(shell) = lock(&self.shells).end(&id) else {
             return;
         };
-        self.publish_shells(providers).await;
+        self.publish_shells(providers, event["stopped"] == true)
+            .await;
         // Nobody waits to hear about a shell the agent or a Stop killed.
         if event["stopped"] == true {
             return;
@@ -260,7 +266,14 @@ impl CursorSession {
 
     /// `stopBackgroundShells`: what discarded runs left running must not wake the thread.
     pub(super) fn discard_shells(&self, live: &Arc<LiveAgent>) {
-        stop_shells(live, lock(&self.shells).drop_wakes());
+        let ids = {
+            let mut shells = lock(&self.shells);
+            let ids = shells.drop_wakes();
+            shells.running.clear();
+            shells.changes += 1;
+            ids
+        };
+        stop_shells(live, ids);
     }
 
     /// `stopBackgroundShells` as the session closes, which waits until the worker did.
@@ -307,7 +320,7 @@ pub(super) fn follow(
                 };
                 shells.end(&id);
             }
-            session.publish_shells(&providers).await;
+            session.publish_shells(&providers, false).await;
         }
     });
 }
@@ -366,7 +379,7 @@ impl Sessions {
             }
         }
         if !matched.is_empty() {
-            session.publish_shells(providers).await;
+            session.publish_shells(providers, false).await;
         }
         Some(matched)
     }

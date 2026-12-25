@@ -1521,6 +1521,9 @@ async fn rewind(
     }
     snapshot["status"] = json!("idle");
     snapshot["updatedAt"] = json!(now_iso());
+    if snapshot.get("pendingBackgroundTasks").is_some() {
+        snapshot["pendingBackgroundTasks"] = session.pending_shells();
+    }
     Ok(snapshot)
 }
 

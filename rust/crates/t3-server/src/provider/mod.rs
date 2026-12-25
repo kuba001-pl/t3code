@@ -387,8 +387,8 @@ struct Session {
     turns: AtomicU64,
     /// When the session last ran a turn or its agent last said something.
     last_activity: Mutex<tokio::time::Instant>,
-    /// How long the session may idle: longer when the agent cannot open it again.
-    idle_timeout: Duration,
+    /// Whether the agent can open its sessions again; one that cannot may idle for longer.
+    can_reopen: bool,
     flavor: acp_flavor::Flavor,
     /// `configOptions`, `models` and `modes` as the agent last reported them.
     config: Arc<Mutex<acp_flavor::ConfigState>>,
@@ -438,6 +438,33 @@ struct Session {
 }
 
 impl Session {
+    fn idle_timeout(&self) -> Duration {
+        if self.can_reopen {
+            IDLE_TIMEOUT
+        } else {
+            idle::NO_RESUME_TIMEOUT
+        }
+    }
+
+    /// `startFreshSession` on the running agent: a new native session takes the thread over.
+    async fn start_over(&self, cwd: &str) -> Result<String, ProviderError> {
+        let params = self.flavor.session_params(
+            json!({"cwd": cwd}),
+            self.mcp_servers.clone(),
+            &self.extra_directories,
+        );
+        let result = self.client.request("session/new", params).await?;
+        let native_id = str_field(&result, "sessionId")
+            .ok_or_else(|| failed("session/new returned no sessionId"))?
+            .to_owned();
+        *lock(&self.native_id) = native_id.clone();
+        // The fresh session starts on the agent's defaults; the next turn sets it up.
+        *lock(&self.delivered) = (None, None);
+        *self.configured.lock().await = None;
+        *self.idle_thread.lock().await = None;
+        Ok(native_id)
+    }
+
     fn native_id(&self) -> String {
         lock(&self.native_id).clone()
     }
@@ -1806,6 +1833,18 @@ impl Providers {
             // The record still names the exit's `launch` phase.
             lock(&dead.payload)["startupPhase"] = json!("launch");
         }
+        if let Some(live) = &existing {
+            let known = start.provider_thread["nativeThreadRef"]["nativeId"].as_str();
+            if start.recover {
+                live.start_over(&start.cwd).await?;
+            } else if !live.can_reopen
+                && let Some(known) = known.filter(|known| *known != live.native_id())
+            {
+                return Err(ProviderError::ResumeLost(format!(
+                    "ACP driver cannot load or resume session {known}"
+                )));
+            }
+        }
         let mut session = match existing.or_else(|| relaunch.clone()) {
             Some(session) => {
                 // The live session's own snapshot, not the projection row with its defaults.
@@ -1991,6 +2030,18 @@ impl Providers {
                 )
                 .await
             {
+                Some(replacement) if !replacement.can_reopen && !start.recover => {
+                    // The next turn finds the conversation lost and retells it.
+                    eprintln!("provider: {driver} cannot load or resume the thread's session");
+                    self.write_each(handoffs.unsent(&start, run_id)).await?;
+                    let mut events = failed_start_terminal(&self.engine, &started).await;
+                    events.push(session_update(&replacement, |_| {}));
+                    return self
+                        .engine
+                        .write(events, checkpoint_effects(&started))
+                        .await
+                        .map_err(|error| failed(error.to_string()));
+                }
                 Some(replacement) => {
                     session = replacement;
                     if started.provider_thread["nativeThreadRef"]["nativeId"]
@@ -2328,9 +2379,11 @@ impl Providers {
         model: &str,
         dead: &Session,
     ) -> Option<Arc<Session>> {
-        let resume = session_update(dead, |payload| payload["startupPhase"] = json!("resume"));
-        *lock(&dead.payload) = resume.payload.clone();
-        let _ = self.engine.write(vec![resume], Vec::new()).await;
+        if dead.can_reopen {
+            let resume = session_update(dead, |payload| payload["startupPhase"] = json!("resume"));
+            *lock(&dead.payload) = resume.payload.clone();
+            let _ = self.engine.write(vec![resume], Vec::new()).await;
+        }
         let opened = self
             .open_session(start, instance_id, driver, provider_session_id, model, true)
             .await;
@@ -2344,7 +2397,9 @@ impl Providers {
         match opened {
             Ok((session, _)) => {
                 *lock(&session.payload) = cleared.payload.clone();
-                let _ = self.engine.write(vec![cleared], Vec::new()).await;
+                if session.can_reopen {
+                    let _ = self.engine.write(vec![cleared], Vec::new()).await;
+                }
                 Some(session)
             }
             Err(error) => {
@@ -2843,13 +2898,7 @@ impl Providers {
             payload: Mutex::new(payload.clone()),
             turns: AtomicU64::new(0),
             last_activity: Mutex::new(tokio::time::Instant::now()),
-            idle_timeout: if initialize["agentCapabilities"]["loadSession"] == true
-                || !initialize["agentCapabilities"]["sessionCapabilities"]["resume"].is_null()
-            {
-                IDLE_TIMEOUT
-            } else {
-                idle::NO_RESUME_TIMEOUT
-            },
+            can_reopen: can_reopen(&initialize),
             flavor,
             config,
             delivered: Mutex::new((None, None)),
@@ -3805,19 +3854,19 @@ impl Providers {
             .await
     }
 
-    /// Stops a session that ran no turn since `generation` (`idle_timeout`).
+    /// Stops a session that ran no turn since `generation`.
     async fn stop_idle(&self, session: &Arc<Session>, generation: u64) {
         let mut pin = idle::Pin::default();
         loop {
             let last_activity = *lock(&session.last_activity);
-            tokio::time::sleep_until(last_activity + session.idle_timeout).await;
+            tokio::time::sleep_until(last_activity + session.idle_timeout()).await;
             if session.turns.load(Ordering::Relaxed) != generation
                 || lock(&session.active).is_some()
             {
                 return;
             }
             let last_activity = *lock(&session.last_activity);
-            if last_activity.elapsed() < session.idle_timeout {
+            if last_activity.elapsed() < session.idle_timeout() {
                 continue;
             }
             // Closing the session would kill a dev server it started, and Antigravity's work.
@@ -3827,7 +3876,7 @@ impl Providers {
             if !(is_working || ends_with_session) || !pin.holds(last_activity, ends_with_session) {
                 break;
             }
-            tokio::time::sleep(session.idle_timeout).await;
+            tokio::time::sleep(session.idle_timeout()).await;
         }
         if session.turns.load(Ordering::Relaxed) != generation || lock(&session.active).is_some() {
             return;
@@ -5105,6 +5154,12 @@ async fn open_agent(
             "session/load"
         }
     };
+    // Node fails every later message of such a thread; the conversation can be retold instead.
+    if resume.is_some() && reopening == Reopening::Turn && !can_reopen(&initialize) {
+        return Err(ProviderError::ResumeLost(
+            "ACP agent does not advertise session/load or session/resume support".into(),
+        ));
+    }
     let resumed = match resume.as_ref().filter(|_| reopening != Reopening::Relaunch) {
         Some(native_id) => {
             let method = reopen_method(&initialize);
@@ -5161,6 +5216,7 @@ async fn open_agent(
                 (Some(_), Some(error)) if reopening == Reopening::Turn => {
                     return Err(ProviderError::ResumeLost(error.to_string()));
                 }
+                (Some(_), None) if !can_reopen(&initialize) => (native_id, result),
                 (Some(_), Some(_)) if reopen_method(&initialize) != "session/load" => {
                     return Err(failed("ACP driver does not support session/load snapshots"));
                 }
@@ -5225,6 +5281,11 @@ async fn open_agent(
         env,
         agy: None,
     })
+}
+
+fn can_reopen(initialize: &Value) -> bool {
+    let agent = &initialize["agentCapabilities"];
+    agent["loadSession"] == true || !agent["sessionCapabilities"]["resume"].is_null()
 }
 
 /// An agent with an open session, before T3 configures it.
@@ -5935,8 +5996,8 @@ async fn conclude(
         last: Some(turn.ctx.clone()),
     };
     lock(&session.wake).stopped = turn.interrupted;
-    let leaves_subagents = turn.has_running_subagents()
-        || lock(&session.children).works_under(&session.native_id());
+    let leaves_subagents =
+        turn.has_running_subagents() || lock(&session.children).works_under(&session.native_id());
     session
         .left_subagents
         .store(leaves_subagents, Ordering::SeqCst);
