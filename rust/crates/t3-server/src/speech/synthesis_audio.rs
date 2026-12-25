@@ -49,8 +49,10 @@ impl Mp3Encoder {
 
     pub fn finish(mut self) -> Vec<u8> {
         let mut bytes = Vec::new();
+        // LAME ends with at least this much silence, which can take one more frame.
         self.0
-            .finish(&mut bytes)
+            .encode(&[0.0; 1152 - MP3_DELAY_SAMPLES], &mut bytes)
+            .and_then(|()| self.0.finish(&mut bytes))
             .expect("an encoder that has not finished");
         bytes
     }
