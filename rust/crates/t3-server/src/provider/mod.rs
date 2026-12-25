@@ -206,9 +206,9 @@ pub enum ProviderError {
     #[error("{0}")]
     SessionOpen(String),
     /// `ProviderAdapterOpenSessionError.requiresSignIn`: a session that another attempt opens no
-    /// better.
-    #[error("{}", failure::SIGN_IN)]
-    SignInRequired,
+    /// better. Without a text of its own it reads as any session that failed to open.
+    #[error("{0}")]
+    SignInRequired(String),
     /// A failure with text of T3's own (`knownProviderFailureMessage`), shown as it is.
     #[error("{0}")]
     Known(String),
@@ -249,7 +249,11 @@ pub(crate) fn open_failure(
 ) -> ProviderError {
     eprintln!("provider: {driver} session failed to open: {error}");
     ProviderError::SessionOpen(match error {
-        ProviderError::SignInRequired => return error,
+        ProviderError::SignInRequired(text) if text.is_empty() => {
+            let text = open_failure_text(driver, provider_session_id);
+            return ProviderError::SignInRequired(text);
+        }
+        ProviderError::SignInRequired(_) => return error,
         ProviderError::Known(message) => message,
         _ => open_failure_text(driver, provider_session_id),
     })

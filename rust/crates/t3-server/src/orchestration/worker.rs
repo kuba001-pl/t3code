@@ -584,7 +584,7 @@ async fn start_run(
             error.to_string(),
             match error {
                 crate::provider::ProviderError::SessionOpen(_) => StartFailure::SessionOpen,
-                crate::provider::ProviderError::SignInRequired => {
+                crate::provider::ProviderError::SignInRequired(_) => {
                     is_final = true;
                     StartFailure::SessionOpen
                 }

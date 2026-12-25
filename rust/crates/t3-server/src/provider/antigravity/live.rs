@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::super::acp::{AcpClient, Inbound};
+use super::super::acp::{AcpClient, AcpError, Inbound};
 use super::super::acp_adapter::AcpTurn;
 use super::super::acp_flavor::{Flavor, McpContext};
 use super::super::{
-    IdleThread, KillOnDrop, Opened, ProviderError, Session, canonical_provider_thread, lock,
+    IdleThread, KillOnDrop, Opened, ProviderError, Session, canonical_provider_thread, failure, lock,
 };
 use super::agent::{Held, Launch, Launched, StartError};
 use super::card::Seen;
@@ -362,7 +362,19 @@ pub(in super::super) fn forget_tasks(idle: &mut IdleThread) -> Option<Event> {
 /// T3's own text for a session that did not start.
 async fn describe(client: Option<&AcpClient>, error: StartError) -> ProviderError {
     if error.wants_sign_in() {
-        return ProviderError::SignInRequired;
+        // Only the agent's own request to sign in (`auth_required`) is told as one.
+        let asked = matches!(
+            error,
+            StartError::Acp {
+                error: AcpError::Rpc { code: -32000, .. },
+                ..
+            }
+        );
+        return ProviderError::SignInRequired(if asked {
+            failure::SIGN_IN.to_owned()
+        } else {
+            String::new()
+        });
     }
     match (error, client) {
         (StartError::Setup(error), _) => ProviderError::Known(error.detail),

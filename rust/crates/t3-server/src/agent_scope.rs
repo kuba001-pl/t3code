@@ -965,3 +965,219 @@ impl AgentScope {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SYSTEMCTL: &str = r#"#!/bin/sh
+d=${0%/*}
+echo "$*" >>"$d/calls"
+[ "$2" = show ] || exit 0
+[ -f "$d/units/$3" ] && exec cat "$d/units/$3"
+printf 'LoadState=not-found\nActiveState=inactive\nResult=success\n'
+"#;
+    /// Runs the command as it is, as the real one does after it entered the scope.
+    const SYSTEMD_RUN: &str = r#"#!/bin/sh
+d=${0%/*}
+echo "run $*" >>"$d/calls"
+case "$*" in *OOMPolicy=*) [ -f "$d/old" ] && exit 1 ;; esac
+while [ "$1" != -- ]; do shift; done
+shift
+exec "$@"
+"#;
+
+    /// A machine whose systemd is two scripts, which write down every call.
+    struct Machine {
+        dir: tempfile::TempDir,
+    }
+
+    impl Machine {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("units")).unwrap();
+            std::fs::write(
+                dir.path().join("meminfo"),
+                "MemTotal:       16777216 kB\nSwapTotal:      2097152 kB\n",
+            )
+            .unwrap();
+            for (name, script) in [
+                ("systemctl", SYSTEMCTL),
+                ("systemd-run", SYSTEMD_RUN),
+                ("agent", "#!/bin/sh\nexec sleep \"$1\"\n"),
+            ] {
+                let path = dir.path().join(name);
+                std::fs::write(&path, script).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            Self { dir }
+        }
+
+        async fn start(&self) -> Arc<AgentScope> {
+            let host = Host {
+                path: self.dir.path().display().to_string(),
+                runtime_dir: Some("/nowhere".into()),
+                cgroup_root: self.dir.path().join("cgroup"),
+                meminfo: self.dir.path().join("meminfo"),
+            };
+            AgentScope::start(host, Path::new("/state/mine"), None).await
+        }
+
+        /// An active unit with its cgroup.
+        fn unit(&self, name: &str, oom_policy: &str, populated: bool, oom_kills: u64) {
+            let group = self.dir.path().join("cgroup").join(name);
+            std::fs::create_dir_all(&group).unwrap();
+            let events = format!("populated {}\nfrozen 0\n", u8::from(populated));
+            std::fs::write(group.join("cgroup.events"), events).unwrap();
+            std::fs::write(
+                group.join("memory.events"),
+                format!("oom 1\noom_kill {oom_kills}\n"),
+            )
+            .unwrap();
+            self.shown(name, "active", "success", oom_policy);
+        }
+
+        fn shown(&self, name: &str, active: &str, result: &str, oom_policy: &str) {
+            let shown = format!(
+                "LoadState=loaded\nActiveState={active}\nResult={result}\nOOMPolicy={oom_policy}\n\
+                 ControlGroup=/{name}\n"
+            );
+            std::fs::write(self.dir.path().join("units").join(name), shown).unwrap();
+        }
+
+        fn calls(&self, containing: &str) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.contains(containing))
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    fn agent<'a>(name: &'a str, thread_id: &'a str) -> Agent<'a> {
+        Agent {
+            thread_id: Some(thread_id),
+            ..Agent::named(name)
+        }
+    }
+
+    fn unit_of(launch: &Launch) -> String {
+        launch.unit.as_ref().unwrap().name.clone()
+    }
+
+    /// Other servers' agents run on the same systemd: whatever this server stops, kills or resets
+    /// must be its own slice or a scope it started in that slice.
+    #[tokio::test]
+    async fn only_scopes_of_this_state_folder_are_ever_stopped() {
+        let machine = Machine::new();
+        let own = owned_slice(Path::new("/state/mine"));
+        let other = owned_slice(Path::new("/state/other"));
+        assert_ne!(own, other);
+        machine.unit(&own, "", true, 0);
+        machine.unit(&other, "", true, 0);
+        machine.unit(AGENT_SLICE, "", true, 0);
+        machine.unit("t3code-claude-0123abcd.scope", "stop", true, 0);
+
+        let scopes = machine.start().await;
+        assert_eq!(machine.calls(" stop "), [format!("--user stop {own}")]);
+
+        let mut mine = Vec::new();
+        for name in ["claude", "acp"] {
+            let launch = scopes
+                .wrap(&agent(name, name), "agent", &["0".to_owned()], None)
+                .await;
+            assert!(launch.args.contains(&format!("--slice={own}")));
+            mine.push(unit_of(&launch));
+            machine.unit(&unit_of(&launch), "stop", true, 0);
+            let mut child = Command::new(&launch.command)
+                .args(&launch.args)
+                .spawn()
+                .unwrap();
+            let pid = i32::try_from(child.id().unwrap()).unwrap();
+            launch.unit.unwrap().stop_after(pid);
+            assert!(child.wait().await.unwrap().success());
+        }
+        assert!(scopes.kill("claude").await);
+        assert!(!scopes.kill("a thread of another server").await);
+        scopes.drain().await;
+
+        let killed = machine.dir.path().join("cgroup").join(&mine[0]);
+        assert!(killed.join("cgroup.kill").exists());
+        let kills = std::fs::read_dir(machine.dir.path().join("cgroup")).unwrap();
+        let kills = kills.filter(|group| {
+            let group = group.as_ref().unwrap().path();
+            group.join("cgroup.kill").exists()
+        });
+        assert_eq!(kills.count(), 1);
+        for call in machine.calls("") {
+            let words: Vec<&str> = call.split(' ').collect();
+            let target = *words.last().unwrap();
+            match words[1] {
+                "stop" | "kill" | "reset-failed" => {
+                    assert!(target == own || mine.iter().any(|unit| unit == target), "{call}");
+                }
+                "set-property" => {
+                    assert!([AGENT_SLICE, AGENTS_PARENT_SLICE].contains(&words[3]), "{call}");
+                }
+                _ => assert!(words[1] == "show" || words[0] == "run", "{call}"),
+            }
+        }
+        assert_eq!(machine.calls(" stop --no-block ").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_scope_that_ran_out_of_memory_keeps_its_result() {
+        let machine = Machine::new();
+        let scopes = machine.start().await;
+        let launch = scopes
+            .wrap(&agent("claude", "one"), "agent", &[], None)
+            .await;
+        let unit = unit_of(&launch);
+        machine.unit(&unit, "stop", true, 1);
+        // A manual stop now would overwrite what OOMPolicy is about to record.
+        launch.unit.unwrap().stop_now();
+        scopes.drain().await;
+        assert!(machine.calls(" stop ").is_empty());
+        machine.shown(&unit, "failed", "oom-kill", "stop");
+        assert!(scopes.oom_killed("one").await);
+        // Known from now on, and gone with the next session.
+        machine.shown(&unit, "inactive", "success", "stop");
+        assert!(scopes.oom_killed("one").await);
+        scopes.clear("one").await;
+        assert!(!scopes.oom_killed("one").await);
+    }
+
+    #[tokio::test]
+    async fn a_shared_scope_is_never_killed_for_one_thread() {
+        let machine = Machine::new();
+        // Before systemd 253 a shared scope is tracked, to tell an OOM kill.
+        std::fs::write(machine.dir.path().join("old"), "").unwrap();
+        let scopes = machine.start().await;
+        let shared = Agent {
+            shared: true,
+            ..agent("codex", "one")
+        };
+        let launch = scopes.wrap(&shared, "agent", &[], None).await;
+        assert!(!launch.args.iter().any(|arg| arg.contains("OOMPolicy")));
+        machine.unit(&unit_of(&launch), "", true, 0);
+        assert!(!scopes.kill("one").await);
+        assert!(machine.calls(" kill ").is_empty());
+    }
+
+    #[test]
+    fn agents_leave_memory_to_the_server() {
+        assert_eq!(
+            memory_limits(32 * GIB, true),
+            [
+                format!("MemoryHigh={}", 26 * GIB),
+                format!("MemoryMax={}", 28 * GIB)
+            ]
+        );
+        assert_eq!(
+            memory_limits(8 * GIB, false),
+            ["MemoryHigh=infinity".to_owned(), format!("MemoryMax={}", 6 * GIB)]
+        );
+    }
+}

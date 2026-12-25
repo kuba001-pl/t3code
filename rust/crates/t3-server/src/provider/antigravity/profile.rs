@@ -387,10 +387,9 @@ pub(crate) fn authorization(text: &str, kind: LinkKind) -> Option<Authorization>
 /// `antigravityLoginResponse`: the code Google's page showed, or that page's address, which must
 /// answer this sign-in.
 pub(crate) fn login_response(pending: &Authorization, response: &str) -> Option<String> {
-    static CODE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^[\w./~-]{1,2048}$").expect("regex"));
     let value = response.trim();
-    if CODE.is_match(value) && value.is_ascii() {
+    let in_code = |byte: u8| byte.is_ascii_alphanumeric() || b"_./~-".contains(&byte);
+    if (1..=2_048).contains(&value.len()) && value.bytes().all(in_code) {
         return Some(value.to_owned());
     }
     if value.len() > MAX_URL || value.contains(char::is_whitespace) {
