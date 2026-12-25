@@ -240,9 +240,10 @@ impl Corrector {
         };
         let mut output = String::new();
         let mut cursor = 0;
-        for found in aliases.pattern.find_iter(text) {
-            // The pattern has no part that can run away on the engine.
-            let Ok(found) = found else { break };
+        let mut from = 0;
+        // The pattern has no part that can run away on the engine. A blank spelling matches
+        // nothing at all, also right behind another match, where an iterator would skip it.
+        while let Ok(Some(found)) = aliases.pattern.find_from_pos(text, from) {
             output.push_str(&self.fuzzy(&text[cursor..found.start()]));
             let matched = found.as_str().to_lowercase();
             let term = aliases
@@ -252,6 +253,13 @@ impl Corrector {
                 .map_or(found.as_str(), String::as_str);
             output.push_str(term);
             cursor = found.end();
+            from = cursor;
+            if found.as_str().is_empty() {
+                let Some(next) = text[from..].chars().next() else {
+                    break;
+                };
+                from += next.len_utf8();
+            }
         }
         output.push_str(&self.fuzzy(&text[cursor..]));
         output
