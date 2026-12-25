@@ -9,6 +9,7 @@ data=${XDG_DATA_HOME:-$HOME/.local/share}
 entry=$data/applications/t3code.desktop
 
 if [ "${1:-}" = --remove ]; then
+  "$home/runtime/app/t3" __app-release command "$home" uninstall >/dev/null 2>&1 || true
   rm -f "$entry" "$data"/icons/hicolor/*/apps/t3code.png "$home/runtime/app" "$home/runtime/app-previous"
   echo "T3 Code is no longer in the application menu."
   exit
@@ -30,4 +31,4 @@ for icon in "$release"/share/icons/hicolor/*/apps/t3code.png; do
   mkdir -p "$(dirname "$place")"
   cp "$icon" "$place"
 done
-echo "T3 Code is in the application menu. For the t3 command, run: $home/runtime/app/t3 install"
+echo "T3 Code is in the application menu."

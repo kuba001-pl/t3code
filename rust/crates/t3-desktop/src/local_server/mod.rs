@@ -1,5 +1,9 @@
 //! This computer's own server: `t3`, run beside the app as the Electron app runs its one, and
 //! talked to over the same protocol as any other server.
+//!
+//! Two executables rather than one that starts itself: this one links the window libraries, which
+//! a machine that only serves need not have, and each `t3` command would start in 7 ms and 17 MB
+//! instead of 3 ms and 11 MB.
 
 mod exposure;
 mod home;

@@ -519,7 +519,13 @@ impl AppUpdate {
             return;
         };
         let words = [COMMAND, "switch"].map(OsString::from);
-        let log = std::fs::File::create(self.home.logs().join("app-update.log"));
+        // Both versions write to it, one after the other.
+        let log = self.home.logs().join("app-update.log");
+        let _ = std::fs::remove_file(&log);
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log);
         let started = std::process::Command::new(local_server::program())
             .args(words)
             .arg(&self.home.base)

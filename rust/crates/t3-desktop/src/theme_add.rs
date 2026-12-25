@@ -16,7 +16,7 @@ use gpui_kit::{
     FocusHandle, FontWeight, HighlightStyle, Hsla, Image, ImageFormat, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, ScrollHandle, SharedString,
     Stateful, StatefulInteractiveElement, Styled, StyledImage as _, Task, Window, deferred, div,
-    img, point, px, rgb,
+    img, px, rgb,
 };
 use serde_json::Value;
 
@@ -736,7 +736,7 @@ impl ThemeAdd {
             "update" => self.resolve(true, cx),
             "copy" => self.resolve(false, cx),
             "back" => self.conflicts = None,
-            "scroll" => self.scroll.set_offset(point(px(0.), px(-(index as f32)))),
+            "scroll" => self.scroll.set_offset(gpui_kit::point(px(0.), px(-(index as f32)))),
             "close" => self.close(cx),
             _ => {}
         }

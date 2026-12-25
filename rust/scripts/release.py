@@ -86,7 +86,8 @@ def licence_texts(folder):
 def write_licences(title, packages, to):
     """`packages`: (name, version, declared licence, texts). Equal texts are printed once."""
     by_text, without = {}, []
-    for name, version, declared, texts in sorted(packages):
+    packages = sorted(packages)
+    for name, version, declared, texts in packages:
         label = f"{name} {version} ({declared})"
         if not texts:
             without.append(label)
