@@ -20,7 +20,7 @@ use crate::agent_scope::Agent;
 use crate::config::ServerConfig;
 use crate::orchestration::str_field;
 
-const SETUP_TIMEOUT_MS: u64 = 60_000;
+const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
 /// Agents that fetch their models or load skills after the session opened report them this late.
 const ADVERTISEMENT_GRACE: Duration = Duration::from_secs(5);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -940,14 +940,7 @@ async fn test_session(
     let mut env = acp_flavor::instance_env(instance);
     let probe_env = super::status::PROBE_ENV;
     env.push((probe_env.0.to_owned(), probe_env.1.to_owned()));
-    let limit = env
-        .iter()
-        .rfind(|(name, _)| name == "T3CODE_ACP_REGISTRY_PROBE_TIMEOUT_MS")
-        .map(|(_, value)| value.clone())
-        .or_else(|| std::env::var("T3CODE_ACP_REGISTRY_PROBE_TIMEOUT_MS").ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|limit| *limit > SETUP_TIMEOUT_MS && *limit <= 2_147_483_647)
-        .unwrap_or(SETUP_TIMEOUT_MS);
+    let limit = super::status::probe_limit(&env, "ACP_REGISTRY", SETUP_TIMEOUT);
     let mut args: Vec<String> = config["commandArgs"]
         .as_array()
         .into_iter()
@@ -980,12 +973,12 @@ async fn test_session(
     let (advertise, mut advertised) = watch::channel(Advertised::default());
     let probe = async {
         let setup = open(&client, &server.cwd, &mut advertised);
-        let opened = timeout(Duration::from_millis(limit), setup)
+        let opened = timeout(limit, setup)
             .await
             .map_err(|_| {
                 Failure::new(format!(
                     "The ACP agent did not create a test session within {} seconds. Agent startup may be slow; this check retries on the next provider refresh.",
-                    limit as f64 / 1_000.0
+                    limit.as_millis() as f64 / 1_000.0
                 ))
             })??;
         let configuration = Configuration::of(&super::lock(&client.config).clone());

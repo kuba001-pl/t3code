@@ -11,7 +11,7 @@ use tokio::process::Command;
 
 use super::pi_launch::{self, RpcLaunch};
 use super::pi_rpc::PiClient;
-use super::status::{PROBE_ENV, parse_version};
+use super::status::{PROBE_ENV, parse_version, probe_limit};
 use crate::orchestration::str_field;
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -286,9 +286,11 @@ pub(super) async fn scan(instance: &Value, cwd: &Path) -> Option<(Vec<Value>, Ve
         .unwrap_or("pi");
     let arguments = str_field(config, "launchArgs").unwrap_or_default();
     let arguments = pi_launch::resolve_launch_args(arguments).ok()?;
-    let client = discovery_client(binary, &arguments, &probe_env(instance), cwd, false).ok()?;
+    let env = probe_env(instance);
+    let limit = probe_limit(&env, "PI", DISCOVERY_TIMEOUT);
+    let client = discovery_client(binary, &arguments, &env, cwd, false).ok()?;
     let commands = client
-        .request(json!({"type": "get_commands"}), DISCOVERY_TIMEOUT)
+        .request(json!({"type": "get_commands"}), limit)
         .await;
     client.terminate().await;
     Some(discovered_commands(Some(&commands.ok()?)))
@@ -308,18 +310,19 @@ async fn read_inventory(
     cwd: &Path,
 ) -> Result<Inventory, bool> {
     let client = discovery_client(binary, launch_args, env, cwd, false).map_err(|_| false)?;
+    let limit = probe_limit(env, "PI", DISCOVERY_TIMEOUT);
     let exited = |error: &String| error.contains("the process exited");
     let result = async {
         let state = client
-            .request(json!({"type": "get_state"}), DISCOVERY_TIMEOUT)
+            .request(json!({"type": "get_state"}), limit)
             .await
             .map_err(|error| exited(&error))?;
         let models = client
-            .request(json!({"type": "get_available_models"}), DISCOVERY_TIMEOUT)
+            .request(json!({"type": "get_available_models"}), limit)
             .await
             .map_err(|error| exited(&error))?;
         let commands = client
-            .request(json!({"type": "get_commands"}), DISCOVERY_TIMEOUT)
+            .request(json!({"type": "get_commands"}), limit)
             .await
             .ok();
         Ok(Inventory {
@@ -405,7 +408,7 @@ async fn describe_unavailable(
             "--no-refresh",
         ],
         env,
-        AUTH_CHECK_TIMEOUT,
+        probe_limit(env, "PI", AUTH_CHECK_TIMEOUT),
     )
     .await
     .ok();
@@ -435,7 +438,8 @@ async fn probe_pi_fields(instance: &Value, probe_cwd: &Path) -> Value {
         .to_owned();
     let env = probe_env(instance);
     let unknown = || json!({"status": "unknown"});
-    let version = match run(&binary, &["--version"], &env, VERSION_TIMEOUT).await {
+    let limit = probe_limit(&env, "PI", VERSION_TIMEOUT);
+    let version = match run(&binary, &["--version"], &env, limit).await {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return with_message(
                 fields(false, None, "error", unknown()),
@@ -482,7 +486,8 @@ async fn probe_pi_fields(instance: &Value, probe_cwd: &Path) -> Value {
             }
         };
     let _ = std::fs::create_dir_all(probe_cwd);
-    let discovery = tokio::time::timeout(DISCOVERY_TIMEOUT, async {
+    let limit = probe_limit(&env, "PI", DISCOVERY_TIMEOUT);
+    let discovery = tokio::time::timeout(limit, async {
         let text_generation = text_generation_slugs(&binary, &launch_args, &env, probe_cwd);
         let inventory = async {
             match read_inventory(&binary, &launch_args, &env, probe_cwd).await {

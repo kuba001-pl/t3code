@@ -9,12 +9,13 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::cursor::instance_env_value;
+use super::status::probe_limit;
 use crate::orchestration::str_field;
 use crate::time::{format_iso, now_iso};
 
 /// `CURSOR_SDK_VERSION`: the `@cursor/sdk` T3's worker bundles.
 const SDK_VERSION: &str = "1.5.5";
-const CATALOG_TIMEOUT_MS: u64 = 15_000;
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_API_ENDPOINT: &str = "https://api2.cursor.sh";
 const USAGE_TIMEOUT: Duration = Duration::from_secs(10);
 /// `CURSOR_USAGE_WINDOWS`.
@@ -385,11 +386,8 @@ async fn probe_fields(
         fields["slashCommands"] = json!([]);
         return fields;
     };
-    let timeout_ms = instance_env_value(instance, "T3CODE_CURSOR_PROBE_TIMEOUT_MS")
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > CATALOG_TIMEOUT_MS && *value <= 2_147_483_647)
-        .unwrap_or(CATALOG_TIMEOUT_MS);
-    let timeout = Duration::from_millis(timeout_ms);
+    let env = super::acp_flavor::instance_env(instance);
+    let timeout = probe_limit(&env, "CURSOR", CATALOG_TIMEOUT);
     // api.cursor.com latency is intermittent; one slow read should not flip the provider to error.
     let read = match tokio::time::timeout(timeout, read_catalog(&key)).await {
         Ok(result) => Some(result),
@@ -405,7 +403,8 @@ async fn probe_fields(
             let mut fields = fallback();
             fields["auth"] = json!({"status": "unknown"});
             fields["message"] = json!(format!(
-                "Cursor SDK catalog request timed out after {timeout_ms}ms."
+                "Cursor SDK catalog request timed out after {}ms.",
+                timeout.as_millis()
             ));
             fields
         }

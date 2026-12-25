@@ -15,13 +15,14 @@ use tokio::time::Instant;
 
 use super::acp::{AcpClient, AcpError};
 use super::codex_launch::{Launch, launch};
-use super::status::{PROBE_ENV, run_version, sorted_windows};
+use super::status::{PROBE_ENV, probe_limit, run_version, sorted_windows};
 use super::workspace_snapshots::SCAN_TIMEOUT;
 use super::{codex, codex_failure, lock, model_manifest};
 use crate::time::now_iso;
 
 /// `CODEX_AUTH_PROBE_TIMEOUT_MS`.
 const TIMEOUT: Duration = Duration::from_secs(20);
+const VERSION_TIMEOUT: Duration = Duration::from_secs(4);
 /// Optional discovery ends this long before the check does, so it cannot discard the account.
 const DISCOVERY_MARGIN: Duration = Duration::from_millis(250);
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(3);
@@ -681,13 +682,14 @@ async fn probe_as(instance: &Value, cwd: &Path, managed: bool) -> Value {
         return failed(false, None, message);
     };
     let mut opened = false;
+    let limit = probe_limit(&launch.env, "CODEX", TIMEOUT);
     let read = async {
         let initialize = initialize(&client).await?;
         opened = true;
-        let deadline = started + TIMEOUT - DISCOVERY_MARGIN;
+        let deadline = started + limit - DISCOVERY_MARGIN;
         read_report(&client, &initialize, cwd, spawned_ms, deadline, managed).await
     };
-    let read = tokio::time::timeout_at(started + TIMEOUT, read).await;
+    let read = tokio::time::timeout_at(started + limit, read).await;
     let exit = client.exit_status();
     if opened {
         tokio::spawn(stop_after_startup_work(client));
@@ -707,7 +709,7 @@ async fn probe_as(instance: &Value, cwd: &Path, managed: bool) -> Value {
         _ => format!("Codex App Server process exited{exit}"),
     };
     // An old CLI can exit before `initialize` reports the version its advice needs.
-    let version = run_version(&launch.binary, cwd, &launch.env).await;
+    let version = cli_version(&launch.binary, cwd, &launch.env).await;
     let version = version
         .ok()
         .and_then(|(ok, version)| version.filter(|_| ok));
@@ -828,6 +830,29 @@ impl Helpers {
     }
 }
 
+/// `probeCodexCliVersion`.
+pub(super) async fn cli_version(
+    binary: &str,
+    cwd: &Path,
+    env: &[(String, String)],
+) -> Result<(bool, Option<String>), std::io::Error> {
+    run_version(
+        binary,
+        cwd,
+        env,
+        probe_limit(env, "CODEX", VERSION_TIMEOUT),
+    )
+    .await
+}
+
+fn scan_limit(instance: &Value) -> Duration {
+    probe_limit(
+        &super::acp_flavor::instance_env(instance),
+        "CODEX",
+        SCAN_TIMEOUT,
+    )
+}
+
 /// `makeCodexSkillsProbe`: the skills Codex offers in `cwd`; `None` when it did not answer.
 pub(super) async fn scan(
     helpers: &Arc<Helpers>,
@@ -841,7 +866,8 @@ pub(super) async fn scan(
         let params = params.clone();
         async move { client.request("skills/list", params).await }
     });
-    let listed = tokio::time::timeout(SCAN_TIMEOUT, read).await.ok()?.ok()?;
+    let limit = scan_limit(instance);
+    let listed = tokio::time::timeout(limit, read).await.ok()?.ok()?;
     Some(parse_skills(&listed, &cwd))
 }
 
@@ -854,7 +880,7 @@ pub(super) async fn scan_once(instance: &Value, cwd: &Path) -> Option<Vec<Value>
             let params = json!({"cwds": [cwd.display().to_string()]});
             client.request("skills/list", params).await
         };
-        let listed = tokio::time::timeout(SCAN_TIMEOUT, listed).await;
+        let listed = tokio::time::timeout(scan_limit(instance), listed).await;
         tokio::spawn(async move { client.shutdown(KILL_GRACE).await });
         listed.unwrap_or(Err(AcpError::Closed))
     };
@@ -870,7 +896,9 @@ pub(super) async fn probe_usage(
 ) -> Option<(Value, Map<String, Value>)> {
     let checked_at = now_iso();
     let started = Instant::now();
-    let deadline = started + TIMEOUT - DISCOVERY_MARGIN;
+    let env = super::acp_flavor::instance_env(instance);
+    let limit = probe_limit(&env, "CODEX", TIMEOUT);
+    let deadline = started + limit - DISCOVERY_MARGIN;
     let read = helpers.run(instance_id, instance, |client| async move {
         let account = client.request("account/read", json!({}));
         let (account, config) = tokio::join!(account, read_config(&client, deadline));
@@ -887,7 +915,7 @@ pub(super) async fn probe_usage(
     });
     let failed = |message: &str| unavailable(&checked_at, "probeFailed", Some(message));
     let mut auth = Map::new();
-    let (account, has_config, usage) = match tokio::time::timeout_at(started + TIMEOUT, read).await
+    let (account, has_config, usage) = match tokio::time::timeout_at(started + limit, read).await
     {
         Ok(Ok(read)) => read,
         Ok(Err(error)) => return Some((failed(&usage_failure(&error)), auth)),

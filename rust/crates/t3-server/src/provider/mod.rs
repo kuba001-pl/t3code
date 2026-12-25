@@ -1670,8 +1670,10 @@ impl Providers {
             return Ok((abandoned, false));
         };
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let session_id = text(&start.provider_thread["providerSessionId"]);
+        self.cursor.stop_shells(&session_id).await;
         self.interrupt(
-            &text(&start.provider_thread["providerSessionId"]),
+            &session_id,
             &text(&start.provider_thread["id"]),
             &text(&last["id"]),
         )

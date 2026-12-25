@@ -32,9 +32,9 @@ use crate::time::now_iso;
 /// How soon a failed periodic check is repeated.
 const FAILED_CHECK_RECHECK_DELAY: Duration = Duration::from_secs(30);
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
-/// These probes bound each of their steps themselves; an ACP agent's may install the agent first.
-const SELF_BOUNDED_TIMEOUT: Duration = Duration::from_secs(1_800);
+/// Every probe bounds its own steps (an ACP agent's may install the agent first), so this only
+/// ends one that hangs outside them.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(1_800);
 
 /// `resolveProviderProbeTimeoutMs`: the instance's `T3CODE_<PROVIDER>_PROBE_TIMEOUT_MS`, which can
 /// only extend a deadline.
@@ -46,6 +46,21 @@ pub(super) fn probe_timeout(default: Duration, chosen: Option<&str>) -> Duration
     } else {
         default
     }
+}
+
+/// [`probe_timeout`] with what the instance's environment, or else the server's, sets.
+pub(super) fn probe_limit(
+    env: &[(String, String)],
+    provider: &str,
+    default: Duration,
+) -> Duration {
+    let name = format!("T3CODE_{provider}_PROBE_TIMEOUT_MS");
+    let chosen = env
+        .iter()
+        .rfind(|(key, _)| *key == name)
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var(&name).ok());
+    probe_timeout(default, chosen.as_deref())
 }
 
 /// Each driver's presentation and static defaults (`*_PRESENTATION`, `buildServerProvider`
@@ -1299,12 +1314,7 @@ async fn probe_instance(placeholder: Value, instance: &Value, server: &ServerCon
     if snapshot["enabled"] != true {
         return snapshot;
     }
-    let limit = if matches!(driver.as_str(), "acpRegistry" | "claudeAgent") {
-        SELF_BOUNDED_TIMEOUT
-    } else {
-        PROBE_TIMEOUT
-    };
-    let probed = tokio::time::timeout(limit, async {
+    let probed = tokio::time::timeout(PROBE_TIMEOUT, async {
         match driver.as_str() {
             "codex" => status_codex::probe(instance, cwd).await,
             "claudeAgent" => super::claude_probe::check(&instance_id, instance, cwd).await,
@@ -1328,7 +1338,7 @@ async fn probe_instance(placeholder: Value, instance: &Value, server: &ServerCon
             "installed": true,
             "status": "error",
             "auth": {"status": "unknown"},
-            "message": format!("Timed out after {}s while checking provider status.", limit.as_secs()),
+            "message": format!("Timed out after {}s while checking provider status.", PROBE_TIMEOUT.as_secs()),
         }),
     };
     add_checked(&mut snapshot, fields);
@@ -1360,9 +1370,10 @@ pub(super) async fn run_version(
     binary: &str,
     cwd: &Path,
     env: &[(String, String)],
+    limit: Duration,
 ) -> Result<(bool, Option<String>), std::io::Error> {
     let output = tokio::time::timeout(
-        Duration::from_secs(20),
+        limit,
         Command::new(binary)
             .arg("--version")
             .current_dir(cwd)
@@ -1647,7 +1658,7 @@ async fn probe_binary_only(driver: &str, config: &Value, cwd: &Path) -> Value {
         return json!({"installed": false, "version": null, "status": "warning",
             "auth": {"status": "unknown"}, "message": unsupported});
     };
-    match run_version(&binary, cwd, &[]).await {
+    match run_version(&binary, cwd, &[], Duration::from_secs(20)).await {
         Ok((_, version)) => json!({"installed": true, "version": version, "status": "warning",
             "auth": {"status": "unknown"}, "message": unsupported}),
         Err(_) => json!({"installed": false, "version": null, "status": "warning",

@@ -467,7 +467,8 @@ async fn start_attempt(launch: &Launch, env: &[(&str, &str)]) -> Result<Process,
         ),
         read_output(child.inner().stderr.take(), stderr.clone(), None),
     ];
-    let started = tokio::time::timeout(STARTUP_TIMEOUT, async {
+    let limit = super::status::probe_limit(&launch.env, "OPENCODE", STARTUP_TIMEOUT);
+    let started = tokio::time::timeout(limit, async {
         tokio::select! {
             biased;
             url = url_rx.recv() => Ok(url.unwrap_or_default()),
@@ -503,7 +504,7 @@ async fn start_attempt(launch: &Launch, env: &[(&str, &str)]) -> Result<Process,
             child.stop(true, TERMINATE_GRACE).await;
             return Err(plain(format!(
                 "Timed out waiting for OpenCode server start after {}ms.",
-                STARTUP_TIMEOUT.as_millis()
+                limit.as_millis()
             )));
         }
     };

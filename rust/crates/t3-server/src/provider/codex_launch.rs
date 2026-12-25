@@ -132,7 +132,7 @@ async fn version_at_least(
     env: &[(String, String)],
     minimum: (u64, u64, u64),
 ) -> bool {
-    let version = super::status::run_version(binary, cwd, env).await;
+    let version = super::status_codex::cli_version(binary, cwd, env).await;
     let Ok((true, Some(version))) = version else {
         return false;
     };

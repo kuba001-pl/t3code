@@ -2055,10 +2055,9 @@ impl Graph {
             ids::enc(&thread_id),
             ids::uuid()
         );
-        let held = super::continuations::Held::default();
         node.wakes.push(Wake {
             message_id: message_id.clone(),
-            held,
+            held: super::continuations::Held::default(),
             events: Vec::new(),
             running: true,
             after,
@@ -2084,8 +2083,8 @@ impl Graph {
             "creationSource": "provider",
         });
         let root = node.root.unwrap_or_default();
-        if let Some(wake) = node.wakes.last() {
-            self.offers.push((root, wake.held.offer(command)));
+        if let Some(offer) = node.wakes.last().map(|wake| wake.held.offer(command)) {
+            self.offers.push((root, offer));
         }
     }
 
