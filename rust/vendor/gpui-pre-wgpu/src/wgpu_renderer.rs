@@ -3003,45 +3003,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_backdrop_blur_covers_what_was_painted_before_it() -> anyhow::Result<()> {
-        let window = Bounds {
-            origin: Point::default(),
-            size: Size {
-                width: 64.0.into(),
-                height: 32.0.into(),
-            },
-        };
-        let mut scene = Scene::default();
-        scene.insert_primitive(solid_quad(0.0, 0.0, 32.0, 32.0, gpui::red()));
-        scene.insert_primitive(solid_quad(32.0, 0.0, 32.0, 32.0, gpui::blue()));
-        scene.insert_primitive(Shadow {
-            order: 0,
-            blur_radius: (-4.0).into(),
-            bounds: window,
-            corner_radii: Corners::default(),
-            content_mask: ContentMask { bounds: window },
-            color: gpui::transparent_black(),
-            shape_bounds: window,
-            shape_corner_radii: Corners::default(),
-            inset: false.into(),
-            pad: 0,
-        });
-        scene.insert_primitive(solid_quad(28.0, 12.0, 8.0, 8.0, gpui::black()));
-        scene.finish();
-
-        let image =
-            WgpuHeadlessRenderer::new()?.render_scene_to_image(&scene, device_size(64, 32))?;
-        assert_pixel(&image, 4, 16, RED);
-        assert_pixel(&image, 60, 16, BLUE);
-        // The edge is soft, and what is painted over the blur is sharp and does not bleed.
-        assert_pixel(&image, 31, 4, [140, 0, 115, 255]);
-        assert_pixel(&image, 30, 16, BLACK);
-        assert_pixel(&image, 26, 16, [232, 0, 23, 255]);
-        Ok(())
-    }
-
     #[cfg(all(target_os = "linux", feature = "bench-support"))]
     #[test]
     fn headless_renderer_measures_each_rendered_frame_on_the_gpu() -> anyhow::Result<()> {

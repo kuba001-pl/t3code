@@ -430,7 +430,7 @@ pub(super) fn format(
         ..HighlightStyle::default()
     };
     let places = lists::places(text);
-    // The list of the line above; none after a blank line, which keeps text and lists apart itself.
+    // The list of the line above. A blank line is a paragraph of its own, as on the web.
     let mut above: Option<Option<usize>> = None;
     // The length of the fence that closes the block.
     let mut fence: Option<(char, usize)> = None;
@@ -439,11 +439,10 @@ pub(super) fn format(
         let line = start..start + content.len();
         start = line.end + 1;
         let list = places.get(&line.start).map(|(_, list)| *list);
-        let blank = content.trim().is_empty();
-        if !blank && above.is_some_and(|above| above != list) {
+        if above.is_some_and(|above| above != list) {
             rich.gaps.push(row);
         }
-        above = (!blank).then_some(list);
+        above = Some(list);
         let trimmed = content.trim_start_matches(' ');
         let ticks = |sign: char| trimmed.len() - trimmed.trim_start_matches(sign).len();
         if let Some((sign, length)) = fence {
@@ -605,7 +604,7 @@ mod tests {
         let theme = Theme::dark();
         let text = "intro\n- a\n- b\n  - c\n- d\n1. e\n2. f\n\nend\nmore\n\n- g";
         let rich = format(text, &(0..0), &[], &theme);
-        assert_eq!(rich.gaps, [1, 3, 4, 5]);
+        assert_eq!(rich.gaps, [1, 3, 4, 5, 7, 11]);
     }
 
     #[test]
