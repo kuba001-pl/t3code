@@ -332,9 +332,14 @@ pub(super) fn row(
         &machine.status,
         ConnectionStatus::Blocked(error) if error.reason == FailureReason::Unsupported
     );
+    let too_old = matches!(
+        &machine.status,
+        ConnectionStatus::Blocked(error) if error.server_update_required
+    );
     let enabled = machine.saved.enabled && !unsupported;
     let update = view.host.read(cx).server_update(key).cloned();
-    let restarting = matches!(update, Some(Update::Running(Stage::Restarting)));
+    let restarting =
+        matches!(&update, Some(Update::Running(progress)) if progress.stage == Stage::Restarting);
     let diagnosis = machine.diagnosis().filter(|_| !restarting);
     let (status, failed) = if restarting {
         (t("Restarting").into(), false)
@@ -463,6 +468,11 @@ pub(super) fn row(
                         .items_center()
                         .gap_1()
                         .children(
+                            too_old
+                                .then(|| outdated_action(&machine, update.as_ref(), theme, cx))
+                                .flatten(),
+                        )
+                        .children(
                             (enabled && machine.is_connected())
                                 .then(|| update_action(&machine, update.as_ref(), theme, cx))
                                 .flatten(),
@@ -514,9 +524,9 @@ fn update_line(key: ServerKey, update: &Update, theme: &Theme) -> AnyElement {
             .child(div().flex_none().size(dp(6.)).rounded_full().bg(ink))
     };
     match update {
-        Update::Running(stage) => line(theme.foreground)
+        Update::Running(progress) => line(theme.foreground)
             .font_weight(FontWeight::MEDIUM)
-            .child(stage.label())
+            .child(progress.stage.label())
             .into_any_element(),
         Update::Failed { message, .. } => line(theme.destructive)
             .child(
@@ -560,11 +570,7 @@ fn update_action(
     let retries = matches!(update, Some(Update::Failed { .. }));
     let action = match machine.update_offer()? {
         Offer::Managed(why) => return Some(locked(why)),
-        Offer::Note(note) => {
-            let line = div().text_xs().line_height(dp(16.));
-            let line = line.text_color(theme.muted_foreground).child(note);
-            return Some(line.into_any_element());
-        }
+        Offer::Note(text) => return Some(note(text, theme)),
         Offer::Command(command, installed) => {
             let label = server_label(machine);
             button()
@@ -593,6 +599,42 @@ fn update_action(
         }
     };
     Some(action.into_any_element())
+}
+
+/// `OutdatedServerUpdateAction`: for a server too old to connect to.
+fn outdated_action(
+    machine: &Machine,
+    update: Option<&Update>,
+    theme: &Theme,
+    cx: &Context<SettingsView>,
+) -> Option<AnyElement> {
+    let key = machine.key;
+    let label = match update {
+        Some(Update::Running(_)) => return None,
+        Some(Update::Failed { .. }) => t("Retry update"),
+        None => crate::i18n::meaning(0x14eb31f3eb6dda11, "Update"),
+    };
+    let crosses = |version| crate::session::server_update::crosses_track(version, crate::VERSION);
+    if machine.server_version().is_some_and(crosses) {
+        return Some(note(
+            t("Switch tracks in About → Update track").into(),
+            theme,
+        ));
+    }
+    let id = SharedString::from(format!("env-update-outdated-{key}"));
+    let button = widgets::outline_button(id, None, label, true, theme);
+    let update = cx.listener(move |this, _, _, cx| {
+        this.host
+            .update(cx, |host, cx| host.update_outdated_server(key, cx));
+    });
+    Some(button.on_click(update).into_any_element())
+}
+
+fn note(text: SharedString, theme: &Theme) -> AnyElement {
+    let line = div().text_xs().line_height(dp(16.));
+    line.text_color(theme.muted_foreground)
+        .child(text)
+        .into_any_element()
 }
 
 fn update_server(

@@ -13,7 +13,7 @@ use nix::unistd::Pid;
 use serde_json::json;
 use sha2::Sha256;
 use t3_client::http;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::AsyncReadExt as _;
 use tokio::process::{Child, Command as Process};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -24,6 +24,7 @@ use super::exposure;
 use super::home::{self, Home, LaunchLock, Settings};
 use super::orphan::{self, Tracked};
 use super::shell::ShellEnvironment;
+use super::wire::Line;
 
 const FIRST_PORT: u16 = 3773;
 const FIRST_RESTART_DELAY: Duration = Duration::from_millis(500);
@@ -39,6 +40,7 @@ const DRAIN: Duration = Duration::from_secs(5);
 /// A quitting app's server holds the home until it is gone, which can outlast a relaunch.
 const HOME_RELEASE: Duration = Duration::from_secs(10);
 const HOME_POLL: Duration = Duration::from_millis(250);
+const UPGRADE_POLL: Duration = Duration::from_millis(500);
 const OUTPUT_KEPT: usize = 4_000;
 const LOG_BYTES: u64 = 10 * 1024 * 1024;
 const TOKEN_WINDOW_MS: i64 = 12 * 60 * 60 * 1000;
@@ -67,6 +69,7 @@ pub struct Launch {
     pub version: String,
     /// `T3CODE_PORT`; without it the first free one from 3773.
     pub port: Option<u16>,
+    pub line: Line,
 }
 
 /// How to reach a server that is ready.
@@ -88,6 +91,8 @@ pub struct StartFailure {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
     Starting,
+    /// The new version's server changes the database: which step of how many, once it said so.
+    Upgrading(Option<(u32, u32)>),
     Ready(Access),
     /// It keeps failing to start; the app goes on trying.
     Failing(StartFailure),
@@ -115,10 +120,42 @@ impl Output {
         }
     }
 
+    /// `databaseMigrationProgress`: how far the server's upgrade of the database is, while one runs.
+    fn upgrade(&self) -> Option<Option<(u32, u32)>> {
+        upgrade(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Whether the server repairs its database, which a large one can keep it at for minutes.
+    fn is_reclaiming(&self) -> bool {
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let ended = kept.rfind("Reclaimed database space");
+        let ended = ended.max(kept.rfind("Database space reclamation failed"));
+        kept.rfind("Reclaiming database space") > ended
+    }
+
     fn take(&self) -> String {
         let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         tail(&kept).to_owned()
     }
+}
+
+/// Reads the lines both servers print around their migrations.
+fn upgrade(output: &str) -> Option<Option<(u32, u32)>> {
+    const STEP: &str = "Upgrading database";
+    let begun = output.rfind("Running database migrations");
+    let step = output.rfind(STEP);
+    let now = begun.max(step)?;
+    if output.rfind("Migrations ran successfully") > Some(now) {
+        return None;
+    }
+    let count = step.filter(|step| Some(*step) == Some(now)).and_then(|at| {
+        let (count, _) = output[at + STEP.len()..]
+            .strip_prefix(" (")?
+            .split_once(')')?;
+        let (current, total) = count.split_once(" of ")?;
+        Some((current.parse().ok()?, total.parse().ok()?))
+    });
+    Some(count)
 }
 
 fn tail(text: &str) -> &str {
@@ -200,13 +237,15 @@ impl Server {
             "desktopBootstrapToken": secrets.sign_in,
             "desktopBootstrapSecret": secrets.sign_in,
             "desktopReadinessSecret": secrets.ready,
+            "desktopAppUpdate": true,
             "tailscaleServeEnabled": settings.tailscale_serve,
             "tailscaleServePort": settings.tailscale_port,
         });
+        let input = launch.line.open(bootstrap.to_string());
         let mut command = Process::new(&launch.program);
         command
             .args(["--bootstrap-fd", "0"])
-            .stdin(Stdio::piped())
+            .stdin(input.map_err(|error| error.to_string())?)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(home) = std::env::var_os("HOME") {
@@ -219,14 +258,11 @@ impl Server {
             shell.apply(&mut command);
         }
         let mut child = command.spawn().map_err(|error| error.to_string())?;
+        // With it goes this app's hold on the server's end of the line.
+        drop(command);
         let pid = child.id().and_then(|pid| i32::try_from(pid).ok());
         let pid = pid.ok_or("the server ended at once")?;
         let record = orphan::track(&launch.config_dir, pid);
-        if let Some(mut stdin) = child.stdin.take() {
-            tokio::spawn(async move {
-                let _ = stdin.write_all(format!("{bootstrap}\n").as_bytes()).await;
-            });
-        }
         let output = Arc::new(Output::default());
         let readers = [
             child
@@ -524,7 +560,7 @@ impl Supervisor {
     /// A failure stays shown until a server is ready.
     fn starting(&self) {
         self.status.send_if_modified(|status| {
-            let changes = matches!(status, Status::Ready(_));
+            let changes = matches!(status, Status::Ready(_) | Status::Upgrading(_));
             if changes {
                 *status = Status::Starting;
             }
@@ -618,6 +654,7 @@ impl Supervisor {
         };
         let mut signing_in = Some(self.sign_in());
         let mut late = Instant::now() + READY_TIMEOUT;
+        let mut looks = tokio::time::interval(UPGRADE_POLL);
         loop {
             let pending = signing_in.is_some();
             tokio::select! {
@@ -662,8 +699,24 @@ impl Supervisor {
                     home::remember_started_version(&self.launch.home.state, &self.launch.version);
                     self.status.send_replace(Status::Ready(access));
                 }
+                _ = looks.tick(), if pending => {
+                    if let Some(count) = server.output.upgrade() {
+                        self.status.send_if_modified(|status| {
+                            let now = Status::Upgrading(count);
+                            let changes = *status != now && !matches!(status, Status::Failing(_));
+                            if changes {
+                                *status = now;
+                            }
+                            changes
+                        });
+                    }
+                }
                 () = tokio::time::sleep_until(late), if pending => {
                     late = Instant::now() + READY_TIMEOUT;
+                    // One step of a large database can take longer.
+                    if server.output.upgrade().is_some() || server.output.is_reclaiming() {
+                        continue;
+                    }
                     self.status.send_replace(Status::Failing(StartFailure {
                         reason: "The server started but did not become ready in time.".into(),
                         output: server.output.take(),

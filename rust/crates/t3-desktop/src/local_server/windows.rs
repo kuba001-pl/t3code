@@ -17,7 +17,7 @@ use crate::app_update;
 use crate::i18n::t;
 use crate::prefs::dp;
 use crate::theme::{Theme, radius};
-use crate::ui::{ButtonKind, button};
+use crate::ui::{ButtonKind, button, icon};
 
 const RELEASES: &str = "https://github.com/pingdotgg/t3code/releases";
 
@@ -26,11 +26,28 @@ pub fn follow(mut status: watch::Receiver<Status>, cx: &mut App) {
     let before = super::home(cx).and_then(|home| last_started_version(&home.state));
     cx.spawn(async move |cx: &mut AsyncApp| {
         let mut shown: Option<AnyWindowHandle> = None;
-        let mut started = false;
+        let mut upgrade: Option<AnyWindowHandle> = None;
+        let (mut started, mut has_upgraded) = (false, false);
         loop {
             let now = status.borrow_and_update().clone();
+            match upgrade.take() {
+                Some(window) if matches!(now, Status::Upgrading(_)) => {
+                    let shown = window.update(cx, |_, window, _| window.refresh());
+                    // Closed by the user, it stays closed.
+                    upgrade = shown.is_ok().then_some(window);
+                }
+                Some(window) => {
+                    let _ = window.update(cx, |_, window, _| window.remove_window());
+                }
+                None if matches!(now, Status::Upgrading(_)) && !has_upgraded => {
+                    has_upgraded = true;
+                    let view = Upgrade(status.clone());
+                    upgrade = open("T3 Code", (420., 240.), view, cx).await;
+                }
+                None => {}
+            }
             match now {
-                Status::Starting => {}
+                Status::Starting | Status::Upgrading(_) => {}
                 Status::Ready(_) => {
                     started = true;
                     if let Some(window) = shown.take() {
@@ -42,7 +59,7 @@ pub fn follow(mut status: watch::Receiver<Status>, cx: &mut App) {
                 Status::Failing(failure) => {
                     cx.update(|cx| {
                         if let Some(updates) = app_update::of(cx) {
-                            updates.update(cx, |updates, cx| updates.check(cx).detach());
+                            updates.update(cx, |updates, cx| updates.check(false, cx).detach());
                         }
                     });
                     let before = before.clone();
@@ -175,13 +192,13 @@ impl Failed {
     fn offer(&self, cx: &App) -> (String, Option<(String, Offered)>) {
         let updates = app_update::of(cx);
         if let Some(update) = updates.map(|updates| updates.read(cx).state.clone())
-            && (update.version.is_none() || update.version != update.not_applied)
+            && !update.offers_not_applied()
         {
             use app_update::Status as Update;
-            let version = update.version.as_deref().unwrap_or_default();
+            let version = update.version().unwrap_or_default();
             match update.status {
                 Update::Downloading => {
-                    let percent = (update.percent.unwrap_or_default() / 10.).floor() * 10.;
+                    let percent = (update.download_percent.unwrap_or_default() / 10.).floor() * 10.;
                     let percent = percent.to_string();
                     return (
                         tr!(
@@ -309,6 +326,29 @@ impl Render for Failed {
 }
 
 /// `dialog.showErrorBox`; the app quits with it.
+/// `buildConnectingSplashDataUrl`: how far the upgrade of the database is.
+struct Upgrade(watch::Receiver<Status>);
+
+impl Render for Upgrade {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<Theme>();
+        // The server's words, which the web page of a starting server shows too.
+        let text = match *self.0.borrow() {
+            Status::Upgrading(Some((current, total))) => {
+                format!("Upgrading database ({current} of {total})")
+            }
+            _ => "Upgrading database".to_owned(),
+        };
+        page(theme)
+            .items_center()
+            .justify_center()
+            .gap(dp(18.))
+            .text_color(theme.muted_foreground)
+            .child(icon("loader-circle", dp(26.), theme.foreground))
+            .child(text)
+    }
+}
+
 struct Notice {
     title: SharedString,
     message: SharedString,

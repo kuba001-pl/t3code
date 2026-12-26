@@ -174,13 +174,8 @@ impl Machine {
 
     /// `resolveVersionMismatch`: its version, when it is behind this app's.
     pub fn outdated_version(&self) -> Option<&str> {
-        let number = |version: &str| {
-            let core = version.split(['-', '+']).next()?;
-            let parts: Option<Vec<u64>> = core.split('.').map(|part| part.parse().ok()).collect();
-            parts.filter(|parts| parts.len() == 3)
-        };
         let version = self.server_version()?;
-        (number(version)? < number(crate::VERSION)?).then_some(version)
+        super::server_update::is_behind(version, crate::VERSION).then_some(version)
     }
 
     /// The address in use while connected.

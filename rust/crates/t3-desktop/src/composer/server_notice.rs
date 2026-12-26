@@ -106,13 +106,13 @@ impl Composer {
         let named = session.has_several_machines();
         let environment = session.environment_label().to_owned();
         match session.server_update(key)? {
-            Update::Running(stage) => {
+            Update::Running(progress) => {
                 let title = if named {
                     tr!("Updating {environment} server", environment)
                 } else {
                     t("Updating server").to_owned()
                 };
-                let row = notice_row("download", title, stage.label(), div(), theme);
+                let row = notice_row("download", title, progress.stage.label(), div(), theme);
                 Some((row, Tint::none(theme)))
             }
             Update::Failed {
@@ -313,7 +313,7 @@ impl Listed<'_> {
     fn row(&self, theme: &Theme) -> impl IntoElement {
         let muted = |text: String| div().text_color(theme.muted_foreground).child(text);
         let state = match self.update {
-            Some(Update::Running(stage)) => muted(stage.label().to_owned()),
+            Some(Update::Running(progress)) => muted(progress.stage.label().to_owned()),
             Some(Update::Failed { message, .. }) => div()
                 .text_color(theme.error_foreground)
                 .child(message.clone()),

@@ -805,6 +805,80 @@ fn newest_link_row(
     pairing_link_row(view, link, busy.as_deref(), theme, cx)
 }
 
+/// "Reach this machine via": the address that the link and its QR code use.
+fn endpoint_picker(
+    pick_key: &str,
+    options: &[super::own_server::ShareOption],
+    picked: Option<&str>,
+    theme: &Theme,
+    cx: &Context<SettingsView>,
+) -> AnyElement {
+    let faint = theme.muted_foreground.opacity(0.7);
+    let rows = options.iter().map(|option| {
+        let is_picked = Some(option.key.as_str()) == picked;
+        let (scratch, key) = (pick_key.to_owned(), option.key.clone());
+        let hover = theme.muted.opacity(0.2);
+        div()
+            .id(SharedString::from(format!("{pick_key}-{key}")))
+            .flex()
+            .w_full()
+            .items_baseline()
+            .gap_2()
+            .rounded(dp(8.))
+            .border_1()
+            .px(dp(10.))
+            .py(dp(6.))
+            .cursor_pointer()
+            .map(|row| match is_picked {
+                true => {
+                    (row.border_color(theme.foreground.opacity(0.6))).bg(theme.muted.opacity(0.3))
+                }
+                false => (row.border_color(widgets::fade(theme.border, 0.5)))
+                    .hover(move |style| style.bg(hover)),
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .line_height(dp(16.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(match is_picked {
+                        true => theme.foreground,
+                        false => theme.muted_foreground,
+                    })
+                    .child(option.label),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(dp(11.))
+                    .line_height(dp(16.))
+                    .text_color(faint)
+                    .child(option.hint),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.scratch
+                    .insert(scratch.clone(), Value::from(key.clone()));
+                cx.notify();
+            }))
+    });
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(dp(6.))
+        .child(
+            div()
+                .text_size(dp(11.))
+                .line_height(dp(16.))
+                .text_color(faint)
+                .child(t("Reach this machine via")),
+        )
+        .children(rows)
+        .into_any_element()
+}
+
 /// `PairingLinkListRow`: Share opens the link, its copy buttons and a QR code under the row.
 fn pairing_link_row(
     view: &SettingsView,
@@ -930,6 +1004,19 @@ fn pairing_link_row(
     let (Some(url), Some(code), true) = (share_url, credential, share_open) else {
         return Some(row);
     };
+    let options = match own {
+        true => super::own_server::share_options(view, &code),
+        false => Vec::new(),
+    };
+    let pick_key = format!("pairing-endpoint-{id}");
+    let picked = view.scratch.get(&pick_key).and_then(Value::as_str);
+    let option = super::own_server::picked_option(view, &options, picked);
+    let url = option.map_or(url, |option| option.url.clone());
+    let has_code = option.is_none_or(|option| option.has_code);
+    let picker = (options.len() > 1).then(|| {
+        let picked = option.map(|option| option.key.as_str());
+        endpoint_picker(&pick_key, &options, picked, theme, cx)
+    });
 
     let link_copied = copied == Some(url.as_str());
     let code_copied = copied == Some(code.as_str());
@@ -943,7 +1030,9 @@ fn pairing_link_row(
         )
     };
     let link_value = url.clone();
-    let qr = crate::qr::encode_text(&url, crate::qr::Ecc::Medium);
+    let qr = has_code
+        .then(|| crate::qr::encode_text(&url, crate::qr::Ecc::Medium))
+        .flatten();
     let panel = div()
         .flex()
         .items_start()
@@ -961,6 +1050,7 @@ fn pairing_link_row(
                 .gap_3()
                 .flex_1()
                 .min_w_0()
+                .children(picker)
                 .child(
                     div()
                         .flex()
@@ -975,6 +1065,8 @@ fn pairing_link_row(
                         .bg(theme.muted.opacity(0.3))
                         .child(
                             div()
+                                .id(SharedString::from(format!("access-link-url-{id}")))
+                                .tip(url.clone())
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
@@ -1013,7 +1105,27 @@ fn pairing_link_row(
                 .rounded(dp(12.))
                 .bg(gpui_kit::white())
                 .child(crate::qr::element(code, 168., 1, gpui_kit::black()))
-        }));
+        }))
+        .when(!has_code, |panel| {
+            let text = t("No QR for this endpoint. Another device scanning a loopback link would dial itself; copy the URL for use on this machine instead.");
+            panel.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .size(dp(192.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(dp(12.))
+                    .border_1()
+                    .border_color(widgets::fade(theme.border, 0.5))
+                    .p_4()
+                    .text_center()
+                    .text_size(dp(11.))
+                    .line_height(dp(16.))
+                    .text_color(theme.muted_foreground.opacity(0.7))
+                    .child(text),
+            )
+        });
     Some(
         div()
             .flex()

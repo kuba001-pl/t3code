@@ -155,7 +155,7 @@ pub struct Endpoint {
 
 /// `tailscale:magicdns:https`, the one Tailscale Serve answers.
 pub const TAILSCALE_HTTPS: &str = "tailscale:magicdns:https";
-const NETWORK: &str = "desktop-core:lan:http";
+pub const NETWORK: &str = "desktop-core:lan:http";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Exposure {
