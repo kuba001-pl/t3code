@@ -579,6 +579,8 @@ mod tests {
         );
         let nested = socket_url(&Url::parse("https://host/base/").unwrap(), false).unwrap();
         assert!(nested.as_str().starts_with("wss://host/base/ws?"));
+        let older = socket_url(&Url::parse("http://host").unwrap(), true).unwrap();
+        assert!(!older.as_str().contains("orchestrationProtocol"));
     }
 
     #[test]
