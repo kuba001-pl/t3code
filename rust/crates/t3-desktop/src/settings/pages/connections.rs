@@ -1038,7 +1038,7 @@ fn pairing_link_row(
         .items_start()
         .gap_4()
         .mx_4()
-        .pt_3()
+        .pt(dp(10.))
         .mb_3()
         .border_t_1()
         .border_color(widgets::fade(theme.border, 0.5))
@@ -1095,6 +1095,7 @@ fn pairing_link_row(
                         code_copied,
                         t("Copy code only"),
                     )
+                    .mt(dp(2.))
                     .on_click(cx.listener(move |this, _, _, cx| copy(this, code.clone(), cx))),
                 ),
         )
@@ -1123,7 +1124,7 @@ fn pairing_link_row(
                     .text_size(dp(11.))
                     .line_height(dp(16.))
                     .text_color(theme.muted_foreground.opacity(0.7))
-                    .child(text),
+                    .child(div().w_full().whitespace_normal().child(text)),
             )
         });
     Some(

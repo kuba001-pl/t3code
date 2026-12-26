@@ -153,6 +153,18 @@ pub struct Endpoint {
     pub is_loopback: bool,
 }
 
+impl Endpoint {
+    /// An address something else serves this computer on.
+    pub fn is_public(&self) -> bool {
+        self.key.starts_with("manual:public:")
+    }
+
+    /// `hostedHttpsApp: "compatible"`: the web app at app.t3.codes can talk to an HTTPS address.
+    pub fn opens_hosted(&self) -> bool {
+        self.key == TAILSCALE_HTTPS || self.is_public() && self.url.starts_with("https:")
+    }
+}
+
 /// `tailscale:magicdns:https`, the one Tailscale Serve answers.
 pub const TAILSCALE_HTTPS: &str = "tailscale:magicdns:https";
 pub const NETWORK: &str = "desktop-core:lan:http";

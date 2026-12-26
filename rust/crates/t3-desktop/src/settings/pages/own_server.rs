@@ -315,11 +315,14 @@ fn endpoints(
             div()
                 .relative()
                 .flex()
-                .min_h(dp(28.))
+                .min_h(dp(52.))
                 .items_center()
                 .gap_3()
                 .px_4()
                 .py_3()
+                .when(endpoint.is_public(), |row| {
+                    row.bg(theme.muted.opacity(0.15))
+                })
                 .when(is_default, |row| {
                     row.child(
                         div()
@@ -343,7 +346,8 @@ fn endpoints(
                 )
                 .child(
                     div()
-                        .flex_1()
+                        .id(("endpoint-url", index))
+                        .tip(endpoint.url.clone())
                         .min_w_0()
                         .truncate()
                         .text_xs()
@@ -351,6 +355,22 @@ fn endpoints(
                         .text_color(theme.muted_foreground)
                         .child(endpoint.url.clone()),
                 )
+                // Nobody has looked whether it leads here.
+                .children(endpoint.is_public().then(|| {
+                    div()
+                        .flex()
+                        .flex_none()
+                        .h(dp(24.))
+                        .items_center()
+                        .px(dp(6.))
+                        .rounded(dp(6.))
+                        .border_1()
+                        .border_color(widgets::fade(theme.border, 0.7))
+                        .text_size(dp(10.))
+                        .text_color(theme.muted_foreground)
+                        .child(t("Setup required"))
+                }))
+                .child(div().flex_1())
                 .child(if is_default { badge() } else { choose(cx) })
                 .into_any_element()
         });
@@ -580,7 +600,8 @@ pub fn share_options(view: &SettingsView, credential: &str) -> Vec<ShareOption> 
                 label: endpoint.label,
                 url: endpoint_link(endpoint, credential)?,
                 hint: match endpoint.key.as_str() {
-                    TAILSCALE_HTTPS => t("Opens the hosted app, no install needed"),
+                    _ if endpoint.opens_hosted() => t("Opens the hosted app, no install needed"),
+                    _ if endpoint.is_public() => t("Reachable from anywhere"),
                     NETWORK => t("Devices on the same network"),
                     _ if endpoint.is_loopback => t("Clients on this machine"),
                     _ => t("Devices on your private network"),
@@ -614,7 +635,7 @@ pub fn pairing_url(view: &SettingsView, credential: &str) -> Option<String> {
 /// (`resolveAdvertisedEndpointPairingUrl`).
 fn endpoint_link(endpoint: &Endpoint, credential: &str) -> Option<String> {
     let token: String = url::form_urlencoded::byte_serialize(credential.as_bytes()).collect();
-    let mut url = if endpoint.key == TAILSCALE_HTTPS {
+    let mut url = if endpoint.opens_hosted() {
         let mut hosted = url::Url::parse("https://app.t3.codes/pair").ok()?;
         hosted.query_pairs_mut().append_pair("host", &endpoint.url);
         hosted
