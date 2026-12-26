@@ -369,7 +369,9 @@ impl Entry {
                     })
                     .text_color(ink)
                     .map(|label| match self.read {
-                        None => label.child(self.label),
+                        None if self.wraps => label.child(self.label),
+                        // Line breaks are spaces here, as in HTML.
+                        None => label.child(super::one_line(&self.label)),
                         Some((title, thread)) => {
                             label.child(read_label(&self.id, &self.label, title, thread, place))
                         }

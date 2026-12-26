@@ -176,13 +176,17 @@ impl Trouble {
 }
 
 impl State {
+    pub fn shows(&self, trouble: &Trouble) -> bool {
+        !self.dismissed.contains(&trouble.key)
+    }
+
     pub fn draw(
         &self,
         trouble: &Trouble,
         theme: &Theme,
         cx: &Context<ThreadView>,
     ) -> Option<AnyElement> {
-        if self.dismissed.contains(&trouble.key) {
+        if !self.shows(trouble) {
             return None;
         }
         let provider = &trouble.provider;

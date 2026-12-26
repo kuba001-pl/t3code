@@ -503,7 +503,8 @@ impl Composer {
         let open = self.comments.open.as_ref()?;
         let line = open.source.as_ref().and_then(|source| source.line(cx));
         let (target, corner, anchor, gap) = match line {
-            Some(line) => (line, Anchor::BottomRight, Anchor::TopRight, 4.),
+            // The web's anchor is the box of the text, which ends 5px above its line's.
+            Some(line) => (line, Anchor::BottomRight, Anchor::TopRight, -1.),
             None => {
                 // Known from the frame after the chip was drawn.
                 let pencil = open.pencil.get()?;
@@ -752,7 +753,7 @@ pub(super) fn chip(quote: &Citation, at: usize, chips: &Chips, theme: &Theme) ->
         .items_center()
         .justify_center()
         .size(dp(14.))
-        .ml(dp(2.4))
+        .ml(dp(5.2))
         .rounded(dp(4.))
         .cursor_pointer()
         .hover(move |style| style.bg(ink.opacity(0.17)))

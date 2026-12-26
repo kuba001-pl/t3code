@@ -98,13 +98,17 @@ pub struct State {
 }
 
 impl State {
+    pub fn shows(&self, failure: &Failure) -> bool {
+        !self.dismissed.contains(failure)
+    }
+
     pub fn draw(
         &self,
         failure: &Failure,
         theme: &Theme,
         cx: &Context<ThreadView>,
     ) -> Option<AnyElement> {
-        if self.dismissed.contains(failure) {
+        if !self.shows(failure) {
             return None;
         }
         let workspace = failure.code.as_deref() == Some(CHATGPT_WORKSPACE_LIMIT);

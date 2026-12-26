@@ -843,7 +843,16 @@ impl ThreadView {
     fn timeline(&self, model: &ThreadModel, window: &Window, cx: &App) -> AnyElement {
         let model_entity = self.model.clone();
         let session = self.session.clone();
-        let tail = (self.insets.bottom - self.composer_height.get()).max(0.);
+        // A missing folder is an error too, though its notice stands at the end.
+        let seen = &self.seen;
+        let has_banner = seen.missing.is_some()
+            || (seen.trouble.as_ref()).is_some_and(|trouble| self.troubles.shows(trouble))
+            || (seen.failure.as_ref()).is_some_and(|failure| self.failures.shows(failure));
+        let room = Room {
+            // `topFadeEnabled`
+            above: if has_banner { 16. } else { 24. },
+            below: (self.insets.bottom - self.composer_height.get()).max(0.),
+        };
         let painting = self.find.read(cx).painting();
         let follower = self.follower.clone();
         let quotes = self.quotes.clone();
@@ -861,7 +870,7 @@ impl ThreadView {
                         &session,
                         painting.as_ref(),
                         (&follower, &quotes),
-                        tail,
+                        room,
                         window,
                         cx,
                     )
@@ -1098,6 +1107,13 @@ pub fn content_lane(child: impl IntoElement) -> gpui_kit::Div {
         .child(div().w_full().max_w(chat_width()).child(child))
 }
 
+/// The room before the first row, and after the last one for a device floating over it.
+#[derive(Clone, Copy)]
+struct Room {
+    above: f32,
+    below: f32,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_row(
     ix: usize,
@@ -1105,8 +1121,7 @@ fn render_row(
     session: &Entity<Session>,
     painting: Option<&Rc<Painting>>,
     marking: Marking<'_>,
-    // Room under the last row for a device floating over it.
-    tail: f32,
+    room: Room,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -1361,13 +1376,13 @@ fn render_row(
         queued,
         missing,
     };
-    let end = if last { px(24. + tail) } else { px(0.) };
+    let end = if last { px(24. + room.below) } else { px(0.) };
     let origin = (ix == 0)
         .then(|| origin_divider(&detail.thread, session, &theme, cx))
         .flatten();
     let lane = match origin {
         Some(origin) => content_lane(div().pt_2().child(origin).child(content)),
-        None => content_lane(content).when(ix == 0, |lane| lane.pt(dp(24.))),
+        None => content_lane(content).when(ix == 0, |lane| lane.pt(dp(room.above))),
     };
     let setup = setup.map(|card| content_lane(card).pb_2());
     div()
@@ -2415,10 +2430,9 @@ pub fn chat_markdown_style(theme: &Theme) -> gpui_kit::base::TextViewStyle {
     table.border_color = Some(table_rule(theme));
     table.border_widths.left = Some(px(0.).into());
     table.border_widths.right = Some(px(0.).into());
-    // Header cells pad 8.8px vertically, body cells 7.2px; the collapsed rule under the header
-    // takes half its width from each side, so the header row is 0.5px shorter.
+    // Header cells pad 8.8px vertically, body cells 7.2px.
     let table_head = StyleRefinement::default()
-        .py(px(2.35))
+        .py(dp(1.6))
         .bg(gpui_kit::transparent_black())
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(reading_ink(theme));
