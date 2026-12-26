@@ -291,43 +291,61 @@ fn switch(runtime: &Path, from: &str, to: &str, old_app: Pid) -> std::io::Result
     while getppid() == old_app {
         std::thread::sleep(POLL);
     }
-    let started_at = crate::time::now_ms();
-    let mut record =
-        serde_json::json!({ "fromVersion": from, "targetVersion": to, "startedAt": started_at });
+    let mut record = serde_json::json!({
+        "fromVersion": from,
+        "targetVersion": to,
+        "startedAt": crate::time::now_ms(),
+    });
+    // Whatever goes wrong from here on, as on a full disk, the user gets an app back.
+    match try_version(runtime, from, to, &record) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(error) => eprintln!("could not switch to {to}: {error}"),
+    }
+    // The old one says so at once instead of waiting for an outcome.
+    record["wentBack"] = true.into();
+    if let Err(error) = replace_durably(&runtime.join(RECORD), record.to_string().as_bytes()) {
+        eprintln!("could not note that {to} did not start: {error}");
+    }
+    app(runtime, from).spawn().map(drop)
+}
+
+/// Starts a version and makes it the app of the menu if it works. Otherwise it is stopped again and
+/// the database is as it was.
+fn try_version(
+    runtime: &Path,
+    from: &str,
+    to: &str,
+    record: &serde_json::Value,
+) -> std::io::Result<bool> {
+    // After a power loss it says that the copy of the database is to be put back.
     replace_durably(&runtime.join(RECORD), record.to_string().as_bytes())?;
     let state = runtime.with_file_name("userdata");
     let database = state.join("statev2.sqlite");
     let backup = backup(runtime, &database);
-    let is_safe = match changes_database(runtime, to) && database.exists() {
-        true => copy_database(&backup, &state),
-        false => true,
-    };
-    let answer = runtime.join(format!(".app-ready-{}", std::process::id()));
-    if is_safe {
-        let mut new = app(runtime, to).arg("--updated").arg(&answer).spawn();
-        let works = new.as_mut().is_ok_and(|new| is_ready(new, &answer));
-        let _ = std::fs::remove_file(answer.with_extension(UPGRADING));
-        let _ = std::fs::remove_file(answer);
-        if works {
-            point(runtime, PREVIOUS, from)?;
-            point(runtime, APP, to)?;
-            let _ = std::fs::remove_file(runtime.join(RECORD));
-            let _ = std::fs::remove_file(runtime.join(NEXT));
-            let _ = backup.discard();
-            return Ok(());
-        }
-        if let Ok(new) = &mut new {
-            stop(new);
-        }
-        // Without the lock another app has the home already, and put it back when it started.
-        if let Some(_owner) = own(&state) {
-            put_back_database(runtime, from)?;
-        }
+    if changes_database(runtime, to) && database.exists() {
+        copy_database(&backup, &state)?;
     }
-    // The old one says so at once instead of waiting for an outcome.
-    record["wentBack"] = true.into();
-    replace_durably(&runtime.join(RECORD), record.to_string().as_bytes())?;
-    app(runtime, from).spawn().map(drop)
+    let answer = runtime.join(format!(".app-ready-{}", std::process::id()));
+    let mut new = app(runtime, to).arg("--updated").arg(&answer).spawn()?;
+    let works = is_ready(&mut new, &answer);
+    let _ = std::fs::remove_file(answer.with_extension(UPGRADING));
+    let _ = std::fs::remove_file(answer);
+    // The version the menu starts is the one whose database it is.
+    let works = works && point(runtime, APP, to).is_ok();
+    if works {
+        let _ = point(runtime, PREVIOUS, from);
+        let _ = std::fs::remove_file(runtime.join(RECORD));
+        let _ = std::fs::remove_file(runtime.join(NEXT));
+        let _ = backup.discard();
+        return Ok(true);
+    }
+    stop(&mut new);
+    // Without the lock another app has the home already, and put it back when it started.
+    if let Some(_owner) = own(&state) {
+        put_back_database(runtime, from)?;
+    }
+    Ok(false)
 }
 
 fn backup<'a>(runtime: &Path, database: &'a Path) -> Backup<'a> {
@@ -353,18 +371,13 @@ fn own(state: &Path) -> Option<Ownership> {
     }
 }
 
-fn copy_database(backup: &Backup<'_>, state: &Path) -> bool {
-    let copied = || -> std::io::Result<()> {
-        let _owner = own(state).ok_or_else(|| std::io::Error::other("the home is in use"))?;
-        backup.discard()?;
-        if let Some(reason) = backup.blocker()? {
-            return Err(std::io::Error::other(reason));
-        }
-        backup.make(&AtomicBool::new(false))
-    };
-    copied()
-        .inspect_err(|error| eprintln!("the database could not be copied: {error}"))
-        .is_ok()
+fn copy_database(backup: &Backup<'_>, state: &Path) -> std::io::Result<()> {
+    let _owner = own(state).ok_or_else(|| std::io::Error::other("the home is in use"))?;
+    backup.discard()?;
+    if let Some(reason) = backup.blocker()? {
+        return Err(std::io::Error::other(reason));
+    }
+    backup.make(&AtomicBool::new(false))
 }
 
 /// Gives the database back that a version left behind which did not come up, or whose trial a
@@ -379,15 +392,19 @@ pub(crate) fn put_back_database(runtime: &Path, version: &str) -> std::io::Resul
     }
     let record = std::fs::read(runtime.join(RECORD)).unwrap_or_default();
     let record: serde_json::Value = serde_json::from_slice(&record).unwrap_or_default();
+    if record["targetVersion"] == version {
+        // The menu starts it already: only the end of the update was cut short.
+        if kept(runtime).first().is_some_and(|app| app == version) {
+            let _ = std::fs::remove_file(runtime.join(RECORD));
+            backup.discard()?;
+        }
+        return Ok(());
+    }
     // Without a record the update was done, and only the copy is left.
-    let is_trial = record["targetVersion"] == version;
-    if !is_trial && (!record.is_null() || backup.is_restoring()) {
+    if !record.is_null() || backup.is_restoring() {
         backup.restore()?;
     }
-    if !is_trial {
-        backup.discard()?;
-    }
-    Ok(())
+    backup.discard()
 }
 
 /// Copies the release this program is part of to the home and makes it the app of the menu.
