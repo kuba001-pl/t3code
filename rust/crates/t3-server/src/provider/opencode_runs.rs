@@ -56,13 +56,19 @@ impl RunOutput {
 
     /// Waits until everything emitted so far is committed.
     pub async fn flush(&self) {
-        if let Some(late) = &self.late {
-            let (done, flushed) = oneshot::channel();
-            let _ = late.send(Late::Flush(done));
-            let _ = flushed.await;
-        } else if let Some(writer) = &self.writer {
-            writer.flush().await;
+        if let Some(committed) = self.committed() {
+            let _ = committed.await;
         }
+    }
+
+    /// Answers once everything emitted so far is committed.
+    pub fn committed(&self) -> Option<oneshot::Receiver<()>> {
+        let Some(late) = &self.late else {
+            return self.writer.as_ref().map(Writer::committed);
+        };
+        let (done, committed) = oneshot::channel();
+        let _ = late.send(Late::Flush(done));
+        Some(committed)
     }
 
     /// Settles the run with the turn's `status`; `thread` is its provider thread as last published.

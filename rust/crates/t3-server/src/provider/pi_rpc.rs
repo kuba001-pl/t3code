@@ -5,8 +5,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -17,18 +17,27 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use super::child::{GroupChild, next_line};
 use crate::agent_scope::Unit;
 
-const READ_FAILED: &str = "Pi RPC read failed: pi process closed stdout.";
+const READ_FAILED: &str = "Pi RPC read failed: ";
+/// How long a process whose output ended may take to tell its exit code.
+const EXIT_GRACE: Duration = Duration::from_millis(250);
 
 /// `TERMINATION_GRACE`: SIGTERM to the group, then SIGKILL.
 const TERMINATION_GRACE: Duration = Duration::from_secs(1);
 /// `PI_ERROR_DETAIL_MAX_CHARS`.
 const ERROR_DETAIL_MAX_CHARS: usize = 200;
 
-type Waiters = Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>>;
+type Waiters = Arc<std::sync::Mutex<Pending>>;
+
+#[derive(Default)]
+struct Pending {
+    waiting: HashMap<String, oneshot::Sender<Result<Value, String>>>,
+    /// Why Pi's output ended.
+    closed: Option<String>,
+}
 
 pub struct PiClient {
     stdin: Mutex<Option<ChildStdin>>,
-    child: Mutex<GroupChild>,
+    child: Arc<Mutex<GroupChild>>,
     waiters: Waiters,
     next_id: AtomicU64,
 }
@@ -48,6 +57,26 @@ fn summarize(error: &Value) -> String {
         )
     } else {
         text
+    }
+}
+
+/// `describePiStdoutClosure`: Pi may exit during its imports without any protocol output.
+/// Dropping the client ends Pi, so its reader only borrows the process.
+async fn why_closed(child: &Weak<Mutex<GroupChild>>) -> String {
+    let exit = async {
+        loop {
+            let child = child.upgrade()?;
+            if let Ok(mut child) = child.try_lock()
+                && let Some(status) = child.inner().try_wait().transpose()
+            {
+                return status.ok().and_then(|status| status.code());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    match tokio::time::timeout(EXIT_GRACE, exit).await {
+        Ok(Some(code)) => format!("{READ_FAILED}pi process exited with code {code}."),
+        _ => format!("{READ_FAILED}pi process closed stdout."),
     }
 }
 
@@ -83,9 +112,10 @@ impl PiClient {
                 while next_line(&mut reader, &mut buffer).await.is_some() {}
             });
         }
+        let child = Arc::new(Mutex::new(child));
         let waiters: Waiters = Arc::default();
         let (tx, rx) = mpsc::unbounded_channel();
-        let reader_waiters = waiters.clone();
+        let (reader_waiters, reader_child) = (waiters.clone(), Arc::downgrade(&child));
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut buffer = Vec::new();
@@ -98,7 +128,7 @@ impl PiClient {
                 }
                 if record["type"] == "response"
                     && let Some(id) = record["id"].as_str()
-                    && let Some(waiter) = super::lock(&reader_waiters).remove(id)
+                    && let Some(waiter) = super::lock(&reader_waiters).waiting.remove(id)
                 {
                     let result = if record["success"] == true {
                         Ok(record.get("data").cloned().unwrap_or(Value::Null))
@@ -111,14 +141,17 @@ impl PiClient {
                 // Responses keep routing after the event receiver is dropped (status probes).
                 let _ = tx.send(record);
             }
-            for (_, waiter) in super::lock(&reader_waiters).drain() {
-                let _ = waiter.send(Err(READ_FAILED.into()));
+            let reason = why_closed(&reader_child).await;
+            let mut pending = super::lock(&reader_waiters);
+            for (_, waiter) in pending.waiting.drain() {
+                let _ = waiter.send(Err(reason.clone()));
             }
+            pending.closed = Some(reason);
         });
         Ok((
             Arc::new(Self {
                 stdin: Mutex::new(Some(stdin)),
-                child: Mutex::new(child),
+                child,
                 waiters,
                 next_id: AtomicU64::new(0),
             }),
@@ -145,16 +178,27 @@ impl PiClient {
     pub async fn request(&self, mut record: Value, timeout: Duration) -> Result<Value, String> {
         let id = format!("t3-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         record["id"] = json!(id);
-        let (tx, rx) = oneshot::channel();
-        super::lock(&self.waiters).insert(id.clone(), tx);
+        let (tx, mut rx) = oneshot::channel();
+        {
+            let mut pending = super::lock(&self.waiters);
+            if let Some(reason) = &pending.closed {
+                return Err(reason.clone());
+            }
+            pending.waiting.insert(id.clone(), tx);
+        }
         if let Err(error) = self.send(&record).await {
-            super::lock(&self.waiters).remove(&id);
-            return Err(error);
+            // An input that broke because Pi ended tells less than how it ended.
+            let ended = tokio::time::timeout(EXIT_GRACE * 2, &mut rx).await;
+            super::lock(&self.waiters).waiting.remove(&id);
+            return match ended {
+                Ok(Ok(Err(reason))) => Err(reason),
+                _ => Err(error),
+            };
         }
         let operation = record["type"].as_str().unwrap_or("request").to_owned();
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => result.map_err(|detail| {
-                if detail == READ_FAILED {
+                if detail.starts_with(READ_FAILED) {
                     detail
                 } else {
                     format!("Pi RPC {operation} failed: {detail}")
@@ -162,7 +206,7 @@ impl PiClient {
             }),
             Ok(Err(_)) => Err(format!("Pi RPC {operation} failed: the process exited.")),
             Err(_) => {
-                super::lock(&self.waiters).remove(&id);
+                super::lock(&self.waiters).waiting.remove(&id);
                 Err(format!(
                     "Pi RPC {operation} failed: timed out after {}ms.",
                     timeout.as_millis()

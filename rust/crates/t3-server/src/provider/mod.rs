@@ -4394,9 +4394,14 @@ impl Writer {
 
     /// Waits until everything emitted so far is committed.
     pub async fn flush(&self) {
+        let _ = self.committed().await;
+    }
+
+    /// Answers once everything emitted so far is committed.
+    fn committed(&self) -> tokio::sync::oneshot::Receiver<()> {
         let (done, committed) = tokio::sync::oneshot::channel();
         let _ = lock(&self.gate).tx.send(Batch::Flush(done));
-        let _ = committed.await;
+        committed
     }
 
     /// Queues the last batch and waits until everything is committed. Settling the run closes

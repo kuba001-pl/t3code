@@ -1379,8 +1379,8 @@ async fn fail_host(
     rows: Option<(&Writer, Vec<Event>, bool)>,
 ) {
     let engine = providers.engine();
-    // A force stop released the session, and told so.
-    if engine.is_cut(&turn.ctx.run_id) {
+    // A force stop, or the server's own end, released the session, and told so.
+    if engine.is_cut(&turn.ctx.run_id) || engine.stopping.load(Ordering::SeqCst) {
         return;
     }
     let stopped = status == "interrupted";

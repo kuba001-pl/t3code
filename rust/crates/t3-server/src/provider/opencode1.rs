@@ -20,6 +20,7 @@ use super::opencode::{
     agent_feedback, command_of, host_cwd, instance, load_key, trim_message_text,
 };
 use super::opencode_adapter::{self as adapter, Ctx, DRIVER, native_ref};
+use super::opencode_runs::RunOutput;
 use super::opencode1_server::{self as server, CallError, Client, Connection};
 use super::opencode1_state::{
     self as state, Begin, Idle, Signal, State, Wake, permission_rules, question_answers, same_rules,
@@ -890,6 +891,16 @@ impl Session {
             lock(&self.state).settle_launched(&session_id, Some("failed"));
             self.publish().await;
         }
+        // The release is the last word on the session, after what its turns said.
+        let said: Vec<_> = {
+            let state = lock(&self.state);
+            state
+                .runs
+                .values()
+                .filter_map(RunOutput::committed)
+                .collect()
+        };
+        futures_util::future::join_all(said).await;
         self.release().await;
     }
 
