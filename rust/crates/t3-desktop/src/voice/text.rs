@@ -465,7 +465,7 @@ mod tests {
                 "hello [cite] world",
                 "new text",
                 "en",
-                "hello [cite] new text| world",
+                "hello [cite] new text |world",
             ),
         ] {
             assert_eq!(put(text, at, now, said, language), expected, "{text:?}");

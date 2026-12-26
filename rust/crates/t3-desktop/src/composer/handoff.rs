@@ -38,7 +38,18 @@ impl Composer {
                 _ => None,
             }
         };
-        handoff().or_else(|| session.clone_block().map(Into::into))
+        let busy = || {
+            let opens = matches!(session.selection, Selection::Thread(_));
+            if session.rewinding.is_some() {
+                Some(t("Rewinding conversation"))
+            } else if opens && session.thread.read(cx).detail.is_none() {
+                Some(t("Messages loading"))
+            } else {
+                None
+            }
+        };
+        (handoff().or_else(|| busy().map(Into::into)))
+            .or_else(|| session.clone_block().map(Into::into))
     }
 
     /// `useProjectCloneBanner`: the open project is still being cloned, or its clone failed.
