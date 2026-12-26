@@ -232,3 +232,23 @@ impl PiClient {
         self.stdin.lock().await.take();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The user sees this text when Pi cannot start.
+    #[tokio::test]
+    async fn a_request_names_the_exit_code_of_a_pi_that_ended() {
+        let args = ["-c".to_owned(), "read -r _; exit 7".to_owned()];
+        let folder = std::env::temp_dir();
+        let (pi, _events) = PiClient::spawn("/bin/sh", &args, &folder, &[], &[], None).unwrap();
+        let ended = "Pi RPC read failed: pi process exited with code 7.";
+        for _ in 0..2 {
+            let answer = pi
+                .request(json!({"type": "get_state"}), Duration::from_secs(5))
+                .await;
+            assert_eq!(answer.unwrap_err(), ended);
+        }
+    }
+}
