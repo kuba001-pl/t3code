@@ -530,6 +530,7 @@ impl AppUpdate {
             .args(words)
             .arg(&self.home.base)
             .args([VERSION, &version])
+            .arg(std::process::id().to_string())
             // It ends when this app does, which is what the updater waits for.
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

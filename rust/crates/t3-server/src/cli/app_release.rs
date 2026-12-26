@@ -183,8 +183,8 @@ fn stop(app: &mut Child) {
     let _ = app.wait();
 }
 
-fn switch(runtime: &Path, from: &str, to: &str) -> std::io::Result<()> {
-    let old_app = getppid();
+/// `old_app` is told and not looked up: an app that is already gone is no longer the parent.
+fn switch(runtime: &Path, from: &str, to: &str, old_app: Pid) -> std::io::Result<()> {
     let _ = setsid();
     // The app holds the other end until it is gone.
     let _ = std::io::stdin().read_to_end(&mut Vec::new());
@@ -269,9 +269,11 @@ pub async fn run(args: &[String]) -> Outcome {
         ["install", home, version, database] => {
             install(&runtime(home), version, Path::new(database)).await
         }
-        ["switch", home, from, to] => {
-            switch(&runtime(home), from, to).map_err(|error| error.to_string())
-        }
+        ["switch", home, from, to, app] => match app.parse() {
+            Ok(app) => switch(&runtime(home), from, to, Pid::from_raw(app))
+                .map_err(|error| error.to_string()),
+            Err(_) => Err("The app gave no process id.".to_owned()),
+        },
         ["command", home, step] => command(Path::new(home), step),
         ["adopt", home] => adopt(&runtime(home)),
         _ => return Err(Failure::User(format!("Unknown step of {COMMAND}."))),
