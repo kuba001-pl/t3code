@@ -101,10 +101,13 @@ pub async fn run(args: &Args) -> Outcome {
     }
     let source = Source::configured(policy.as_ref()).map_err(failed);
     let progress = UpdateProgress::new();
+    progress.status("Checking for updates...");
     let (target, newest) = match requested {
-        Some(version) => (version.to_owned(), None),
+        Some(version) => {
+            progress.finish();
+            (version.to_owned(), None)
+        }
         None => {
-            progress.status("Checking for updates...");
             let newest = source.as_ref().map_err(|error| failed(error.shown()));
             let newest = match newest {
                 Ok(source) => source.newest(channel).await.map_err(|error| match error {
