@@ -12,8 +12,7 @@ use super::parser::Args;
 use super::service::manager::{compare_versions, is_exact_version};
 use super::{Failure, Outcome, wait};
 
-/// `DESKTOP_UPDATE_IN_PROGRESS_TTL_MS`.
-const UPDATE_TTL_MS: f64 = 60_000.0;
+const UPDATE_TTL_MS: f64 = crate::host::self_update::UPDATE_TTL_MS as f64;
 
 fn print(text: &str) -> Outcome {
     let mut out = std::io::stdout();

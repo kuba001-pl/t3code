@@ -32,6 +32,7 @@ pub struct Other {
     pub run: Rc<dyn Fn(&mut App)>,
 }
 
+#[derive(Clone, Copy)]
 pub struct Action {
     pub label: &'static str,
     pub destructive: bool,

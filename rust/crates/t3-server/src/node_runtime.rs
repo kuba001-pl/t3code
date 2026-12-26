@@ -6,7 +6,7 @@
 //! here runs until a feature asks for a worker. Where the tree and Node come from, in order:
 //! - `T3CODE_NODE_WORKER_DIR` / `T3CODE_NODE`;
 //! - a payload appended to this executable (`t3 __bundle-node`), unpacked once into the cache;
-//! - a `node-worker` folder beside the executable;
+//! - the `node-worker` and `node` folders beside the executable, as a release has them;
 //! - the build tree of this checkout (`rust/target/node-worker`), in debug builds;
 //! - `node` on `PATH`.
 
@@ -90,6 +90,7 @@ fn resolve() -> Result<Runtime, String> {
             "T3 Code's Node workers are missing: build them with `node rust/node-worker/build.mjs`, or set T3CODE_NODE_WORKER_DIR.".to_owned()
         })?;
     let bundled_node = unpacked
+        .or_else(|| Some(exe?.parent()?.to_owned()))
         .map(|dir| dir.join("node").join("bin").join("node"))
         .filter(|node| node.is_file());
     let node = env_path("T3CODE_NODE")

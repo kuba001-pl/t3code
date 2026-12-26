@@ -811,13 +811,7 @@ impl Broadcaster {
     /// HEAD, index and a removed HEAD.lock; a plain folder waits for its `.git` first.
     async fn watch_head(self: Arc<Self>, cwd: String) {
         use notify::Watcher;
-        let (tx, mut rx) = mpsc::unbounded_channel::<notify::Event>();
-        let handler = move |event: notify::Result<notify::Event>| {
-            if let Ok(event) = event {
-                let _ = tx.send(event);
-            }
-        };
-        let Ok(mut watcher) = notify::recommended_watcher(handler) else {
+        let Some((mut watcher, mut rx)) = change_watcher() else {
             return;
         };
         let head = match driver::head_path(&cwd).await {
@@ -1175,5 +1169,41 @@ impl Broadcaster {
             this.release_head_watcher(&cwd);
         });
         Ok(rx)
+    }
+}
+
+/// Without reads, which count as events too: git opening HEAD would start the next refresh.
+fn change_watcher() -> Option<(
+    notify::RecommendedWatcher,
+    mpsc::UnboundedReceiver<notify::Event>,
+)> {
+    let (tx, events) = mpsc::unbounded_channel();
+    let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if let Ok(event) = event
+            && !event.kind.is_access()
+        {
+            let _ = tx.send(event);
+        }
+    });
+    Some((watcher.ok()?, events))
+}
+
+#[cfg(test)]
+mod tests {
+    use notify::Watcher;
+
+    #[tokio::test]
+    async fn reading_head_is_no_change() {
+        let folder = tempfile::tempdir().unwrap();
+        let head = folder.path().join("HEAD");
+        std::fs::write(&head, "ref: refs/heads/main\n").unwrap();
+        let (mut watcher, mut events) = super::change_watcher().unwrap();
+        watcher
+            .watch(folder.path(), notify::RecursiveMode::NonRecursive)
+            .unwrap();
+        std::fs::read(&head).unwrap();
+        std::fs::remove_file(&head).unwrap();
+        let first = events.recv().await.unwrap();
+        assert!(first.kind.is_remove(), "{first:?}");
     }
 }

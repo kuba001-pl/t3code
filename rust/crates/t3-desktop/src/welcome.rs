@@ -643,6 +643,8 @@ impl Render for WelcomeView {
             );
         }
 
+        rows.extend(crate::cli_command::welcome_row(&theme, cx));
+
         let section = div().mt_10().border_t_1().border_color(border).child(
             div()
                 .flex()

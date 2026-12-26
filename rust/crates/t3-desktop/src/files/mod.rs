@@ -20,7 +20,7 @@ use std::sync::Arc;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, ListAlignment,
-    ListState, Pixels, Point, Subscription, Task, UniformListScrollHandle, Window, px,
+    ListState, Pixels, Point, Subscription, Task, UniformListScrollHandle, Window,
 };
 use serde_json::{Value, json};
 use t3_client::CallError;
@@ -1355,7 +1355,10 @@ impl FilesPanel {
                 let id = words.next().unwrap_or_default();
                 let at = words.next().and_then(|at| {
                     let (x, y) = at.split_once(',')?;
-                    Some(Point::new(px(x.parse().ok()?), px(y.parse().ok()?)))
+                    Some(Point::new(
+                        gpui_kit::px(x.parse().ok()?),
+                        gpui_kit::px(y.parse().ok()?),
+                    ))
                 });
                 let row = self
                     .rows()

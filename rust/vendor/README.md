@@ -25,3 +25,8 @@ Patched third-party crates, wired in through `[patch.crates-io]` in `rust/Cargo.
   the space after it was too wide, and began the line with the space if there was no other word. A
   line is centred without that space. The last line of a clamped text breaks between words before
   its ellipsis.
+- `alsa-sys` 0.4.0 (declarations of ALSA's functions, below `cpal`): `libasound.so.2` is opened
+  when a function of it is first called, not when the program starts. Without it every function
+  answers "no such device", so the desktop app starts and says that there is no microphone.
+  `src/generated.rs` is upstream's with each declaration put into the macro of `src/load.rs`; the
+  functions with `...` arguments are left out.

@@ -78,6 +78,7 @@ pub struct Workspace {
     focus: gpui_kit::FocusHandle,
     _palette_events: Option<gpui_kit::Subscription>,
     pub activity: Entity<crate::activity::Activity>,
+    #[cfg_attr(not(automation), allow(dead_code))]
     pub notifier: Entity<crate::notify::Notifier>,
     pub announcer: Entity<crate::announce::Announcer>,
     window_title: String,
@@ -263,6 +264,25 @@ impl Workspace {
             cx.notify();
         })
         .detach();
+        if let Some(updates) = crate::app_update::of(cx) {
+            use crate::app_update::ConfirmRestart;
+            cx.subscribe_in(
+                &updates,
+                window,
+                |this, updates, _: &ConfirmRestart, window, cx| {
+                    let dialog = updates.read(cx).restart_dialog();
+                    let updates = updates.clone();
+                    let on_confirm: Box<ConfirmAction> = Box::new(move |_, _, cx| {
+                        updates.update(cx, crate::app_update::AppUpdate::restart);
+                    });
+                    this.ask(PendingConfirmArgs { dialog, on_confirm }, window, cx);
+                    if let Some(pending) = &this.confirm {
+                        window.focus(&pending.focus.confirm, cx);
+                    }
+                },
+            )
+            .detach();
+        }
         cx.subscribe_in(&right_panel, window, |this, _, event, window, cx| {
             use crate::right_panel::RightPanelEvent;
             match event {
@@ -1491,11 +1511,7 @@ impl Workspace {
                             dialog: crate::dialog::Confirm {
                                 title: title.clone(),
                                 description: Some(description.clone()),
-                                action: answer.map(|label| crate::dialog::Action {
-                                    label,
-                                    destructive: false,
-                                    small: false,
-                                }),
+                                action: *answer,
                                 ..Default::default()
                             },
                             on_confirm: Box::new(move |this, _, cx| {
@@ -2334,15 +2350,15 @@ impl Workspace {
                 div()
                     .flex()
                     .gap_2()
-                    .child(
+                    .children((!self.session.read(cx).saved.own).then(|| {
                         button("forget", "Pair again", ButtonKind::Outline, &theme).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.session.update(cx, |session, cx| {
                                     session.remove_machine(session.current, cx);
                                 });
                             }),
-                        ),
-                    )
+                        )
+                    }))
                     .child(
                         button("retry", t("Retry"), ButtonKind::Primary, &theme).on_click(
                             cx.listener(|this, _, _, cx| {
@@ -2639,7 +2655,9 @@ impl Render for Workspace {
             }));
         let session = self.session.read(cx);
         // Until the only server has answered there is nothing to show but how that is going.
-        let waiting = !session.has_several_machines() && session.client().is_none();
+        // The threads of this computer's own server are known from the last time.
+        let known = session.saved.own && !session.shell.projects.is_empty();
+        let waiting = !session.has_several_machines() && session.client().is_none() && !known;
         match session.failure() {
             error if session.needs_pairing() => {
                 let error = session.pairing.error.clone().or(error);
@@ -2650,6 +2668,14 @@ impl Render for Workspace {
             _ if self.welcome_open && session.client().is_some() => {
                 root.child(self.welcome.clone())
             }
+            None if waiting && session.saved.own => root.child(
+                div()
+                    .flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .child(gpui_kit::img("images/app-icon.png").size(dp(64.))),
+            ),
             None if waiting => root.child(
                 div()
                     .flex()

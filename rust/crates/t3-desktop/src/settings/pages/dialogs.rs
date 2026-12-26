@@ -40,6 +40,7 @@ pub fn render(
         super::project::ICON_DIALOG => Some(super::project::icon_dialog(view, theme, window, cx)),
         "add-environment" => Some(super::environments::add_dialog(view, theme, window, cx)),
         "link-environments" => super::links::dialog(view, theme, window, cx),
+        super::own_server::DIALOG => Some(super::own_server::dialog(view, theme, window, cx)),
         "rename-environment" => Some(super::environments::rename_dialog(view, theme, window, cx)),
         _ => None,
     }
