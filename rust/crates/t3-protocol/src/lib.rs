@@ -13,6 +13,7 @@ pub mod http;
 pub mod plan;
 pub mod qr;
 pub mod rpc;
+pub mod semver;
 pub mod serde_util;
 pub mod shell;
 pub mod terminal_output;

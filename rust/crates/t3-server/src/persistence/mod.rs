@@ -1,11 +1,11 @@
 //! `statev2.sqlite`, shared with the Node server: same pragmas, same migration ledger, one writer
 //! connection plus a small pool of read-only connections (WAL lets them read while it writes).
 //!
-//! This server does not run migrations. It refuses any database whose `effect_sql_migrations`
-//! ledger is not exactly the baseline it was built against, and creates fresh databases from
-//! `baseline_schema.sql`, a dump of a database the Node server created (see
-//! `scripts/dump-baseline-schema.sh`).
+//! A fresh database is made from `baseline_schema.sql`, a dump of one the Node server created (see
+//! `scripts/dump-baseline-schema.sh`); an older one is brought to the same by `migrations`.
 
+pub mod import;
+pub mod migrations;
 pub mod offline;
 
 use std::path::{Path, PathBuf};
@@ -23,25 +23,16 @@ pub const MIGRATION_HEAD: i64 = 135;
 pub enum DbError {
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Migration(#[from] migrations::MigrationError),
+    #[error(transparent)]
+    Import(#[from] import::ImportError),
     #[error(
-        "{path} is at migration {found}, but this server needs exactly {MIGRATION_HEAD}. \
-         Run the Node T3 Code server once on this home to migrate it."
+        "The T3 Code database at {0} is damaged or is not a SQLite database, so T3 Code cannot start. To recover, quit T3 Code, then move that file and any -wal and -shm files next to it out of the folder, or replace them with a backup. T3 Code creates a new database on the next start."
     )]
-    Behind { path: String, found: i64 },
-    #[error(
-        "{path} was migrated to {found} by a newer T3 Code server; this server supports \
-         migration {MIGRATION_HEAD}. Use a matching server build."
-    )]
-    Ahead { path: String, found: i64 },
-    #[error("{path} records migration {id} as {found:?}, expected {expected:?}")]
-    LedgerMismatch {
-        path: String,
-        id: i64,
-        found: String,
-        expected: String,
-    },
-    #[error("{path} holds tables but no migration ledger; refusing to touch it")]
-    NoLedger { path: String },
+    Damaged(String),
+    #[error("{0} was not upgraded by this version yet. Start T3 Code once, then try again.")]
+    Behind(String),
 }
 
 pub struct Db {
@@ -52,9 +43,45 @@ pub struct Db {
     readers: Mutex<Vec<Connection>>,
 }
 
+impl DbError {
+    fn is_damage(&self) -> bool {
+        let (Self::Sqlite(error)
+        | Self::Migration(
+            migrations::MigrationError::Sqlite(error)
+            | migrations::MigrationError::Failed { cause: error, .. },
+        )) = self
+        else {
+            return false;
+        };
+        matches!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+        )
+    }
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self, DbError> {
-        let writer = Connection::open(path)?;
+        Self::open_reporting(path, &|_| {})
+    }
+
+    /// Opens the database, made or brought to this version first when it is not there yet. `report`
+    /// hears how far that is.
+    pub fn open_reporting(
+        path: &Path,
+        report: &dyn Fn(Option<migrations::Progress>),
+    ) -> Result<Self, DbError> {
+        import::begin(path)?;
+        Self::set_up(path, report).map_err(|error| {
+            if error.is_damage() {
+                return DbError::Damaged(path.display().to_string());
+            }
+            error
+        })
+    }
+
+    fn set_up(path: &Path, report: &dyn Fn(Option<migrations::Progress>)) -> Result<Self, DbError> {
+        let mut writer = Connection::open(path)?;
         writer.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
         let table_count: i64 = writer.query_row(
             "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table'",
@@ -74,7 +101,12 @@ impl Db {
         if table_count == 0 {
             writer.execute_batch(&format!("BEGIN IMMEDIATE;\n{BASELINE_SCHEMA}\nCOMMIT;"))?;
         }
-        check_ledger(&writer, path)?;
+        migrations::run(&mut writer, report)?;
+        // Collected statistics go stale as tables grow and then cause scans; without any, SQLite
+        // uses the indexes. A connection keeps those it read until it is told.
+        if migrations::has(&writer, "table", "sqlite_stat1")? {
+            writer.execute_batch("DELETE FROM sqlite_stat1; ANALYZE sqlite_schema;")?;
+        }
 
         let mut readers = Vec::with_capacity(READER_COUNT);
         for _ in 0..READER_COUNT {
@@ -93,14 +125,14 @@ impl Db {
         })
     }
 
-    /// Whether this version runs on the database, which is only read. A missing one is made.
-    pub fn check(path: &Path) -> Result<(), DbError> {
+    /// Whether opening it changes its schema. Only reads.
+    pub fn is_pending(path: &Path) -> Result<bool, DbError> {
         if !path.exists() {
-            return Ok(());
+            return Ok(true);
         }
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         connection.execute_batch("PRAGMA busy_timeout = 5000;")?;
-        check_ledger(&connection, path)
+        Ok(migrations::is_pending(&connection)?)
     }
 
     /// Opens an existing database for an offline repair. In WAL mode this is refused with
@@ -108,7 +140,9 @@ impl Db {
     pub fn open_exclusive(path: &Path) -> Result<Self, DbError> {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         lock_exclusively(&connection)?;
-        check_ledger(&connection, path)?;
+        if migrations::is_pending(&connection)? {
+            return Err(DbError::Behind(path.display().to_string()));
+        }
         Ok(Self {
             path: path.to_path_buf(),
             writer: Mutex::new(connection),
@@ -211,69 +245,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// `(id, name)` rows of the baseline ledger.
-fn expected_ledger() -> impl Iterator<Item = (i64, &'static str)> {
-    BASELINE_SCHEMA.lines().filter_map(|line| {
-        let rest =
-            line.strip_prefix("INSERT INTO effect_sql_migrations (migration_id, name) VALUES (")?;
-        let (id, name) = rest.split_once(", '")?;
-        Some((id.parse().ok()?, name.strip_suffix("');")?))
-    })
-}
-
-fn check_ledger(connection: &Connection, path: &Path) -> Result<(), DbError> {
-    let path_text = path.display().to_string();
-    let has_ledger: bool = connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'effect_sql_migrations')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_ledger {
-        return Err(DbError::NoLedger { path: path_text });
-    }
-    let head: i64 = connection.query_row(
-        "SELECT COALESCE(MAX(migration_id), 0) FROM effect_sql_migrations",
-        [],
-        |row| row.get(0),
-    )?;
-    if head < MIGRATION_HEAD {
-        return Err(DbError::Behind {
-            path: path_text,
-            found: head,
-        });
-    }
-    if head > MIGRATION_HEAD {
-        return Err(DbError::Ahead {
-            path: path_text,
-            found: head,
-        });
-    }
-    let mut statement =
-        connection.prepare("SELECT name FROM effect_sql_migrations WHERE migration_id = ?1")?;
-    for (id, expected) in expected_ledger() {
-        // Ids below 55 predate the V2 renumbering; the Node server only pins names from 55 on.
-        if id < 55 {
-            continue;
-        }
-        let found: Option<String> = statement
-            .query_row([id], |row| row.get(0))
-            .map(Some)
-            .or_else(|error| match error {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                other => Err(other),
-            })?;
-        if found.as_deref() != Some(expected) {
-            return Err(DbError::LedgerMismatch {
-                path: path_text,
-                id,
-                found: found.unwrap_or_default(),
-                expected: expected.to_owned(),
-            });
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,34 +279,35 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
+    /// Every object of the schema with its text.
+    fn schema(connection: &Connection) -> Vec<(String, String)> {
+        connection
+            .prepare("SELECT name, COALESCE(sql, '') FROM sqlite_schema ORDER BY name")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
     #[test]
-    fn refuses_a_ledger_that_is_behind_or_renamed() {
-        let path = temp_db_path("behind");
-        drop(Db::open(&path).unwrap());
-        let connection = Connection::open(&path).unwrap();
-        connection
-            .execute(
-                "DELETE FROM effect_sql_migrations WHERE migration_id = 135",
-                [],
-            )
-            .unwrap();
-        drop(connection);
-        assert!(matches!(
-            Db::open(&path),
-            Err(DbError::Behind { found: 134, .. })
-        ));
-        let connection = Connection::open(&path).unwrap();
-        connection
-            .execute(
-                "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (135, 'Other')",
-                [],
-            )
-            .unwrap();
-        drop(connection);
-        assert!(matches!(
-            Db::open(&path),
-            Err(DbError::LedgerMismatch { id: 135, .. })
-        ));
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    fn the_migrations_lead_to_the_baseline() {
+        let mut migrated = Connection::open_in_memory().unwrap();
+        migrations::run(&mut migrated, &|_| {}).unwrap();
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(BASELINE_SCHEMA).unwrap();
+        assert_eq!(schema(&migrated), schema(&fresh));
+        assert!(!migrations::is_pending(&migrated).unwrap());
+        assert!(!migrations::is_pending(&fresh).unwrap());
+    }
+
+    #[test]
+    fn a_name_of_another_build_is_refused() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(BASELINE_SCHEMA).unwrap();
+        let rename = "UPDATE effect_sql_migrations SET name = 'Other' WHERE migration_id = 90";
+        connection.execute_batch(rename).unwrap();
+        let error = migrations::is_pending(&connection).unwrap_err().to_string();
+        assert!(error.contains("90_AuthConnectDevices (recorded: Other)"));
     }
 }

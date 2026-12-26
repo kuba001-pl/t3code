@@ -219,7 +219,7 @@ pub fn read_project_rows(database: &Path) -> rusqlite::Result<Vec<ProjectRow>> {
 }
 
 /// `ModelSelection` decoding of a stored JSON selection (`provider` names the instance on old rows).
-fn decode_model_selection(text: &str) -> Option<Value> {
+pub fn decode_model_selection(text: &str) -> Option<Value> {
     let raw: Map<String, Value> = serde_json::from_str(text).ok()?;
     let instance_id = match raw.get("instanceId") {
         Some(Value::String(id)) => id.clone(),

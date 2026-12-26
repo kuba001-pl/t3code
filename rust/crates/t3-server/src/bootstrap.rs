@@ -1,6 +1,7 @@
 //! What the desktop app hands the server it starts, on an inherited file descriptor
 //! (`bootstrap.ts`, `packages/contracts/src/desktopBootstrap.ts`), and the credentials in it.
-//! The descriptors it names for telemetry, app updates and the desktop browser are not used here.
+//! The descriptors it names for telemetry and the desktop browser are not used here. An app that
+//! says `desktopAppUpdate` goes on listening on the same descriptor (`host/desktop_app.rs`).
 
 use std::fmt::Write as _;
 use std::io::Read;
@@ -73,6 +74,8 @@ pub struct Bootstrap {
     desktop_bootstrap_secret: Option<String>,
     #[serde(default, deserialize_with = "present")]
     desktop_readiness_secret: Option<String>,
+    #[serde(default)]
+    desktop_app_update: bool,
     pub tailscale_serve_enabled: bool,
     pub tailscale_serve_port: std::num::NonZeroU16,
     #[serde(default, deserialize_with = "present")]
@@ -89,6 +92,7 @@ impl Bootstrap {
             token: self.desktop_bootstrap_token.clone(),
             secret: self.desktop_bootstrap_secret.clone(),
             readiness_secret: self.desktop_readiness_secret.clone(),
+            takes_updates: self.desktop_app_update,
             started_at_ms: crate::time::now_ms(),
         }
     }
@@ -100,6 +104,8 @@ pub struct DesktopLaunch {
     token: String,
     secret: Option<String>,
     readiness_secret: Option<String>,
+    /// It answers requests for updates.
+    pub takes_updates: bool,
     started_at_ms: i64,
 }
 
@@ -254,6 +260,7 @@ mod tests {
             token: "launch-token".into(),
             secret: secret.map(str::to_owned),
             readiness_secret: Some("ready".into()),
+            takes_updates: false,
             started_at_ms: 0,
         }
     }

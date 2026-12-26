@@ -10,6 +10,7 @@ pub mod assets;
 pub mod background;
 pub mod checks;
 pub mod cleanup;
+pub mod desktop_app;
 pub mod host_resources;
 pub mod keybindings;
 pub mod lifecycle;
@@ -31,7 +32,7 @@ pub mod server_browser;
 pub mod server_icons;
 pub mod settings;
 pub mod settings_file;
-mod settings_migration;
+pub(crate) mod settings_migration;
 pub mod settings_patch;
 pub(crate) mod settings_schema;
 pub mod settings_secrets;
@@ -439,7 +440,10 @@ async fn handle(
             .await,
         ),
         "server.getDatabaseStorage" => storage::subscribe_database_storage(state),
-        "server.reclaimDatabaseSpace" => fail(storage::reclaim_error(&state.config)),
+        "server.reclaimDatabaseSpace" => match storage::request_reclaim(state).await {
+            Ok(done) => success(done),
+            Err(error) => fail(error),
+        },
         "server.getStorageCleanupReport" => cleanup::subscribe_reports(state),
         "server.runStorageCleanup" => success(cleanup::run_now(state).await),
         "server.upsertKeybinding" | "server.removeKeybinding" => {
@@ -464,10 +468,7 @@ async fn handle(
         "server.updateServerWithProgress" => {
             self_update::update_server_with_progress(state, payload)
         }
-        "server.commitDesktopUpdate" => fail(json!({
-            "_tag": "ServerSelfUpdateError",
-            "reason": "This server cannot commit a desktop app update.",
-        })),
+        "server.commitDesktopUpdate" => desktop_app::commit(payload).await,
         "agentSessions.scan" | "agentSessions.import" => {
             agent_sessions::dispatch(state, tag, payload).await
         }

@@ -6,12 +6,14 @@
 //! Nothing that works is given up before the new version has shown that it works: `switch` waits
 //! for the old app to end, starts the new one from its own folder, and moves the link only when
 //! that one says it is ready. Otherwise it starts the old one again, and after a power loss the
-//! link still leads to it.
+//! link still leads to it. A version that changes the database gets it only after a copy was made,
+//! which the old version gets back ([`put_back_database`]).
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::PoisonError;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, kill};
@@ -20,12 +22,14 @@ use serde::Serialize;
 
 use super::app_command::{AppCommand, CommandState};
 use super::launcher::Machine;
+use super::service::backup::Backup;
 use super::service::manager::{compare_versions, is_exact_version};
 use super::service::state::{replace_durably, sync_dir};
 use super::update::{channel_of, refusal};
 use super::{Failure, Outcome};
 use crate::host::managed_policy;
-use crate::host::release::{self, Progress, Source};
+use crate::host::release::{self, Note, Progress, Source};
+use crate::ownership::Ownership;
 
 pub const COMMAND: &str = "__app-release";
 
@@ -34,19 +38,42 @@ const PREVIOUS: &str = "app-previous";
 /// `DESKTOP_UPDATE_INSTALL_RECORD_FILE`: how an app learns that its update did not apply.
 const RECORD: &str = "desktop-update-install.json";
 const READY_WITHIN: Duration = Duration::from_secs(90);
+/// One step of an upgrade of the database, which can build an index over all of it.
+const UPGRADE_STEP_WITHIN: Duration = Duration::from_secs(30 * 60);
+/// Ends the name of the file in which the new app says how far that is.
+const UPGRADING: &str = "upgrading";
+/// The name of the copy of the database.
+const BACKUP: &str = "app-update";
 const QUIT_WITHIN: Duration = Duration::from_secs(12);
 const POLL: Duration = Duration::from_millis(100);
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum Line<'a> {
-    Supported,
-    Found { version: &'a str },
+    #[serde(rename_all = "camelCase")]
+    Supported {
+        /// Why this machine gets no nightly releases.
+        nightly_blocked: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Found {
+        version: &'a str,
+        release_date: Option<String>,
+        notes: Vec<Note>,
+    },
     UpToDate,
-    Progress { percent: f64 },
-    Installed { version: &'a str },
-    Command { state: CommandState },
-    Failed { message: String },
+    Progress {
+        percent: f64,
+    },
+    Installed {
+        version: &'a str,
+    },
+    Command {
+        state: CommandState,
+    },
+    Failed {
+        message: String,
+    },
 }
 
 fn say(line: &Line) {
@@ -83,7 +110,10 @@ fn is_installed(runtime: &Path) -> bool {
 
 /// Where updates come from, unless this machine or this copy of the app has none.
 fn source(runtime: &Path, channel: &str) -> Result<Source, String> {
-    let policy = managed_policy::load(&managed_policy::path())?;
+    let policy = managed_policy::load(&managed_policy::path()).map_err(|_| {
+        let path = managed_policy::path();
+        format!("Updates are off because T3 Code cannot use the managed policy at {path}. Contact your administrator.")
+    })?;
     let refused = policy
         .as_ref()
         .and_then(|policy| refusal(&policy.document, channel));
@@ -109,15 +139,66 @@ fn source(runtime: &Path, channel: &str) -> Result<Source, String> {
     Ok(source)
 }
 
-async fn check(runtime: &Path, channel: &str) -> Result<(), String> {
+/// Whether the app of this version can update itself.
+pub fn can_update(runtime: &Path) -> bool {
+    source(runtime, "stable").is_ok()
+}
+
+/// Without nightly releases a nightly build stays as it is until its user picks Stable.
+fn support(runtime: &Path) -> Result<(), String> {
+    source(runtime, "stable")?;
+    let policy = managed_policy::load(&managed_policy::path()).ok().flatten();
+    let blocked = policy
+        .filter(|policy| refusal(&policy.document, "nightly").is_some())
+        .map(|policy| {
+            let organization = policy.document["organization"].as_str().unwrap_or_default();
+            format!("{organization} manages T3 Code updates. Switch to the stable channel to keep getting updates.")
+        });
+    say(&Line::Supported {
+        nightly_blocked: blocked,
+    });
+    Ok(())
+}
+
+/// The track a build is on. A preview build has none of its own and counts as stable.
+fn track_of(version: &str) -> &'static str {
+    match channel_of(version) {
+        "nightly" => "nightly",
+        _ => "stable",
+    }
+}
+
+/// `floor`: the release whose database check a change of the track passed. Version order cannot
+/// tell whether a build of another track knows the database, so without one none is offered.
+/// `older`: that change may lead to a release older than this one.
+async fn check(runtime: &Path, channel: &str, floor: &str, older: bool) -> Result<(), String> {
     let newest = source(runtime, channel)?.newest(channel).await;
-    let newest = newest.map_err(|error| error.to_string())?.version;
-    let is_newer = compare_versions(&newest, crate::server_version()).is_gt();
-    // Another track is reached only by choosing it: version order cannot tell whether that build
-    // knows the database.
-    let is_offered = is_newer && is_exact_version(&newest) && channel_of(&newest) == channel;
+    let newest = newest.map_err(|error| error.to_string())?;
+    let own = crate::server_version();
+    let version = newest.version.as_str();
+    let order = compare_versions(version, own);
+    let is_offered = channel_of(version) == channel
+        && (order.is_gt() || older && order.is_lt())
+        && match is_exact_version(floor) {
+            true => compare_versions(version, floor).is_ge(),
+            false => track_of(own) == channel,
+        };
+    let says = |note: &Note| match channel {
+        // One release of these is small, so the card shows what came since this build.
+        "nightly" => compare_versions(&note.version, own).is_gt(),
+        _ => note.version == version,
+    };
     say(&match is_offered {
-        true => Line::Found { version: &newest },
+        true => Line::Found {
+            version,
+            release_date: newest.release_date.clone(),
+            notes: newest
+                .notes
+                .iter()
+                .filter(|note| says(note))
+                .cloned()
+                .collect(),
+        },
         false => Line::UpToDate,
     });
     Ok(())
@@ -141,6 +222,12 @@ async fn install(runtime: &Path, version: &str, database: &Path) -> Result<(), S
         }
     };
     let database = database.exists().then_some(database);
+    let changes = |known: i64| known > crate::persistence::MIGRATION_HEAD;
+    if let Some(database) = database.filter(|_| manifest.database_migration.is_none_or(changes))
+        && let Ok(Some(reason)) = backup(runtime, database).blocker()
+    {
+        return Err(reason);
+    }
     let installed = source
         .install(&manifest, runtime, database, &progress)
         .await;
@@ -156,10 +243,16 @@ fn app(runtime: &Path, version: &str) -> Command {
 }
 
 fn is_ready(new: &mut Child, answer: &Path) -> bool {
-    let deadline = Instant::now() + READY_WITHIN;
+    let mut deadline = Instant::now() + READY_WITHIN;
+    let mut step = None;
     while Instant::now() < deadline {
         if answer.exists() {
             return true;
+        }
+        let now = std::fs::read(answer.with_extension(UPGRADING)).ok();
+        if now != step {
+            step = now;
+            deadline = Instant::now() + UPGRADE_STEP_WITHIN;
         }
         if !matches!(new.try_wait(), Ok(None)) {
             return false;
@@ -192,22 +285,101 @@ fn switch(runtime: &Path, from: &str, to: &str, old_app: Pid) -> std::io::Result
         std::thread::sleep(POLL);
     }
     let started_at = crate::time::now_ms();
-    let record =
+    let mut record =
         serde_json::json!({ "fromVersion": from, "targetVersion": to, "startedAt": started_at });
     replace_durably(&runtime.join(RECORD), record.to_string().as_bytes())?;
+    let state = runtime.with_file_name("userdata");
+    let database = state.join("statev2.sqlite");
+    let backup = backup(runtime, &database);
+    let is_safe = match changes_database(runtime, to) && database.exists() {
+        true => copy_database(&backup, &state),
+        false => true,
+    };
     let answer = runtime.join(format!(".app-ready-{}", std::process::id()));
-    let mut new = app(runtime, to).arg("--updated").arg(&answer).spawn();
-    let works = new.as_mut().is_ok_and(|new| is_ready(new, &answer));
-    let _ = std::fs::remove_file(answer);
-    if works {
-        point(runtime, PREVIOUS, from)?;
-        point(runtime, APP, to)?;
-        return std::fs::remove_file(runtime.join(RECORD));
+    if is_safe {
+        let mut new = app(runtime, to).arg("--updated").arg(&answer).spawn();
+        let works = new.as_mut().is_ok_and(|new| is_ready(new, &answer));
+        let _ = std::fs::remove_file(answer.with_extension(UPGRADING));
+        let _ = std::fs::remove_file(answer);
+        if works {
+            point(runtime, PREVIOUS, from)?;
+            point(runtime, APP, to)?;
+            let _ = std::fs::remove_file(runtime.join(RECORD));
+            let _ = backup.discard();
+            return Ok(());
+        }
+        if let Ok(new) = &mut new {
+            stop(new);
+        }
+        // Without the lock another app has the home already, and put it back when it started.
+        if let Some(_owner) = own(&state) {
+            put_back_database(runtime, from)?;
+        }
     }
-    if let Ok(new) = &mut new {
-        stop(new);
-    }
+    // The old one says so at once instead of waiting for an outcome.
+    record["wentBack"] = true.into();
+    replace_durably(&runtime.join(RECORD), record.to_string().as_bytes())?;
     app(runtime, from).spawn().map(drop)
+}
+
+fn backup<'a>(runtime: &Path, database: &'a Path) -> Backup<'a> {
+    Backup::new(runtime.parent().unwrap_or(runtime), BACKUP, database)
+}
+
+/// Whether the version knows a newer database than this one, which it then makes of the user's.
+fn changes_database(runtime: &Path, version: &str) -> bool {
+    let known = release::known_migration(&runtime.join("versions").join(version));
+    // A version that does not say is copied for too.
+    known.is_none_or(|known| known > crate::persistence::MIGRATION_HEAD)
+}
+
+/// The home, once the old app's server let go of it.
+fn own(state: &Path) -> Option<Ownership> {
+    let deadline = Instant::now() + QUIT_WITHIN;
+    loop {
+        match Ownership::acquire(state) {
+            Ok(owner) => return Some(owner),
+            Err(_) if Instant::now() < deadline => std::thread::sleep(POLL),
+            Err(_) => return None,
+        }
+    }
+}
+
+fn copy_database(backup: &Backup<'_>, state: &Path) -> bool {
+    let copied = || -> std::io::Result<()> {
+        let _owner = own(state).ok_or_else(|| std::io::Error::other("the home is in use"))?;
+        backup.discard()?;
+        if let Some(reason) = backup.blocker()? {
+            return Err(std::io::Error::other(reason));
+        }
+        backup.make(&AtomicBool::new(false))
+    };
+    copied()
+        .inspect_err(|error| eprintln!("the database could not be copied: {error}"))
+        .is_ok()
+}
+
+/// Gives the database back that a version left behind which did not come up, or whose trial a
+/// power loss ended. For the owner of the home, before it opens the database. `version` is the one
+/// that opens it: the version on trial does not take its own database back.
+pub(crate) fn put_back_database(runtime: &Path, version: &str) -> std::io::Result<()> {
+    let state = runtime.with_file_name("userdata");
+    let database = state.join("statev2.sqlite");
+    let backup = backup(runtime, &database);
+    if !backup.exists() {
+        return Ok(());
+    }
+    let record = std::fs::read(runtime.join(RECORD)).unwrap_or_default();
+    let record: serde_json::Value = serde_json::from_slice(&record).unwrap_or_default();
+    // Without a record the update was done, and only the copy is left.
+    let is_trial = record["targetVersion"] == version;
+    if !is_trial && (!record.is_null() || backup.is_restoring()) {
+        backup.restore()?;
+    }
+    if !is_trial {
+        backup.discard()?;
+    }
+    Ok(())
 }
 
 /// Copies the release this program is part of to the home and makes it the app of the menu.
@@ -262,10 +434,10 @@ pub async fn run(args: &[String]) -> Outcome {
         });
     }
     let result = match words[..] {
-        ["support", home, channel] => {
-            source(&runtime(home), channel).map(|_| say(&Line::Supported))
+        ["support", home] => support(&runtime(home)),
+        ["check", home, channel, floor, order] => {
+            check(&runtime(home), channel, floor, order == "older").await
         }
-        ["check", home, channel] => check(&runtime(home), channel).await,
         ["install", home, version, database] => {
             install(&runtime(home), version, Path::new(database)).await
         }

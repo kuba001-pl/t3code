@@ -278,6 +278,10 @@ impl<'a> Backup<'a> {
         made
     }
 
+    pub fn exists(&self) -> bool {
+        self.dir.exists()
+    }
+
     /// Whether putting the copy back was cut short, which leaves a database nobody may open.
     pub fn is_restoring(&self) -> bool {
         self.dir.join(RESTORE_MARKER).exists()
