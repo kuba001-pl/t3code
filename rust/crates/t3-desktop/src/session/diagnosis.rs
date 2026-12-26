@@ -58,7 +58,7 @@ impl Machine {
             t("Route"),
             Some(crate::i18n::meaning(0xbb65_b41e_1b95_fb8b, "Direct").into()),
         );
-        fact(t("App version"), Some(env!("CARGO_PKG_VERSION").into()));
+        fact(t("App version"), Some(crate::VERSION.into()));
         fact(t("Host version"), self.server_version().map(str::to_owned));
         fact(t("Error"), Some(failure.detail.clone()));
         fact(t("Trace ID"), failure.trace_id.clone());

@@ -3,8 +3,8 @@
 //! in a worker, because they hold over a hundred megabytes that only this needs.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use rquickjs::{CatchResultExt as _, Context, Function, Promise, Runtime};
@@ -19,17 +19,24 @@ const PROGRAMS: &[u8] = include_bytes!("../../assets/math/engine.json.zst");
 /// Reading further text of the same message comes well within this.
 const IDLE: Duration = Duration::from_secs(300);
 
-#[derive(Debug, Deserialize)]
+/// Formulas whose words are kept: a message is read again, and one often repeats its symbols.
+const KEPT: usize = 2000;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash)]
 pub(crate) struct Formula {
     pub tex: String,
     pub display: bool,
 }
+
+/// Words by language and formula.
+type Known = HashMap<String, HashMap<Formula, Option<String>>>;
 
 #[derive(Default)]
 struct Inner {
     /// One worker serves every request, so they take turns.
     worker: Mutex<Option<Worker>>,
     uses: AtomicU64,
+    known: std::sync::Mutex<Known>,
 }
 
 #[derive(Clone, Default)]
@@ -39,9 +46,55 @@ impl MathSpeech {
     /// Words for each formula in order; nothing for one that KaTeX cannot parse, which is read
     /// as its TeX.
     pub async fn speak(&self, formulas: &[Formula], language: &str) -> Vec<Option<String>> {
-        if formulas.is_empty() {
-            return Vec::new();
+        let locale = language
+            .split('-')
+            .next()
+            .unwrap_or_default()
+            .to_lowercase();
+        let mut words: HashMap<&Formula, Option<String>> = HashMap::new();
+        let mut unknown = Vec::new();
+        for formula in formulas {
+            if words.contains_key(formula) {
+                continue;
+            }
+            let known = self
+                .known()
+                .get(&locale)
+                .and_then(|known| known.get(formula))
+                .cloned();
+            if known.is_none() {
+                unknown.push(formula.clone());
+            }
+            words.insert(formula, known.flatten());
         }
+        if !unknown.is_empty()
+            && let Some(read) = self.read(&unknown, &locale).await
+        {
+            for (formula, read) in unknown.iter().zip(&read) {
+                if let Some(word) = words.get_mut(formula) {
+                    word.clone_from(read);
+                }
+            }
+            let mut known = self.known();
+            if known.values().map(HashMap::len).sum::<usize>() > KEPT {
+                known.clear();
+            }
+            known
+                .entry(locale)
+                .or_default()
+                .extend(unknown.into_iter().zip(read));
+        }
+        formulas
+            .iter()
+            .map(|formula| words[formula].clone())
+            .collect()
+    }
+
+    fn known(&self) -> std::sync::MutexGuard<'_, Known> {
+        self.0.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn read(&self, formulas: &[Formula], locale: &str) -> Option<Vec<Option<String>>> {
         let mut slot = self.0.worker.lock().await;
         // Out of its slot, so that a request that is given up takes its worker along.
         let answer = match slot.take().filter(Worker::is_alive) {
@@ -52,17 +105,18 @@ impl MathSpeech {
             }),
         };
         let answer = match answer {
-            Ok(worker) => ask(&worker, formulas, language)
+            Ok(worker) => ask(&worker, formulas, locale)
                 .await
                 .inspect(|_| *slot = Some(worker)),
             Err(error) => Err(error),
         };
         drop(slot);
         self.stop_when_idle();
-        answer.unwrap_or_else(|error| {
-            eprintln!("Formula speech failed; formulas are read as TeX. {error}");
-            vec![None; formulas.len()]
-        })
+        answer
+            .inspect_err(|error| {
+                eprintln!("Formula speech failed; formulas are read as TeX. {error}");
+            })
+            .ok()
     }
 
     fn stop_when_idle(&self) {
@@ -95,17 +149,12 @@ impl MathSpeech {
 async fn ask(
     worker: &Worker,
     formulas: &[Formula],
-    language: &str,
+    locale: &str,
 ) -> Result<Vec<Option<String>>, WorkerError> {
     let formulas: Vec<Value> = formulas
         .iter()
         .map(|formula| json!({ "tex": formula.tex, "display": formula.display }))
         .collect();
-    let locale = language
-        .split('-')
-        .next()
-        .unwrap_or_default()
-        .to_lowercase();
     let request = json!({ "language": locale, "formulas": formulas });
     let mut answer = worker.request(Message::new(request)).await?;
     serde_json::from_value(answer.header["words"].take())

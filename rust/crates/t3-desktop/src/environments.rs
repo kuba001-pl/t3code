@@ -36,6 +36,10 @@ pub struct SavedEnvironment {
     pub routes: Vec<SavedRoute>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shared_pulls: Option<SharedPulls>,
+    /// The server this app runs itself. Its address and token are new with every start and never
+    /// saved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
 }
 
 /// Whether other trusted machines may use this one's source control access for pull requests.
@@ -63,6 +67,7 @@ impl Default for SavedEnvironment {
             pinned: false,
             routes: Vec::new(),
             shared_pulls: None,
+            own: false,
         }
     }
 }
@@ -128,8 +133,8 @@ impl SavedEnvironment {
     }
 
     pub fn is_loopback(&self) -> bool {
-        let kinds = self.routes.iter().map(|route| RouteKind::of(&route.url));
-        kinds.into_iter().any(|kind| kind == RouteKind::Loopback)
+        let mut kinds = self.routes.iter().map(|route| RouteKind::of(&route.url));
+        self.own || kinds.any(|kind| kind == RouteKind::Loopback)
     }
 
     fn has_address(&self, url: &str) -> bool {
@@ -332,7 +337,16 @@ pub fn save(environments: &[&SavedEnvironment]) -> std::io::Result<()> {
     let path = path().ok_or_else(|| std::io::Error::other("no config directory"))?;
     let file = File {
         version: 1,
-        environments: environments.to_vec(),
+        environments: (environments.iter())
+            .map(|environment| SavedEnvironment {
+                routes: if environment.own {
+                    Vec::new()
+                } else {
+                    environment.routes.clone()
+                },
+                ..(*environment).clone()
+            })
+            .collect(),
     };
     write_private(&path, serde_json::to_string_pretty(&file)?.as_bytes())
 }

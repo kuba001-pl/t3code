@@ -1,6 +1,6 @@
 //! `t3 up` (`cli/up.ts`): asks which devices may connect, links or unlinks T3 Connect, writes the
-//! local network's part to `service.env` and has the background service take it on. This build
-//! cannot install the service, so without one it names the command to keep running.
+//! local network's part to `service.env` and has the background service take it on. Where that
+//! cannot be installed it names the command to keep running.
 
 use std::io::IsTerminal as _;
 
@@ -12,7 +12,9 @@ use super::invocation::host_cli_hint;
 use super::parser::Args;
 use super::prompt::{Choice, SelectWords, confirm, multi_select};
 use super::service::env_file::ServiceEnv;
-use super::service::manager::{Host, Problem, Restarted, compare_versions};
+use super::service::manager::{
+    Host, InstallOptions, Installed, Problem, Restarted, compare_versions,
+};
 use super::service::{reconcile, serves_other_home, service_of};
 use super::setup::{self, Setup};
 use super::{Failure, Outcome};
@@ -174,7 +176,7 @@ pub(super) async fn set_up(args: &Args, access: &Access) -> Outcome {
     let before = setup::read(&service, home)?;
     // Before any question or change.
     if let Some(other) = &before.service.other_base_dir {
-        return Err(serves_other_home(other, home));
+        return Err(serves_other_home(other, &home.base_dir));
     }
     if before.connect.is_none() && access.connect == Some(true) {
         return Err(Failure::User(
@@ -273,14 +275,29 @@ pub(super) async fn set_up(args: &Args, access: &Access) -> Outcome {
         if update && !interactive {
             println!("Updating T3 Code. Running agent turns will stop.");
         }
-        let failed = match if newer {
-            Ok(())
+        let options = InstallOptions {
+            allow_downgrade: false,
+            start: true,
+        };
+        let reconciled = if newer {
+            Ok(None)
         } else {
-            reconcile(&service, home)
-        } {
-            Ok(()) => None,
-            Err(Failure::User(message)) => Some(message),
-            Err(error) => return Err(error),
+            reconcile(&service, home, options).await
+        };
+        const EXPLAINED: [&str; 2] = [
+            "BootServicePrerequisiteError",
+            "BootServiceUnsupportedError",
+        ];
+        let (change, failed) = match reconciled {
+            Ok(change) => (change, None),
+            Err(Failure::User(message)) => (None, Some(message)),
+            Err(Failure::Error { tag, message }) if EXPLAINED.contains(&&*tag) => {
+                (None, Some(message))
+            }
+            Err(error) => {
+                undo.run().await?;
+                return Err(error);
+            }
         };
         let restart = restart || (unlink_failed && installed);
         if let Some(reason) = failed {
@@ -294,6 +311,9 @@ pub(super) async fn set_up(args: &Args, access: &Access) -> Outcome {
             } else {
                 print_serve_command(&reason, routes.lan, base_dir);
             }
+        } else if let Some(change) = change {
+            println!("{}", change.shown(&service));
+            started = change.installed == Installed::Done;
         } else if restart {
             let only_unlinked = !(changes || stopped);
             let question = "The running service still has T3 Connect on. Restart it? Running agent turns will stop.";

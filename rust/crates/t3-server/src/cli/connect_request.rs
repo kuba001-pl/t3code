@@ -8,7 +8,7 @@ use crate::cloud::public_config;
 use super::connect::{Cloud, Install};
 use super::invocation::host_cli_hint;
 use super::parser::Args;
-use super::service::manager::Host;
+use super::service::manager::{Host, InstallOptions};
 use super::service::{reconcile, service_of};
 use super::{Failure, Outcome};
 
@@ -45,7 +45,7 @@ fn is_address(text: &str) -> bool {
 }
 
 /// `ensureBackgroundServer`: what will finish the link once this command is gone.
-fn background_server(cloud: &Cloud, base_dir: Option<&str>) -> String {
+async fn background_server(cloud: &Cloud, base_dir: Option<&str>) -> String {
     let serve = host_cli_hint("serve", base_dir, &[]);
     let host = Host::this();
     let service = service_of(&cloud.home.config, &host);
@@ -54,8 +54,12 @@ fn background_server(cloud: &Cloud, base_dir: Option<&str>) -> String {
             "No background service on this machine. Keep `{serve}` running so it can link after approval."
         );
     }
-    match reconcile(&service, &cloud.home.config) {
-        Ok(()) => "Background service running.".into(),
+    let options = InstallOptions {
+        allow_downgrade: false,
+        start: true,
+    };
+    match reconcile(&service, &cloud.home.config, options).await {
+        Ok(_) => "Background service running.".into(),
         Err(Failure::User(message) | Failure::Error { message, .. }) => {
             format!("Background service not ready: {message} Start `{serve}` to finish linking.")
         }
@@ -92,7 +96,7 @@ pub async fn create(cloud: &Cloud, args: &Args, address: &str) -> Outcome {
         .ok_or_else(|| user("T3 Connect is unavailable in this build."))?;
     let reported = host_request::reported(crate::server_version());
     let record = cloud.host()?.create(&relay_url, address, &reported).await?;
-    let service = background_server(cloud, base_dir);
+    let service = background_server(cloud, base_dir).await;
     if json {
         let mut shown = to_json(&record);
         shown["service"] = json!(service);

@@ -66,7 +66,7 @@ pub enum Offer {
 }
 
 /// `cliReleaseChannelOf`.
-fn channel(version: &str) -> &'static str {
+pub fn channel(version: &str) -> &'static str {
     let build = version.split_once('-').map_or("", |(_, build)| build);
     let parts: Vec<&str> = build.split('.').collect();
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
@@ -133,7 +133,7 @@ impl Machine {
                 tr!("{organization} manages T3 Code updates.", organization).into(),
             ));
         }
-        let ours = env!("CARGO_PKG_VERSION");
+        let ours = crate::VERSION;
         let capabilities = &self.server_config["environment"]["capabilities"];
         let Some(method) = capabilities["serverSelfUpdate"].as_str() else {
             let (command, installed) = command(ours, &capabilities["serverInstallation"]);
@@ -413,7 +413,7 @@ impl Session {
         let method = method.unwrap_or_default().to_owned();
         let progress = capabilities["serverSelfUpdateProgress"] == true;
         let relaunches = method == "desktop-managed";
-        let version = env!("CARGO_PKG_VERSION").to_owned();
+        let version = crate::VERSION.to_owned();
 
         let (stages, mut stage) = tokio::sync::mpsc::unbounded_channel();
         let done = bridge::spawn(run(client, version, method, progress, stages));

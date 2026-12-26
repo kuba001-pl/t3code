@@ -74,7 +74,7 @@ impl Session {
             "deviceType": "desktop",
             "os": os,
             "surface": "desktop",
-            "appVersion": env!("CARGO_PKG_VERSION"),
+            "appVersion": crate::VERSION,
         });
         self.rpc(
             "server.prepareTriage",

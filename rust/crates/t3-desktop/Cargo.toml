@@ -21,6 +21,9 @@ alacritty_terminal = "0.26"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 # The type an attached file is sent with (a browser reads it from the system's MIME database).
 mime_guess = "2"
+# This computer's server: signals, its network addresses, and proof that it is the one started.
+nix = { version = "0.28", features = ["net", "process", "signal", "user"] }
+hmac = "0.12"
 # Theme extensions from Open VSX: the package's ZIP entries, checksum and TextMate token files.
 flate2 = "1"
 roxmltree = "0.21"
@@ -50,7 +53,7 @@ t3-highlights = { path = "../t3-highlights" }
 t3-device3d = { path = "../t3-device3d" }
 # Decoders of previewed files, run in a child process (`preview`).
 t3-preview = { path = "../t3-preview" }
-tokio = { workspace = true, features = ["fs", "io-util", "process", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "process", "signal", "time"] }
 tokio-tungstenite.workspace = true
 url.workspace = true
 uuid.workspace = true

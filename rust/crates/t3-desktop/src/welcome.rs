@@ -683,6 +683,7 @@ impl Render for WelcomeView {
             );
         }
 
+        rows.extend(crate::cli_command::welcome_row(&theme, cx));
         let rows = div().flex().flex_col().children(rows);
         let section =
             div()

@@ -67,14 +67,14 @@ use crate::config::ServerConfig;
 use crate::persistence::Db;
 
 /// Version of this server build.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// `serverVersion` as reported to clients; distinct from the Node server's versions so client
-/// caches keyed on it never mix data from the two.
+/// `serverVersion` as reported to clients: the release's, which `T3_RELEASE_VERSION` names when it
+/// is built. Any other build has one no Node server has, so client caches keyed on it never mix
+/// data from the two.
 pub fn server_version() -> &'static str {
-    static FULL: std::sync::LazyLock<String> =
-        std::sync::LazyLock::new(|| format!("{VERSION}-rust"));
-    &FULL
+    match option_env!("T3_RELEASE_VERSION") {
+        Some(version) => version,
+        None => concat!(env!("CARGO_PKG_VERSION"), "-rust"),
+    }
 }
 
 /// Everything a request handler needs.

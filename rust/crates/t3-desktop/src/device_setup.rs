@@ -325,6 +325,7 @@ impl DeviceSetup {
     }
 
     /// The automation's `next | back | done | check | hub | agent | close`.
+    #[cfg(automation)]
     pub fn automate(&mut self, command: &str, cx: &mut Context<Self>) {
         match command {
             "next" => self.go((self.step + 1).min(2), cx),

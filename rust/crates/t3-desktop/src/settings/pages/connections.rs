@@ -298,12 +298,15 @@ pub fn access(
                 )
                 .render(theme),
         );
-        rows.push(
-            Row::new(t("Network access"))
-                .description(network)
-                .control(div().children(exposure))
-                .render(theme),
-        );
+        match super::own_server::rows(view, &machine, theme, cx) {
+            Some(own_server) => rows.extend(own_server),
+            None => rows.push(
+                Row::new(t("Network access"))
+                    .description(network)
+                    .control(div().children(exposure))
+                    .render(theme),
+            ),
+        }
     }
     if let Some(mcp_url) = mcp_url.filter(|_| own) {
         rows.push(
@@ -829,11 +832,15 @@ fn pairing_link_row(
         .get(CREDENTIALS)
         .and_then(|credentials| credentials[&id].as_str())
         .map(str::to_owned);
-    let server_url = view.session.read(cx).server_url();
-    let share_url = credential
-        .as_deref()
-        .zip(server_url.as_deref())
-        .and_then(|(credential, server)| pairing_url(server, credential));
+    let session = view.session.read(cx);
+    let own = session.machine(session.key).saved.own;
+    let server_url = session.server_url();
+    let share_url = credential.as_deref().and_then(|credential| {
+        if own {
+            return super::own_server::pairing_url(view, credential);
+        }
+        pairing_url(server_url.as_deref()?, credential)
+    });
     let share_key = format!("pairing-share-{id}");
     let share_open = view.unfolded.contains(&share_key) && share_url.is_some();
     let copied = view.scratch.get(COPIED).and_then(Value::as_str);

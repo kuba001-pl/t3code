@@ -93,6 +93,16 @@ impl Db {
         })
     }
 
+    /// Whether this version runs on the database, which is only read. A missing one is made.
+    pub fn check(path: &Path) -> Result<(), DbError> {
+        if !path.exists() {
+            return Ok(());
+        }
+        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        check_ledger(&connection, path)
+    }
+
     /// Opens an existing database for an offline repair. In WAL mode this is refused with
     /// SQLITE_BUSY while any other connection has the file open, even an idle one.
     pub fn open_exclusive(path: &Path) -> Result<Self, DbError> {

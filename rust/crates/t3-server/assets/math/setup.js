@@ -44,6 +44,64 @@
     return module.exports;
   };
   globalThis.require = requireFrom('');
+  // The rules ask some 350 XPath questions per node of a formula. The library reads each of them
+  // anew; here each is read once, and the usual shape, tests of the node's own name and
+  // attributes, is answered without the library.
+  const xpath = require('wicked-good-xpath');
+  const ITERATOR = 5;
+  const XHTML = 'http://www.w3.org/1999/xhtml';
+  const NAMED = /^self::(\*|[\w-]+)((?:\[[^\][]*\])*)$/;
+  const TEST = /^(?:@([\w-]+)(?:="([^"]*)")?|contains\(@([\w-]+), "([^"]*)"\))$/;
+  const attribute = (node, name) => node.attributes?.getNamedItem(name)?.value;
+  const compileTest = (text) => {
+    const [, own, value, within, part] = TEST.exec(text) ?? [];
+    if (within) return (node) => (attribute(node, within) ?? '').includes(part);
+    if (!own) return null;
+    if (value === undefined) return (node) => attribute(node, own) !== undefined;
+    return (node) => attribute(node, own) === value;
+  };
+  const compile = (text) => {
+    const [, name, predicates] = NAMED.exec(text) ?? [];
+    if (!name) return null;
+    const tests = [...predicates.matchAll(/\[([^\]]*)\]/g)].map(([, any]) => any.split(' or ').map(compileTest));
+    if (tests.flat().includes(null) || /[A-Z]/.test(name + predicates.replace(/"[^"]*"/g, ''))) return null;
+    return (node) =>
+      node.nodeType === 1 &&
+      (name === '*' ||
+        (node.localName.toLowerCase() === name && (node.namespaceURI || XHTML).toLowerCase() === XHTML)) &&
+      tests.every((any) => any.some((test) => test(node)));
+  };
+  const once = (node) => ({ iterateNext: () => { const next = node; node = null; return next; } });
+  native['wicked-good-xpath'] = {
+    install(window) {
+      xpath.install(window);
+      const { document } = window;
+      const read = new Map();
+      document.evaluate = (text, node, resolver, type) => {
+        let known = read.get(text);
+        if (!known) {
+          known = { matches: compile(text) };
+          read.set(text, known);
+          try {
+            known.expression = document.createExpression(text, resolver);
+          } catch (error) {
+            known.failure = error;
+          }
+        }
+        if (known.failure) throw known.failure;
+        if (type !== ITERATOR) return known.expression.evaluate(node, type);
+        if (known.matches) return once(known.matches(node) ? node : null);
+        // An expression that gives no nodes never does.
+        if (known.refusal) throw known.refusal;
+        try {
+          return known.expression.evaluate(node, type);
+        } catch (error) {
+          known.refusal = error;
+          throw error;
+        }
+      };
+    },
+  };
   const sre = require('speech-rule-engine');
   const katex = require('katex');
   let locale = '';

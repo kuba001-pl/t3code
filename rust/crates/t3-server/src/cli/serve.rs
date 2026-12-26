@@ -1,6 +1,7 @@
 //! `t3`, `t3 start` and `t3 serve` (`cli/server.ts`), and the processes a server starts itself.
 
 use crate::config::{Mode, ServeFlags, ServerConfig, StartupPresentation, normalize_cwd_argument};
+use crate::host::shell_environment;
 use crate::ownership::OwnershipError;
 use crate::server::ServeError;
 
@@ -47,18 +48,27 @@ pub fn default(args: &Args) -> Outcome {
 }
 
 pub fn start(args: &Args) -> Outcome {
+    adopt_before_bootstrap(args);
     let mut flags = flags(args, StartupPresentation::Browser);
     flags.auto_bootstrap_project = args.given_flag("auto-bootstrap-project-from-cwd");
     let config = ServerConfig::resolve(flags)?;
     refuse_second_server(&config)?;
+    shell_environment::adopt();
     run(config)
 }
 
 pub fn serve(args: &Args) -> Outcome {
-    run(ServerConfig::resolve(flags(
-        args,
-        StartupPresentation::Headless,
-    ))?)
+    adopt_before_bootstrap(args);
+    let config = ServerConfig::resolve(flags(args, StartupPresentation::Headless))?;
+    shell_environment::adopt();
+    run(config)
+}
+
+/// The envelope on `--bootstrap-fd` can be read only once.
+fn adopt_before_bootstrap(args: &Args) {
+    if args.int("bootstrap-fd").is_some() {
+        shell_environment::adopt();
+    }
 }
 
 /// Opening another server on a home that has one would only fail later and say less.
@@ -98,6 +108,8 @@ fn run(config: ServerConfig) -> Outcome {
         let tag = match &error {
             ServeError::Ownership(OwnershipError::AlreadyRunning(_)) => "ServerAlreadyRunningError",
             ServeError::Ownership(OwnershipError::Failed { .. }) => "ServerOwnershipError",
+            ServeError::ServiceUpdating(_) => "BootServiceUpdatingError",
+            ServeError::Launcher(_) => "ServiceLauncherClientError",
             ServeError::ManagedPolicy(_) => "ManagedPolicyFileError",
             ServeError::PolicyRefused(_) => "ManagedPolicyRefusedError",
             ServeError::Db(_) | ServeError::Pairing(_) => "SqlError",
@@ -108,6 +120,8 @@ fn run(config: ServerConfig) -> Outcome {
     // A server ends when it is told to, which Node reports as an interrupted process.
     stopped.and(Err(Failure::Exit(130)))
 }
+
+const SERVICE_LAUNCHER: &str = "__service-launcher";
 
 /// `--flag value` pairs of the commands this build adds to Node's.
 fn pairs(args: &[String]) -> Result<Vec<(&str, &str)>, Failure> {
@@ -162,6 +176,16 @@ pub fn run_worker(args: &[String]) -> Option<i32> {
             }
             Ok(())
         }),
+        shell_environment::COMMAND => super::wait(async {
+            shell_environment::print().await;
+            Ok(())
+        }),
+        SERVICE_LAUNCHER => service_launcher(),
+        super::app_release::COMMAND => super::wait(super::app_release::run(args)),
+        crate::host::release::PREFLIGHT => {
+            crate::host::release::print_preflight(args.first().map(std::path::Path::new));
+            Ok(())
+        }
         "__managed-chatgpt-token" => managed_chatgpt_token(args),
         "__document-text" => document_text(args),
         "__bundle-node" => bundle_node(args),
@@ -189,6 +213,21 @@ pub fn run_worker(args: &[String]) -> Option<i32> {
         }
         Err(Failure::Help(_)) => 1,
     })
+}
+
+/// What the background service's unit starts.
+fn service_launcher() -> Outcome {
+    use super::service::{launcher, manager};
+    let failed = |error: Box<dyn std::error::Error + Send + Sync>| {
+        eprintln!("[service-launcher] {error}");
+        Failure::Exit(1)
+    };
+    let config = ServerConfig::resolve(ServeFlags::default())?;
+    let host = manager::Host::this();
+    let service = super::service::service_of(&config, &host);
+    // Only a launcher the service manager started may change the unit.
+    let service = (!host.inside_unit.is_empty()).then_some(&service);
+    launcher::run(&config.base_dir, service).map_err(failed)
 }
 
 /// A managed Codex's `auth.command`: the bare token on stdout.

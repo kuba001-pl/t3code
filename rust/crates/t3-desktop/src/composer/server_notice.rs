@@ -34,7 +34,7 @@ const DISMISSED: &str = "versionMismatchDismissals";
 fn dismissal(machine: &Machine) -> Option<String> {
     let version = machine.outdated_version()?;
     let id = machine.environment_id()?;
-    Some(format!("{id}:{}:{version}", env!("CARGO_PKG_VERSION")))
+    Some(format!("{id}:{}:{version}", crate::VERSION))
 }
 
 fn is_dismissed(machine: &Machine, cx: &App) -> bool {
@@ -320,7 +320,7 @@ impl Listed<'_> {
             None if !self.updates_itself => muted(t("Manual update required").to_owned()),
             None if self.machine.is_connected() => muted(tr!(
                 "Ready to update to {version}",
-                version = env!("CARGO_PKG_VERSION")
+                version = crate::VERSION
             )),
             None => muted(t("Reconnect this machine to update").to_owned()),
         };
