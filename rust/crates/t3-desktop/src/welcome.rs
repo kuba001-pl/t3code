@@ -234,7 +234,7 @@ fn xs_button(
         .items_center()
         .justify_center()
         .h(dp(24.))
-        .px(dp(8.))
+        .px(dp(7.))
         .rounded(radius())
         .border_1()
         .border_color(theme.primary)
@@ -765,22 +765,29 @@ impl Render for WelcomeView {
                     })
                     .child({
                         let hover = theme.primary_hover;
+                        // CSS fades the button as one picture (`disabled:opacity-64`).
+                        let shade = |color: gpui_kit::Hsla| {
+                            if can_start {
+                                color
+                            } else {
+                                theme.background.blend(color.opacity(0.64))
+                            }
+                        };
                         div()
                             .id("welcome-start")
                             .flex()
                             .items_center()
                             .justify_center()
                             .h(dp(32.))
-                            .px(dp(12.))
+                            .px(dp(11.))
                             .rounded(radius())
                             .border_1()
-                            .border_color(theme.primary)
-                            .bg(theme.primary)
+                            .border_color(shade(theme.primary))
+                            .bg(shade(theme.primary))
                             .text_sm()
                             .line_height(dp(20.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.primary_foreground)
-                            .when(!can_start, |button| button.opacity(0.64))
+                            .text_color(shade(theme.primary_foreground))
                             .when(can_start, |button| {
                                 button
                                     .cursor_pointer()
