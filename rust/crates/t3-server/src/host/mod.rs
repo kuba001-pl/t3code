@@ -25,6 +25,8 @@ pub mod pressure;
 pub mod preview;
 pub mod preview_tunnel;
 pub mod relay_client;
+pub mod release;
+pub mod self_update;
 pub mod server_browser;
 pub mod server_icons;
 pub mod settings;
@@ -33,6 +35,7 @@ mod settings_migration;
 pub mod settings_patch;
 pub(crate) mod settings_schema;
 pub mod settings_secrets;
+pub mod shell_environment;
 pub mod source_control_discovery;
 pub mod storage;
 pub mod telemetry;
@@ -81,6 +84,8 @@ pub struct HostState {
     pub previews: Arc<preview::Previews>,
     /// What startup opened for the folder it runs in, for the welcome event.
     pub bootstrap_targets: std::sync::OnceLock<Map<String, Value>>,
+    /// How the update that led to this server went, for the ready event.
+    pub update_outcome: std::sync::OnceLock<Value>,
     pub browser_profiles: Arc<preview::Profiles>,
     pub browser: Arc<server_browser::ServerBrowser>,
 }
@@ -107,6 +112,7 @@ impl HostState {
             previews,
             browser_profiles: profiles,
             bootstrap_targets: Default::default(),
+            update_outcome: Default::default(),
         }
     }
 
@@ -330,6 +336,7 @@ async fn handle(
         "subscribeServerLifecycle" => Reply::Stream(lifecycle::with_targets(
             &host.lifecycle,
             host.bootstrap_targets.get(),
+            host.update_outcome.get(),
         )),
         "subscribeAuthAccess" => access::subscribe(state, &session.session_id).await,
         "server.reportClientActivity" => {
@@ -453,12 +460,10 @@ async fn handle(
                 Err(error) => fail(error),
             }
         }
-        // `ServerSelfUpdate`: this server runs neither under the desktop app nor the background
-        // service launcher, so it answers as a hand-started Node server does.
-        "server.updateServer" | "server.updateServerWithProgress" => fail(json!({
-            "_tag": "ServerSelfUpdateError",
-            "reason": "Remote updates require the T3 Code background service. Run `t3 service install` on the server machine.",
-        })),
+        "server.updateServer" => self_update::update_server(state, payload).await,
+        "server.updateServerWithProgress" => {
+            self_update::update_server_with_progress(state, payload)
+        }
         "server.commitDesktopUpdate" => fail(json!({
             "_tag": "ServerSelfUpdateError",
             "reason": "This server cannot commit a desktop app update.",

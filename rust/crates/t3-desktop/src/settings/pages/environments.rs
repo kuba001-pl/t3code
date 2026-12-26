@@ -49,6 +49,7 @@ pub fn render(
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     super::links::follow(view, cx);
+    let this_app = super::own_server::section(theme, cx);
     let list = view.unfolded.contains("environments-list");
     let mut content = if list {
         rows(view, theme, cx)
@@ -75,7 +76,8 @@ pub fn render(
         .child(header(list, theme, cx))
         .child(widgets::group(content, theme))
         .into_any_element();
-    let mut sections = vec![machines];
+    let mut sections: Vec<_> = this_app.into_iter().collect();
+    sections.push(machines);
     if list {
         sections.extend(super::links::sections(view, theme, cx));
     }
@@ -348,7 +350,7 @@ pub(super) fn row(
         if enabled {
             subtitle = format!("{subtitle} · {version}");
         }
-        let ours = env!("CARGO_PKG_VERSION");
+        let ours = crate::VERSION;
         hint = format!(
             "{hint}\n{}",
             tr!(
@@ -466,7 +468,8 @@ pub(super) fn row(
                                 .flatten(),
                         )
                         .child(pin(&machine, group, theme, cx))
-                        .child(
+                        // This computer's own server has its switch under "This app".
+                        .children((!machine.saved.own).then(|| {
                             widgets::switch(
                                 SharedString::from(format!("env-switch-{key}")),
                                 enabled,
@@ -488,8 +491,8 @@ pub(super) fn row(
                                         }
                                     });
                                 },
-                            )),
-                        )
+                            ))
+                        }))
                         .child(more(view, &machine, true, theme, cx)),
                 ),
         )
@@ -796,8 +799,9 @@ fn menu_popup(
                     menu.child(routes)
                         .children(mcp)
                         .children(trace)
-                        .child(menu::separator(theme))
-                        .child(remove)
+                        .when(!machine.saved.own, |menu| {
+                            menu.child(menu::separator(theme)).child(remove)
+                        })
                 }),
         ),
     )

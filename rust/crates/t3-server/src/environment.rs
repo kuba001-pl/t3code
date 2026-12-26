@@ -163,7 +163,7 @@ fn machine_kind() -> Option<&'static str> {
 /// Capabilities this server implements, in Node's order. Keep this list honest: each one changes
 /// client behavior. Left out because the feature is missing: hostPressure off Linux, serverBrowser on
 /// Windows, voice.
-fn capabilities() -> Value {
+fn capabilities(mode: crate::config::Mode) -> Value {
     // Node sends them in the order of the wire schema.
     let names = [
         "repositoryIdentity",
@@ -276,7 +276,11 @@ fn capabilities() -> Value {
         };
         Some((name.to_owned(), value))
     });
-    Value::Object(known.collect())
+    let updates = crate::host::self_update::capabilities(mode);
+    let updates = updates
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value));
+    Value::Object(known.chain(updates).collect())
 }
 
 /// The descriptor under the name the settings give this environment, else as it is.
@@ -305,7 +309,7 @@ pub fn add_runtime_fields(descriptor: &mut Value, secrets: &crate::secrets::Secr
     }
 }
 
-pub fn descriptor(environment_id: &str, label: &str) -> Value {
+pub fn descriptor(environment_id: &str, label: &str, mode: crate::config::Mode) -> Value {
     json!({
         "environmentId": environment_id,
         "label": label,
@@ -313,6 +317,6 @@ pub fn descriptor(environment_id: &str, label: &str) -> Value {
         "serverVersion": crate::server_version(),
         "orchestrationProtocolVersion": t3_protocol::http::ORCHESTRATION_PROTOCOL_VERSION,
         "databaseMigration": MIGRATION_HEAD,
-        "capabilities": capabilities(),
+        "capabilities": capabilities(mode),
     })
 }

@@ -9,7 +9,7 @@ use regex::Regex;
 
 use crate::cli::Failure;
 
-const FILE: &str = "service.env";
+pub const FILE: &str = "service.env";
 const SPACE: [char; 3] = [' ', '\t', '\n'];
 
 /// The entries, where a later line for the same name wins.

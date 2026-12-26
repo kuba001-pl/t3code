@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde_json::Value;
 
+use super::state::{SelectionLock, State, replace_durably};
 use crate::cli::Failure;
 
 pub const UNIT_FILE: &str = "t3code.service";
@@ -20,7 +21,7 @@ const PLIST_FILE: &str = "com.t3tools.t3code.service.plist";
 const UNIT_ENV: &str = "T3_BOOT_SERVICE_UNIT";
 const LOG_FILE: &str = "boot-service.log";
 pub const STATE_FILE: &str = "service-state.json";
-const RESTART_PENDING_FILE: &str = ".restart-pending";
+pub const RESTART_PENDING_FILE: &str = ".restart-pending";
 pub const RESTART_MARKER_FILE: &str = "desktop-update-restart";
 pub const RESTORE_OOMD_WATCH: &str = include_str!("restore_oomd_watch.sh");
 
@@ -368,13 +369,48 @@ fn unit_directory(paths: &[&str]) -> Option<String> {
     })
 }
 
+/// How an install went.
+#[derive(Debug, PartialEq)]
+pub enum Installed {
+    Done,
+    /// To a unit of its own, since stopping the service would have ended this process.
+    HandedOff,
+}
+
+#[derive(Clone, Copy)]
+pub struct InstallOptions {
+    pub allow_downgrade: bool,
+    /// Otherwise the service goes on with what it runs until its next start.
+    pub start: bool,
+}
+
 pub enum Restarted {
     Done,
     Queued,
     Skipped,
 }
 
+fn install_failed() -> Failure {
+    Failure::error(
+        "BootServiceInstallError",
+        "Could not set up the T3 Code background service.",
+    )
+}
+
+fn update_pending(recovery: Option<&str>) -> Failure {
+    let message = match recovery {
+        Some(command) => format!(
+            "A remote server update is still pending, but its service definition is missing. With the service stopped, run this on the server machine: {command}\nWait for the update to finish or roll back, stop the foreground launcher with Ctrl-C, then retry the install."
+        ),
+        None => {
+            "A remote server update is still pending. Wait for it to finish, then retry.".into()
+        }
+    };
+    Failure::error("BootServiceUpdatePendingError", message)
+}
+
 /// T3 Code's unit under this user's service manager.
+#[derive(Clone)]
 pub struct Service<'a> {
     host: &'a Host,
     runner: &'a dyn Runner,
@@ -707,7 +743,8 @@ WantedBy=default.target
         ))
     }
 
-    fn systemd_problems(&self) -> Vec<Problem> {
+    /// What keeps systemd from running a service of this user at all.
+    fn systemd_prerequisites(&self) -> Vec<Problem> {
         let mut problems = Vec::new();
         let manager = self.succeeds("systemctl", &["--user", "show-environment"]);
         if !manager {
@@ -721,7 +758,12 @@ WantedBy=default.target
             Some("no") => problems.push(Problem::LingerDisabled),
             _ => problems.push(Problem::LingerUnavailable),
         }
-        if manager {
+        problems
+    }
+
+    fn systemd_problems(&self) -> Vec<Problem> {
+        let mut problems = self.systemd_prerequisites();
+        if !problems.contains(&Problem::UserManagerUnavailable) {
             let enabled = self.probe("systemctl", &["--user", "is-enabled", UNIT_FILE]);
             if !enabled.is_some_and(|ran| ran.code == 0 && ran.stdout.trim() == "enabled") {
                 problems.push(Problem::ServiceDisabled);
@@ -893,6 +935,242 @@ WantedBy=default.target
         result
     }
 
+    /// `requireSystemdPrerequisites`: turns lingering on when that is all that is missing.
+    fn require_prerequisites(&self) -> Result<(), Failure> {
+        let refused = |problem: Problem| {
+            let advice = problem.advice("t3 service install", "t3 service restart");
+            Failure::error(
+                "BootServicePrerequisiteError",
+                format!("[{}] {advice}", problem.name()),
+            )
+        };
+        let problems = self.systemd_prerequisites();
+        let Some(&first) = problems.first() else {
+            return Ok(());
+        };
+        let has = |problem| problems.contains(&problem);
+        let disabled = has(Problem::LingerDisabled);
+        // logind reports a user without a session, whose manager does not run yet, this way.
+        let no_session = has(Problem::LingerUnavailable) && has(Problem::UserManagerUnavailable);
+        let root_under_sudo = self.host.uid == 0 && !self.host.sudo_user.is_empty();
+        if root_under_sudo || !(disabled || no_session) {
+            return Err(refused(first));
+        }
+        let uid = self.host.uid.to_string();
+        self.run_steps(&[step(
+            "enabling lingering for this user",
+            "loginctl",
+            &["enable-linger", "--no-ask-password", &uid],
+        )])
+        .map_err(|_| {
+            refused(if disabled {
+                Problem::LingerDisabled
+            } else {
+                first
+            })
+        })?;
+        // The user manager starts on its own time.
+        let mut remaining = self.systemd_prerequisites();
+        for _ in 0..10 {
+            if !remaining.contains(&Problem::UserManagerUnavailable) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            remaining = self.systemd_prerequisites();
+        }
+        remaining.first().map_or(Ok(()), |&left| Err(refused(left)))
+    }
+
+    /// What must hold before an install downloads anything, and the service as it is then: a user
+    /// manager that only now started may read its units from another folder.
+    pub fn ready_to_install(&self) -> Result<Self, Failure> {
+        self.require_supported()?;
+        let mut service = self.clone();
+        if self.host.platform == Platform::Linux {
+            if self.render("").is_none() {
+                return Err(Failure::User(format!(
+                    "systemd cannot run T3 Code from {}: the path contains a quote, backslash or control character. Choose another T3 home with --base-dir.",
+                    Value::from(&*self.base_dir.to_string_lossy())
+                )));
+            }
+            self.require_prerequisites()?;
+            service.unit_path = self.find_unit_path();
+        }
+        service.refuse_other_home()?;
+        Ok(service)
+    }
+
+    /// The unit is one per user. Rewriting one that serves another home would move the service
+    /// onto this home's data, which looks like every thread vanished.
+    fn refuse_other_home(&self) -> Result<(), Failure> {
+        let home = self
+            .read_unit()
+            .and_then(|unit| unit_variable(&unit, "T3CODE_HOME"));
+        match home.filter(|home| !self.serves_this_home(home)) {
+            Some(home) => Err(super::serves_other_home(&home, &self.base_dir)),
+            None => Ok(()),
+        }
+    }
+
+    /// Makes this version, which is unpacked already, the one the service runs.
+    pub fn install(&self, options: InstallOptions) -> Result<Installed, Failure> {
+        let installed = self.unit_path.exists();
+        let restarts = installed && options.start;
+        if restarts && self.host.inside_unit == UNIT_FILE && self.host.platform == Platform::Linux {
+            self.hand_off_install(options)?;
+            return Ok(Installed::HandedOff);
+        }
+        // Before the locks, which the launcher may be waiting for.
+        if restarts {
+            self.stop_for_restart(&self.stop_steps(), false)?;
+        }
+        let result = self.select(options).and_then(|()| {
+            if options.start {
+                self.run_steps(&self.activate_steps())?;
+                self.clear_restart_pending()?;
+            }
+            Ok(())
+        });
+        if result.is_err() && restarts {
+            let _ = self.run_steps(&self.start_steps());
+        }
+        result.map(|()| Installed::Done)
+    }
+
+    /// Runs the same install from outside the service, which stops it first.
+    fn hand_off_install(&self, options: InstallOptions) -> Result<(), Failure> {
+        let log = self.log_path.to_string_lossy();
+        let (output, error) = (
+            format!("--property=StandardOutput=append:{log}"),
+            format!("--property=StandardError=append:{log}"),
+        );
+        let unset = format!("--setenv={UNIT_ENV}=");
+        let program = super::launcher::version_dir(&self.base_dir, &self.version).join("t3");
+        let program = program.to_string_lossy();
+        // systemd expands `$VAR` in arguments, though not in the program's path.
+        let base_dir = self.base_dir.to_string_lossy().replace('$', "$$");
+        let mut args = vec!["--user", "--collect", "--quiet", &output, &error, &unset];
+        args.extend([&*program, "service", "install", "--base-dir", &base_dir]);
+        args.extend(options.allow_downgrade.then_some("--allow-downgrade"));
+        self.run_steps(&[step(
+            "handing the install to a transient unit",
+            "systemd-run",
+            &args,
+        )])
+    }
+
+    /// Writes the state and then the unit, each only while nobody else does.
+    fn select(&self, options: InstallOptions) -> Result<(), Failure> {
+        let failed = |_: std::io::Error| install_failed();
+        let state_path = State::path(&self.base_dir);
+        let _state = SelectionLock::acquire(&state_path).map_err(failed)?;
+        let _unit = SelectionLock::acquire(&self.unit_path).map_err(failed)?;
+        let unit = self.read_unit();
+        // Read only now: a remote update may have finished since the command looked.
+        if let Ok(text) = std::fs::read_to_string(&state_path) {
+            let (active, _) = read_state(&text);
+            let state: Value = serde_json::from_str(&text).unwrap_or_default();
+            if state["update"]["status"] == "pending" {
+                let recovery = active.filter(|_| unit.is_none()).map(|active| {
+                    let quote = |path: &Path| {
+                        format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+                    };
+                    let program = super::launcher::version_dir(&self.base_dir, &active).join("t3");
+                    format!(
+                        "T3CODE_HOME={} {} __service-launcher",
+                        quote(&self.base_dir),
+                        quote(&program)
+                    )
+                });
+                return Err(update_pending(recovery.as_deref()));
+            }
+            // An uninstall keeps the state, so without a unit there is nothing to downgrade.
+            if let Some(active) = active.filter(|_| unit.is_some()) {
+                super::refuse_downgrade(&active, &self.version, options.allow_downgrade)?;
+            }
+        }
+        // The files may match the new version even when it does not start; an install then still
+        // has something to do.
+        let pending = self.runtime_file(RESTART_PENDING_FILE);
+        std::fs::write(pending, format!("{}\n", self.version)).map_err(failed)?;
+        let text = self
+            .render(unit.as_deref().unwrap_or_default())
+            .ok_or_else(install_failed)?;
+        State::on(&self.version)
+            .write(&self.base_dir)
+            .map_err(failed)?;
+        replace_durably(&self.unit_path, text.as_bytes()).map_err(failed)
+    }
+
+    fn clear_restart_pending(&self) -> Result<(), Failure> {
+        let failed = |_: std::io::Error| install_failed();
+        let _state = SelectionLock::acquire(&State::path(&self.base_dir)).map_err(failed)?;
+        let selected = State::read(&self.base_dir).map_err(failed)?;
+        // Another install may have selected a version that still waits for a restart.
+        if selected.is_some_and(|state| state == State::on(&self.version)) {
+            let _ = std::fs::remove_file(self.runtime_file(RESTART_PENDING_FILE));
+        }
+        Ok(())
+    }
+
+    /// The version whose launcher the unit starts.
+    pub fn unit_version(&self) -> Option<String> {
+        Some(PROGRAM.captures(&self.read_unit()?)?["version"].to_owned())
+    }
+
+    /// The program the unit starts.
+    pub fn unit_program(&self) -> Option<String> {
+        Some(PROGRAM.captures(&self.read_unit()?)?["program"].to_owned())
+    }
+
+    /// Where the service manager appends what the service prints.
+    pub fn unit_log(&self) -> Option<PathBuf> {
+        let unit = self.read_unit()?;
+        let of_systemd = unit
+            .lines()
+            .find_map(|line| line.strip_prefix("StandardOutput=append:"))
+            .map(|path| path.trim().replace("%%", "%"));
+        let of_launchd = || {
+            let (_, rest) = unit.split_once("<key>StandardOutPath</key>")?;
+            let value = rest.trim_start().strip_prefix("<string>")?;
+            Some(unescape_xml(value.split_once("</string>")?.0))
+        };
+        of_systemd.or_else(of_launchd).map(PathBuf::from)
+    }
+
+    /// `repointServiceUnit`: makes the unit start the launcher of `version`, unless it names a
+    /// newer one, serves another home or `is_selected` no longer holds.
+    pub fn repoint(&self, version: &str, is_selected: impl Fn() -> bool) -> std::io::Result<()> {
+        // Not the state's lock as well: an install takes that one first and then waits for this.
+        let _lock = SelectionLock::acquire(&self.unit_path)?;
+        if !is_selected() {
+            return Ok(());
+        }
+        let Some(unit) = self.own_unit() else {
+            return Ok(());
+        };
+        let Some(found) = PROGRAM
+            .captures(&unit)
+            .and_then(|found| found.name("version"))
+        else {
+            return Ok(());
+        };
+        let current = found.as_str();
+        if is_exact_version(current) && compare_versions(current, version).is_ge() {
+            return Ok(());
+        }
+        let text = format!(
+            "{}{version}{}",
+            &unit[..found.start()],
+            &unit[found.end()..]
+        );
+        replace_durably(&self.unit_path, text.as_bytes())?;
+        if self.host.platform == Platform::Linux {
+            let _ = self.run_steps(&reload_units());
+        }
+        Ok(())
+    }
+
     /// Stops and removes the unit; `false` when there is none.
     pub fn uninstall(&self) -> Result<bool, Failure> {
         self.require_supported()?;
@@ -914,18 +1192,21 @@ WantedBy=default.target
             timeout: STOP_TIMEOUT,
             ..deactivate
         }])?;
-        std::fs::remove_file(&self.unit_path).map_err(|_| {
-            Failure::error(
-                "BootServiceInstallError",
-                "Could not set up the T3 Code background service.",
-            )
-        })?;
+        std::fs::remove_file(&self.unit_path).map_err(|_| install_failed())?;
         if self.host.platform == Platform::Linux {
             self.run_steps(&reload_units())?;
         }
         Ok(true)
     }
 }
+
+/// The program of a unit, up to and with the folder of its version.
+static PROGRAM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?m)(?:^ExecStart="?|<key>ProgramArguments</key>\s*<array>\s*<string>)(?P<program>[^\n<"]*/runtime/versions/(?P<version>[^/\n<"]+)/t3)\b"#,
+    )
+    .expect("program pattern")
+});
 
 /// A launch agent's PATH is the installing shell's, which says nothing about the service.
 fn without_path(unit: &str) -> String {

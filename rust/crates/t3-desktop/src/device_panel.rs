@@ -655,6 +655,7 @@ impl DevicePanel {
     }
 
     /// The rail's 3D view / Flat view for the shown device.
+    #[cfg(automation)]
     pub fn set_phone_view(&mut self, phone: bool, cx: &mut Context<Self>) {
         self.phone_view = phone
             .then(|| self.active_device(cx).map(|d| d.id))
@@ -810,6 +811,7 @@ impl DevicePanel {
     }
 
     /// Types `text` as HID key presses, the way keys typed on the view are sent.
+    #[cfg(automation)]
     pub fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
         let Some(stream) = self.stream() else { return };
         let stream = stream.read(cx);
@@ -822,6 +824,7 @@ impl DevicePanel {
     }
 
     /// A named key (`enter`, `backspace`, `escape`, `tab`, `space`).
+    #[cfg(automation)]
     pub fn press_key(&mut self, key: &str, cx: &mut Context<Self>) {
         if let (Some(stream), Some(usage)) = (self.stream(), device_stream::hid_usage_for_key(key))
         {

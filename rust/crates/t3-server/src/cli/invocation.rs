@@ -52,6 +52,37 @@ pub fn entry_path() -> PathBuf {
     std::env::current_exe().unwrap_or_default()
 }
 
+/// `resolveServerInstallation`: how this server was installed, for a client that shows the
+/// command that updates it.
+pub fn installation() -> Option<serde_json::Value> {
+    use super::launcher::{self, Machine};
+    let entry = std::fs::canonicalize(entry_path()).ok()?;
+    let parts: Vec<_> = entry.iter().rev().take(4).collect();
+    let is_version = matches!(&parts[..], [name, _, versions, runtime]
+        if *name == "t3" && *versions == "versions" && *runtime == "runtime");
+    if is_version {
+        let versions = entry.parent()?.parent()?;
+        let launcher = launcher::started_from(&Machine::this(), versions)?;
+        let target = std::fs::read_link(&launcher).map_or_else(
+            |_| launcher::script_target(&launcher),
+            |link| Some(crate::config::absolute(&launcher.parent()?.join(link))),
+        )?;
+        // The home as the launcher spells it, which is what `t3 update` looks for.
+        let base_dir = target.ancestors().nth(4)?;
+        let is_same = std::fs::canonicalize(base_dir).ok()? == *entry.ancestors().nth(4)?;
+        return is_same.then(|| {
+            serde_json::json!({
+                "kind": "t3-launcher",
+                "launcher": launcher,
+                "baseDir": base_dir,
+            })
+        });
+    }
+    let entry = entry.to_string_lossy();
+    let kind = runner(&entry)?.replace(' ', "-");
+    Some(serde_json::json!({ "kind": kind }))
+}
+
 /// `shellWord`: `value` as one word of a shell command.
 pub fn shell_word(value: &str) -> String {
     if cfg!(windows) {

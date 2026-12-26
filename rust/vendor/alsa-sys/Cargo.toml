@@ -1,0 +1,14 @@
+[package]
+name = "alsa-sys"
+version = "0.4.0"
+edition = "2021"
+license = "MIT"
+description = "alsa-sys 0.4.0 that opens libasound at run time (see ../README.md)"
+repository = "https://github.com/diwic/alsa-sys"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+libc = "0.2.178"

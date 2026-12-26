@@ -1680,6 +1680,7 @@ impl Sidebar {
                 )
             })
             .children(undo)
+            .children(crate::app_update::pill(theme, cx))
     }
 
     /// The shelves for this frame, rebuilt when the shell, the search or a snooze wake changes.

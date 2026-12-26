@@ -178,6 +178,13 @@ pub async fn announce(state: &SharedState, tailscale: bool) -> rusqlite::Result<
         open_browser(state, &base);
         return Ok(());
     }
+    if headless && crate::host::self_update::launcher().is_some() {
+        // The service's log is no place for a pairing code.
+        println!(
+            "T3 Code server is ready.\nConnection string: {base}\nRun `t3 pair` on this machine to connect a device.\n"
+        );
+        return Ok(());
+    }
     let ttl = if config.is_dev() {
         auth::DEV_STARTUP_PAIRING_TTL_MS
     } else {
