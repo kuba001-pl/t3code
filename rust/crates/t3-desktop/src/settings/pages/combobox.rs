@@ -205,7 +205,7 @@ impl Combobox<'_> {
                         )
                     })
             });
-            let rows: Vec<AnyElement> = rows.map(|row| row.into_any_element()).collect();
+            let rows: Vec<AnyElement> = rows.map(gpui_kit::IntoElement::into_any_element).collect();
             let list = if rows.is_empty() {
                 div()
                     .p_2()

@@ -209,7 +209,7 @@ pub fn assistant(
                 id: id("copy"),
                 glyph: "copy",
                 label: t("Copy message"),
-                text: crate::codex_directives::for_copy(&text).into_owned(),
+                text: crate::codex_directives::for_copy(text).into_owned(),
             })
         })
         .children(fork.map(|run| {

@@ -312,6 +312,7 @@ fn text_state(id: &str, source: &str, window: &mut Window, cx: &mut App) -> Enti
 }
 
 /// The text view state of a message, with its matches painted while find is open.
+#[allow(clippy::too_many_arguments)]
 pub fn message_text(
     id: &str,
     source: &str,

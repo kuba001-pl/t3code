@@ -95,7 +95,7 @@ impl SetupDialog {
 
     fn close(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
-        self.voice.update(cx, |voice, cx| voice.close_setup(cx));
+        self.voice.update(cx, Voice::close_setup);
     }
 
     fn leave_for(&mut self, page: &'static str, cx: &mut Context<Self>) {
@@ -389,7 +389,7 @@ impl Render for SetupDialog {
                 row.push(
                     widgets::tabbed(button, theme)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.voice.update(cx, |voice, cx| voice.retry_catalog(cx));
+                            this.voice.update(cx, Voice::retry_catalog);
                         }))
                         .into_any_element(),
                 );
@@ -402,7 +402,7 @@ impl Render for SetupDialog {
                         .when(!manages, |button| button.opacity(0.64))
                         .when(manages, |button| {
                             button.on_click(cx.listener(|this, _, _, cx| {
-                                this.voice.update(cx, |voice, cx| voice.cancel_download(cx));
+                                this.voice.update(cx, Voice::cancel_download);
                             }))
                         })
                         .into_any_element(),
@@ -425,7 +425,7 @@ impl Render for SetupDialog {
                         .when(!blocked, |button| {
                             widgets::tabbed(button, theme).on_click(cx.listener(
                                 |this, _, _, cx| {
-                                    this.voice.update(cx, |voice, cx| voice.download_model(cx));
+                                    this.voice.update(cx, Voice::download_model);
                                 },
                             ))
                         })
@@ -450,7 +450,7 @@ impl Render for SetupDialog {
                     .on_click(cx.listener(|this, _, window, cx| {
                         let voice = this.voice.clone();
                         window.defer(cx, move |_, cx| {
-                            voice.update(cx, |voice, cx| voice.start_after_setup(cx));
+                            voice.update(cx, Voice::start_after_setup);
                         });
                     }))
                     .into_any_element(),

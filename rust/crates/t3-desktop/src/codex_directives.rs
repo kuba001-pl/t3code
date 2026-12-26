@@ -183,11 +183,7 @@ impl Template {
 /// `appendCodexArtifactTemplateUsePrompt`: whether `draft` ends with `prompt` already.
 pub fn ends_with_prompt(draft: &str, prompt: &str) -> bool {
     let rest = draft.trim_end().strip_suffix(prompt);
-    rest.is_some_and(|rest| {
-        rest.chars()
-            .next_back()
-            .is_none_or(|last| last.is_whitespace())
-    })
+    rest.is_some_and(|rest| rest.chars().next_back().is_none_or(char::is_whitespace))
 }
 
 /// `{name="value" other=value flag}` at the start of `text`, and how long it is.

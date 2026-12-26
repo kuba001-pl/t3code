@@ -328,7 +328,12 @@ impl Row {
     }
 
     pub fn description(mut self, text: impl Into<SharedString>) -> Self {
-        self.description = Some(text.into().into_any_element());
+        // `text-pretty`: the last word never stands alone on a line.
+        let mut text = text.into().to_string();
+        if let Some(at) = text.rfind(' ') {
+            text.replace_range(at..=at, "\u{a0}");
+        }
+        self.description = Some(text.into_any_element());
         self
     }
 
@@ -647,7 +652,7 @@ pub fn select_trigger_with(
         .flex_none()
         .items_center()
         .justify_between()
-        .gap(dp(4.))
+        .gap(dp(6.))
         .w(dp(width))
         .h(dp(28.))
         .pl(dp(9.))

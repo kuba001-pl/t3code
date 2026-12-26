@@ -914,7 +914,9 @@ impl SettingsView {
             Some(swatch_row(&swatches).into_any_element())
         } else if let Some(mark) = mark {
             let mark = mark(theme.icon_muted, theme);
-            Some(div().opacity(0.8).child(mark).into_any_element())
+            // `gap-2` between it and the label, which the trigger itself sets 6px apart.
+            let mark = div().mr(dp(2.)).opacity(0.8).child(mark);
+            Some(mark.into_any_element())
         } else {
             picked_icon.map(|name| {
                 crate::ui::icon(name, dp(14.), theme.muted_foreground).into_any_element()
@@ -924,6 +926,14 @@ impl SettingsView {
         let placeholder = current == "" || picked.is_some_and(|choice| choice.disabled);
         let fits = width == FIT;
         let width = if fits { 160. } else { width };
+        // `useTypeahead` of a closed trigger: letters pick at once.
+        let at = options.iter().position(|choice| &choice.value == current);
+        let listed = options.iter().enumerate();
+        let listed = listed.filter(|(_, choice)| !open && choice.is_listed() && !choice.inert);
+        let (names, values): (Vec<(usize, String)>, Vec<Value>) = listed
+            .map(|(index, choice)| ((index, choice.label.to_string()), choice.value.clone()))
+            .unzip();
+        let typed_pick = on_pick.clone();
         let trigger =
             widgets::select_trigger_with(menu_id.clone(), lead, label, suffix, width, theme)
                 .when(fits, |trigger| {
@@ -932,13 +942,14 @@ impl SettingsView {
                 .map(|trigger| match size {
                     SelectSize::Tiny => trigger
                         .h(dp(24.))
+                        .gap(dp(4.))
                         .pl(dp(7.))
                         .pr(dp(5.))
                         .rounded(dp(6.))
                         .text_xs()
                         .line_height(dp(16.)),
                     SelectSize::Small => trigger,
-                    SelectSize::Default => trigger.h(dp(32.)).pl(dp(11.)).pr(dp(7.)),
+                    SelectSize::Default => trigger.h(dp(32.)).gap(dp(8.)).pl(dp(11.)).pr(dp(7.)),
                 })
                 .when(placeholder, |trigger| {
                     trigger.text_color(theme.muted_foreground)
@@ -959,6 +970,15 @@ impl SettingsView {
                         {
                             this.toggle_menu(menu_id.clone(), cx);
                             cx.stop_propagation();
+                        } else if let Some(typed) = this.typed_so_far(&event.keystroke) {
+                            cx.stop_propagation();
+                            let row = widgets::select_typed(&names, at, &typed);
+                            let row = names.iter().position(|(index, _)| Some(*index) == row);
+                            if let Some(value) = row.map(|row| &values[row])
+                                && at != row.map(|row| names[row].0)
+                            {
+                                typed_pick(this, value.clone(), cx);
+                            }
                         }
                     }
                 }));

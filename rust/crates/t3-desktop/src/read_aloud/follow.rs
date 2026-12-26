@@ -440,7 +440,7 @@ pub fn on_page(
         .on_mouse_move(move |event, _, cx| {
             if event.pressed_button.is_none() {
                 moves.update(cx, |follower, cx| {
-                    follower.point_at(&over, event.position, cx)
+                    follower.point_at(&over, event.position, cx);
                 });
             }
         })

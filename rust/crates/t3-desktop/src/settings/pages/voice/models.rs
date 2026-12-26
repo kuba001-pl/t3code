@@ -217,7 +217,7 @@ fn trigger(
     theme: &Theme,
     cx: &mut Context<SettingsView>,
 ) -> Stateful<Div> {
-    let mark = icon(glyph, dp(16.), theme.foreground).opacity(0.8);
+    let mark = icon(glyph, dp(16.), theme.muted_foreground);
     let button = widgets::outline_button_with(id, Some(mark.into_any_element()), "", false, theme);
     widgets::full_size(button)
         .max_w(dp(224.))
@@ -232,6 +232,7 @@ fn trigger(
         }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn language_menu(
     view: &mut SettingsView,
     shelf: &'static Shelf,
@@ -400,7 +401,7 @@ fn search_field(
     widgets::field(theme, None)
         .flex_1()
         .min_w_0()
-        .h(dp(32.))
+        .h(dp(34.))
         .gap_2()
         .px(dp(11.))
         .when(focused, |field| widgets::focus_ring(field, theme))
@@ -416,7 +417,11 @@ fn search_field(
                 input.update(cx, |input, cx| input.set_value("", window, cx));
             }
         }))
-        .child(icon("search", dp(16.), theme.foreground).opacity(0.8))
+        .child(
+            icon("search", dp(16.), theme.foreground)
+                .opacity(0.8)
+                .mx(dp(widgets::ICON_INSET)),
+        )
         .child(div().flex_1().min_w_0().child(field))
         .into_any_element()
 }
@@ -516,7 +521,7 @@ fn benchmarks(model: &Value, picked: &[String], tier: Option<&str>, theme: &Them
         facts.push(div().child(language_name(only).to_owned()));
     }
     facts.push(div().child(size_label(model, "size")));
-    div()
+    crate::prefs::tabular(div())
         .mt_1()
         .flex()
         .flex_wrap()
@@ -738,7 +743,7 @@ fn mic(view: &SettingsView, transcript: Option<&Entity<Transcript>>, cx: &gpui_k
                 owner: TEST.into(),
                 label: None,
                 server,
-                project: project.clone().map(Into::into),
+                project: project.clone(),
                 persistent: false,
                 offers_setup: false,
                 inline_setup: false,
@@ -803,13 +808,13 @@ fn test_controls(
             .child(reason.to_owned());
         return Some(line.into_any_element());
     }
-    let mark = icon("mic", dp(16.), theme.foreground).opacity(0.8);
+    let mark = icon("mic", dp(16.), theme.muted_foreground);
     let mark = Some(mark.into_any_element());
     let button =
         widgets::outline_button_with("voice-test-model", mark, t("Test model"), false, theme)
             .on_hover(|over, _, cx| {
                 if *over && let Some(voice) = voice::handle(cx) {
-                    voice.update(cx, |voice, cx| voice.prewarm(cx));
+                    voice.update(cx, voice::Voice::prewarm);
                 }
             })
             .on_click(cx.listener(|this, _, window, cx| start_test(this, window, cx)));
@@ -870,7 +875,7 @@ fn card(
         )
         .w(dp(28.))
         .px_0()
-        .child(icon("x", dp(14.), theme.foreground).opacity(0.8))
+        .child(icon("x", dp(14.), theme.muted_foreground))
         .tip(label)
         .into_any_element()
     } else if state == "downloadable" {
@@ -896,7 +901,7 @@ fn card(
         job_button(key("remove"), None, "", free, job, theme, cx)
             .w(dp(28.))
             .px_0()
-            .child(icon(glyph, dp(16.), theme.foreground).opacity(0.8))
+            .child(icon(glyph, dp(16.), theme.muted_foreground))
             .tip(label)
     });
     let test = active.then(|| test_controls(view, theme, cx)).flatten();
@@ -1168,6 +1173,15 @@ pub fn browser(
     )
 }
 
+/// `--secondary`.
+fn secondary(theme: &Theme) -> gpui_kit::Hsla {
+    if theme.is_dark() {
+        gpui_kit::white().opacity(0.03)
+    } else {
+        gpui_kit::rgb(0xfa_fa_fa).into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1217,14 +1231,5 @@ mod tests {
         };
         assert_eq!(ids(only), ["wide"]);
         assert_eq!(spoken(&models, &polish), ["pl", "en"]);
-    }
-}
-
-/// `--secondary`.
-fn secondary(theme: &Theme) -> gpui_kit::Hsla {
-    if theme.is_dark() {
-        gpui_kit::white().opacity(0.03)
-    } else {
-        gpui_kit::rgb(0xfa_fa_fa).into()
     }
 }

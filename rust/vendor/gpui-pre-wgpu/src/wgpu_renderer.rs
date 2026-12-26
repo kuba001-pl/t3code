@@ -1490,10 +1490,12 @@ impl WgpuRendererCore {
             }
             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
 
+            // The front one comes first: the shader counts the quads from the last.
+            let behind = scene.quads.len() as u32 - quad_cursor;
             self.draw_instances(
                 &instance_bindings.quads,
                 &self.resources().pipelines.opaque_quads,
-                quad_cursor..quad_cursor + Self::quads_of(stage),
+                behind - Self::quads_of(stage)..behind,
                 &mut pass,
             );
 

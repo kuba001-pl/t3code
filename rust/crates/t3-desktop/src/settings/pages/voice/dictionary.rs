@@ -192,8 +192,8 @@ pub fn editor(
                     .mt(dp(10.))
                     .flex()
                     .gap(dp(6.))
-                    .when(stacked, |list| list.flex_col())
-                    .when(!stacked, |list| list.flex_wrap())
+                    .when(stacked, gpui_kit::Styled::flex_col)
+                    .when(!stacked, gpui_kit::Styled::flex_wrap)
                     .children(chips),
             )
         })

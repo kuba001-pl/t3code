@@ -161,7 +161,7 @@ impl Workspace {
             && crate::voice::ui::shortcut(cx)
                 .is_none_or(|spec| crate::keybindings::lets_go(&spec, key, held))
         {
-            self.voice.update(cx, |voice, cx| voice.chord_released(cx));
+            self.voice.update(cx, crate::voice::Voice::chord_released);
         }
     }
 
@@ -263,7 +263,7 @@ impl Workspace {
         let voice_keys = crate::voice::watch_keys(cx);
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
-                this.voice.update(cx, |voice, cx| voice.chord_released(cx));
+                this.voice.update(cx, crate::voice::Voice::chord_released);
             }
         })
         .detach();

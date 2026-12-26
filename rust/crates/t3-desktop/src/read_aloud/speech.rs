@@ -360,10 +360,10 @@ pub fn formulas(source: &str) -> Vec<Formula> {
         }
     }
     let mut out = Vec::new();
-    if source.contains('$') || source.contains("math") {
-        if let Some(tree) = tree(source, true) {
-            visit(&tree, source, &mut out);
-        }
+    if (source.contains('$') || source.contains("math"))
+        && let Some(tree) = tree(source, true)
+    {
+        visit(&tree, source, &mut out);
     }
     out
 }
@@ -604,10 +604,10 @@ fn line(run: &Run) -> Run {
         let space = is_space(letter);
         if space && line.text.ends_with(' ') {
             // A space the reply has after padding is its own, so it keeps the place.
-            if source != ADDED {
-                if let Some(last) = line.sources.last_mut() {
-                    *last = source;
-                }
+            if source != ADDED
+                && let Some(last) = line.sources.last_mut()
+            {
+                *last = source;
             }
             continue;
         }

@@ -228,7 +228,7 @@ pub fn handle(cx: &App) -> Option<Entity<ReadAloud>> {
 /// Another sound of the app starts.
 pub fn pause_for_media(cx: &mut App) {
     if let Some(reader) = handle(cx) {
-        reader.update(cx, |reader, cx| reader.pause(cx));
+        reader.update(cx, ReadAloud::pause);
     }
 }
 

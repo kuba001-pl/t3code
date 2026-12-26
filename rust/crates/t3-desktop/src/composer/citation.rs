@@ -345,7 +345,7 @@ impl Composer {
             return;
         };
         let waits = open.speech.submit_after(window, cx, |this, window, cx| {
-            this.finish_comment(window, cx)
+            this.finish_comment(window, cx);
         });
         if waits || open.is_changed(cx) && !self.write_comment(window, cx) {
             return;

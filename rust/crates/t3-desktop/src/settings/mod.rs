@@ -1396,23 +1396,12 @@ impl SettingsView {
                 }
             }
             _ => {
-                let letter = keys.key_char.as_deref().filter(|_| {
-                    !keys.modifiers.control && !keys.modifiers.alt && !keys.modifiers.platform
-                });
-                let Some(letter) = letter.filter(|letter| !letter.chars().any(char::is_control))
-                else {
-                    return false;
-                };
-                let now = Instant::now();
-                let (typed, last) = &mut self.menu_typed;
-                if last.is_none_or(|last| now - last > crate::menu::TYPING) {
-                    typed.clear();
-                }
-                typed.push_str(&letter.to_lowercase());
-                *last = Some(now);
                 let rows: Vec<(usize, String)> =
                     rows.iter().map(|row| (row.0, row.2.clone())).collect();
-                if let Some(row) = widgets::select_typed(&rows, at, typed) {
+                let Some(typed) = self.typed_so_far(keys) else {
+                    return false;
+                };
+                if let Some(row) = widgets::select_typed(&rows, at, &typed) {
                     self.menu_at.set(Some(row));
                     self.menu_reveal.set(true);
                 }
@@ -1421,6 +1410,26 @@ impl SettingsView {
         cx.stop_propagation();
         cx.notify();
         true
+    }
+
+    /// The letters typed into a select in a row, with this one. A space only goes on with them.
+    fn typed_so_far(&mut self, keys: &gpui_kit::Keystroke) -> Option<String> {
+        let held = keys.modifiers;
+        if held.control || held.alt || held.platform {
+            return None;
+        }
+        let letter = keys.key_char.as_deref()?;
+        let now = Instant::now();
+        let (typed, last) = &mut self.menu_typed;
+        if last.is_none_or(|last| now - last > crate::menu::TYPING) {
+            typed.clear();
+        }
+        if letter.chars().any(char::is_control) || (typed.is_empty() && letter == " ") {
+            return None;
+        }
+        typed.push_str(&letter.to_lowercase());
+        *last = Some(now);
+        Some(typed.clone())
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {

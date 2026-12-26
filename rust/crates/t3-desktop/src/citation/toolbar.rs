@@ -278,7 +278,7 @@ impl Quotes {
         if let Some(from) = self.pressed.take() {
             // The selection is made by the time of the next frame.
             cx.on_next_frame(window, move |this, window, cx| {
-                this.pick(from, at, window, cx)
+                this.pick(from, at, window, cx);
             });
             cx.notify();
         }
@@ -392,7 +392,7 @@ impl Quotes {
         picked.bottom += by;
         self.settle = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(SETTLE).await;
-            let _ = this.update(cx, |this, cx| this.show(cx));
+            let _ = this.update(cx, Self::show);
         }));
         cx.notify();
     }

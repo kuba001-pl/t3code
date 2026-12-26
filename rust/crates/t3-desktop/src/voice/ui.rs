@@ -320,12 +320,14 @@ pub fn open_settings(page: &'static str, cx: &mut App) {
     session.update(cx, |_, cx| cx.emit(OpenSettings(page)));
 }
 
+type Reach = Rc<dyn Fn(&mut Window, &mut App) -> Option<Editor>>;
+
 /// One text box's dictation.
 #[derive(Clone)]
 pub struct Mic {
     pub owner: SharedString,
     /// The draft as it is when the mic is pressed.
-    pub editor: Rc<dyn Fn(&mut Window, &mut App) -> Option<Editor>>,
+    pub editor: Reach,
     pub offers_setup: bool,
     pub disabled: bool,
     /// The `xs` controls beside a text field.
@@ -340,7 +342,7 @@ impl Mic {
         };
         let seen = voice.read(cx).view(&self.owner, self.offers_setup);
         if seen.phase == Phase::Recording {
-            voice.update(cx, |voice, cx| voice.stop(cx));
+            voice.update(cx, Voice::stop);
         } else if self.starts(&voice, cx)
             && let Some(editor) = (self.editor)(window, cx)
         {
@@ -440,7 +442,7 @@ impl Mic {
                 .when(idle, |button| {
                     button.on_hover(move |over, _, cx| {
                         if *over {
-                            voice.update(cx, |voice, cx| voice.prewarm(cx));
+                            voice.update(cx, Voice::prewarm);
                         }
                     })
                 })
@@ -498,7 +500,7 @@ impl Mic {
                         round("voice-download-cancel", "x", false, theme)
                             .tip(t("Cancel download"))
                             .on_click(move |_, _, cx| {
-                                cancel.update(cx, |voice, cx| voice.cancel_download(cx));
+                                cancel.update(cx, Voice::cancel_download);
                             }),
                     )
                     .child(line(status(Phase::Preparing, Some(download))).pr(dp(10.)))
@@ -672,7 +674,7 @@ impl Render for Indicator {
                             .w(dp(28.))
                             .rounded_full()
                             .tip(t("Stop voice input"))
-                            .on_click(move |_, _, cx| stop.update(cx, |voice, cx| voice.stop(cx)))
+                            .on_click(move |_, _, cx| stop.update(cx, Voice::stop))
                             .child(stop_glyph(theme)),
                     )
                 } else {

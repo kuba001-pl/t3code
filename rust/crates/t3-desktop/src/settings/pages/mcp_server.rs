@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -13,7 +14,7 @@ use gpui_kit::{
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
-use super::dialogs::{button, input, labeled, put, small_input, text};
+use super::dialogs::{button, input, put, small_input, text};
 use super::{scheduled_editor, tools, wizard};
 use crate::i18n::t;
 use crate::prefs::dp;
@@ -520,7 +521,8 @@ fn field(label: &str, control: AnyElement, wrong: Option<Problem>, theme: &Theme
         .flex()
         .flex_col()
         .gap(dp(6.))
-        .child(labeled(label, control, theme))
+        .child(heading(label, theme).line_height(dp(20.)))
+        .child(control)
         .children(wrong.map(|problem| failure(problem.text(), theme)))
         .into_any_element()
 }
@@ -670,6 +672,11 @@ pub(super) fn render(
     let card = wizard::card("mcp-server-dialog", 576., content, theme, cx);
     // A form: Enter in one of its single-line fields sends it.
     div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
         .on_key_down(
             cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
                 let single = |this: &SettingsView| {
@@ -717,7 +724,19 @@ fn arguments(
         .text_sm()
         .line_height(dp(20.))
         .when(focused, |frame| widgets::focus_ring(frame, theme))
-        .child(Textarea::new(&area).appearance(false).px(dp(3.)).py(dp(3.)))
+        .child(crate::ui::resizable(
+            "mcp-args-resize",
+            (70., 254.),
+            move |height| {
+                Textarea::new(&area)
+                    .appearance(false)
+                    .small()
+                    .px(dp(3.))
+                    .py(dp(3.))
+                    .when_some(height, Textarea::h)
+                    .into_any_element()
+            },
+        ))
         .into_any_element()
 }
 

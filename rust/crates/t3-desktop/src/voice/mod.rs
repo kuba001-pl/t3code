@@ -192,13 +192,18 @@ pub struct Editor {
     pub inline_setup: bool,
     pub cleanup: bool,
     pub live_text: bool,
-    pub is_shown: Rc<dyn Fn(&App) -> bool>,
-    pub open: Option<Rc<dyn Fn(&mut App)>>,
+    pub is_shown: Check,
+    pub open: Option<Open>,
     /// `None` once the draft is gone.
-    pub read: Rc<dyn Fn(&mut App) -> Option<Draft>>,
+    pub read: Read,
     /// Puts the text in, with the caret at the offset.
-    pub write: Rc<dyn Fn(String, usize, &mut App)>,
+    pub write: Write,
 }
+
+type Check = Rc<dyn Fn(&App) -> bool>;
+type Open = Rc<dyn Fn(&mut App)>;
+type Read = Rc<dyn Fn(&mut App) -> Option<Draft>>;
+type Write = Rc<dyn Fn(String, usize, &mut App)>;
 
 /// Runs with the text once it is in the draft.
 type Submit = Box<dyn FnOnce(String, &mut App)>;
@@ -353,7 +358,7 @@ pub struct Voice {
     setup: Option<Setup>,
     quiet: Option<Task<()>>,
     /// Whether a dialog lies over the chat, which then has Escape and the focus.
-    pub covered: Option<Rc<dyn Fn(&App) -> bool>>,
+    pub covered: Option<Check>,
     /// The shortcut is down: since when, and whether letting go may end its recording.
     chord: Option<Chord>,
     pub levels: Entity<Levels>,
@@ -386,7 +391,7 @@ pub fn init(session: &Entity<Session>, cx: &mut App) -> Entity<Voice> {
     let voice = cx.new(|cx| {
         let subscriptions = vec![
             cx.observe(session, |this: &mut Voice, _, cx| this.follow(cx)),
-            cx.observe_global::<Consent>(|this, cx| this.follow(cx)),
+            cx.observe_global::<Consent>(Voice::follow),
         ];
         let mut voice = Voice {
             levels: cx.new(|_| Levels::silent()),
@@ -436,7 +441,7 @@ pub fn watch_keys(cx: &mut App) -> Subscription {
         let Some(voice) = handle(cx).filter(|_| event.keystroke.key == "escape") else {
             return;
         };
-        if !voice.read(cx).is_covered(cx) && voice.update(cx, |voice, cx| voice.escape(cx)) {
+        if !voice.read(cx).is_covered(cx) && voice.update(cx, Voice::escape) {
             TOOK_KEY.set(true);
             cx.stop_propagation();
         }

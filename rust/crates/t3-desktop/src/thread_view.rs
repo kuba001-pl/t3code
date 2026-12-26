@@ -1095,6 +1095,7 @@ pub fn content_lane(child: impl IntoElement) -> gpui_kit::Div {
         .child(div().w_full().max_w(chat_width()).child(child))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_row(
     ix: usize,
     model: &Entity<ThreadModel>,

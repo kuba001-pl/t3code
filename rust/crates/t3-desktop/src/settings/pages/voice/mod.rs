@@ -381,7 +381,7 @@ fn destination_row(
     );
     let manage = key.map(|(provider, environment)| {
         widgets::ghost_button("voice-manage-key", None, None, 28., theme)
-            .child(icon("key-round", dp(16.), theme.foreground).opacity(0.8))
+            .child(icon("key-round", dp(16.), theme.muted_foreground))
             .tip(t("Manage key"))
             .on_click(cx.listener(move |this, _, _, cx| {
                 cloud::open(this, provider.clone(), environment.clone(), false, cx);
@@ -426,7 +426,7 @@ fn job_button(
     theme: &Theme,
     cx: &mut Context<SettingsView>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let mark = glyph.map(|name| icon(name, dp(16.), theme.foreground).opacity(0.8));
+    let mark = glyph.map(|name| icon(name, dp(16.), theme.muted_foreground));
     let mark = mark.map(gpui_kit::IntoElement::into_any_element);
     let button = widgets::outline_button_with(id.into(), mark, label, false, theme);
     if enabled {

@@ -358,7 +358,7 @@ pub fn run(view: &mut SettingsView, job: Job, cx: &mut Context<SettingsView>) {
         // The microphone button asks the machine again which model it has.
         cx.update(|cx| {
             if let Some(voice) = voice::handle(cx) {
-                voice.update(cx, |voice, cx| voice.models_changed(cx));
+                voice.update(cx, voice::Voice::models_changed);
             }
         });
     })
