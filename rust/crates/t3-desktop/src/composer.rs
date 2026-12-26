@@ -161,8 +161,6 @@ pub struct Composer {
     stop_left: Option<std::time::Instant>,
     /// The record of the response the draft replies to (`replyTo`).
     reply: Option<serde_json::Value>,
-    /// Threads whose next message starts a fresh provider session (`freshSessionArms`).
-    fresh: HashSet<ThreadId>,
     /// Failed moves hidden here until the machine clears them, and an answer to one on its way.
     dismissed_handoffs: HashSet<String>,
     /// The list of machines whose servers are out of date is open.
@@ -370,7 +368,6 @@ impl Composer {
             stop_left: None,
             recalled: keys::Recalled::default(),
             reply: None,
-            fresh: HashSet::new(),
             dismissed_handoffs: HashSet::new(),
             update_details: false,
             handoff_busy: false,
@@ -1338,29 +1335,8 @@ impl Composer {
         self.sync_chips(cx);
     }
 
-    /// The model the next send uses: the user's pick, else the open thread's, else the first
-    /// usable provider's default.
     pub fn effective_model(&self, cx: &App) -> Option<ModelSelection> {
-        let session = self.session.read(cx);
-        let usable = |model: &ModelSelection| {
-            session.providers.is_empty()
-                || session
-                    .runnable_providers(cx)
-                    .any(|provider| provider.instance_id == model.instance_id)
-        };
-        let picked = session.picks(cx).and_then(|picks| picks.model.as_ref());
-        if let Some(model) = picked.filter(|model| usable(model)) {
-            return Some(model.clone());
-        }
-        if let Selection::Thread(_) = session.selection
-            && let Some(detail) = &session.thread.read(cx).detail
-            && session
-                .runnable_providers(cx)
-                .any(|provider| provider.instance_id == detail.thread.model_selection.instance_id)
-        {
-            return Some(detail.thread.model_selection.clone());
-        }
-        session.automatic_model(session.current_project(cx).as_ref())
+        self.session.read(cx).next_model(cx)
     }
 
     pub fn select_model(&mut self, model: ModelSelection, cx: &mut Context<Self>) {
@@ -1419,7 +1395,9 @@ impl Composer {
         if message.fresh
             && let Selection::Thread(thread) = &event.selection
         {
-            self.fresh.insert(thread.clone());
+            let thread = thread.clone();
+            self.session
+                .update(cx, |session, _| session.fresh.insert(thread));
         }
         self.restore(&event.selection, message, contexts, window, cx);
         if self.session.read(cx).selection == event.selection {
@@ -2228,18 +2206,21 @@ impl Composer {
 
     fn set_fresh(&mut self, fresh: bool, cx: &mut Context<Self>) {
         if let Some(thread) = self.open_thread(cx) {
-            if fresh {
-                self.fresh.insert(thread);
-            } else {
-                self.fresh.remove(&thread);
-            }
+            self.session.update(cx, |session, cx| {
+                if fresh {
+                    session.fresh.insert(thread);
+                } else {
+                    session.fresh.remove(&thread);
+                }
+                cx.notify();
+            });
             cx.notify();
         }
     }
 
     fn is_fresh(&self, cx: &App) -> bool {
         self.open_thread(cx)
-            .is_some_and(|thread| self.fresh.contains(&thread))
+            .is_some_and(|thread| self.session.read(cx).fresh.contains(&thread))
             && self.fresh_offered(cx)
     }
 

@@ -701,7 +701,7 @@ impl WelcomeView {
                     .gap_3()
                     .min_h(dp(40.))
                     .py_1()
-                    .child(row_icon(mark))
+                    .child(row_icon(mark, theme))
                     .child(titled(t("Bring in your projects").to_owned(), about, theme))
                     .child(find),
             )
@@ -720,7 +720,7 @@ impl WelcomeView {
                         this.projects.usage = !this.projects.usage;
                         cx.notify();
                     }))
-                    .child(row_icon(checkbox(usage, busy, theme)))
+                    .child(row_icon(checkbox(usage, busy, theme), theme))
                     .child(div().flex_1().min_w_0().child(t("Also show my usage stats from these agents, which can read their sign-in to check limits"))),
             )
     }
@@ -835,7 +835,7 @@ impl WelcomeView {
                             this.select_keys(usual.clone(), usual.is_empty(), cx);
                         }))
                     })
-                    .child(row_icon(mark))
+                    .child(row_icon(mark, theme))
                     .child(titled(
                         headline,
                         tr!("From your {} history", _ = listed),

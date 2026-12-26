@@ -1623,7 +1623,15 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         bounds: &Bounds<Pixels>,
     ) -> Option<Path> {
         let corners = Self::layout_range_corners(&range, last_layout)?;
-        let points = frame_outline_points(&corners);
+        Self::outline_path(&corners, last_layout, bounds)
+    }
+
+    fn outline_path(
+        corners: &[Corners<Point<Pixels>>],
+        last_layout: &LastLayout,
+        bounds: &Bounds<Pixels>,
+    ) -> Option<Path> {
+        let points = frame_outline_points(corners);
         let origin = bounds.origin + point(last_layout.text_origin_x, px(0.));
         let mut builder = gpui::PathBuilder::fill();
         builder.move_to(origin + *points.first()?);
@@ -1824,13 +1832,29 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         paths
     }
 
+    fn layout_selection(
+        range: Range<usize>,
+        last_layout: &LastLayout,
+        bounds: &Bounds<Pixels>,
+    ) -> Option<SelectionShape> {
+        let corners = Self::layout_range_corners(&range, last_layout)?;
+        let origin = bounds.origin + point(last_layout.text_origin_x, px(0.));
+        let rows = corners
+            .iter()
+            .map(|row| Bounds::from_corners(origin + row.top_left, origin + row.bottom_right));
+        Some(SelectionShape {
+            rows: rows.collect(),
+            path: Self::outline_path(&corners, last_layout, bounds)?,
+        })
+    }
+
     fn layout_selections(
         &self,
         last_layout: &LastLayout,
         bounds: &mut Bounds<Pixels>,
         window: &mut Window,
         cx: &mut App,
-    ) -> Vec<Path> {
+    ) -> Vec<SelectionShape> {
         let state = self.state.read(cx);
         if !state.has_selection_focus(window, cx) {
             return vec![];
@@ -1885,7 +1909,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     .take_while(|s| s.range().start < range.end)
                 {
                     if start < span.range().start {
-                        paths.extend(Self::layout_match_range(
+                        paths.extend(Self::layout_selection(
                             start..span.range().start,
                             last_layout,
                             bounds,
@@ -1895,7 +1919,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 }
             }
             if start < range.end {
-                paths.extend(Self::layout_match_range(
+                paths.extend(Self::layout_selection(
                     start..range.end,
                     last_layout,
                     bounds,
@@ -3635,6 +3659,12 @@ struct CursorRenderInfo {
     is_active: bool,
 }
 
+/// One stretch of selected text: its outline, and its rows in window coordinates.
+struct SelectionShape {
+    path: Path,
+    rows: Vec<Bounds<Pixels>>,
+}
+
 pub(super) struct PrepaintState {
     /// The lines of entire lines.
     last_layout: LastLayout,
@@ -3653,7 +3683,7 @@ pub(super) struct PrepaintState {
     /// row index (zero based), no wrap, same line as the cursor.
     current_row: Option<usize>,
     active_row: Option<usize>,
-    selection_paths: Vec<Path>,
+    selections: Vec<SelectionShape>,
     hover_highlight_path: Option<Path>,
     search_match_paths: Vec<(Path, bool)>,
     document_color_paths: Vec<(Path, Hsla)>,
@@ -4443,7 +4473,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         });
 
         let search_match_paths = self.layout_search_matches(&last_layout, &mut bounds, cx);
-        let selection_paths = self.layout_selections(&last_layout, &mut bounds, window, cx);
+        let selections = self.layout_selections(&last_layout, &mut bounds, window, cx);
         let hover_highlight_path = self.layout_hover_highlight(&last_layout, &mut bounds, cx);
         let document_color_paths =
             self.layout_document_colors(&document_colors, &last_layout, &bounds, cx);
@@ -4639,7 +4669,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             cursor_scroll_offset,
             current_row,
             active_row,
-            selection_paths,
+            selections,
             search_match_paths,
             hover_highlight_path,
             hover_definition_hitbox,
@@ -4668,12 +4698,20 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (focus_handle, show_cursor, disabled, editor_style, editor_paddings) = {
+        let (
+            focus_handle,
+            show_cursor,
+            disabled,
+            is_code_editor,
+            editor_style,
+            editor_paddings,
+        ) = {
             let state = self.state.read(cx);
             (
                 state.focus_handle.clone(),
                 state.show_cursor(window, cx),
                 state.disabled,
+                state.is_code_editor(),
                 state.editor_style.clone(),
                 state.editor_paddings,
             )
@@ -4833,21 +4871,29 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             }
 
             // Paint selections
+            let mut selected_rows = Vec::new();
+            let mut selected_ink = None;
             if window.is_window_active() {
-                let secondary_selection = Hsla {
-                    s: 0.1,
-                    ..editor_style.selection
-                };
+                let veil = crate::selection_veil(editor_style.selection);
+                let secondary_selection = Hsla { s: 0.1, ..veil };
                 for (path, is_active) in prepaint.search_match_paths.iter() {
                     window.paint_path(path.clone(), secondary_selection);
 
                     if *is_active {
-                        window.paint_path(path.clone(), editor_style.selection);
+                        window.paint_path(path.clone(), veil);
                     }
                 }
 
-                for path in prepaint.selection_paths.drain(..) {
-                    window.paint_path(path, editor_style.selection);
+                // Selected code keeps the colours of its syntax.
+                let selection = if is_code_editor {
+                    veil
+                } else {
+                    editor_style.selection
+                };
+                selected_ink = crate::selected_text_color(selection);
+                for shape in prepaint.selections.drain(..) {
+                    window.paint_path(shape.path, selection);
+                    selected_rows.extend(shape.rows);
                 }
 
                 // Paint hover highlight
@@ -4884,13 +4930,25 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 );
 
                 // Paint the actual line
-                line.paint(
-                    p,
-                    line_height,
-                    prepaint.last_layout.content_width,
-                    window,
-                    cx,
-                );
+                let mut paint_line = |window: &mut Window| {
+                    line.paint(
+                        p,
+                        line_height,
+                        prepaint.last_layout.content_width,
+                        window,
+                        cx,
+                    );
+                };
+                match selected_ink {
+                    Some(ink) => {
+                        let rows = selected_rows.iter().copied();
+                        let rows = rows.filter(|row: &Bounds<Pixels>| {
+                            row.bottom() > line_y && row.top() < line_y + height
+                        });
+                        window.with_selected_text(rows.collect(), ink, paint_line);
+                    }
+                    None => paint_line(window),
+                }
                 if Some(row) == prepaint.current_row {
                     cursor_row_y = Some(line_y);
                 }

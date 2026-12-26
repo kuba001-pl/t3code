@@ -43,6 +43,7 @@ pub mod diagnosis;
 pub mod fallback;
 pub mod folder_check;
 pub mod grants;
+pub mod handover;
 mod hosted;
 pub mod machine;
 pub mod picks;
@@ -238,6 +239,8 @@ pub struct Session {
     pub rewinding: Option<rewind::Rewinding>,
     /// The composer's text links a triage playbook.
     pub triage_draft: bool,
+    /// Threads whose next message starts a fresh provider session (`freshSessionArms`).
+    pub fresh: HashSet<ThreadId>,
     /// The branch the checkout of a thread is on, where the thread last ran on another.
     pub moved_branch: Option<(ThreadId, String)>,
     /// The run Stop is stopping, so repeat presses send nothing until it ends or times out.
@@ -480,6 +483,7 @@ impl Session {
             resuming: HashSet::new(),
             rewinding: None,
             triage_draft: false,
+            fresh: HashSet::new(),
             moved_branch: None,
             interrupting: None,
             open_visit: None,

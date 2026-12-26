@@ -269,14 +269,32 @@ fn band(title: &'static str, rows: impl IntoElement, theme: &Theme) -> Div {
 }
 
 /// `RowIcon`: a 20px muted slot.
-fn row_icon(child: impl IntoElement) -> Div {
+fn row_icon(child: impl IntoElement, theme: &Theme) -> Div {
     div()
+        .text_color(theme.muted_foreground)
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
         .size(dp(20.))
         .child(child)
+}
+
+/// What `AgentRow` says of an agent that is not ready.
+fn agent_detail(provider: &ServerProvider, needs_attention: bool) -> String {
+    let text = |value: &Value| value.as_str().map(str::to_owned);
+    let advisory = provider.extra.get("compatibilityAdvisory");
+    let broken = advisory
+        .filter(|advisory| advisory["status"] == "broken")
+        .and_then(|advisory| text(&advisory["message"]));
+    let unavailable = provider.extra.get("unavailableReason").and_then(text);
+    let (headline, _) = crate::settings::pages::providers::summary(Some(provider), true);
+    if needs_attention {
+        return (unavailable.or(broken))
+            .or_else(|| provider.message.clone())
+            .unwrap_or(headline);
+    }
+    broken.unwrap_or(headline)
 }
 
 /// `ReadyMark`.
@@ -334,11 +352,10 @@ impl WelcomeView {
             .gap_3()
             .when(compact, |row| row.min_h(dp(36.)))
             .when(!compact, |row| row.min_h(dp(40.)).py_1())
-            .child(row_icon(driver_icon(
-                &provider.driver,
-                dp(if compact { 16. } else { 18. }),
+            .child(row_icon(
+                driver_icon(&provider.driver, dp(if compact { 16. } else { 18. }), theme),
                 theme,
-            )))
+            ))
             .child(
                 div()
                     .flex_1()
@@ -358,6 +375,7 @@ impl WelcomeView {
                         div()
                             .text_xs()
                             .line_height(dp(19.5))
+                            .min_h(dp(19.5))
                             .text_color(theme.muted_foreground)
                             .line_clamp(2)
                             .text_ellipsis()
@@ -493,10 +511,7 @@ impl Render for WelcomeView {
                     (Some(div().child(t("Checking…")).into_any_element()), None)
                 }
                 AgentState::Attention => (
-                    provider
-                        .message
-                        .clone()
-                        .map(|message| div().child(message).into_any_element()),
+                    Some(div().child(agent_detail(provider, true)).into_any_element()),
                     Some(self.settings_action(provider, t("Details"), false, &theme, cx)),
                 ),
                 _ => (
@@ -511,7 +526,10 @@ impl Render for WelcomeView {
                     .gap_3()
                     .min_h(dp(40.))
                     .py_1()
-                    .child(row_icon(driver_icon(&provider.driver, dp(18.), &theme)))
+                    .child(row_icon(
+                        driver_icon(&provider.driver, dp(18.), &theme),
+                        &theme,
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -528,6 +546,7 @@ impl Render for WelcomeView {
                                 div()
                                     .text_xs()
                                     .line_height(dp(19.5))
+                                    .min_h(dp(19.5))
                                     .text_color(theme.muted_foreground)
                                     .child(detail)
                             })),
@@ -540,7 +559,10 @@ impl Render for WelcomeView {
             let state = agent_state(provider, &settings);
             let detail = match state {
                 AgentState::Ready | AgentState::Checking => None,
-                _ => provider.message.clone(),
+                _ => Some(agent_detail(
+                    provider,
+                    matches!(state, AgentState::Attention),
+                )),
             };
             let trailing = match state {
                 AgentState::Ready => ready_mark(&theme).into_any_element(),
@@ -577,7 +599,10 @@ impl Render for WelcomeView {
                     this.more_open = Some(!more_open);
                     cx.notify();
                 }))
-                .child(row_icon(icon("plus", dp(16.), theme.muted_foreground)))
+                .child(row_icon(
+                    icon("plus", dp(16.), theme.muted_foreground),
+                    &theme,
+                ))
                 .child(
                     div()
                         .text_sm()
@@ -663,7 +688,10 @@ impl Render for WelcomeView {
                     .items_center()
                     .gap_3()
                     .min_h(dp(36.))
-                    .child(row_icon(driver_icon("acpRegistry", dp(16.), &theme)))
+                    .child(row_icon(
+                        driver_icon("acpRegistry", dp(16.), &theme),
+                        &theme,
+                    ))
                     .child(
                         div()
                             .flex_1()

@@ -258,7 +258,8 @@ fn auth_label(provider: &ServerProvider) -> Option<String> {
 }
 
 /// `getProviderSummary`: headline and detail.
-fn summary(provider: Option<&ServerProvider>, enabled: bool) -> (String, Option<String>) {
+/// `getProviderSummary`: the status and what explains it.
+pub fn summary(provider: Option<&ServerProvider>, enabled: bool) -> (String, Option<String>) {
     if !enabled {
         return (
             crate::i18n::meaning(0x9c87_9fc1_e772_51e8, "Disabled").into(),
@@ -884,7 +885,7 @@ fn list_row(
                                         div().flex().h(dp(17.4)).items_center().child(dot)
                                     }),
                                 )
-                                .child(div().min_w_0().child(match inline_detail {
+                                .child(div().min_w_0().line_clamp(2).child(match inline_detail {
                                     Some(detail) if needs_attention => {
                                         format!("{headline} · {detail}")
                                     }

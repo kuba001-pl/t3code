@@ -616,6 +616,10 @@ impl ReadAloud {
         if let Some(piece) = &self.piece {
             piece.playback.set_paused(true);
         }
+        self.levels.update(cx, |levels, cx| {
+            levels.push(0.);
+            cx.notify();
+        });
         self.set_status(Status::Paused, cx);
     }
 

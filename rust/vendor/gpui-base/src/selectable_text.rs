@@ -153,6 +153,7 @@ impl SelectableText {
         range: Range<usize>,
         color: Hsla,
         window: &mut Window,
+        areas: &mut Vec<Bounds<Pixels>>,
     ) {
         let (Some(start), Some(end)) = (
             layout.position_for_index(range.start),
@@ -161,6 +162,7 @@ impl SelectableText {
             return;
         };
         for bounds in selection_quad_bounds(start, end, layout.bounds(), layout.line_height()) {
+            areas.push(bounds);
             window.paint_quad(PaintQuad {
                 bounds,
                 background: color.into(),
@@ -303,18 +305,39 @@ impl Element for SelectableText {
         let color = self
             .selection_color
             .unwrap_or_else(|| crate::Theme::global(cx).tokens.colors.selection);
+        let mut areas = Vec::new();
         for range in projection.ranges().iter().flatten().cloned() {
-            Self::paint_selection(&layout, range, color, window);
+            Self::paint_selection(&layout, range, color, window, &mut areas);
         }
-        self.styled_text.paint(
-            global_id,
-            inspector_id,
-            bounds,
-            &mut (),
-            &mut (),
-            window,
-            cx,
-        );
+        let mut paint = |window: &mut Window| {
+            self.styled_text.paint(
+                global_id,
+                inspector_id,
+                bounds,
+                &mut (),
+                &mut (),
+                window,
+                cx,
+            );
+        };
+        match selected_text_color(color) {
+            Some(ink) => window.with_selected_text(areas, ink, paint),
+            None => paint(window),
+        }
+    }
+}
+
+/// Selected text is white on an opaque selection, as in browsers. A translucent one lets the
+/// text keep its colours.
+pub(crate) fn selected_text_color(selection: Hsla) -> Option<Hsla> {
+    (selection.a >= 1.).then(gpui::white)
+}
+
+/// The selection over what is not text, or whose colours have to stay readable.
+pub(crate) fn selection_veil(selection: Hsla) -> Hsla {
+    match selected_text_color(selection) {
+        Some(_) => selection.opacity(0.3),
+        None => selection,
     }
 }
 

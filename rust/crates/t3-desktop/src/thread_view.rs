@@ -16,7 +16,7 @@ use gpui_kit::{
     StatefulInteractiveElement, StyleRefinement, Styled, StyledText, Window, div, list, px,
 };
 use serde_json::Value;
-use t3_client::t3_protocol::common::ThreadId;
+use t3_client::t3_protocol::common::{ModelSelection, ThreadId};
 use t3_client::t3_protocol::shell::ProjectShell;
 use t3_client::t3_protocol::thread::{TurnItem, TurnItemBody};
 
@@ -31,6 +31,7 @@ use crate::prefs::{code_size, dp};
 use crate::provider_banner::Trouble;
 use crate::sent_message::Sender;
 use crate::session::folder_check::MissingFolder;
+use crate::session::handover::Handover;
 use crate::session::rewind::Target;
 use crate::session::{Selection, Session, ThreadModel};
 use crate::theme::{TOPBAR_HEIGHT, Theme, radius, radius_2xl, radius_xl};
@@ -101,6 +102,7 @@ struct SessionView {
     failure: Option<Failure>,
     trouble: Option<Trouble>,
     missing: Option<MissingFolder>,
+    handover: Option<Handover>,
     responding: HashSet<String>,
     rewinding: bool,
     triage: bool,
@@ -126,6 +128,7 @@ impl SessionView {
             failure: Failure::of(session),
             trouble: Trouble::of(session, cx),
             missing: session.missing_folder(),
+            handover: session.handover(cx),
             selection: session.selection.clone(),
             project: project_id.and_then(|id| {
                 session
@@ -158,8 +161,8 @@ impl ThreadView {
         cx.observe(&session, |this, session, cx| {
             let seen = SessionView::of(session.read(cx), cx);
             if seen != this.seen {
-                if seen.missing != this.seen.missing {
-                    // The notice stands under the last row.
+                if seen.missing != this.seen.missing || seen.handover != this.seen.handover {
+                    // Both stand under the last row.
                     this.model.update(cx, |model, _| model.resized_end());
                 }
                 this.seen = seen;
@@ -1347,7 +1350,11 @@ fn render_row(
     } else {
         (None, None)
     };
+    let next = session.read(cx);
+    let handover = (next.handover(cx).filter(|_| last))
+        .map(|change| content_lane(pending_handoff(&change, next, &theme)));
     let after = After {
+        handover,
         now,
         status,
         waiting,
@@ -1375,6 +1382,7 @@ fn render_row(
 /// answer, then the queued ones.
 #[derive(Default)]
 struct After {
+    handover: Option<gpui_kit::Div>,
     now: Vec<AnyElement>,
     status: Option<gpui_kit::Div>,
     waiting: Option<AnyElement>,
@@ -1386,6 +1394,7 @@ struct After {
 impl After {
     fn draw(self) -> gpui_kit::Div {
         div()
+            .children(self.handover)
             .children(self.now)
             .children(self.status)
             .children(self.waiting)
@@ -1540,6 +1549,84 @@ fn system_divider(label: impl IntoElement, theme: &Theme) -> gpui_kit::Div {
         .child(rule())
 }
 
+/// `HandoffEndpoint`: a provider's mark and the model.
+fn handoff_endpoint(
+    session: &Session,
+    instance: &str,
+    model: Option<&str>,
+    theme: &Theme,
+) -> gpui_kit::Div {
+    let providers = &session.providers;
+    let provider = providers
+        .iter()
+        .find(|provider| provider.instance_id == instance);
+    let driver = provider.map_or(instance, |provider| provider.driver.as_str());
+    let known = provider
+        .zip(model)
+        .and_then(|(provider, model)| provider.models.iter().find(|m| m.slug == model));
+    let label = match (known, model) {
+        (Some(known), _) => {
+            crate::model_name::trigger_name(&known.name, known.short_name.as_deref(), driver)
+        }
+        (None, Some(model)) => model.to_owned(),
+        (None, None) => provider
+            .and_then(|provider| provider.display_name.clone())
+            .unwrap_or_else(|| instance.to_owned()),
+    };
+    let sign = crate::ui::Sign::of(session, instance);
+    let opacity = if sign.is_some() { 0.6 } else { 1. };
+    let badge = crate::ui::Badge {
+        reach: 3.,
+        height: 12.,
+        edge: theme.background,
+    };
+    let glyph = crate::ui::driver_icon(driver, dp(14.), theme);
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap(dp(6.))
+        .child(crate::ui::signed(
+            glyph,
+            sign.as_ref(),
+            opacity,
+            badge,
+            theme,
+        ))
+        .child(
+            div()
+                .truncate()
+                .font_weight(FontWeight::MEDIUM)
+                .when_some(crate::ui::driver_ink(driver, theme), Styled::text_color)
+                .child(label),
+        )
+}
+
+fn handoff_detail(from: Vec<gpui_kit::Div>, to: gpui_kit::Div, theme: &Theme) -> gpui_kit::Div {
+    let arrow = (!from.is_empty()).then(|| icon("arrow-right", dp(12.), theme.muted_foreground));
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap(dp(6.))
+        .opacity(0.7)
+        .children(from)
+        .children(arrow)
+        .child(to)
+}
+
+/// The hand-off the next message makes (`HandoffRow pending`).
+fn pending_handoff(change: &Handover, session: &Session, theme: &Theme) -> gpui_kit::Div {
+    let endpoint = |model: &ModelSelection| {
+        handoff_endpoint(session, &model.instance_id, Some(&model.model), theme)
+    };
+    let detail = handoff_detail(vec![endpoint(&change.from)], endpoint(&change.to), theme);
+    let label = t("Context handoff pending").into();
+    let id = "pending-handoff".into();
+    let pill = divider_pill(id, Some("arrow-right-left"), label, None, theme).child(detail);
+    system_divider(pill, theme)
+}
+
 /// Where the thread's context came from another session or thread: `HandoffRow` and the fork row.
 fn event_divider(
     item: &TurnItem,
@@ -1586,53 +1673,9 @@ fn event_divider(
     if item.body.type_name() != "handoff" {
         return None;
     }
-    let machine = session.read(cx);
-    let providers = &machine.providers;
-    let endpoint = |instance: &str, model: Option<&str>| {
-        let provider = providers
-            .iter()
-            .find(|provider| provider.instance_id == instance);
-        let driver = provider.map_or(instance, |provider| provider.driver.as_str());
-        let known = provider
-            .zip(model)
-            .and_then(|(provider, model)| provider.models.iter().find(|m| m.slug == model));
-        let label = match (known, model) {
-            (Some(known), _) => {
-                crate::model_name::trigger_name(&known.name, known.short_name.as_deref(), driver)
-            }
-            (None, Some(model)) => model.to_owned(),
-            (None, None) => provider
-                .and_then(|provider| provider.display_name.clone())
-                .unwrap_or_else(|| instance.to_owned()),
-        };
-        let sign = crate::ui::Sign::of(machine, instance);
-        let opacity = if sign.is_some() { 0.6 } else { 1. };
-        let badge = crate::ui::Badge {
-            reach: 3.,
-            height: 12.,
-            edge: theme.background,
-        };
-        let glyph = crate::ui::driver_icon(driver, dp(14.), theme);
-        div()
-            .flex()
-            .min_w_0()
-            .items_center()
-            .gap(dp(6.))
-            .child(crate::ui::signed(
-                glyph,
-                sign.as_ref(),
-                opacity,
-                badge,
-                theme,
-            ))
-            .child(
-                div()
-                    .truncate()
-                    .font_weight(FontWeight::MEDIUM)
-                    .when_some(crate::ui::driver_ink(driver, theme), Styled::text_color)
-                    .child(label),
-            )
-    };
+    let session = session.read(cx);
+    let endpoint =
+        |instance: &str, model: Option<&str>| handoff_endpoint(session, instance, model, theme);
     let from: Vec<_> = match fields.get("fromModelSelections").and_then(Value::as_array) {
         Some(sources) if !sources.is_empty() => sources
             .iter()
@@ -1655,16 +1698,7 @@ fn event_divider(
         fields.get("toProviderInstanceId")?.as_str()?,
         fields.get("toModel").and_then(Value::as_str),
     );
-    let arrow = (!from.is_empty()).then(|| icon("arrow-right", dp(12.), theme.muted_foreground));
-    let detail = div()
-        .flex()
-        .min_w_0()
-        .items_center()
-        .gap(dp(6.))
-        .opacity(0.7)
-        .children(from)
-        .children(arrow)
-        .child(to);
+    let detail = handoff_detail(from, to, theme);
     let label = t("Context handoff").into();
     let pill = divider_pill(id, Some("arrow-right-left"), label, None, theme).child(detail);
     let failed = item.base.status == t3_client::t3_protocol::thread::ItemStatus::Failed;
@@ -2410,7 +2444,8 @@ pub fn chat_markdown_style(theme: &Theme) -> gpui_kit::base::TextViewStyle {
         .with_muted_foreground(theme.muted_foreground)
         .with_link(theme.info_foreground)
         .with_link_hover(theme.info_foreground)
-        .with_selection(crate::theme::selection())
+        .with_dotted_links()
+        .with_selection(crate::theme::selection(theme.is_dark()))
         .with_code_background(theme.code_background)
         .with_border(table_rule(theme))
         .with_inline_code(gpui_kit::HighlightStyle {

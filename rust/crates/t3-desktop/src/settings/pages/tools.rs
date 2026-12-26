@@ -26,8 +26,9 @@ const FOUND: &str = "agent-mcp";
 /// The server whose sign-in starts as soon as the environment tells it offers one.
 const SIGN_IN_NEXT: &str = "tools-sign-in-next";
 const CHECKING: &str = "tools-checking";
-/// The first column (`13rem`) and the space between two (`gap-x-4`).
-const NAMES: f32 = 208.;
+/// The first column (`13rem` with the row's padding, and half a gap as in a subgrid) and the space
+/// between two (`gap-x-4`).
+const NAMES: f32 = 184.;
 const GAP: f32 = 16.;
 
 /// Asks the machine the page shows.
@@ -738,6 +739,9 @@ fn own_line(
     let badge = note.map(|note| {
         div()
             .id(SharedString::from(format!("mcp-note-{name}")))
+            // The badge stands on the line of a taller text.
+            .relative()
+            .top(dp(2.))
             .flex()
             .flex_none()
             .w(table.notes)

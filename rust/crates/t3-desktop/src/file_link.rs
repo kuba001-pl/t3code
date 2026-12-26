@@ -15,6 +15,7 @@ use gpui_kit::{
     Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
 
+use crate::codex_directives::Template;
 use crate::link_menu::Target;
 use crate::prefs::dp;
 use crate::session::SessionHandle;
@@ -401,6 +402,10 @@ impl MarkdownPlugin for FileLinks {
         let file = match node {
             markdown_ast::Node::InlineCode(code) => candidate(&code.value)?,
             markdown_ast::Node::Link(link) if self.links => {
+                if let Some(template) = Template::parse(&link.url) {
+                    let says = template.plain();
+                    return Some(MarkdownNode::new(NODE, template).text(says));
+                }
                 let mut label = String::new();
                 for child in &link.children {
                     match child {
@@ -419,6 +424,9 @@ impl MarkdownPlugin for FileLinks {
 
     fn render(&self, node: &MarkdownNode, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = theme(cx);
+        if let Some(template) = node.data::<Template>() {
+            return crate::codex_directives::card(template, theme, cx);
+        }
         let Some(file) = node.data::<FileRef>() else {
             return div().child(node.as_text().to_owned()).into_any_element();
         };

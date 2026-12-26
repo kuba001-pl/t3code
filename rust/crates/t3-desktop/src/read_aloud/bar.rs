@@ -25,7 +25,7 @@ pub fn speed_label(speed: f64) -> String {
 }
 
 /// `VoiceWaveform`: the last levels as thin bars.
-fn waveform(levels: &Entity<Levels>, silent: bool) -> Div {
+fn waveform(levels: &Entity<Levels>) -> Div {
     let levels = levels.clone();
     let bars = gpui_kit::canvas(
         |_, _, _| {},
@@ -40,8 +40,7 @@ fn waveform(levels: &Entity<Levels>, silent: bool) -> Div {
                     continue;
                 }
                 let at = (history.len() + index).checked_sub(BARS);
-                let level = at.and_then(|at| history.get(at)).copied();
-                let level = level.filter(|_| !silent).unwrap_or(0.);
+                let level = at.and_then(|at| history.get(at)).copied().unwrap_or(0.);
                 let share = if still { 0.4 } else { level.max(REST) };
                 let height = bounds.size.height * share;
                 let top = bounds.top() + (bounds.size.height - height) / 2.;
@@ -263,7 +262,7 @@ impl Render for Bar {
                     ),
             )
             .children(back)
-            .child(waveform(&self.levels, paused))
+            .child(waveform(&self.levels))
             .child(self.speeds(Settings::read(cx).speed, theme, cx))
             .child(stop)
     }

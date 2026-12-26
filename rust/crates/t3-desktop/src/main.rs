@@ -53,6 +53,7 @@ mod guest_share;
 mod highlight;
 mod issues;
 mod keybindings;
+mod link_icon;
 mod link_menu;
 mod linked_items;
 mod list_states;

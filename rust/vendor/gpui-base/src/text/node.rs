@@ -444,7 +444,7 @@ impl Element for CustomBlockElement {
         self.content.paint(window, cx);
         if selection == Some(BlockSelection::Full) {
             let color = view.as_ref().unwrap().read(cx).text_view_style.selection();
-            window.paint_quad(gpui::fill(bounds, color));
+            window.paint_quad(gpui::fill(bounds, crate::selection_veil(color)));
         }
     }
 }
@@ -1928,7 +1928,7 @@ impl Paragraph {
                     let link = node_cx.link(&link_mark, cx);
                     if link.is_some() {
                         highlight.style.color = Some(node_cx.style.link());
-                        highlight.style.underline = Some(link_underline(&node_cx.style));
+                        highlight.style.underline = link_underline(&node_cx.style);
                     }
                     links.push((inner_range.clone(), link_mark));
                     replaced.push(link);
@@ -3336,7 +3336,7 @@ impl Paragraph {
                         && let Some(link) = node_cx.link(link_mark, cx)
                     {
                         highlight.style.color = Some(node_cx.style.link());
-                        highlight.style.underline = Some(link_underline(&node_cx.style));
+                        highlight.style.underline = link_underline(&node_cx.style);
                         links.push((inner_range.clone(), link));
                     }
 
@@ -3488,7 +3488,7 @@ impl Paragraph {
                     if let Some(link) = mark.link.as_ref().and_then(|link| node_cx.link(link, cx)) {
                         object_link = Some(link);
                         object_style.color = Some(node_cx.style.link());
-                        object_style.underline = Some(link_underline(&node_cx.style));
+                        object_style.underline = link_underline(&node_cx.style);
                     }
                 }
                 let rendered_node = node.clone();
@@ -3609,7 +3609,7 @@ impl Paragraph {
                     let link = node_cx.link(link_mark, cx);
                     if let Some(link) = &link {
                         highlight.style.color = Some(node_cx.style.link());
-                        highlight.style.underline = Some(link_underline(&node_cx.style));
+                        highlight.style.underline = link_underline(&node_cx.style);
                         links.push((inner_range.clone(), link.clone()));
                     }
                     written.push((link_mark.clone(), link));
@@ -3648,12 +3648,12 @@ fn block_element_id(kind: &'static str, span: Option<Span>, ix: usize) -> Elemen
 
 /// A link's underline: a hairline in a translucent link color, so a run of
 /// links reads as text first and as links second.
-fn link_underline(style: &TextViewStyle) -> gpui::UnderlineStyle {
-    gpui::UnderlineStyle {
+fn link_underline(style: &TextViewStyle) -> Option<gpui::UnderlineStyle> {
+    (!style.dotted_links()).then(|| gpui::UnderlineStyle {
         thickness: px(1.),
         color: Some(style.link().opacity(0.4)),
         ..Default::default()
-    }
+    })
 }
 
 /// The font size the blocks inherit, which heading sizes and the spacing of

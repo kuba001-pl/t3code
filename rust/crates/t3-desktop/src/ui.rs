@@ -451,6 +451,61 @@ pub fn account_icon(
     signed(mark, sign.as_ref(), opacity, badge, theme)
 }
 
+/// `SidebarProviderStack`: what is left of the marks of `past` providers behind `current`.
+pub fn provider_stack(
+    past: Vec<String>,
+    current: Div,
+    machine: &crate::session::Machine,
+    theme: &Theme,
+) -> Div {
+    const SIZE: f32 = 12.;
+    // The mask cuts a circle around the next mark out of this one: how much of the left is seen
+    // in rows of the mark.
+    const ROWS: [(f32, f32, f32); 5] = [
+        (0., 1.5, 5.5),
+        (1.5, 2., 4.4),
+        (3.5, 5., 3.6),
+        (8.5, 2., 4.4),
+        (10.5, 1.5, 5.5),
+    ];
+    let known = |id: &String| machine.providers.iter().any(|one| one.instance_id == *id);
+    let past = past.into_iter().filter(known).map(|id| {
+        let provider = machine.providers.iter().find(|one| one.instance_id == id);
+        let driver = provider.map_or("", |provider| provider.driver.as_str());
+        let rows = ROWS.map(|(top, height, width)| {
+            let mark = driver_icon_gray(driver, dp(SIZE), theme);
+            div()
+                .absolute()
+                .top(dp(top))
+                .left_0()
+                .w(dp(width))
+                .h(dp(height))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .top(dp(-top))
+                        .left_0()
+                        .size(dp(SIZE))
+                        .child(mark),
+                )
+        });
+        div()
+            .relative()
+            .flex_none()
+            .size(dp(SIZE))
+            .mr(dp(-6.))
+            .opacity(0.35)
+            .children(rows)
+    });
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .children(past.collect::<Vec<_>>())
+        .child(current)
+}
+
 /// `ProviderInstanceIcon` by driver: the bundled marks, then the provider packages' own icons
 /// (`ProviderPackageIcon`, drawn in their colours per theme), else a bot.
 pub fn driver_icon(driver: &str, size: Pixels, theme: &Theme) -> gpui_kit::AnyElement {

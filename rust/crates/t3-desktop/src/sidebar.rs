@@ -1901,16 +1901,21 @@ pub fn sample_items(
         issues: (session.issue_badge(thread, theme))
             .map(|(glyph, tone, text)| link_badge(glyph, tone, text)),
         provider: Some(
-            account_icon(
-                &thread.provider_instance_id,
+            crate::ui::provider_stack(
+                past_providers(thread),
+                account_icon(
+                    &thread.provider_instance_id,
+                    machine,
+                    dp(14.),
+                    0.6,
+                    Badge {
+                        reach: 3.,
+                        height: 12.,
+                        edge: theme.card,
+                    },
+                    theme,
+                ),
                 machine,
-                dp(14.),
-                0.6,
-                Badge {
-                    reach: 3.,
-                    height: 12.,
-                    edge: theme.card,
-                },
                 theme,
             )
             .when(receded, |mark| {
@@ -1920,6 +1925,17 @@ pub fn sample_items(
         ),
         time: None,
     }
+}
+
+/// `resolveThreadProviderStack` without the current one: the last two it ran on before.
+fn past_providers(thread: &ThreadShell) -> Vec<String> {
+    let history = thread.extra.get("providerInstanceHistory");
+    let past = (history.and_then(Value::as_array).into_iter().flatten())
+        .filter_map(Value::as_str)
+        .filter(|id| *id != thread.provider_instance_id);
+    let mut last: Vec<String> = past.rev().take(2).map(str::to_owned).collect();
+    last.reverse();
+    last
 }
 
 /// When a snoozed thread wakes.

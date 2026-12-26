@@ -325,6 +325,28 @@ pub(super) fn text_runs(
     runs
 }
 
+/// The web app's line under a hovered link: `radial-gradient(circle, currentcolor 0.75px,
+/// transparent 1px)` in tiles of 4 by 2 pixels along the bottom of the text's box.
+fn paint_dots(layout: &TextLayout, range: Range<usize>, color: Hsla, window: &mut Window) {
+    const STEP: Pixels = px(4.);
+    const DOT: Pixels = px(1.75);
+    let Some(line) = layout.line_layouts().into_iter().next() else {
+        return;
+    };
+    let below = (layout.line_height() - line.ascent() - line.descent()) / 2.;
+    let align = window.text_style().text_align;
+    let clip = window.content_mask().bounds;
+    selection_paint::visit(layout, align, range, clip, &mut None, |row| {
+        let y = row.bottom() - below - px(1.) - DOT / 2.;
+        let mut x = row.left() + STEP / 2. - DOT / 2.;
+        while x + DOT <= row.right() {
+            let dot = Bounds::new(point(x, y), size(DOT, DOT));
+            window.paint_quad(gpui::fill(dot, color).corner_radii(DOT / 2.));
+            x += STEP;
+        }
+    });
+}
+
 /// `highlights` with the link at `range` recolored to `color`, keeping each
 /// part's own alpha so a streamed fade still fades the hovered link.
 fn hovered_link_highlights(
@@ -1531,12 +1553,14 @@ impl Element for Inline {
         // The hovered link's color is laid out, so a change shows next frame.
         // Mouse moves record it as they happen; this catches the link under a
         // pointer that did not move, such as after a scroll.
+        let mut dotted_links = false;
         let link_hover = if self.links.is_empty() {
             None
         } else {
             GlobalState::global(cx).text_view_state().and_then(|view| {
                 let style = &view.read(cx).text_view_style;
-                (style.link_hover() != style.link()).then(|| style.link_hover())
+                dotted_links = style.dotted_links();
+                (dotted_links || style.link_hover() != style.link()).then(|| style.link_hover())
             })
         };
         // `state` is already locked for this paint; locking `self.state`
@@ -1573,6 +1597,8 @@ impl Element for Inline {
             }
         }
 
+        let mut selected = Vec::new();
+        let mut selected_ink = None;
         if let Some(selection) = state.selection {
             let color = GlobalState::global(cx)
                 .text_view_state()
@@ -1584,8 +1610,12 @@ impl Element for Inline {
                 selection.start.min(selection.end)..selection.start.max(selection.end),
                 window.content_mask().bounds,
                 &mut state.selection_rows,
-                |rect| window.paint_quad(gpui::fill(rect, color)),
+                |rect| {
+                    window.paint_quad(gpui::fill(rect, color));
+                    selected.push(rect);
+                },
             );
+            selected_ink = crate::selected_text_color(color);
             if let Some((start, end)) = Self::selection_edges(&selection, &text_layout)
                 && let Some(text_view_state) = GlobalState::global(cx).text_view_state()
             {
@@ -1598,7 +1628,15 @@ impl Element for Inline {
             state.selection_rows = None;
         }
 
-        _ = text_layout.paint_foreground(window, cx);
+        _ = match selected_ink {
+            Some(ink) => window.with_selected_text(selected, ink, |window| {
+                text_layout.paint_foreground(window, cx)
+            }),
+            None => text_layout.paint_foreground(window, cx),
+        };
+        if let Some((range, color)) = hovered_link.clone().zip(link_hover).filter(|_| dotted_links) {
+            paint_dots(&text_layout, range, color, window);
+        }
 
         // A view that is not selectable records its text only for hit
         // testing, and none of the selection geometry around it.

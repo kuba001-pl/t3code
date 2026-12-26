@@ -318,7 +318,11 @@ impl Levels {
         }
     }
 
+    /// The bars move on when the level changes.
     pub fn push(&mut self, level: f32) {
+        if self.history.back() == Some(&level) {
+            return;
+        }
         self.history.pop_front();
         self.history.push_back(level);
     }

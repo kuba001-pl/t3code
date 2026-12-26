@@ -334,6 +334,31 @@ pub fn small(
     )
 }
 
+/// The favicon of a site: its room while it loads, `None` when there is none.
+pub fn favicon(
+    source: &Source,
+    size: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    let wanted = Wanted {
+        source: source.clone(),
+        icon: true,
+        dim: false,
+    };
+    let frame = div().size(size).flex_none();
+    Some(match load(&wanted, window, cx) {
+        None => frame.into_any_element(),
+        Some(loaded) => frame
+            .child(
+                img(ImageSource::Render(loaded.ok()?.image))
+                    .size(size)
+                    .rounded(dp(2.)),
+            )
+            .into_any_element(),
+    })
+}
+
 /// `ChatMarkdownImage` standing alone: the picture within `most_high`, a 16:9 frame until it is
 /// there, and why it is not. `gallery` is what a click leafs through.
 #[allow(clippy::too_many_arguments)]

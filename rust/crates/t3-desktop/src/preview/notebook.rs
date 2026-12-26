@@ -294,7 +294,7 @@ pub fn html_style(
     gpui_kit::base::TextViewStyle::default()
         .with_foreground(theme.foreground)
         .with_muted_foreground(theme.muted_foreground)
-        .with_selection(crate::theme::selection())
+        .with_selection(crate::theme::selection(theme.is_dark()))
         .with_border(theme.border)
         .with_paragraph_gap(gpui_kit::rems(size / 16.))
         .with_heading(move |level| {

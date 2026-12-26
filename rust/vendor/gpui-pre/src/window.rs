@@ -1475,6 +1475,7 @@ pub struct Window {
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
+    selected_text: Option<(Vec<Bounds<Pixels>>, Hsla)>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
@@ -2681,6 +2682,7 @@ impl Window {
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
+            selected_text: None,
             element_opacity: 1.0,
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -4891,6 +4893,39 @@ impl Window {
             .tooltip_requests
             .push(Some(TooltipRequest { id, tooltip }));
         id
+    }
+
+    /// Runs `paint` with the glyphs inside `areas` in `color`, as a browser paints selected
+    /// text. The areas are in window coordinates.
+    pub fn with_selected_text<R>(
+        &mut self,
+        areas: Vec<Bounds<Pixels>>,
+        color: Hsla,
+        paint: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let selected = (!areas.is_empty()).then_some((areas, color));
+        let outer = std::mem::replace(&mut self.selected_text, selected);
+        let result = paint(self);
+        self.selected_text = outer;
+        result
+    }
+
+    /// The colour of a glyph that starts at `origin` in a row this high, when it is selected.
+    pub(crate) fn selected_text_color(
+        &self,
+        origin: Point<Pixels>,
+        height: Pixels,
+    ) -> Option<Hsla> {
+        let (areas, color) = self.selected_text.as_ref()?;
+        // Areas start at the edge of a glyph and of a row, give or take rounding, and end where
+        // the view is clipped.
+        let slack = px(0.25);
+        let x = origin.x + slack;
+        let (top, bottom) = (origin.y + slack, origin.y + height - slack);
+        let covers = |area: &Bounds<Pixels>| {
+            area.left() <= x && x < area.right() && area.top() < bottom && area.bottom() > top
+        };
+        areas.iter().any(covers).then_some(*color)
     }
 
     /// Invoke the given function with the given content mask after intersecting it
