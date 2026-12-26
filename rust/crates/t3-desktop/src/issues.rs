@@ -281,7 +281,7 @@ impl IssuesView {
 
     fn unread(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search issues")));
-        let comment = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 10));
+        let comment = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 12));
         let facet_query = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search")));
         let title_draft = cx.new(|cx| InputState::new(window, cx));
         let body_draft = cx.new(|cx| {
@@ -3110,6 +3110,8 @@ impl IssuesView {
                     .child({
                         let framed = div()
                             .relative()
+                            // `min-h-[2lh]` with the padding in it.
+                            .min_h(dp(40.))
                             .text_sm()
                             .line_height(dp(20.))
                             .when(hints, |parent| {

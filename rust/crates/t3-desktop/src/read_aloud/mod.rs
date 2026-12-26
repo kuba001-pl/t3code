@@ -735,10 +735,13 @@ impl ReadAloud {
         let ease: f32 = if target > self.level { 75. } else { 200. };
         self.level = target + (self.level - target) * (-50. / ease).exp();
         let level = self.level;
-        self.levels.update(cx, |levels, cx| {
-            levels.push(level);
-            cx.notify();
-        });
+        // The bars stand still while it is paused.
+        if !self.paused {
+            self.levels.update(cx, |levels, cx| {
+                levels.push(level);
+                cx.notify();
+            });
+        }
         if self.status == Status::Loading {
             self.set_status(Status::Playing, cx);
         }

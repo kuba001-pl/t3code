@@ -2052,7 +2052,7 @@ impl SettingsView {
         let picked = choices.iter().find(|choice| choice.picked);
         let mark = |choice: &ProjectChoice| {
             let project = Some(&choice.project);
-            crate::project_icon::project_icon(project, &choice.label, dp(14.), theme)
+            crate::project_icon::project_icon(project, &choice.project.title, dp(14.), theme)
                 .into_any_element()
         };
         let menu = ScopeMenu {
