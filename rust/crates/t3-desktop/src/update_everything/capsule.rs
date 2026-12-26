@@ -187,8 +187,15 @@ pub fn render(
             capsule.child(pill.popover(
                 gpui_kit::Anchor::TopRight,
                 gpui_kit::Anchor::BottomRight,
-                details(run, steps, app, shown.offer, now, theme, cx),
-                theme,
+                crate::ui::popup(theme).child(details(
+                    run,
+                    steps,
+                    app,
+                    shown.offer,
+                    now,
+                    theme,
+                    cx,
+                )),
                 cx,
             ))
         })

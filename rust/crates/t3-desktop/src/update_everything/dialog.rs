@@ -360,6 +360,9 @@ struct Words {
 fn mono(text: SharedString) -> Div {
     div()
         .flex_none()
+        // Down to the baseline of the words beside it.
+        .relative()
+        .top(dp(2.))
         .font(crate::prefs::font(crate::prefs::mono_font()))
         .text_xs()
         .child(text)
@@ -454,6 +457,7 @@ impl UpdatesDialog {
         let locked = blocked.or(idle);
         let description = div()
             .flex()
+            .h(dp(21.))
             .items_baseline()
             .child("T3 Code\u{a0}")
             .child(mono(release.version.clone().into()));

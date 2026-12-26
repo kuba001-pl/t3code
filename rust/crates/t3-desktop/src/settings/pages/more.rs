@@ -352,7 +352,7 @@ fn version_row(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsView
         _ => t("Update available.").into(),
     };
     let is_locked = action == Action::None && !state.can_check();
-    let button = widgets::outline_button("app-update-check", None, label, true, theme)
+    let button = widgets::outline_button("app-update-check", None, label, false, theme)
         .when(is_locked, |button| button.opacity(0.64).cursor_default())
         .when(!is_locked, |button| {
             button.on_click(move |_, _, cx| {

@@ -489,16 +489,23 @@ struct Staging(PathBuf);
 
 const STAGING: &str = ".staging-";
 
+/// The process that made the folder. The Node server names its folders otherwise.
+fn staging_owner(name: &str) -> Option<u64> {
+    let owner = name.strip_prefix(STAGING)?.split('-').next()?;
+    owner.parse().ok()
+}
+
+/// Whether an install, which a slow line can keep going for hours, still fills the folder.
+pub fn is_staging_in_use(name: &str) -> bool {
+    staging_owner(name).is_some_and(crate::ownership::is_pid_alive)
+}
+
 impl Staging {
     fn new(versions: &Path) -> Result<Self, ReleaseError> {
-        // One of a process that was killed. The process's id is in the name.
+        // One of a process that was killed.
         for entry in std::fs::read_dir(versions).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let owner = name
-                .strip_prefix(STAGING)
-                .and_then(|rest| rest.split('-').next());
-            let owner = owner.and_then(|pid| pid.parse::<u64>().ok());
-            if owner.is_some_and(|pid| !crate::ownership::is_pid_alive(pid)) {
+            if staging_owner(&name).is_some_and(|pid| !crate::ownership::is_pid_alive(pid)) {
                 let _ = std::fs::remove_dir_all(entry.path());
             }
         }
@@ -580,6 +587,10 @@ fn put_in_place(folder: &Path, place: &Path, version: &str) -> Result<(), Releas
     )
     .map_err(&step)?;
     std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755)).map_err(&step)?;
+    if is_complete(place, version) {
+        // Another process, such as `t3 update`, was faster, and it may run from there already.
+        return Ok(());
+    }
     if place.exists() {
         // Of an install that was cut short, since a finished one is used as it is.
         std::fs::remove_dir_all(place).map_err(&step)?;

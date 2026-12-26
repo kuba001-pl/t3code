@@ -266,13 +266,12 @@ impl UpdatePill {
         &self,
         corner: Anchor,
         own: Anchor,
-        content: impl IntoElement,
-        theme: &Theme,
+        surface: Div,
         cx: &Context<Self>,
     ) -> AnyElement {
         let control = self.control.clone();
-        let surface = crate::ui::popup(theme)
-            .child(content)
+        let surface = surface
+            .occlude()
             .id("update-popover")
             .on_hover(cx.listener(|this, over: &bool, _, cx| {
                 let follows = of(cx).is_some_and(|all| all.read(cx).run.is_some());
@@ -489,8 +488,8 @@ impl Render for UpdatePill {
         };
         let popover = notes.filter(|_| self.is_open).map(|state| {
             let card = notes_card::card(state, &self.scroll, theme, window);
-            let card = div().px_2().py_1().child(card);
-            self.popover(Anchor::TopCenter, Anchor::BottomCenter, card, theme, cx)
+            let card = crate::ui::tip_surface(theme).child(card);
+            self.popover(Anchor::TopCenter, Anchor::BottomCenter, card, cx)
         });
         div().flex_none().ml_auto().child(button).children(popover)
     }

@@ -35,6 +35,8 @@ pub const COMMAND: &str = "__app-release";
 
 const APP: &str = "app";
 const PREVIOUS: &str = "app-previous";
+/// The version that was unpacked and waits for the app to restart, which can take days.
+const NEXT: &str = "app-next";
 /// `DESKTOP_UPDATE_INSTALL_RECORD_FILE`: how an app learns that its update did not apply.
 const RECORD: &str = "desktop-update-install.json";
 const READY_WITHIN: Duration = Duration::from_secs(90);
@@ -88,7 +90,10 @@ pub fn kept(runtime: &Path) -> Vec<String> {
         let target = std::fs::read_link(runtime.join(link)).ok()?;
         Some(target.file_name()?.to_string_lossy().into_owned())
     };
-    [APP, PREVIOUS].into_iter().filter_map(version).collect()
+    [APP, PREVIOUS, NEXT]
+        .into_iter()
+        .filter_map(version)
+        .collect()
 }
 
 /// Points a link at a version, at once and for good.
@@ -232,6 +237,8 @@ async fn install(runtime: &Path, version: &str, database: &Path) -> Result<(), S
         .install(&manifest, runtime, database, &progress)
         .await;
     installed.map_err(|error| error.to_string())?;
+    point(runtime, NEXT, version)
+        .map_err(|error| format!("t3@{version} could not be kept for the restart: {error}"))?;
     say(&Line::Installed { version });
     Ok(())
 }
@@ -305,6 +312,7 @@ fn switch(runtime: &Path, from: &str, to: &str, old_app: Pid) -> std::io::Result
             point(runtime, PREVIOUS, from)?;
             point(runtime, APP, to)?;
             let _ = std::fs::remove_file(runtime.join(RECORD));
+            let _ = std::fs::remove_file(runtime.join(NEXT));
             let _ = backup.discard();
             return Ok(());
         }

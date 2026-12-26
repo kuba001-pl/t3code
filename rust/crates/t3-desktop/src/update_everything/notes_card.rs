@@ -13,18 +13,16 @@ use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::ui::icon;
 
-const NOW_DAY_MS: i64 = 86_400_000;
+const DAY: i64 = 86_400;
 
-/// `formatReleaseAge`: a feed names a time, a nightly version only its day.
+/// `formatReleaseAge`, `now` in seconds: a feed names a time, a nightly version only its day.
 fn age(released_at: &str, now: i64) -> String {
     let is_day = released_at.len() == 10 && released_at.as_bytes()[4] == b'-';
     if !is_day {
         return crate::time::relative_ago(released_at, now);
     }
-    let day = crate::time::parse_iso(&format!("{released_at}T00:00:00.000Z"));
-    let days = day.map_or(0, |day| {
-        now.div_euclid(NOW_DAY_MS) - day.div_euclid(NOW_DAY_MS)
-    });
+    let day = crate::time::parse_iso(&format!("{released_at}T00:00:00Z"));
+    let days = day.map_or(0, |day| now.div_euclid(DAY) - day.div_euclid(DAY));
     match days {
         ..=0 => t("today").to_owned(),
         days => tr!("{days}d ago", days),
@@ -85,7 +83,7 @@ fn item(text: &str, theme: &Theme) -> Div {
         .child(
             div()
                 .absolute()
-                .left(dp(6.))
+                .left(dp(1.))
                 .top(dp(8.))
                 .size(dp(4.))
                 .rounded_full()
@@ -95,7 +93,7 @@ fn item(text: &str, theme: &Theme) -> Div {
 }
 
 pub fn card(state: &State, scroll: &ScrollHandle, theme: &Theme, window: &Window) -> AnyElement {
-    let now = crate::time::now_ms();
+    let now = crate::time::now();
     let version = state.version();
     let released_at = (state.release_notes.iter())
         .find(|note| Some(note.version.as_str()) == version)
