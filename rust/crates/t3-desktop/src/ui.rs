@@ -527,8 +527,7 @@ pub fn driver_icon_gray(driver: &str, size: Pixels, theme: &Theme) -> gpui_kit::
     driver_icon_with(driver, size, theme, None, true)
 }
 
-/// `providerTextColor`: a provider's name in its own colour. The package icons' colours are in
-/// their images, so those names stay as the text around them.
+/// `providerTextColor`: a provider's name in the colour of its mark.
 pub fn driver_ink(driver: &str, theme: &Theme) -> Option<Hsla> {
     let hex = |hex| Some(gpui_kit::rgb(hex).into());
     match driver {
@@ -537,6 +536,19 @@ pub fn driver_ink(driver: &str, theme: &Theme) -> Option<Hsla> {
         }
         "claudeAgent" => hex(0xd9_77_57),
         "antigravity" => hex(0x5b_87_bf),
+        "acpRegistry" => hex(if theme.is_dark() { 0xff_ff_ff } else { 0 }),
+        "cursor" | "fx" | "pi" => hex(if theme.is_dark() {
+            0xf5_f5_f5
+        } else {
+            0x0f_0f_0f
+        }),
+        "opencode" => hex(if theme.is_dark() {
+            0xf1_ec_ec
+        } else {
+            0x21_1e_1e
+        }),
+        "kiro" => hex(0x90_46_ff),
+        "muse" => hex(0x00_81_fb),
         _ => None,
     }
 }

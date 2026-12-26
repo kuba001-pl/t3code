@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -532,9 +533,10 @@ impl Composer {
                     .child(
                         Textarea::new(&open.input)
                             .appearance(false)
+                            // Its own padding is 4px at the sides, the web's `px-1`.
+                            .xsmall()
                             .text_sm()
                             .line_height(dp(20.))
-                            .px(dp(4.))
                             .py(dp(6.)),
                     ),
             )

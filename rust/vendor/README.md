@@ -31,7 +31,8 @@ Patched third-party crates, wired in through `[patch.crates-io]` in `rust/Cargo.
   wrapped line hangs, as in a browser. GPUI moved the last word of a line to the next one when only
   the space after it was too wide, and began the line with the space if there was no other word. A
   line is centred without that space. `Window::with_selected_text` paints the glyphs of some
-  areas in another colour. The last line of a clamped text breaks between words before
+  areas in another colour. Layout keeps fractions of a pixel in paddings, gaps, sizes and line
+  heights and rounds only the edges it paints, as a browser does; upstream rounds each length. The last line of a clamped text breaks between words before
   its ellipsis.
 - `alsa-sys` 0.4.0 (declarations of ALSA's functions, below `cpal`): `libasound.so.2` is opened
   when a function of it is first called, not when the program starts. Without it every function

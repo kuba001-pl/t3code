@@ -4,6 +4,7 @@
 
 use std::rc::Rc;
 
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::Textarea;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -2688,14 +2689,15 @@ impl PrDetail {
                                     theme,
                                 ))
                             })
-                            // The field pads its own text; this sets it to the web's 10px by 4px.
+                            // With the field's own 8 by 2px, the web's 10 by 4px.
                             .child(crate::ui::resizable("pr-comment-resize", (66., 254.), {
                                 let field = field.clone();
                                 move |height| {
                                     Textarea::new(&field)
                                         .appearance(false)
-                                        .px(dp(10.))
-                                        .py(dp(4.))
+                                        .small()
+                                        .px(dp(2.))
+                                        .py(dp(2.))
                                         .when_some(height, Textarea::h)
                                         .into_any_element()
                                 }

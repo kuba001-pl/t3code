@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 
+use gpui_kit::component::text::{MarkdownExtensions, MarkdownNode};
 use gpui_kit::{
     AnyElement, App, EventEmitter, FontWeight, IntoElement as _, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div,
@@ -16,7 +17,7 @@ use crate::prefs::dp;
 use crate::session::{Session, SessionHandle};
 use crate::settings::widgets::{outline_button, shadow_xs};
 use crate::theme::{Theme, radius, radius_xl};
-use crate::ui::icon;
+use crate::ui::{icon, theme};
 
 const CITATION: &str = "codex-file-citation";
 const FOLLOW_UP: &str = "codex-followup";
@@ -453,6 +454,28 @@ pub fn prepare(source: &str) -> Cow<'_, str> {
 /// `renderCodexDirectivesForCopy`.
 pub fn for_copy(source: &str) -> Cow<'_, str> {
     replaced(source, |template, _| template.plain())
+}
+
+const CARD: &str = "t3-artifact-template";
+
+/// A template alone in its paragraph is a card as wide as the text; anywhere else the link's
+/// plugin draws it.
+pub fn extend(base: MarkdownExtensions) -> MarkdownExtensions {
+    base.block_parser(|node, _| {
+        let Node::Paragraph(paragraph) = node else {
+            return None;
+        };
+        let [Node::Link(link)] = &paragraph.children[..] else {
+            return None;
+        };
+        let template = Template::parse(&link.url)?;
+        let says = template.plain();
+        Some(MarkdownNode::new(CARD, template).text(says))
+    })
+    .block_renderer(CARD, |node, _, cx| {
+        let template = node.data::<Template>();
+        div().children(template.map(|template| card(template, theme(cx), cx)))
+    })
 }
 
 /// `CodexArtifactTemplateCard`.

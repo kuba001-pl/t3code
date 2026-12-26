@@ -3114,9 +3114,11 @@ impl IssuesView {
                             .child(
                                 Textarea::new(&self.comment)
                                     .appearance(false)
-                                    .px(dp(14.))
-                                    .pt(dp(12.))
-                                    .pb(dp(4.)),
+                                    // With its own padding of 8 by 2px, the web's.
+                                    .small()
+                                    .px(dp(6.))
+                                    .pt(dp(10.))
+                                    .pb(dp(2.)),
                             );
                         let framed = self.voice.cover(framed, 12., theme, cx);
                         self.voice.answers_shortcut(framed, self.sending)
