@@ -10,6 +10,7 @@ use gpui_kit::{
 };
 use serde_json::Value;
 use t3_client::t3_protocol::config::ServerProvider;
+use t3_client::t3_protocol::shell::ServerKey;
 
 use crate::i18n::t;
 use crate::prefs::dp;
@@ -18,6 +19,8 @@ use crate::settings::widgets::{fade, outline_button};
 use crate::theme::{Theme, radius};
 use crate::ui::{driver_icon, icon, theme};
 
+mod projects;
+
 const PRIVACY_POLICY_URL: &str = "https://t3.codes/privacy-policy";
 /// Claude Code, Codex and Antigravity head the page in this order, whatever their state.
 const FIRST_CLASS: [&str; 3] = ["claudeAgent", "codex", "antigravity"];
@@ -25,8 +28,8 @@ const FIRST_CLASS: [&str; 3] = ["claudeAgent", "codex", "antigravity"];
 const DEV_REPLAY: &str = "devReplay";
 
 pub enum WelcomeEvent {
-    /// Start: the page is done and the app opens.
-    Done,
+    /// Start: the page is done and the app opens, in the first imported project if there is one.
+    Done(Option<(ServerKey, String)>),
     /// A row's action: Settings > Providers.
     OpenSettings(&'static str),
 }
@@ -38,6 +41,8 @@ pub struct WelcomeView {
     /// `null` until the checks finish (then opened when nothing was found), like the web's.
     more_open: Option<bool>,
     scroll: ScrollHandle,
+    projects: projects::Projects,
+    list_scroll: ScrollHandle,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -194,11 +199,18 @@ pub fn complete_onboarding(cx: &mut App) {
 
 impl WelcomeView {
     pub fn new(session: gpui_kit::Entity<Session>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        cx.observe(&session, |this, _, cx| {
+            this.follow_landing(cx);
+            cx.notify();
+        })
+        .detach();
+        let server = session.read(cx).key;
         Self {
             session,
             more_open: None,
             scroll: ScrollHandle::new(),
+            projects: projects::Projects::new(server, false, None),
+            list_scroll: ScrollHandle::new(),
         }
     }
 }
@@ -236,6 +248,26 @@ fn xs_button(
         .child(label)
 }
 
+/// `WelcomeSection`: a label on the left, its rows on the right.
+fn band(title: &'static str, rows: impl IntoElement, theme: &Theme) -> Div {
+    div()
+        .flex()
+        .gap_x_10()
+        .py_4()
+        .border_b_1()
+        .border_color(fade(theme.border, 0.6))
+        .child(
+            div()
+                .w(dp(96.))
+                .flex_none()
+                .text_sm()
+                .line_height(dp(40.))
+                .text_color(theme.muted_foreground)
+                .child(title),
+        )
+        .child(div().flex_1().min_w_0().child(rows))
+}
+
 /// `RowIcon`: a 20px muted slot.
 fn row_icon(child: impl IntoElement) -> Div {
     div()
@@ -262,6 +294,12 @@ fn ready_mark(theme: &Theme) -> Div {
 }
 
 impl WelcomeView {
+    fn open_providers(&self, cx: &mut Context<Self>) {
+        if self.may_leave(cx) {
+            cx.emit(WelcomeEvent::OpenSettings("/settings/providers"));
+        }
+    }
+
     fn settings_action(
         &self,
         provider: &ServerProvider,
@@ -276,8 +314,8 @@ impl WelcomeView {
             primary,
             theme,
         )
-        .on_click(cx.listener(|_, _, _, cx| {
-            cx.emit(WelcomeEvent::OpenSettings("/settings/providers"));
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.open_providers(cx);
         }))
         .into_any_element()
     }
@@ -344,8 +382,8 @@ impl WelcomeView {
                 false,
                 theme,
             )
-            .on_click(cx.listener(|_, _, _, cx| {
-                cx.emit(WelcomeEvent::OpenSettings("/settings/providers"));
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_providers(cx);
             }))
             .into_any_element(),
             AgentState::SignIn => self.settings_action(
@@ -365,10 +403,11 @@ impl Render for WelcomeView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx).clone();
         let session = self.session.read(cx);
-        let settings = session.server_settings.clone();
-        let providers = session.providers.clone();
-        let environment_label = session.environment_label().to_owned();
-        let telemetry_off = session.telemetry_off();
+        let machine = session.machine(self.projects.server);
+        let settings = machine.server_settings.clone();
+        let providers = machine.providers.clone();
+        let environment_label = machine.environment_label().to_owned();
+        let telemetry_off = machine.telemetry_off();
         let loaded = !providers.is_empty();
         let groups = group(&providers, &settings, loaded);
         if self.more_open.is_none()
@@ -420,8 +459,8 @@ impl Render for WelcomeView {
             .when(to_set_up.len() > 1, |row| {
                 row.child(
                     outline_button("welcome-set-up-all", None, t("Set up all"), false, &theme)
-                        .on_click(cx.listener(|_, _, _, cx| {
-                            cx.emit(WelcomeEvent::OpenSettings("/settings/providers"));
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_providers(cx);
                         })),
                 )
             });
@@ -635,8 +674,8 @@ impl Render for WelcomeView {
                     )
                     .child(
                         xs_button("welcome-acp-browse", t("Browse"), false, &theme).on_click(
-                            cx.listener(|_, _, _, cx| {
-                                cx.emit(WelcomeEvent::OpenSettings("/settings/providers"));
+                            cx.listener(|this, _, _, cx| {
+                                this.open_providers(cx);
                             }),
                         ),
                     )
@@ -644,24 +683,18 @@ impl Render for WelcomeView {
             );
         }
 
-        let section = div().mt_10().border_t_1().border_color(border).child(
+        let rows = div().flex().flex_col().children(rows);
+        let section =
             div()
-                .flex()
-                .gap_x_10()
-                .py_4()
-                .border_b_1()
+                .mt_10()
+                .border_t_1()
                 .border_color(border)
-                .child(
-                    div()
-                        .w(dp(96.))
-                        .flex_none()
-                        .text_sm()
-                        .line_height(dp(40.))
-                        .text_color(theme.muted_foreground)
-                        .child(t("Agents")),
-                )
-                .child(div().flex_1().min_w_0().flex().flex_col().children(rows)),
-        );
+                .child(band(t("Agents"), rows, &theme));
+        // Projects wait for an agent, unless Settings opened the page to import them.
+        let projects_open = agent_ready || self.projects.review;
+        let projects = projects_open.then(|| self.projects_section(&theme, cx));
+        let start = self.start_state(projects_open, cx);
+        let can_start = agent_ready && !start.importing;
 
         let start_hover = theme.foreground;
         let footer = div()
@@ -676,7 +709,7 @@ impl Render for WelcomeView {
                     .text_sm()
                     .line_height(dp(20.))
                     .text_color(fade(theme.muted_foreground, 0.6))
-                    .when(agent_ready, Styled::invisible)
+                    .when(projects_open, Styled::invisible)
                     .child(t("Projects · after your first agent is ready")),
             )
             .child(
@@ -694,7 +727,10 @@ impl Render for WelcomeView {
                                 .text_color(theme.muted_foreground)
                                 .cursor_pointer()
                                 .hover(move |style| style.text_color(start_hover))
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(WelcomeEvent::Done)))
+                                .when(start.importing, |link| link.opacity(0.64))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.start(projects_open, cx);
+                                }))
                                 .child(t("Start without an agent")),
                         )
                     })
@@ -715,16 +751,16 @@ impl Render for WelcomeView {
                             .line_height(dp(20.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.primary_foreground)
-                            .when(!agent_ready, |button| button.opacity(0.64))
-                            .when(agent_ready, |button| {
+                            .when(!can_start, |button| button.opacity(0.64))
+                            .when(can_start, |button| {
                                 button
                                     .cursor_pointer()
                                     .hover(move |style| style.bg(hover))
-                                    .on_click(
-                                        cx.listener(|_, _, _, cx| cx.emit(WelcomeEvent::Done)),
-                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.start(projects_open, cx);
+                                    }))
                             })
-                            .child(crate::i18n::meaning(0xac91_67d5_a510_730a, "Start"))
+                            .child(start.label)
                     }),
             );
 
@@ -780,6 +816,7 @@ impl Render for WelcomeView {
                     .pb_8()
                     .child(headline)
                     .child(section)
+                    .children(projects.flatten())
                     .child(footer)
                     .child(telemetry),
             )

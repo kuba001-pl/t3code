@@ -1269,9 +1269,11 @@ impl gpui_kit::RenderOnce for Resizable {
                         canvas(
                             |_, _, _| {},
                             |bounds, (), window, _| {
-                                // Two diagonals, each with a light edge, as Chromium draws them.
-                                let at =
-                                    |x: f32, y: f32| bounds.origin + gpui_kit::point(px(x), px(y));
+                                // Two diagonals, each with a light edge, a pixel from the corner,
+                                // as Chromium draws them.
+                                let at = |x: f32, y: f32| {
+                                    bounds.origin + gpui_kit::point(px(x - 1.), px(y - 1.))
+                                };
                                 for (color, shift) in
                                     [(gpui_kit::black(), 0.), (gpui_kit::white(), 1.)]
                                 {

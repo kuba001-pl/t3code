@@ -448,6 +448,31 @@ pub fn around(pieces: Vec<Piece>) -> [String; 3] {
     parts
 }
 
+/// `Intl.ListFormat` with `type: "conjunction"`: "A, B, and C".
+pub fn listed(names: &[&str]) -> String {
+    let Some((last, before)) = names.split_last() else {
+        return String::new();
+    };
+    if before.is_empty() {
+        return (*last).to_owned();
+    }
+    let (comma, and) = match language() {
+        "de" => (", ", " und "),
+        "es" => (", ", " y "),
+        "fr" => (", ", " et "),
+        "ja" => ("、", "、"),
+        "ko" => (", ", " 및 "),
+        "pl" => (", ", " i "),
+        "pt-BR" => (", ", " e "),
+        "ru" => (", ", " и "),
+        "sv" => (", ", " och "),
+        "zh" => ("、", "和"),
+        _ if before.len() > 1 => (", ", ", and "),
+        _ => (", ", " and "),
+    };
+    format!("{}{and}{last}", before.join(comma))
+}
+
 /// A question and its explanation, which the files keep as one message: split at the line break,
 /// else after the question mark.
 pub fn question(text: &str) -> (String, String) {

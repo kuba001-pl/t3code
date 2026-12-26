@@ -90,7 +90,10 @@ pub fn projects(
                         false,
                         theme,
                     )
-                    .opacity(0.64),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let server = this.session.read(cx).key;
+                        cx.emit(SettingsEvent::ImportProjects(server));
+                    })),
                 )
                 .render(theme),
         ],

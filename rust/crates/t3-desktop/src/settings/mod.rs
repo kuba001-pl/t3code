@@ -497,6 +497,8 @@ pub enum SettingsEvent {
     Close,
     /// About's "Welcome page" row: the first-run page, shown again.
     OpenWelcome,
+    /// Settings > Projects: the Welcome page with a machine's projects to import.
+    ImportProjects(ServerKey),
     /// A destructive step the workspace's confirm dialog asks about first.
     Confirm {
         title: SharedString,

@@ -503,9 +503,14 @@ impl Workspace {
             &welcome,
             window,
             |this, _, event: &crate::welcome::WelcomeEvent, window, cx| match event {
-                crate::welcome::WelcomeEvent::Done => {
+                crate::welcome::WelcomeEvent::Done(landing) => {
                     crate::welcome::complete_onboarding(cx);
                     this.welcome_open = false;
+                    if let Some((server, project)) = landing.clone() {
+                        this.session.update(cx, |session, cx| {
+                            session.start_draft_on(server, project, cx);
+                        });
+                    }
                     cx.notify();
                 }
                 crate::welcome::WelcomeEvent::OpenSettings(path) => {
@@ -1583,6 +1588,15 @@ impl Workspace {
                 }
                 SettingsEvent::OpenWelcome => {
                     this.close_settings(window, cx);
+                    this.welcome.update(cx, crate::welcome::WelcomeView::open);
+                    this.welcome_open = true;
+                    cx.notify();
+                }
+                SettingsEvent::ImportProjects(server) => {
+                    let server = *server;
+                    this.close_settings(window, cx);
+                    this.welcome
+                        .update(cx, |welcome, cx| welcome.import_projects(server, cx));
                     this.welcome_open = true;
                     cx.notify();
                 }
@@ -2331,6 +2345,7 @@ impl Workspace {
             return;
         }
         if fresh {
+            self.welcome.update(cx, crate::welcome::WelcomeView::open);
             self.welcome_open = true;
         } else {
             crate::welcome::complete_onboarding(cx);

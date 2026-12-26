@@ -435,6 +435,38 @@ mod tests {
             ("ab", 2..2, "ab [1]", "c", "en", "ab [1] c|"),
             ("aa", 1..1, "aaa", "b", "en", "aab|a"),
             ("x😀", 5..5, "x😀😁", "y", "en", "x😀😁y|"),
+            (
+                "코드를",
+                9..9,
+                "코드를",
+                "검토해 주세요",
+                "ko-KR",
+                "코드를 검토해 주세요|",
+            ),
+            (
+                "修正キャッシュ",
+                21..21,
+                "修正キャッシュ",
+                "テストも",
+                "ja-JP",
+                "修正キャッシュテストも|",
+            ),
+            (
+                "hello world",
+                6..11,
+                "hello [cite]world",
+                "new text",
+                "en",
+                "hello [cite]world new text|",
+            ),
+            (
+                "hello world",
+                6..6,
+                "hello [cite] world",
+                "new text",
+                "en",
+                "hello [cite] new text| world",
+            ),
         ] {
             assert_eq!(put(text, at, now, said, language), expected, "{text:?}");
         }
