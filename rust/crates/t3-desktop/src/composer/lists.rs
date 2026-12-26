@@ -112,8 +112,9 @@ const CHECKBOX: f32 = 23.2;
 /// The width of a digit, `1ch`, at the prompt's 14px.
 const DIGIT: f32 = 8.7;
 
-/// The places of the items of `text`, by the start of their line.
-pub(super) fn places(text: &str) -> HashMap<usize, Place> {
+/// The places of the items of `text` and which of its lists they are in, by the start of their
+/// line.
+pub(super) fn places(text: &str) -> HashMap<usize, (Place, usize)> {
     struct Item {
         at: usize,
         content: usize,
@@ -201,7 +202,7 @@ pub(super) fn places(text: &str) -> HashMap<usize, Place> {
         };
         let text = place.left + if item.task { CHECKBOX } else { place.gutter };
         texts.push((text, depth + usize::from(item.digits.is_none())));
-        places.insert(item.at, place);
+        places.insert(item.at, (place, item.list));
     }
     places
 }
@@ -442,7 +443,7 @@ mod tests {
         let mut lines: Vec<_> = places.iter().collect();
         lines.sort_by_key(|(at, _)| **at);
         let found: Vec<_> = (lines.iter())
-            .map(|(_, place)| (place.depth, place.left.round(), place.gutter.round()))
+            .map(|(_, (place, _))| (place.depth, place.left.round(), place.gutter.round()))
             .collect();
         assert_eq!(
             found,

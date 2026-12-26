@@ -50,7 +50,12 @@ pub(super) struct Rich {
     /// In the code font.
     pub code: Vec<Range<usize>>,
     pub signs: Vec<(Range<usize>, Sign)>,
+    /// The lines a list begins or ends above of.
+    pub gaps: Vec<usize>,
 }
+
+/// The margin of a list in the prompt (`0.65rem`).
+pub(super) const LIST_GAP: f32 = 10.4;
 
 const PREFIX: &str = "markdown:";
 
@@ -425,12 +430,20 @@ pub(super) fn format(
         ..HighlightStyle::default()
     };
     let places = lists::places(text);
+    // The list of the line above; none after a blank line, which keeps text and lists apart itself.
+    let mut above: Option<Option<usize>> = None;
     // The length of the fence that closes the block.
     let mut fence: Option<(char, usize)> = None;
     let mut start = 0;
-    for content in text.split('\n') {
+    for (row, content) in text.split('\n').enumerate() {
         let line = start..start + content.len();
         start = line.end + 1;
+        let list = places.get(&line.start).map(|(_, list)| *list);
+        let blank = content.trim().is_empty();
+        if !blank && above.is_some_and(|above| above != list) {
+            rich.gaps.push(row);
+        }
+        above = (!blank).then_some(list);
         let trimmed = content.trim_start_matches(' ');
         let ticks = |sign: char| trimmed.len() - trimmed.trim_start_matches(sign).len();
         if let Some((sign, length)) = fence {
@@ -477,7 +490,7 @@ pub(super) fn format(
             body = line.end - rest.len();
             sign(line.start..body, Sign::Quote);
         } else if let Some((item, place)) =
-            lists::marker(content).zip(places.get(&line.start).copied())
+            lists::marker(content).zip(places.get(&line.start).map(|(place, _)| *place))
         {
             let trimmed = content.trim_start();
             body = line.start + item.end;
@@ -585,6 +598,14 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn lists_keep_room_around_them() {
+        let theme = Theme::dark();
+        let text = "intro\n- a\n- b\n  - c\n- d\n1. e\n2. f\n\nend\nmore\n\n- g";
+        let rich = format(text, &(0..0), &[], &theme);
+        assert_eq!(rich.gaps, [1, 3, 4, 5]);
     }
 
     #[test]

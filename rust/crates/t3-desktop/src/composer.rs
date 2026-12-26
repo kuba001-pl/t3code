@@ -913,6 +913,8 @@ impl Composer {
             let _ = input.set_tokens(content, cx);
             input.set_decorations(rich.styles, cx);
             input.set_font_families(rich::families(rich.code), cx);
+            let gaps = rich.gaps.into_iter().map(|line| (line, dp(rich::LIST_GAP)));
+            input.set_line_gaps(gaps.collect(), cx);
         });
         self.reconcile_files(&text, cx);
     }
@@ -3115,33 +3117,28 @@ impl Render for Composer {
                     .text_sm()
                     .children(self.attachment_strip(&theme, cx))
                     .child(
-                        div()
-                            .relative()
-                            // Its lines are 22.75px on the web, whose baseline is a pixel higher.
-                            .top(px(-1.))
-                            .children(level_row)
-                            .child(
-                                div()
-                                    .when(covered, |editor| editor.opacity(0.))
-                                    .when(self.input.read(cx).value().is_empty(), |editor| {
-                                        editor.child(
-                                            div()
-                                                .absolute()
-                                                .top_0()
-                                                .left(dp(4.))
-                                                .right(dp(4.))
-                                                .line_height(body_line())
-                                                .text_color(theme.muted_foreground)
-                                                .child(match &suggestion {
-                                                    Some(text) => {
-                                                        self.suggestion_hint(text, &theme, cx)
-                                                    }
-                                                    None => self.placeholder.into_any_element(),
-                                                }),
-                                        )
-                                    })
-                                    .child(self.editor(cx)),
-                            ),
+                        div().relative().children(level_row).child(
+                            div()
+                                .when(covered, |editor| editor.opacity(0.))
+                                .when(self.input.read(cx).value().is_empty(), |editor| {
+                                    editor.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left(dp(4.))
+                                            .right(dp(4.))
+                                            .line_height(body_line())
+                                            .text_color(theme.muted_foreground)
+                                            .child(match &suggestion {
+                                                Some(text) => {
+                                                    self.suggestion_hint(text, &theme, cx)
+                                                }
+                                                None => self.placeholder.into_any_element(),
+                                            }),
+                                    )
+                                })
+                                .child(self.editor(cx)),
+                        ),
                     ),
             )
             .child(

@@ -701,7 +701,7 @@ impl IssuesView {
         if refresh {
             input["refresh"] = json!(true);
         }
-        let key = json!({
+        let mut key = json!({
             "tracker": reference.tracker,
             "host": reference.host,
             "scope": reference.scope,
@@ -710,6 +710,11 @@ impl IssuesView {
         self.detail_loading = true;
         let request = bridge::spawn(async move {
             let detail = client.call::<Value>("issues.detail", input).await;
+            if key["host"] == ""
+                && let Ok(detail) = &detail
+            {
+                key["host"] = detail["host"].clone();
+            }
             let threads = client.call::<Value>("issues.linkedThreads", key).await;
             (detail, threads)
         });

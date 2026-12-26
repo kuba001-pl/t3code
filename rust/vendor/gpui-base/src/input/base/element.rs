@@ -1364,7 +1364,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             line_height,
         );
         let scroll_height_f64 = fit_content_height_f64(
-            total_wrapped_lines as f64 * line_height_f64 + f64::from(f32::from(empty_bottom)),
+            total_wrapped_lines as f64 * line_height_f64
+                + f64::from(f32::from(empty_bottom + state.total_gaps())),
             f64::from(f32::from(bounds_size.height)),
             window.scale_factor(),
         );
@@ -1419,7 +1420,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 viewport_visible_lines(bounds_size.height, line_height),
                 line_height,
             );
-            let cursor_y_f64 = line_height_f64 * (display_row_for(cursor) as f64);
+            let row_y = |offset: usize| {
+                let line = state.text.offset_to_point(offset).row;
+                line_height_f64 * (display_row_for(offset) as f64)
+                    + f64::from(f32::from(state.gaps_through(line)))
+            };
+            let cursor_y_f64 = row_y(cursor);
             scroll_y = reveal_row_f64(
                 scroll_y,
                 cursor_y_f64,
@@ -1430,12 +1436,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             resize_reveal_owned = reveal_on_resize;
 
             if selection.reversed {
-                let start_y_f64 = line_height_f64 * (display_row_for(selected_range.start) as f64);
+                let start_y_f64 = row_y(selected_range.start);
                 if scroll_y + start_y_f64 < 0.0 {
                     scroll_y = -start_y_f64;
                 }
             } else {
-                let end_y_f64 = line_height_f64 * (display_row_for(selected_range.end) as f64);
+                let end_y_f64 = row_y(selected_range.end);
                 if scroll_y + end_y_f64 <= 0.0 {
                     scroll_y = -end_y_f64;
                 }
@@ -1962,8 +1968,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         let viewport_top = (-scroll_top_f64).max(0.0);
         let viewport_bottom = viewport_top + f64::from(f32::from(input_height));
         let line_height_f64 = f64::from(f32::from(line_height));
+        // Gaps only push rows down, so no row above this one is in view.
+        let total_gaps = f64::from(f32::from(state.total_gaps()));
+        let gapless_top = (viewport_top - total_gaps).max(0.0);
         let first_display =
-            ((viewport_top / line_height_f64).floor() as usize).min(display_count - 1);
+            ((gapless_top / line_height_f64).floor() as usize).min(display_count - 1);
         let last_display =
             ((viewport_bottom / line_height_f64).ceil() as usize).min(display_count - 1);
 
@@ -1982,8 +1991,13 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             }
             None => first_display,
         };
+        let gaps_before = match start_line {
+            0 => px(0.),
+            line => state.gaps_through(line - 1),
+        };
         let visible_top =
-            px(((anchor_display_row as f64) * line_height_f64 + scroll_top_f64) as f32);
+            px(((anchor_display_row as f64) * line_height_f64 + scroll_top_f64) as f32)
+                + gaps_before;
 
         let visible_range = start_line..(end_line + 1 + extra_rows).min(buffer_line_count);
 
@@ -3904,12 +3918,21 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             style.size.height = relative(1.).into();
             // At least `rows` tall (auto grow: the content's rows, capped at
             // `max_rows`); a taller parent still fills it.
-            let rows = state.mode.max_rows().min(state.mode.rows());
+            let most = state.mode.max_rows();
+            let rows = most.min(state.mode.rows());
+            // The gaps count for an auto-growing field up to its most rows.
+            let gaps = if state.mode.is_auto_grow() {
+                state
+                    .total_gaps()
+                    .min(line_height * most.saturating_sub(rows).min(1000) as f32)
+            } else {
+                px(0.)
+            };
             // Round up to a whole device pixel: taffy snaps lengths to the
             // nearest device pixel, which at fractional scales (e.g. 5/3)
             // would make the box shorter than its rows.
             style.min_size.height =
-                ceil_to_device_pixel(rows * line_height, window.scale_factor()).into();
+                ceil_to_device_pixel(rows * line_height + gaps, window.scale_factor()).into();
         } else {
             // For single-line inputs, the minimum height should be the line height
             style.size.height = line_height.into();
@@ -4069,6 +4092,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         } else {
             Vec::new()
         };
+        let gaps = if state.total_gaps() > px(0.) {
+            let lines = visible_buffer_lines.iter();
+            lines.map(|&line| state.line_gap(line)).collect()
+        } else {
+            Vec::new()
+        };
         // The display rows of the spacers that have a background; placed once
         // the layout knows where its rows are.
         let spacer_background_rows: Vec<(Range<usize>, Hsla)> =
@@ -4131,6 +4160,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             gutter_decorations_width: Self::gutter_decorations_width(state),
             ghost_lines: None,
             spacer_rows,
+            gaps,
             gutter_side,
             gutter_order: state.gutter_order,
             text_origin_x,
@@ -4337,7 +4367,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         // left a band of empty space the cursor could never reach.
         let scroll_height_f64 = fit_content_height_f64(
             total_wrapped_lines as f64 * f64::from(f32::from(line_height))
-                + f64::from(f32::from(empty_bottom_height.max(ghost_lines_height))),
+                + f64::from(f32::from(
+                    empty_bottom_height.max(ghost_lines_height) + state.total_gaps(),
+                )),
             f64::from(f32::from(bounds.size.height)),
             window.scale_factor(),
         );
@@ -10405,6 +10437,7 @@ mod tests {
                     gutter_decorations_width: px(0.),
                     ghost_lines: None,
                     spacer_rows: Vec::new(),
+                    gaps: Vec::new(),
                     gutter_side: crate::Side::Left,
                     gutter_order: crate::input::GutterColumn::DEFAULT_ORDER,
                     text_origin_x: px(60.),

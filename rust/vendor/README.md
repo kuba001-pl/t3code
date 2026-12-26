@@ -24,6 +24,8 @@ Patched third-party crates, wired in through `[patch.crates-io]` in `rust/Cargo.
   composer shows code as it is typed.
   Lines of text are as far apart as the line height says, not a rounded one, and a line with
   inline code is taller by as much as in a browser.
+  A text input can keep room above lines that is not whole rows high (`set_line_gaps`): the
+  margins of lists in the composer.
   The spaces a row ends with hang, as below.
   A `RangeHighlight` can underline its text, for the word being read aloud.
   Text on an opaque selection is white, as in a browser; code editors tint it as before.

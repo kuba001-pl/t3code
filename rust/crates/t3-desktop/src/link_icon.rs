@@ -12,6 +12,8 @@ use crate::prefs::dp;
 use crate::ui::{host_mark, host_of_url, icon, theme};
 
 const NODE: &str = "t3-link-icon";
+/// The title of a link that a bare reference (`#12`, a commit, `@user`) became: it has no icon.
+pub const AUTOLINK: &str = "autolink";
 const SIZE: f32 = 14.;
 
 struct Site {
@@ -24,6 +26,9 @@ pub fn lead(node: &markdown_ast::Node, _: &MarkdownParseContext<'_>) -> Option<M
     let markdown_ast::Node::Link(link) = node else {
         return None;
     };
+    if link.title.as_deref() == Some(AUTOLINK) {
+        return None;
+    }
     let url = url::Url::parse(&link.url).ok()?;
     if !matches!(url.scheme(), "http" | "https") || !link.children.iter().any(has_text) {
         return None;
