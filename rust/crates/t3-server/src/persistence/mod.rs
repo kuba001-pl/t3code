@@ -11,10 +11,12 @@ pub mod offline;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, Params, Row};
 
 const BASELINE_SCHEMA: &str = include_str!("baseline_schema.sql");
 const READER_COUNT: usize = 4;
+/// More than the writer's statements for events.
+const CACHED_STATEMENTS: usize = 128;
 
 /// The migration head this build reads and writes.
 pub const MIGRATION_HEAD: i64 = 135;
@@ -33,6 +35,33 @@ pub enum DbError {
     Damaged(String),
     #[error("{0} was not upgraded by this version yet. Start T3 Code once, then try again.")]
     Behind(String),
+}
+
+/// Statements that are prepared once a connection. Those that write a message or a thread compile
+/// the triggers of the search index with them, which takes longer than running them.
+pub trait Cached {
+    fn run(&self, sql: &str, params: impl Params) -> rusqlite::Result<usize>;
+    fn row<T>(
+        &self,
+        sql: &str,
+        params: impl Params,
+        read: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T>;
+}
+
+impl Cached for Connection {
+    fn run(&self, sql: &str, params: impl Params) -> rusqlite::Result<usize> {
+        self.prepare_cached(sql)?.execute(params)
+    }
+
+    fn row<T>(
+        &self,
+        sql: &str,
+        params: impl Params,
+        read: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        self.prepare_cached(sql)?.query_row(params, read)
+    }
 }
 
 pub struct Db {
@@ -82,6 +111,7 @@ impl Db {
 
     fn set_up(path: &Path, report: &dyn Fn(Option<migrations::Progress>)) -> Result<Self, DbError> {
         let mut writer = Connection::open(path)?;
+        writer.set_prepared_statement_cache_capacity(CACHED_STATEMENTS);
         writer.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
         let table_count: i64 = writer.query_row(
             "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table'",
