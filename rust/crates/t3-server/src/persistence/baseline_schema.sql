@@ -984,7 +984,7 @@ CREATE INDEX orchestration_v2_projection_threads_worktree_path_key_idx
 CREATE INDEX orchestration_v2_projection_messages_deferred_command_idx
     ON orchestration_v2_projection_messages(thread_id, created_at, message_id)
     WHERE role = 'user' AND json_valid(payload_json) AND trim(json_extract(payload_json, '$.text'), ' 	
-^M^K^L                 　﻿') GLOB '/*'
+                 　﻿') GLOB '/*'
   ;
 CREATE TABLE agent_feedback (
     id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, created_at TEXT NOT NULL,
@@ -1223,7 +1223,7 @@ CREATE TRIGGER orchestration_v2_message_search_insert
     WHEN NOT json_valid(new.payload_json) THEN NULL
     WHEN substr(json_extract(new.payload_json, '$.text'), 1, 11) = 'Ultrathink:' COLLATE NOCASE
       THEN ltrim(substr(json_extract(new.payload_json, '$.text'), 12), '	
-^K^L^M                  　﻿')
+                  　﻿')
     ELSE json_extract(new.payload_json, '$.text')
   END COLLATE BINARY <> '[User attached one or more files without additional text. Respond using the conversation context and the attached files.]'
 
@@ -1283,7 +1283,7 @@ CREATE TRIGGER orchestration_v2_message_search_update
     WHEN NOT json_valid(new.payload_json) THEN NULL
     WHEN substr(json_extract(new.payload_json, '$.text'), 1, 11) = 'Ultrathink:' COLLATE NOCASE
       THEN ltrim(substr(json_extract(new.payload_json, '$.text'), 12), '	
-^K^L^M                  　﻿')
+                  　﻿')
     ELSE json_extract(new.payload_json, '$.text')
   END COLLATE BINARY <> '[User attached one or more files without additional text. Respond using the conversation context and the attached files.]'
 
@@ -1412,7 +1412,7 @@ CREATE TRIGGER orchestration_v2_message_search_thread_include
     WHEN NOT json_valid(messages.payload_json) THEN NULL
     WHEN substr(json_extract(messages.payload_json, '$.text'), 1, 11) = 'Ultrathink:' COLLATE NOCASE
       THEN ltrim(substr(json_extract(messages.payload_json, '$.text'), 12), '	
-^K^L^M                  　﻿')
+                  　﻿')
     ELSE json_extract(messages.payload_json, '$.text')
   END COLLATE BINARY <> '[User attached one or more files without additional text. Respond using the conversation context and the attached files.]'
 

@@ -32,8 +32,9 @@ const STABLE_AFTER: Duration = Duration::from_secs(30);
 const APPROVAL_DELAY: Duration = Duration::from_secs(4);
 
 /// `ws(s)://host[/base]/ws?orchestrationProtocol=2&clientCapabilities=…&frameParts=1`. No
-/// `ackWindow`, so the server expects one Ack per chunk.
-pub(crate) fn socket_url(base: &Url) -> Result<Url, ConnectError> {
+/// `ackWindow`, so the server expects one Ack per chunk. The protocol is left out for a server that
+/// is to be updated: naming one makes it refuse the socket.
+pub(crate) fn socket_url(base: &Url, any_protocol: bool) -> Result<Url, ConnectError> {
     let mut url = base.clone();
     let invalid = || ConnectError::new(FailureReason::Configuration, "Backend URL is invalid.");
     let scheme = match url.scheme() {
@@ -46,11 +47,12 @@ pub(crate) fn socket_url(base: &Url) -> Result<Url, ConnectError> {
     url.set_path(&path);
     url.set_fragment(None);
     url.set_query(None);
+    if !any_protocol {
+        let version = ORCHESTRATION_PROTOCOL_VERSION.to_string();
+        url.query_pairs_mut()
+            .append_pair("orchestrationProtocol", &version);
+    }
     url.query_pairs_mut()
-        .append_pair(
-            "orchestrationProtocol",
-            &ORCHESTRATION_PROTOCOL_VERSION.to_string(),
-        )
         .append_pair("clientCapabilities", CLIENT_CAPABILITIES)
         .append_pair("frameParts", "1");
     Ok(url)
@@ -570,13 +572,15 @@ mod tests {
 
     #[test]
     fn builds_the_socket_url() {
-        let url = socket_url(&Url::parse("http://127.0.0.1:3773").unwrap()).unwrap();
+        let url = socket_url(&Url::parse("http://127.0.0.1:3773").unwrap(), false).unwrap();
         assert_eq!(
             url.as_str(),
             "ws://127.0.0.1:3773/ws?orchestrationProtocol=2&clientCapabilities=settingsSecretReferences%2ChttpUsageLimitSources&frameParts=1"
         );
-        let nested = socket_url(&Url::parse("https://host/base/").unwrap()).unwrap();
+        let nested = socket_url(&Url::parse("https://host/base/").unwrap(), false).unwrap();
         assert!(nested.as_str().starts_with("wss://host/base/ws?"));
+        let older = socket_url(&Url::parse("http://host").unwrap(), true).unwrap();
+        assert!(!older.as_str().contains("orchestrationProtocol"));
     }
 
     #[test]

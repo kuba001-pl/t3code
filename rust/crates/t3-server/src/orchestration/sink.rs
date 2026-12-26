@@ -12,6 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
 use super::{parse_payload, str_field};
+use crate::persistence::Cached as _;
 
 /// `writeIfRunCurrent` for a start: the run these events set running though Stop settled it.
 pub fn restarted_run(
@@ -23,7 +24,7 @@ pub fn restarted_run(
             continue;
         }
         let run_id = str_field(&event.payload, "id").unwrap_or_default();
-        let ended = connection.query_row(
+        let ended = connection.row(
             "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs
                WHERE run_id = ?1 AND status IN ('interrupted', 'cancelled', 'failed'))",
             [run_id],
@@ -197,7 +198,7 @@ pub fn existing_receipt(
     command: &CommandMeta<'_>,
 ) -> Result<Option<i64>, SinkError> {
     let row: Option<(String, String, String, i64, String, Option<String>)> = connection
-        .query_row(
+        .row(
             "SELECT aggregate_kind, aggregate_id, command_type, result_sequence, status, error
              FROM orchestration_command_receipts WHERE command_id = ?1",
             [command.command_id],
@@ -244,7 +245,7 @@ pub fn commit(
     effects: &[Effect],
 ) -> Result<Outcome, SinkError> {
     if let Some(command) = command {
-        let reserved = connection.execute(
+        let reserved = connection.run(
             "INSERT INTO orchestration_command_receipts (command_id, aggregate_kind, aggregate_id,
                command_type, accepted_at, result_sequence, status, error)
              VALUES (?1, 'thread', ?2, ?3, ?4, 0, 'accepted', NULL)
@@ -282,7 +283,7 @@ pub fn commit(
         apply(connection, &entry.event)?;
     }
     if let Some(last) = stored.last() {
-        connection.execute(
+        connection.run(
             "INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version,
                last_sequence, updated_at)
              VALUES ('thread-projections', ?1, ?2, ?3)
@@ -301,7 +302,7 @@ pub fn commit(
             Some(last) => last.sequence,
             None => latest_thread_sequence(connection, command.thread_id)?,
         };
-        connection.execute(
+        connection.run(
             "UPDATE orchestration_command_receipts SET result_sequence = ?2 WHERE command_id = ?1",
             params![command.command_id, sequence],
         )?;
@@ -399,7 +400,7 @@ fn keep_recorded_answer(connection: &Connection, event: &mut Event) -> rusqlite:
 }
 
 pub fn latest_thread_sequence(connection: &Connection, thread_id: &str) -> rusqlite::Result<i64> {
-    connection.query_row(
+    connection.row(
         "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events
          WHERE aggregate_kind = 'thread' AND stream_id = ?1",
         [thread_id],
@@ -449,7 +450,7 @@ fn append(
     // Repeated progress prompts point at the anchor row that stored the prompt in full.
     let payload = match (&prompt, hint) {
         (Some((_, prompt)), Some(hint)) => {
-            let anchored: bool = connection.query_row(
+            let anchored: bool = connection.row(
                 "SELECT EXISTS (SELECT 1 FROM orchestration_events
                    WHERE sequence = ?1 AND aggregate_kind = 'thread' AND stream_id = ?2
                      AND json_type(payload_json, '$.promptSequence') IS NULL
@@ -469,7 +470,7 @@ fn append(
         _ => event.payload.clone(),
     };
     let stores_full_prompt = payload.get("promptSequence").is_none();
-    let sequence = connection.query_row(
+    let sequence = connection.row(
         "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version,
            event_type, occurred_at, command_id, causation_event_id, correlation_id, actor_kind,
            payload_json, metadata_json, application_event_version)
@@ -515,7 +516,7 @@ fn enqueue(connection: &Connection, effects: &[Effect]) -> rusqlite::Result<()> 
     let now = crate::time::now_iso();
     for effect in effects {
         let effect_type = str_field(&effect.request, "type").unwrap_or_default();
-        connection.execute(
+        connection.run(
             "INSERT INTO orchestration_v2_effect_outbox (effect_id, command_id, thread_id,
                effect_type, payload_json, status, attempt_count, available_at, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?6, ?6)
@@ -701,7 +702,7 @@ pub fn allocate_position(
     move_to_end: bool,
 ) -> rusqlite::Result<i64> {
     let existing: Option<i64> = connection
-        .query_row(
+        .row(
             "SELECT ordinal FROM orchestration_v2_turn_item_positions
              WHERE thread_id = ?1 AND turn_item_id = ?2",
             params![thread_id, item_id],
@@ -711,7 +712,7 @@ pub fn allocate_position(
     let run_ordinal = match (run_ordinal, run_id) {
         (Some(ordinal), _) => Some(ordinal),
         (None, Some(run_id)) => connection
-            .query_row(
+            .row(
                 "SELECT ordinal FROM orchestration_v2_projection_runs
                  WHERE thread_id = ?1 AND run_id = ?2",
                 params![thread_id, run_id],
@@ -728,7 +729,7 @@ pub fn allocate_position(
         {
             return Ok(current);
         }
-        connection.execute(
+        connection.run(
             "UPDATE orchestration_v2_turn_item_positions SET ordinal = (
                SELECT CASE WHEN MAX(ordinal) = ?3 THEN ?3 ELSE COALESCE(MAX(ordinal), ?4) + 1 END
                FROM orchestration_v2_turn_item_positions
@@ -737,7 +738,7 @@ pub fn allocate_position(
             params![thread_id, item_id, current, lower, upper],
         )?;
     } else {
-        connection.execute(
+        connection.run(
             "INSERT INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal)
              SELECT ?1, ?2, COALESCE(MAX(ordinal), ?3) + 1
              FROM orchestration_v2_turn_item_positions
@@ -746,7 +747,7 @@ pub fn allocate_position(
             params![thread_id, item_id, lower, upper],
         )?;
     }
-    connection.query_row(
+    connection.row(
         "SELECT ordinal FROM orchestration_v2_turn_item_positions
          WHERE thread_id = ?1 AND turn_item_id = ?2",
         params![thread_id, item_id],
@@ -765,7 +766,7 @@ pub fn allocate_run_start_position(
 ) -> rusqlite::Result<i64> {
     let lower = run_ordinal * 1_000_000;
     let upper = lower + 999_999;
-    connection.execute(
+    connection.run(
         "INSERT INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal)
          SELECT ?1, ?2, CASE WHEN COALESCE(MIN(ordinal), ?4) > ?3 THEN ?3 ELSE MAX(ordinal) + 1 END
          FROM orchestration_v2_turn_item_positions
@@ -773,7 +774,7 @@ pub fn allocate_run_start_position(
          ON CONFLICT(thread_id, turn_item_id) DO NOTHING",
         params![thread_id, item_id, lower, upper],
     )?;
-    connection.query_row(
+    connection.row(
         "SELECT ordinal FROM orchestration_v2_turn_item_positions
          WHERE thread_id = ?1 AND turn_item_id = ?2",
         params![thread_id, item_id],
@@ -856,7 +857,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
             if kind == "thread.settled" {
                 super::settle_scripts::queue_with_settlement(connection, p)?;
             }
-            connection.execute(
+            connection.run(
                 "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title,
                    default_provider, provider_instance_id, runtime_mode, interaction_mode,
                    active_provider_thread_id, created_at, updated_at, archived_at, deleted_at,
@@ -887,7 +888,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
             )?;
             if event.kind == "thread.created" && str_field(&p["forkedFrom"], "type") == Some("run")
             {
-                connection.execute(
+                connection.run(
                     "UPDATE orchestration_v2_projection_threads
                      SET fork_run_ids_json = (
                        SELECT json_group_array(run_id) FROM orchestration_v2_projection_runs
@@ -905,14 +906,14 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
             }
         }
         "provider-session.detached" => {
-            connection.execute(
+            connection.run(
                 "DELETE FROM orchestration_v2_projection_provider_session_bindings
                  WHERE provider_session_id = ?1 AND thread_id = ?2",
                 params![text(p, "providerSessionId"), event.thread_id],
             )?;
         }
         "context-transfer.created" | "context-transfer.updated" => {
-            connection.execute(
+            connection.run(
                 "INSERT INTO orchestration_v2_projection_context_transfers (context_transfer_id,
                    source_thread_id, target_thread_id, target_run_id, type, status, updated_at,
                    payload_json)
@@ -936,7 +937,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
             )?;
         }
         "run.created" | "run.updated" => {
-            connection.execute(
+            connection.run(
                 &format!(
                     "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider,
                    provider_instance_id, provider_thread_id, status, requested_at, completed_at,
@@ -964,7 +965,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
             )?;
         }
         "run-attempt.created" | "run-attempt.updated" => {
-            connection.execute(
+            connection.run(
                 "INSERT INTO orchestration_v2_projection_run_attempts (attempt_id, thread_id, run_id,
                    attempt_ordinal, root_node_id, provider, provider_instance_id, provider_thread_id,
                    provider_turn_id, status, payload_json)
@@ -991,7 +992,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
             )?;
         }
         "node.updated" => {
-            connection.execute(
+            connection.run(
                 "INSERT INTO orchestration_v2_projection_nodes (node_id, thread_id, run_id,
                    parent_node_id, root_node_id, kind, status, provider_thread_id, provider_turn_id,
                    started_at, completed_at, payload_json)
@@ -1020,7 +1021,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
         }
         "run.output-submitted" => {
             // Only this field changes, so a concurrent lifecycle write is never regressed.
-            connection.execute(
+            connection.run(
                 "UPDATE orchestration_v2_projection_runs
                  SET payload_json = json_set(payload_json, '$.output', json(?1))
                  WHERE run_id = ?2 AND thread_id = ?3",
@@ -1029,7 +1030,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
         }
         "run.background-work-cancelled" => {
             // Only this field changes, so a concurrent lifecycle write is never regressed.
-            connection.execute(
+            connection.run(
                 "UPDATE orchestration_v2_projection_runs
                  SET payload_json = json_set(payload_json, '$.restartCancelledBackgroundWork',
                    json(?1))
@@ -1042,7 +1043,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
             )?;
         }
         "subagent.updated" => {
-            connection.execute(
+            connection.run(
                 "INSERT INTO orchestration_v2_projection_subagents (subagent_id, thread_id, run_id,
                    parent_node_id, provider, driver, provider_instance_id, provider_thread_id,
                    child_thread_id, origin, status, started_at, completed_at, updated_at,
@@ -1087,7 +1088,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
             )?;
         }
         "provider-session.attached" | "provider-session.updated" => {
-            connection.execute(
+            connection.run(
                 "INSERT INTO orchestration_v2_projection_provider_sessions (provider_session_id,
                    thread_id, provider, driver, provider_instance_id, status, updated_at, payload_json)
                  VALUES (?1, ?2, ?3, ?4, ?3, ?5, ?6, ?7)
@@ -1106,7 +1107,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
                 ],
             )?;
             if event.kind == "provider-session.attached" {
-                connection.execute(
+                connection.run(
                     "INSERT OR IGNORE INTO orchestration_v2_projection_provider_session_bindings
                        (provider_session_id, thread_id) VALUES (?1, ?2)",
                     params![text(p, "id"), event.thread_id],
@@ -1132,7 +1133,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
             {
                 turn["tokenUsage"] = usage.clone();
             }
-            connection.execute(
+            connection.run(
                 "INSERT INTO orchestration_v2_projection_provider_turns (provider_turn_id, thread_id,
                    provider_thread_id, node_id, run_attempt_id, ordinal, status, started_at,
                    completed_at, payload_json)
@@ -1157,7 +1158,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
             )?;
         }
         "runtime-request.updated" => {
-            connection.execute(
+            connection.run(
                 "INSERT INTO orchestration_v2_projection_runtime_requests (runtime_request_id,
                    thread_id, node_id, provider_turn_id, kind, status, created_at, resolved_at,
                    payload_json)
@@ -1181,7 +1182,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
         }
         "message.updated" => {
             let streaming = p.get("streaming").and_then(Value::as_bool) == Some(true);
-            connection.execute(
+            connection.run(
                 "INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, run_id,
                    node_id, role, streaming, created_at, updated_at, payload_json, search_text)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -1208,7 +1209,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
             )?;
         }
         "context-handoff.updated" => {
-            connection.execute(
+            connection.run(
                 "INSERT INTO orchestration_v2_projection_context_handoffs (context_handoff_id,
                    thread_id, target_run_id, to_provider_thread_id, strategy, status, updated_at,
                    payload_json)
@@ -1231,7 +1232,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
             )?;
         }
         "plan.updated" => {
-            connection.execute(
+            connection.run(
                 "INSERT INTO orchestration_v2_projection_plans (plan_id, thread_id, run_id, node_id,
                    kind, status, payload_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -1250,7 +1251,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
             )?;
         }
         "turn-item.updated" => {
-            connection.execute(
+            connection.run(
                 "INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id,
                    node_id, provider_thread_id, provider_turn_id, parent_item_id, ordinal, type,
                    status, updated_at, payload_json, inline_work_output)
@@ -1280,7 +1281,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
             )?;
         }
         "checkpoint-scope.created" => {
-            connection.execute(
+            connection.run(
                 "INSERT INTO orchestration_v2_projection_checkpoint_scopes (scope_id, thread_id,
                    run_id, node_id, provider_thread_id, kind, ordinal_within_parent,
                    advances_app_run_count, created_at, payload_json)
@@ -1306,7 +1307,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
             )?;
         }
         "checkpoint.captured" => {
-            connection.execute(
+            connection.run(
                 "INSERT INTO orchestration_v2_projection_checkpoints (checkpoint_id, thread_id,
                    scope_id, run_id, node_id, ordinal_within_scope, app_run_ordinal, status,
                    captured_at, payload_json)
@@ -1333,7 +1334,7 @@ pub fn apply(connection: &Connection, event: &Event) -> rusqlite::Result<()> {
         _ => {}
     }
     if touches_thread(event.kind) && !event.cleanup {
-        connection.execute(
+        connection.run(
             "UPDATE orchestration_v2_projection_threads
              SET updated_at = ?2, payload_json = json_set(payload_json, '$.updatedAt', ?2)
              WHERE thread_id = ?1",
@@ -1349,7 +1350,7 @@ fn apply_provider_thread(
     json: &str,
 ) -> rusqlite::Result<()> {
     let p = &event.payload;
-    connection.execute(
+    connection.run(
         "INSERT INTO orchestration_v2_projection_provider_threads (provider_thread_id, thread_id,
            owner_node_id, provider, driver, provider_instance_id, provider_session_id, status,
            first_run_ordinal, last_run_ordinal, updated_at, payload_json)
@@ -1399,7 +1400,7 @@ fn apply_provider_thread(
         };
         thread["activeProviderThreadId"] = or_null(p, "id");
         thread["updatedAt"] = updated_at.clone();
-        connection.execute(
+        connection.run(
             "UPDATE orchestration_v2_projection_threads
              SET active_provider_thread_id = ?2, updated_at = ?3, payload_json = ?4
              WHERE thread_id = ?1",
@@ -1516,7 +1517,7 @@ fn or_null(value: &Value, key: &str) -> Value {
 /// Whether a later run owns the provider thread `payload` is a row of.
 pub fn taken_over(connection: &Connection, payload: &Value) -> bool {
     connection
-        .query_row(
+        .row(
             "SELECT 1 FROM orchestration_v2_projection_provider_threads
              WHERE provider_thread_id = ?1 AND last_run_ordinal > ?2",
             params![str_field(payload, "id"), int(payload, "lastRunOrdinal")],
@@ -1533,7 +1534,7 @@ pub fn read_payload(
     id: &str,
 ) -> rusqlite::Result<Option<Value>> {
     let text: Option<String> = connection
-        .query_row(
+        .row(
             &format!("SELECT payload_json FROM {table} WHERE {id_column} = ?1"),
             [id],
             |row| row.get(0),

@@ -118,6 +118,7 @@ pub struct Sidebar {
     probes: drag::Probes,
     /// The header's toggle, focused when the mobile sheet opens (the sheet's first tab stop).
     pub toggle_focus: gpui_kit::FocusHandle,
+    updates: Entity<crate::update_everything::UpdatePill>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -338,8 +339,13 @@ impl Sidebar {
             cx.observe_global::<History>(|_, cx| cx.notify()),
         ];
         let seen = session_key(session.read(cx));
+        let updates = {
+            let session = session.clone();
+            cx.new(|cx| crate::update_everything::UpdatePill::new(session, cx))
+        };
         Self {
             toggle_focus: cx.focus_handle(),
+            updates,
             session,
             search,
             settled_open: false,
@@ -1680,7 +1686,7 @@ impl Sidebar {
                 )
             })
             .children(undo)
-            .children(crate::app_update::pill(theme, cx))
+            .child(self.updates.clone())
     }
 
     /// The shelves for this frame, rebuilt when the shell, the search or a snooze wake changes.

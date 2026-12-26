@@ -6,6 +6,10 @@ Nothing is downloaded or published.
   release.py --out <dir> --web <built web client> --src <T3 checkout with dependencies>
              [--bin <dir with t3 and t3-desktop>] [--workers <node-worker build>] [--node <node>]
              [--channel stable|nightly|preview] [--key <Ed25519 private key, PEM>] [--level 19]
+             [--notes <Markdown file>]
+
+The notes are what the app shows of an update. The manifest keeps those of the releases before it,
+which it takes from the channel's last manifest beside --out.
 
 The executables have to be built for the release, since they carry its version, the address of its
 updates and the key that checks them:
@@ -42,12 +46,14 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 RUST = ROOT / "rust"
 ICONS = {512: "icon-512x512", 192: "icon-192x192", 32: "favicon-32x32", 16: "favicon-16x16"}
 APP_ID = "t3code"
+NOTES_KEPT = 20
 DESKTOP_ENTRY = f"""[Desktop Entry]
 Type=Application
 Name=T3 Code
@@ -279,12 +285,33 @@ def build(options):
         "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
     }
     print(f"{entry['unpackedSize'] / 1e6:.1f} MB unpacked, {entry['size'] / 1e6:.1f} MB packed")
-    manifest = json.dumps({"version": version, "archives": {target: entry}}, indent=1) + "\n"
-    for path in (out / "release.json", out.parent / f"{options.channel}.json"):
+    newest = out.parent / f"{options.channel}.json"
+    manifest = {
+        "version": version,
+        "archives": {target: entry},
+        "databaseMigration": migration_of(folder / "t3"),
+        "releaseDate": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "notes": notes(version, options.notes, newest),
+    }
+    manifest = json.dumps(manifest, indent=1) + "\n"
+    for path in (out / "release.json", newest):
         path.write_text(manifest)
         if options.key:
             sign(path, options.key)
     print(archive)
+
+
+def migration_of(server):
+    """The newest database migration this server knows, which a change of the track compares."""
+    answer = json.loads(run(server, "__service-preflight", capture_output=True).stdout)
+    return answer["databaseMigration"]
+
+
+def notes(version, own, newest):
+    before = json.loads(newest.read_text()).get("notes", []) if newest.is_file() else []
+    before = [note for note in before if note["version"] != version]
+    own = [{"version": version, "note": Path(own).read_text()}] if own else []
+    return (own + before)[:NOTES_KEPT]
 
 
 def pack(folder, archive, level):
@@ -330,6 +357,7 @@ def main():
     parser.add_argument("--node", default=shutil.which("node"))
     parser.add_argument("--channel", default="stable", choices=["stable", "nightly", "preview"])
     parser.add_argument("--key")
+    parser.add_argument("--notes")
     parser.add_argument("--level", type=int, default=19)
     options = parser.parse_args()
     if options.public_key:

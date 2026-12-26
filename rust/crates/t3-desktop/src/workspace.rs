@@ -230,6 +230,7 @@ impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let session = cx.new(Session::new);
         cx.set_global(crate::session::SessionHandle(session.clone()));
+        crate::update_everything::start(&session, cx);
         let composer = cx.new(|cx| Composer::new(session.clone(), window, cx));
         let sidebar = cx.new(|cx| Sidebar::new(session.clone(), window, cx));
         let branch_toolbar = cx.new(|cx| {
@@ -273,7 +274,7 @@ impl Workspace {
                     let dialog = updates.read(cx).restart_dialog();
                     let updates = updates.clone();
                     let on_confirm: Box<ConfirmAction> = Box::new(move |_, _, cx| {
-                        updates.update(cx, crate::app_update::AppUpdate::restart);
+                        updates.update(cx, crate::app_update::AppUpdate::confirmed);
                     });
                     this.ask(PendingConfirmArgs { dialog, on_confirm }, window, cx);
                     if let Some(pending) = &this.confirm {
@@ -584,6 +585,16 @@ impl Workspace {
                     panel.files.update(cx, |files, cx| {
                         files.reveal_line(event.path.clone(), event.line, cx);
                     });
+                });
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &session,
+            window,
+            |this, _, crate::update_everything::OpenUpdates(track), window, cx| {
+                this.show_thread_dialog(window, cx, |session, window, cx| {
+                    crate::update_everything::UpdatesDialog::new(session, *track, window, cx)
                 });
             },
         )
