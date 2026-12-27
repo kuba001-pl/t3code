@@ -55,6 +55,7 @@ pub mod rollback;
 pub mod runtime;
 pub mod search;
 pub mod secret_request;
+pub(crate) mod settle_lookup;
 pub mod settle_scripts;
 pub mod settlement;
 pub mod setup_script;

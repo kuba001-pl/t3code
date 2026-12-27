@@ -1,6 +1,7 @@
 //! Muse Code's status probe (`checkMuseProviderStatus` in `packages/provider-muse`): `muse
 //! --version`, then a read-only `muse serve` host for its `model/list` catalog.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -208,6 +209,29 @@ pub async fn probe_muse(instance: &Value, cwd: &Path) -> Value {
     )
     .await;
     fields
+}
+
+/// `museHome` of a read-only host: where this installation keeps its sessions.
+pub(crate) async fn usage_home(
+    config: Option<&Value>,
+    environment: &HashMap<String, String>,
+    startup: Duration,
+) -> Option<String> {
+    let binary =
+        crate::workspace::paths::expand_home(&muse_rpc::binary(config.unwrap_or(&Value::Null)));
+    let mut env: Vec<(String, String)> = environment.clone().into_iter().collect();
+    for (name, value) in [("MUSE_NO_AUTO_UPDATE", "1"), PROBE_ENV] {
+        if !environment.contains_key(name) {
+            env.push((name.to_owned(), value.to_owned()));
+        }
+    }
+    let cwd = crate::workspace::paths::home_dir();
+    let args = muse_rpc::read_only_args();
+    let host = muse_rpc::MuseHost::start(&binary, &args, Path::new(&cwd), &env, true, None);
+    let host = tokio::time::timeout(startup, host).await.ok()?.ok()?;
+    let home = host.home.clone();
+    host.close().await;
+    home
 }
 
 async fn probe_muse_fields(instance: &Value, cwd: &Path) -> Value {

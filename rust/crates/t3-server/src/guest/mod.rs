@@ -570,16 +570,14 @@ pub(crate) async fn read_history_page(
     request: paging::PageRequest,
 ) -> Result<Option<Value>, ThreadReadError> {
     let read_id = thread_id.to_owned();
-    state
-        .read(move |connection| {
+    let engine = &state.orchestrator.engine;
+    engine
+        .read_thread(thread_id, move |connection| {
             let sketch = Sketch {
                 window: None,
                 fold: request.fold_read(),
             };
-            let snapshot = match read_thread_sketch(connection, &read_id, sketch) {
-                Ok(snapshot) => snapshot,
-                Err(error) => return Ok(Err(error)),
-            };
+            let snapshot = read_thread_sketch(connection, &read_id, sketch)?;
             let facts = if request.needs_facts() {
                 folding::FoldFacts::of_timeline(connection, &snapshot.projection, snapshot.floor)?
             } else {
@@ -603,11 +601,9 @@ pub(crate) async fn read_history_page(
             };
             let page = paging::history_page(timeline, &cursor, &request);
             bodies.finish()?;
-            Ok(Ok(page))
+            Ok(page)
         })
         .await
-        .map_err(ThreadReadError::from)
-        .and_then(|inner| inner)
 }
 
 /// `None` when the page cannot be read or the cursor means nothing.

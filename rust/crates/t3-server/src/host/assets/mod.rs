@@ -7,6 +7,7 @@ pub(crate) mod claim;
 mod decode;
 pub mod favicon;
 pub(crate) mod files;
+mod host_media;
 mod issue;
 pub(crate) mod mime;
 mod mime_db;
@@ -17,6 +18,8 @@ pub(crate) mod signer;
 pub(crate) mod store;
 pub(crate) mod tool_images;
 pub mod upload;
+
+pub(crate) use resolve::decode_uri_component;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use crate::SharedState;
 use crate::auth::Session;
 use crate::forge::github::pulls::{self, ReadFailure};
+use crate::forge::gitlab;
 use crate::forge::kinds;
 use crate::rpc::Reply;
 use crate::vcs::driver;
@@ -38,16 +39,25 @@ pub fn resolved_pull_request(record: &Value) -> Value {
     })
 }
 
-/// `SourceControlProviderError` as the GitHub provider reports a failed read.
-pub fn provider_error(operation: &str, cwd: &str, reference: &str, failure: &ReadFailure) -> Value {
+/// `SourceControlProviderError` as a host's provider reports a failed read.
+pub fn provider_error(
+    kind: &str,
+    operation: &str,
+    cwd: &str,
+    reference: &str,
+    failure: &ReadFailure,
+) -> Value {
     let mut error = json!({
         "_tag": "SourceControlProviderError",
-        "provider": "github",
+        "provider": kind,
         "operation": operation,
         "cwd": cwd,
         "reference": reference,
         "detail": failure.detail,
     });
+    if kind == "gitlab" {
+        error["command"] = json!("glab");
+    }
     if let Some(reason) = failure.reason {
         error["reason"] = json!(reason);
     }
@@ -57,8 +67,8 @@ pub fn provider_error(operation: &str, cwd: &str, reference: &str, failure: &Rea
     error
 }
 
-/// `unsupportedProvider`: a forge with no provider on this server. Only GitHub is ported, so the
-/// other forges answer as a server whose feature flags leave them out.
+/// `unsupportedProvider`: a forge with no provider on this server. GitHub and GitLab are ported;
+/// the other forges answer as a server whose feature flags leave them out.
 pub fn unsupported_provider(kind: &str, operation: &str, cwd: &str, reference: &str) -> Value {
     json!({
         "_tag": "SourceControlProviderError",
@@ -91,6 +101,22 @@ pub fn unresolved_driver(operation: &str, cwd: &str) -> Value {
     })
 }
 
+/// The host and project of a merge request's address.
+pub fn merge_request_project(url: &str) -> Option<(String, String)> {
+    let url = reqwest::Url::parse(url).ok()?;
+    let (project, number) = url.path().split_once("/-/merge_requests/")?;
+    let number = number.split('/').next().unwrap_or_default();
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let host = url.host_str()?;
+    let host = url
+        .port()
+        .map_or(host.to_owned(), |port| format!("{host}:{port}"));
+    let project = crate::host::assets::decode_uri_component(project)?;
+    Some((host, project.trim_matches('/').to_owned()))
+}
+
 /// `SourceControlProvider.getChangeRequest` over the checkout's detected provider.
 pub async fn get_change_request(
     settings: &Value,
@@ -108,6 +134,18 @@ pub async fn get_change_request(
         kind = "github";
         context = None;
     }
+    if kind != "gitlab"
+        && merge_request_project(reference).is_some_and(|(host, _)| host == "gitlab.com")
+    {
+        kind = "gitlab";
+    }
+    if kind == "gitlab" {
+        return gitlab::merge_requests::read(cwd, reference)
+            .await
+            .map_err(|error| {
+                provider_error(kind, "getChangeRequest", cwd, reference, &error.into())
+            });
+    }
     if kind != "github" {
         return Err(unsupported_provider(
             kind,
@@ -119,7 +157,7 @@ pub async fn get_change_request(
     let host = context.as_ref().and_then(context_host);
     pulls::read_pull_request(settings, cwd, reference, host.as_deref())
         .await
-        .map_err(|failure| provider_error("getChangeRequest", cwd, reference, &failure))
+        .map_err(|failure| provider_error(kind, "getChangeRequest", cwd, reference, &failure))
 }
 
 pub async fn dispatch(

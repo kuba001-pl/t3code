@@ -18,7 +18,7 @@ use super::{ASSET_ROUTE_PREFIX, signer, store};
 use crate::SharedState;
 use crate::auth::{UploadRoute, header};
 
-const SVG_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+pub(super) const SVG_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 // Opaque origin blocks cookies, storage and API access while allowing scripts.
 const HTML_CSP: &str = "sandbox allow-scripts allow-forms allow-popups allow-downloads";
 /// `MCP_APP_MAX_HTML_BYTES`.
@@ -262,7 +262,7 @@ fn get<'a>(headers: &'a [(&'static str, String)], name: &str) -> Option<&'a str>
         .map(|(_, v)| v.as_str())
 }
 
-fn build(status: u16, headers: &[(&'static str, String)], body: Body) -> Response {
+pub(super) fn build(status: u16, headers: &[(&'static str, String)], body: Body) -> Response {
     let mut builder = Response::builder().status(status);
     for (name, value) in headers {
         if let Ok(value) = HeaderValue::from_str(value) {
@@ -319,7 +319,7 @@ fn byte_range(header: &str, size: u64) -> Option<Range> {
 }
 
 /// An empty body sent chunked, as Node sends `HttpServerResponse.empty` with a status.
-fn empty_chunked() -> Body {
+pub(super) fn empty_chunked() -> Body {
     Body::from_stream(futures_util::stream::empty::<std::io::Result<Vec<u8>>>())
 }
 
@@ -631,6 +631,16 @@ pub async fn asset(
     let Some(asset) = resolved else {
         return not_found();
     };
+    if let Resolved::HostMedia {
+        url,
+        cwd,
+        repository,
+        expires_at,
+    } = asset
+    {
+        return super::host_media::respond(&state, &url, &cwd, repository, expires_at, &headers)
+            .await;
+    }
     let fullscreen = uri.query().is_some_and(|q| {
         q.split('&')
             .any(|pair| pair.split('=').next() == Some(FULLSCREEN_PARAM))

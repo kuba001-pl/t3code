@@ -113,6 +113,7 @@ pub struct Engine {
     /// Set when the server begins to stop: the effect worker claims nothing more, so effects
     /// written for the next start (restart continuations) wait for it.
     pub stopping: std::sync::atomic::AtomicBool,
+    pub(super) transcripts: super::legacy_import::Transcripts,
     /// Runs a force stop ended: their turns write nothing more ([`Engine::cut_run`]).
     cut_runs: Mutex<HashSet<String>>,
 }
@@ -128,6 +129,7 @@ impl Engine {
             thread_locks: Mutex::default(),
             work: Notify::new(),
             stopping: std::sync::atomic::AtomicBool::new(false),
+            transcripts: Default::default(),
             cut_runs: Mutex::default(),
         }
     }

@@ -1,24 +1,30 @@
 //! Threads of T3 Code before 0.1 (`legacy/LegacyV1ThreadImporter.ts`): the database an upgrade
 //! starts from holds them in the tables of that version, and this makes threads of today of them.
 //!
-//! The Node server imports the threads first and their messages while it already serves, so that
-//! every read has to ask for them. Here both take milliseconds a thread and run before anything
-//! is served, so no read meets half a thread. What is done is recorded per thread in
+//! [`import_threads`] runs before anything is served and makes the threads, each with the
+//! messages its row in the list shows. [`Transcripts`] adds the others while the server serves,
+//! and at once for a thread that is read or sent into. What is done is recorded per thread in
 //! `orchestration_v2_legacy_imports`, in either server's words: one can go on after the other.
+
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::{Connection, Row, params};
 use serde_json::{Value, json};
 
+use super::engine::{Engine, Refusal};
 use super::shell::thread_pull_requests;
 use super::sink::{self, Event};
+use super::thread::ThreadReadError;
 use crate::host::settings_migration::decode_model_selection;
 use crate::mcp::tools::pull_requests::link_key;
 use crate::persistence::Db;
 use crate::time::{format_iso, now_iso, parse_date};
 
 const PREFIX: &str = "migration:v1";
-/// Messages in one transaction.
-const BATCH: usize = 500;
+/// Messages in one transaction, which a send waits for.
+const BATCH: usize = 50;
 
 const THREAD_COLUMNS: &str = "thread.thread_id, thread.project_id, thread.title,
     thread.model_selection_json, thread.runtime_mode, thread.interaction_mode, thread.branch,
@@ -321,7 +327,11 @@ fn event(id: String, thread: &str, kind: &'static str, at: &str, payload: Value)
 fn write(connection: &Connection, events: Vec<Event>) -> rusqlite::Result<()> {
     sink::commit(connection, None, events, &[])
         .map(drop)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.to_string().into()))
+        .map_err(failed)
+}
+
+fn failed(reason: impl std::fmt::Display) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(reason.to_string().into())
 }
 
 /// The thread's messages as a row each, in their order, with `filter` on them.
@@ -345,11 +355,12 @@ fn messages(
         .collect()
 }
 
-fn write_messages(
+/// Takes the messages' places in their thread and gives the events that make them.
+fn place_messages(
     connection: &Connection,
     thread: &str,
     messages: Vec<Message>,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Vec<Event>> {
     let mut place = connection.prepare_cached(
         "INSERT INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal)
          VALUES (?1, ?2, ?3) ON CONFLICT(thread_id, turn_item_id) DO NOTHING",
@@ -357,11 +368,10 @@ fn write_messages(
     for message in &messages {
         place.execute(params![thread, message.turn_item(), message.ordinal])?;
     }
-    let events = messages
+    Ok(messages
         .into_iter()
         .flat_map(|message| message.events(thread))
-        .collect();
-    write(connection, events)
+        .collect())
 }
 
 /// Threads imported before a field existed get it from the old row.
@@ -457,7 +467,8 @@ fn import_shells(db: &Db, now: &str) -> rusqlite::Result<usize> {
             }
             let previewed = previews.len() as i64;
             write(connection, vec![created])?;
-            write_messages(connection, id, previews)?;
+            let previews = place_messages(connection, id, previews)?;
+            write(connection, previews)?;
             write(connection, vec![shell])?;
             connection.execute(
                 "INSERT INTO orchestration_v2_legacy_imports (thread_id, source_updated_at,
@@ -471,47 +482,23 @@ fn import_shells(db: &Db, now: &str) -> rusqlite::Result<usize> {
     Ok(count)
 }
 
-/// Adds the messages that are not there yet, and says how many.
-fn import_transcript(db: &Db, thread: &str, now: &str) -> rusqlite::Result<usize> {
-    let known = format!(
-        "NOT EXISTS (SELECT 1 FROM orchestration_events
-           WHERE event_id = '{PREFIX}:message:' || message.message_id)"
-    );
-    let missing = db.read(|connection| messages(connection, thread, now, &known))?;
-    let count = missing.len();
-    let mut missing = missing.into_iter().peekable();
-    while missing.peek().is_some() {
-        let batch: Vec<Message> = missing.by_ref().take(BATCH).collect();
-        db.write(|connection| write_messages(connection, thread, batch))?;
-    }
-    db.write(|connection| {
-        connection.execute(
-            "UPDATE orchestration_v2_legacy_imports
-             SET transcript_imported_at = ?2, last_error = NULL,
-               imported_message_count = (SELECT COUNT(*) FROM projection_thread_messages
-                 WHERE thread_id = ?1 AND role IN ('user', 'assistant'))
-             WHERE thread_id = ?1",
-            [thread, &now_iso()],
-        )
-    })?;
-    Ok(count)
-}
-
-/// Imports what is not imported yet. A thread whose messages fail keeps the error and is tried
-/// again at the next start.
-pub fn run(db: &Db) -> rusqlite::Result<()> {
-    let is_pending: bool = db.read(|connection| {
+/// Makes the threads that are not imported yet, and says how many threads were not done with
+/// their messages before.
+pub fn import_threads(db: &Db) -> rusqlite::Result<usize> {
+    let (missing, pending): (bool, usize) = db.read(|connection| {
         connection.query_row(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM projection_threads AS thread WHERE {NOT_IMPORTED})
-                   OR EXISTS (SELECT 1 FROM orchestration_v2_legacy_imports
-                     WHERE transcript_imported_at IS NULL)"
+                "SELECT EXISTS (SELECT 1 FROM projection_threads AS thread WHERE {NOT_IMPORTED}),
+                   (SELECT COUNT(*) FROM (
+                     SELECT thread_id FROM projection_threads AS thread WHERE {NOT_IMPORTED}
+                     UNION SELECT thread_id FROM orchestration_v2_legacy_imports
+                       WHERE transcript_imported_at IS NULL))"
             ),
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
     })?;
-    if is_pending {
+    if missing {
         // The desktop app gives the server time for as long as this is the last such line.
         println!("Upgrading database");
     }
@@ -520,41 +507,207 @@ pub fn run(db: &Db) -> rusqlite::Result<()> {
     if threads > 0 {
         println!("Imported legacy v1 thread shells threads={threads}");
     }
-    let pending: Vec<String> = db.read(|connection| {
-        connection
-            .prepare(
-                "SELECT thread_id FROM orchestration_v2_legacy_imports
-                 WHERE transcript_imported_at IS NULL
-                 ORDER BY shell_imported_at ASC, thread_id ASC",
-            )?
-            .query_map([], |row| row.get(0))?
-            .collect()
-    })?;
-    let mut count = 0;
-    for thread in &pending {
-        match import_transcript(db, thread, &now) {
-            Ok(added) => count += added,
-            Err(error) => {
-                eprintln!(
-                    "Failed to hydrate migrated v1 thread transcript thread={thread}: {error}"
-                );
-                let _ = db.write(|connection| {
-                    connection.execute(
-                        "UPDATE orchestration_v2_legacy_imports
-                         SET last_error = 'Transcript hydration failed; retry on next open.'
-                         WHERE thread_id = ?1",
-                        [thread],
-                    )
-                });
-            }
-        }
-    }
-    if !pending.is_empty() {
-        let threads = pending.len();
-        println!("Hydrated legacy v1 thread transcripts threads={threads} messages={count}");
-    }
-    if is_pending {
+    if missing {
         println!("Migrations ran successfully");
     }
-    Ok(())
+    Ok(pending)
+}
+
+/// The threads whose older messages are not imported yet, each with the lock its import holds.
+/// No thread is added later, so any other thread costs a reader nothing.
+#[derive(Default)]
+pub struct Transcripts(Mutex<Option<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>);
+
+impl Transcripts {
+    fn lock_of(&self, thread: &str) -> Option<Option<Arc<tokio::sync::Mutex<()>>>> {
+        let pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.as_ref().map(|pending| pending.get(thread).cloned())
+    }
+
+    /// The pending threads in the order they are imported.
+    async fn load(&self, engine: &Engine) -> rusqlite::Result<Vec<String>> {
+        let threads: Vec<String> = engine
+            .read(|connection| {
+                connection
+                    .prepare(
+                        "SELECT thread_id FROM orchestration_v2_legacy_imports
+                         WHERE transcript_imported_at IS NULL
+                         ORDER BY shell_imported_at ASC, thread_id ASC",
+                    )?
+                    .query_map([], |row| row.get(0))?
+                    .collect()
+            })
+            .await?;
+        let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.get_or_insert_with(|| {
+            let locks = threads.iter().map(|id| (id.clone(), Arc::default()));
+            locks.collect()
+        });
+        Ok(threads)
+    }
+
+    fn is_done(&self, thread: &str) {
+        let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pending) = pending.as_mut() {
+            pending.remove(thread);
+        }
+    }
+}
+
+/// `existingThreadIdsForCommand`: the threads a command needs whole. Creating one needs none, and
+/// a visit only changes what was read.
+pub fn threads_of_command(command: &Value) -> Vec<String> {
+    let ids: &[&str] = match command["type"].as_str().unwrap_or_default() {
+        "thread.create" | "thread.visit" | "thread.mark-unread" => &[],
+        "thread.fork" => &["sourceThreadId"],
+        "thread.merge_back" => &["sourceThreadId", "targetThreadId"],
+        "thread.created.record" => &["parentThreadId", "targetThreadId"],
+        kind if kind.starts_with("delegated_task.") => &["parentThreadId"],
+        _ => &["threadId"],
+    };
+    ids.iter()
+        .filter_map(|key| command[key].as_str().map(str::to_owned))
+        .collect()
+}
+
+impl Engine {
+    /// `ensureTranscript`: whoever reads or changes a thread's messages waits here until all of
+    /// them are there.
+    pub async fn ensure_transcript(&self, thread: &str) -> rusqlite::Result<()> {
+        if self.transcripts.lock_of(thread).is_none() {
+            self.transcripts.load(self).await?;
+        }
+        match self.transcripts.lock_of(thread).flatten() {
+            Some(lock) => self.import_transcript(thread, lock).await.map(drop),
+            None => Ok(()),
+        }
+    }
+
+    /// Adds the messages that are not there yet, and says how many; `None` when somebody else did.
+    async fn import_transcript(
+        &self,
+        thread: &str,
+        lock: Arc<tokio::sync::Mutex<()>>,
+    ) -> rusqlite::Result<Option<usize>> {
+        let _importing = lock.lock().await;
+        let id = thread.to_owned();
+        let now = now_iso();
+        let read_at = now.clone();
+        let missing = self
+            .read(move |connection| {
+                if !is_pending(connection, &id)? {
+                    return Ok(None);
+                }
+                let known = format!(
+                    "NOT EXISTS (SELECT 1 FROM orchestration_events
+                       WHERE event_id = '{PREFIX}:message:' || message.message_id)"
+                );
+                messages(connection, &id, &read_at, &known).map(Some)
+            })
+            .await?;
+        let Some(missing) = missing else {
+            self.transcripts.is_done(thread);
+            return Ok(None);
+        };
+        let count = missing.len();
+        let mut missing = missing.into_iter().peekable();
+        while missing.peek().is_some() {
+            if self.stopping.load(Ordering::SeqCst) {
+                return Err(failed("The server is stopping."));
+            }
+            let batch: Vec<Message> = missing.by_ref().take(BATCH).collect();
+            let id = thread.to_owned();
+            self.write_decided(move |connection| {
+                let refused = |error: rusqlite::Error| Refusal(error.to_string());
+                // A thread purged meanwhile gets nothing back.
+                if !is_pending(connection, &id).map_err(refused)? {
+                    return Ok((Vec::new(), Vec::new()));
+                }
+                let events = place_messages(connection, &id, batch).map_err(refused)?;
+                Ok((events, Vec::new()))
+            })
+            .await
+            .map_err(failed)?;
+        }
+        let id = thread.to_owned();
+        self.write_raw(move |connection| {
+            connection.execute(
+                "UPDATE orchestration_v2_legacy_imports
+                 SET transcript_imported_at = ?2, last_error = NULL,
+                   imported_message_count = (SELECT COUNT(*) FROM projection_thread_messages
+                     WHERE thread_id = ?1 AND role IN ('user', 'assistant'))
+                 WHERE thread_id = ?1",
+                [&id, &now_iso()],
+            )?;
+            Ok(((), None))
+        })
+        .await?;
+        self.transcripts.is_done(thread);
+        Ok(Some(count))
+    }
+
+    /// `importPendingTranscripts`: one thread after another. One whose messages fail keeps the
+    /// error and is tried again when it is opened, or at the next start. Says whether it got to
+    /// the end before the server stopped.
+    pub async fn import_transcripts(&self) -> bool {
+        let pending = match self.transcripts.load(self).await {
+            Ok(pending) => pending,
+            Err(error) => {
+                eprintln!("Legacy v1 transcript background import stopped: {error}");
+                return true;
+            }
+        };
+        let (mut threads, mut count) = (0, 0);
+        for thread in pending {
+            let Some(lock) = self.transcripts.lock_of(&thread).flatten() else {
+                continue;
+            };
+            match self.import_transcript(&thread, lock).await {
+                Ok(Some(added)) => {
+                    threads += 1;
+                    count += added;
+                }
+                Ok(None) => {}
+                Err(_) if self.stopping.load(Ordering::SeqCst) => return false,
+                Err(error) => {
+                    eprintln!(
+                        "Failed to hydrate migrated v1 thread transcript thread={thread}: {error}"
+                    );
+                    let marked = self.write_raw(move |connection| {
+                        connection.execute(
+                            "UPDATE orchestration_v2_legacy_imports
+                             SET last_error = 'Transcript hydration failed; retry on next open.'
+                             WHERE thread_id = ?1",
+                            [thread],
+                        )?;
+                        Ok(((), None))
+                    });
+                    let _ = marked.await;
+                }
+            }
+        }
+        if threads > 0 {
+            println!("Hydrated legacy v1 thread transcripts threads={threads} messages={count}");
+        }
+        true
+    }
+
+    /// Reads one thread, with all its messages.
+    pub async fn read_thread<T: Send + 'static>(
+        &self,
+        thread: &str,
+        read: impl FnOnce(&Connection) -> Result<T, ThreadReadError> + Send + 'static,
+    ) -> Result<T, ThreadReadError> {
+        self.ensure_transcript(thread).await?;
+        self.read(move |connection| Ok(read(connection))).await?
+    }
+}
+
+fn is_pending(connection: &Connection, thread: &str) -> rusqlite::Result<bool> {
+    connection
+        .prepare_cached(
+            "SELECT 1 FROM orchestration_v2_legacy_imports
+             WHERE thread_id = ?1 AND transcript_imported_at IS NULL",
+        )?
+        .exists([thread])
 }

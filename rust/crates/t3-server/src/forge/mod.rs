@@ -6,6 +6,7 @@ pub mod changed_files;
 pub mod enrichment;
 pub mod git_pull_requests;
 pub mod github;
+pub mod gitlab;
 pub mod identity;
 pub mod issue_trackers;
 pub mod issues;

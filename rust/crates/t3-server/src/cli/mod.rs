@@ -134,6 +134,7 @@ fn exit_code(tag: &str) -> i32 {
 
 /// Runs the command line and returns the exit code.
 pub fn run(args: &[String]) -> i32 {
+    let args = crate::host::shell_environment::take_ready(args);
     let terminal = Terminal::detect();
     if let [only] = args
         && matches!(only.as_str(), "--version" | "-v")

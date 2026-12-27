@@ -9,8 +9,11 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::SharedState;
-use crate::forge::git_pull_requests::{context_host, provider_error, resolved_pull_request};
+use crate::forge::git_pull_requests::{
+    context_host, merge_request_project, provider_error, resolved_pull_request,
+};
 use crate::forge::github::{self, pulls, repository};
+use crate::forge::gitlab;
 use crate::forge::kinds;
 use crate::vcs::driver::{self, GitCommandError, Opts, trim_ascii};
 use crate::vcs::worktree::resolve_commit;
@@ -291,9 +294,13 @@ async fn fetch_ref_commit(
     resolve_commit(cwd, "FETCH_HEAD").await
 }
 
-/// `changeRequestHeadRef` for a GitHub checkout: `refs/pull/<n>/head` on its primary remote.
+/// `changeRequestHeadRef`, on the checkout's primary remote.
 fn head_ref(pr: &Pr) -> String {
-    format!("refs/pull/{}/head", pr.number)
+    if merge_request_project(&pr.url).is_some() {
+        format!("refs/merge-requests/{}/head", pr.number)
+    } else {
+        format!("refs/pull/{}/head", pr.number)
+    }
 }
 
 async fn fetch_head_commit(cwd: &str, pr: &Pr) -> Result<String, GitCommandError> {
@@ -532,7 +539,17 @@ async fn ensure_head_remote(
     pr: &Pr,
     nwo: &str,
 ) -> Result<String, Value> {
-    let (url, ssh) = clone_urls(settings, cwd, nwo, pr_host(&pr.url).as_deref()).await?;
+    let (url, ssh) = if merge_request_project(&pr.url).is_some() {
+        let urls = gitlab::merge_requests::repository_clone_urls(cwd, nwo)
+            .await
+            .map_err(|error| {
+                provider_error("gitlab", "getRepositoryCloneUrls", cwd, nwo, &error.into())
+            })?;
+        let text = |key: &str| urls[key].as_str().unwrap_or_default().to_owned();
+        (text("url"), text("sshUrl"))
+    } else {
+        clone_urls(settings, cwd, nwo, pr_host(&pr.url).as_deref()).await?
+    };
     let origin = read_remote_url(cwd, "origin").await;
     let remote_url = if origin
         .as_deref()
@@ -603,8 +620,9 @@ async fn materialize_head_branch(
                 let remote = primary_remote(cwd).await.map_err(|e| e.to_wire())?;
                 let remote_url = read_remote_url(cwd, &remote).await;
                 let same = repository::parse_pull_request_reference(&pr.url);
-                let key = match same {
-                    repository::Reference::Url(locator, _) => Some(format!(
+                let key = match (merge_request_project(&pr.url), same) {
+                    (Some((host, project)), _) => Some(format!("{host}/{project}")),
+                    (None, repository::Reference::Url(locator, _)) => Some(format!(
                         "{}/{}/{}",
                         locator.host, locator.owner, locator.name
                     )),
@@ -804,7 +822,7 @@ async fn checkout_github(
     };
     let record = pulls::read_pull_request(settings, cwd, reference, host)
         .await
-        .map_err(|f| provider_error("checkoutChangeRequest", cwd, reference, &f))?;
+        .map_err(|f| provider_error("github", "checkoutChangeRequest", cwd, reference, &f))?;
     let base = match repository::parse_pull_request_reference(reference) {
         repository::Reference::Url(locator, _) => locator,
         _ => repository::resolve_for_checkout(cwd, host)
@@ -1054,7 +1072,13 @@ async fn prepare_inner(state: &SharedState, input: &Input<'_>) -> Result<Value, 
                 None,
             ));
         }
-        if kind != "github" {
+        if kind == "gitlab" {
+            gitlab::merge_requests::check_out(cwd, reference)
+                .await
+                .map_err(|error| {
+                    provider_error(kind, "checkoutChangeRequest", cwd, reference, &error.into())
+                })?;
+        } else if kind != "github" {
             return Err(crate::forge::git_pull_requests::unsupported_provider(
                 kind,
                 "checkoutChangeRequest",
@@ -1062,7 +1086,9 @@ async fn prepare_inner(state: &SharedState, input: &Input<'_>) -> Result<Value, 
                 reference,
             ));
         }
-        checkout_github(&settings, cwd, reference, host.as_deref()).await?;
+        if kind == "github" {
+            checkout_github(&settings, cwd, reference, host.as_deref()).await?;
+        }
         let branch = current_branch(cwd).await.unwrap_or(pr.head_branch.clone());
         configure_upstream(&settings, cwd, &pr, &branch).await;
         let on_head = match pr.head_sha.as_deref().filter(|s| is_commit_sha(s)) {

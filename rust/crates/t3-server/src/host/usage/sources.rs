@@ -7,6 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use serde_json::{Map, Value, json};
 
 use super::record::Provider;
+use crate::provider::pi_launch;
 use crate::workspace::paths::{expand_home, home_dir, join, resolve};
 
 /// A built-in driver with a usage reader, in `BUILT_IN_USAGE_DRIVERS` order.
@@ -30,7 +31,7 @@ pub const DRIVERS: [Driver; 7] = [
     Driver {
         kind: "pi",
         provider: "pi",
-        transcripts: None,
+        transcripts: Some(Provider::Pi),
     },
     Driver {
         kind: "opencode",
@@ -40,7 +41,7 @@ pub const DRIVERS: [Driver; 7] = [
     Driver {
         kind: "muse",
         provider: "muse",
-        transcripts: None,
+        transcripts: Some(Provider::Muse),
     },
     Driver {
         kind: "antigravity",
@@ -191,6 +192,9 @@ fn transcript_dir(provider: Provider, instance: &Instance) -> Option<String> {
             };
             Some(resolve(&[&home, "projects"]))
         }
+        // What Muse and OpenCode read depends on more than the settings.
+        Provider::Muse | Provider::OpenCode => None,
+        Provider::Pi => Some(pi_sessions_dir(instance)),
         Provider::Codex => {
             let mut home_path = trimmed_setting(config, "homePath").ok()?;
             trimmed_setting(config, "shadowHomePath").ok()?;
@@ -216,23 +220,46 @@ fn transcript_dir(provider: Provider, instance: &Instance) -> Option<String> {
     }
 }
 
+fn pi_home(instance: &Instance) -> String {
+    let home = instance.environment.get("HOME");
+    home.filter(|home| !home.is_empty())
+        .cloned()
+        .unwrap_or_else(home_dir)
+}
+
+fn expand_in(home: &str, value: &str) -> String {
+    if value == "~" {
+        home.to_owned()
+    } else if let Some(rest) = value.strip_prefix("~/") {
+        join(&[home, rest])
+    } else {
+        value.to_owned()
+    }
+}
+
+/// `piLaunchSessionDir`: the folder the instance's launch arguments send T3's sessions to. Those
+/// of a terminal stay where Pi keeps its own.
+fn pi_launch_dir(instance: &Instance) -> Option<String> {
+    let launch = instance.config.as_ref()?["launchArgs"].as_str()?;
+    let args = pi_launch::resolve_launch_args(launch).ok()?;
+    let (mut found, mut index) = (None, 0);
+    while index < args.len() {
+        if pi_launch::WITH_VALUES.contains(&args[index].as_str()) {
+            if args[index] == "--session-dir" {
+                found = args.get(index + 1).filter(|dir| !dir.is_empty());
+            }
+            index += 1;
+        }
+        index += 1;
+    }
+    let dir = expand_in(&pi_home(instance), found?);
+    crate::workspace::paths::is_absolute(&dir).then(|| resolve(&[&dir]))
+}
+
 /// Where Pi keeps session files for an instance, matching Pi's own lookup (`resolvePiSessionsDir`).
 pub(in crate::host) fn pi_sessions_dir(instance: &Instance) -> String {
-    let home = instance
-        .environment
-        .get("HOME")
-        .filter(|home| !home.is_empty())
-        .cloned()
-        .unwrap_or_else(home_dir);
-    let expand = |value: &str| {
-        if value == "~" {
-            home.clone()
-        } else if let Some(rest) = value.strip_prefix("~/") {
-            join(&[&home, rest])
-        } else {
-            value.to_owned()
-        }
-    };
+    let home = pi_home(instance);
+    let expand = |value: &str| expand_in(&home, value);
     let env = |name: &str| {
         instance
             .environment
@@ -261,35 +288,73 @@ pub struct Dir {
     pub volume_id: String,
 }
 
-/// Transcript folders to scan, deduplicated by their real path.
-pub fn transcript_dirs(settings: &Map<String, Value>) -> Vec<Dir> {
+/// A folder under its real path, unless `dirs` has it already.
+fn add_dir(dirs: &mut Vec<Dir>, provider: Provider, directory: String) {
+    let dir = std::fs::canonicalize(&directory)
+        .ok()
+        .and_then(|path| path.to_str().map(str::to_owned))
+        .unwrap_or(directory);
+    if dirs
+        .iter()
+        .any(|seen| seen.provider == provider && seen.dir == dir)
+    {
+        return;
+    }
+    let volume_id = std::fs::metadata(&dir)
+        .map(|meta| format!("{}:{}", meta.dev(), meta.ino()))
+        .unwrap_or_default();
+    dirs.push(Dir {
+        provider,
+        dir,
+        volume_id,
+    });
+}
+
+/// Transcript folders to scan. Muse's come from outside, since only its CLI knows them.
+pub fn transcript_dirs(settings: &Map<String, Value>, muse_dirs: &[String]) -> Vec<Dir> {
     let mut dirs: Vec<Dir> = Vec::new();
     for driver in &DRIVERS {
-        let Some(provider) = driver.transcripts else {
-            continue;
-        };
-        for instance in instances(settings, driver, Access::Allowed) {
-            let Some(directory) = transcript_dir(provider, &instance) else {
-                continue;
-            };
-            let dir = std::fs::canonicalize(&directory)
-                .ok()
-                .and_then(|path| path.to_str().map(str::to_owned))
-                .unwrap_or(directory);
-            if dirs
-                .iter()
-                .any(|seen| seen.provider == provider && seen.dir == dir)
-            {
-                continue;
+        match driver.transcripts {
+            None => {}
+            Some(Provider::Muse) => {
+                for dir in muse_dirs {
+                    add_dir(&mut dirs, Provider::Muse, dir.clone());
+                }
             }
-            let volume_id = std::fs::metadata(&dir)
-                .map(|meta| format!("{}:{}", meta.dev(), meta.ino()))
-                .unwrap_or_default();
-            dirs.push(Dir {
-                provider,
-                dir,
-                volume_id,
-            });
+            Some(provider) => {
+                for instance in instances(settings, driver, Access::Allowed) {
+                    if provider == Provider::Pi
+                        && let Some(dir) = pi_launch_dir(&instance)
+                    {
+                        add_dir(&mut dirs, provider, dir);
+                    }
+                    if let Some(dir) = transcript_dir(provider, &instance) {
+                        add_dir(&mut dirs, provider, dir);
+                    }
+                }
+            }
+        }
+    }
+    dirs
+}
+
+fn allowed(settings: &Map<String, Value>, kind: &str) -> Vec<Instance> {
+    DRIVERS
+        .iter()
+        .find(|driver| driver.kind == kind)
+        .map(|driver| instances(settings, driver, Access::Allowed))
+        .unwrap_or_default()
+}
+
+pub fn muse_instances(settings: &Map<String, Value>) -> Vec<Instance> {
+    allowed(settings, "muse")
+}
+
+pub fn opencode_dirs(settings: &Map<String, Value>) -> Vec<Dir> {
+    let mut dirs = Vec::new();
+    for instance in allowed(settings, "opencode") {
+        for dir in super::opencode::data_dirs(&instance) {
+            add_dir(&mut dirs, Provider::OpenCode, dir);
         }
     }
     dirs
@@ -301,7 +366,10 @@ pub fn access_requests(settings: &Map<String, Value>) -> Vec<Value> {
     for driver in &DRIVERS {
         for instance in instances(settings, driver, Access::Unasked) {
             let paths: Vec<String> = match driver.kind {
-                "pi" => vec![pi_sessions_dir(&instance)],
+                "pi" => pi_launch_dir(&instance)
+                    .into_iter()
+                    .chain([pi_sessions_dir(&instance)])
+                    .collect(),
                 _ => driver
                     .transcripts
                     .and_then(|provider| transcript_dir(provider, &instance))

@@ -15,6 +15,7 @@ use super::modes::{
 use super::send::{WaitOptions, run_outcome, wait_for_run};
 use super::{failure, ok};
 use crate::SharedState;
+use crate::host::assets::claim;
 use crate::mcp::{Caller, ToolResult};
 use crate::orchestration::engine::CommitError;
 use crate::orchestration::{attachments, str_field};
@@ -691,7 +692,17 @@ pub async fn launch(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
     let model_selection = launched_model
         .or(validated_selection)
         .or_else(|| caller_shell.as_ref().map(|s| s["modelSelection"].clone()))
-        .or_else(|| project_defaults.map(|d| d.default_model_selection.clone()))
+        .or_else(|| {
+            project_defaults.map(|defaults| {
+                super::fallback_model::new_thread_model(
+                    &settings,
+                    &project_id,
+                    defaults.default_model_selection.clone(),
+                    &providers,
+                    crate::time::now_ms(),
+                )
+            })
+        })
         .filter(|s| !s.is_null());
     // A base ref that does not exist is refused before a missing model or a refused mode.
     let mut refused = model_selection.is_none().then(|| {
@@ -805,12 +816,6 @@ pub async fn launch(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
     if let Some(refused) = refused {
         return Err(refused);
     }
-    if !attachments.is_empty() {
-        return Err(failure(
-            "orchestration_error",
-            "Attachments on a launch are not available on this server yet.",
-        ));
-    }
     if !replaying
         && !server_config::project_instance_enabled(&settings, Some(&project_id), &instance)
     {
@@ -818,7 +823,20 @@ pub async fn launch(state: &SharedState, caller: &Caller, args: &Value) -> ToolR
             "Provider instance \"{instance}\" is disabled for project {project_id}."
         )));
     }
-    let result = match state.orchestrator.launch(launch).await {
+    let claimed = crate::rpc::claim_launch_attachments(state, &mut launch)
+        .await
+        .map_err(|error| failure("orchestration_error", &error.0))?;
+    let launched = state.orchestrator.launch(launch).await;
+    match &launched {
+        Ok(_) => {
+            let accepted = json!({"type": "message.dispatch", "messageId": message_id});
+            claim::settle_accepted(state, &accepted, claimed).await;
+        }
+        Err(CommitError::Refused(_)) => claim::release(&claimed),
+        // The message may have been stored, so its files stay.
+        Err(_) => {}
+    }
+    let result = match launched {
         Ok(result) => result,
         Err(CommitError::Refused(refusal)) if refusal.0.contains("above") => {
             return Err(invalid(&refusal.0));

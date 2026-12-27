@@ -482,6 +482,7 @@ impl Orchestrator {
     /// `orchestration.dispatchCommand`: the turn-flow commands decode into their typed form, the
     /// thread commands are decided from the JSON payload.
     pub async fn dispatch_json(&self, payload: Value) -> Result<i64, CommitError> {
+        self.ensure_transcripts(&payload).await?;
         self.refuse_blocked_provider(&payload).await?;
         self.dispatch_json_from(payload, false).await
     }
@@ -489,8 +490,17 @@ impl Orchestrator {
     /// [`Self::dispatch_json`] for the server's own reactors and services, which may also send
     /// the server-only commands (`OrchestrationV2ServerCommand`) clients cannot.
     pub async fn dispatch_server_json(&self, payload: Value) -> Result<i64, CommitError> {
+        self.ensure_transcripts(&payload).await?;
         self.refuse_blocked_provider(&payload).await?;
         self.dispatch_json_from(payload, true).await
+    }
+
+    /// `ensureCommandTranscripts`.
+    async fn ensure_transcripts(&self, command: &Value) -> rusqlite::Result<()> {
+        for thread in super::legacy_import::threads_of_command(command) {
+            self.engine.ensure_transcript(&thread).await?;
+        }
+        Ok(())
     }
 
     async fn dispatch_json_from(&self, payload: Value, server: bool) -> Result<i64, CommitError> {

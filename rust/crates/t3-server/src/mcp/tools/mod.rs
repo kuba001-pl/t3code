@@ -14,6 +14,7 @@ pub mod capabilities;
 pub mod create;
 pub mod delegate;
 pub mod environment;
+mod fallback_model;
 pub mod feedback;
 pub mod forwarded;
 pub mod handoff;

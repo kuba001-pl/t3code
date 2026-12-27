@@ -528,19 +528,25 @@ impl RegistryAuth {
         let run = async {
             let flavor = self.flavor("start").await?;
             let agent = self.spawn(&flavor, "start").await?;
+            const REFUSED: &str =
+                "This ACP agent could not sign out. It may not advertise logout support.";
+            const UNADVERTISED: &str = "ACP agent does not advertise logout support";
             let result = async {
-                self.initialize(&agent).await?;
-                agent.client.request("auth/logout", json!({})).await
+                let answer = self.initialize(&agent).await?;
+                if answer["agentCapabilities"]["auth"]["logout"].is_null() {
+                    return Ok(false);
+                }
+                let logout = agent.client.request("auth/logout", json!({}));
+                logout.await.map(|_| true)
             }
             .await;
             agent.client.shutdown(Duration::from_secs(3)).await;
-            result.map_err(|error| {
-                failure(
-                    "logout",
-                    "This ACP agent could not sign out. It may not advertise logout support.",
-                    Some(&error),
-                )
-            })?;
+            let asked = result.map_err(|error| failure("logout", REFUSED, Some(&error)))?;
+            if !asked {
+                let detail = append_detail(REFUSED, UNADVERTISED);
+                return Err(SetupError::new("logout", detail)
+                    .with_cause(json!({"name": "AcpRequestError", "message": UNADVERTISED})));
+            }
             Ok::<_, SetupError>(())
         };
         match tokio::time::timeout(Duration::from_secs(60), run).await {

@@ -763,6 +763,10 @@ pub async fn checks(state: &SharedState, reference: &Ref) -> Result<Value, Value
     detail(state, reference).await.map_err(|mut error| {
         if error["operation"] == "detail" {
             error["operation"] = json!("checks");
+            if let Some(message) = error["cause"]["message"].as_str() {
+                let message = message.replacen("getChangeRequest:", "getChangeRequestChecks:", 1);
+                error["cause"]["message"] = json!(message);
+            }
         }
         error
     })?;

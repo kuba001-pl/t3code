@@ -1,9 +1,8 @@
 //! `PullRequestWatchReactor`: reads every watched pull request from its host, records what each
 //! watch has seen (`thread.pull-request-watch.sync`) and wakes the thread with news, ending the
 //! watch when the pull request merges or closes, its thread settles or moves, or reads keep
-//! failing. Reads happen on a two-minute sweep, when a watch starts, and when the thread's agent
-//! merges or closes a pull request itself. Host change feeds (GitHub event streams, which T3 opens
-//! only for the GitHub app sign-in) are not followed.
+//! failing. Reads happen on a two-minute sweep, when a watch starts, when the thread's agent
+//! merges or closes a pull request itself, and when GitHub reports a change (`github::events`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
@@ -1066,7 +1065,8 @@ fn visible_watched(thread: &Value) -> Vec<Value> {
 }
 
 /// One pass over every watch, or with `changed`, only that pull request's.
-async fn pass(state: &SharedState, changed: Option<&str>) {
+/// Gives the pull requests a sweep found watched.
+async fn pass(state: &SharedState, changed: Option<&str>) -> HashMap<String, Ref> {
     let _permit = passes().lock().await;
     let threads = super::pr_sync::threads_with_pull_requests(state).await;
     let targets: Vec<Target> = threads
@@ -1135,6 +1135,10 @@ async fn pass(state: &SharedState, changed: Option<&str>) {
         held.last_reads.retain(|k, _| keys.contains(k));
         held.thread_tails.retain(|k, _| keys.contains(k));
     }
+    let watched = groups
+        .iter()
+        .map(|group| (link_key(&group.targets[0].link), reference_of(group)))
+        .collect();
     for target in &ending {
         if record(state, target, None, None, None).await.is_ok() {
             ended(target);
@@ -1177,6 +1181,42 @@ async fn pass(state: &SharedState, changed: Option<&str>) {
     }))
     .await;
     send_held(state, found.into_iter().flatten().collect()).await;
+    watched
+}
+
+/// One feed per pull request, as GitHub keeps one subscription per pull request and account. One
+/// that ended starts again here, so a host that refused it is asked again each sweep.
+fn follow_changes(
+    state: &SharedState,
+    watched: HashMap<String, Ref>,
+    feeds: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+) {
+    feeds.retain(|key, feed| {
+        let kept = watched.contains_key(key);
+        if !kept {
+            feed.abort();
+        }
+        kept && !feed.is_finished()
+    });
+    for (key, reference) in watched {
+        if reference.host.as_deref() != Some("github.com") || feeds.contains_key(&key) {
+            continue;
+        }
+        let (state, watched_key) = (state.clone(), key.clone());
+        let feed = tokio::spawn(async move {
+            // A review sends an event per comment; those that land during a read make one more.
+            let (changed, mut changes) = tokio::sync::mpsc::channel(1);
+            let (repository, number) = (reference.repository, reference.number);
+            let events = super::github::events::follow(state.clone(), repository, number, changed);
+            let reads = async {
+                while changes.recv().await.is_some() {
+                    pass(&state, Some(&watched_key)).await;
+                }
+            };
+            tokio::join!(events, reads);
+        });
+        feeds.insert(key, feed);
+    }
 }
 
 /// `readThreadWatches`: a full read of a thread's watches after its agent merged or closed one.
@@ -1379,9 +1419,11 @@ pub fn start(state: &SharedState) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(SWEEP_MS));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut feeds = HashMap::new();
         loop {
             tick.tick().await;
-            pass(&state, None).await;
+            let watched = pass(&state, None).await;
+            follow_changes(&state, watched, &mut feeds);
         }
     });
 }

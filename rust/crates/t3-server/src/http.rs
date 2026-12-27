@@ -836,7 +836,10 @@ async fn websocket_ticket_for_use(
     match audience.as_str() {
         "rpc" => issue_ticket(state, headers, Some("rpc")).await,
         "media" => issue_ticket(state, headers, Some("media")).await,
-        _ => StatusCode::NOT_FOUND.into_response(),
+        _ => match authenticate(&state, &headers).await {
+            Ok(_) => schema_error(),
+            Err(failure) => denied(&headers, failure),
+        },
     }
 }
 
@@ -1272,7 +1275,7 @@ async fn pull_request_diff(
     let cursor = payload["cursor"].as_str().filter(|c| !c.trim().is_empty());
     match crate::forge::pr_checks::diff(&state, &reference, cursor).await {
         Ok(result) => json_response(StatusCode::OK, result),
-        Err(error) => json_response(StatusCode::BAD_REQUEST, error),
+        Err(error) => json_response(StatusCode::SERVICE_UNAVAILABLE, error),
     }
 }
 

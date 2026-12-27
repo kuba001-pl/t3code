@@ -3,22 +3,23 @@
 //! days without activity, or when a linked pull request it waited on merged or closed. A full
 //! sweep runs at start and every minute; events that can end a thread's work sweep that thread.
 //! A settled thread's terminals close and its project's settle script runs.
-//! Not ported: host and branch pull request lookups (a thread with no stored link snapshot never
-//! settles from a pull request).
+//! A thread without links settles by its branch's pull request (`settle_lookup`).
 
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::{settle_scripts, str_field};
+use super::{settle_lookup, settle_scripts, str_field};
 use crate::SharedState;
 use crate::time::{format_iso, now_ms, parse_iso};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 /// `Orchestrator.QUEUED_TURN_START_GRACE_MS`.
 pub const QUEUED_TURN_START_GRACE_MS: i64 = 2 * 60 * 1_000;
+const LOOKUPS_AT_ONCE: usize = 8;
 const DEFAULT_AUTO_SETTLE_AFTER_DAYS: i64 = 7;
 const TERMINAL_RUN_STATUSES: [&str; 5] = [
     "completed",
@@ -351,8 +352,24 @@ fn settlement_links(thread: &Value) -> Vec<&Value> {
         .unwrap_or_default()
 }
 
-/// `resolveAutoSettlementAt` with no host lookup.
-fn auto_settlement_at(candidate: &Candidate, now: i64, settings: &SettleSettings) -> Option<i64> {
+fn activity_at(candidate: &Candidate) -> i64 {
+    latest(&[
+        candidate.latest_user_message_at,
+        candidate.latest_run_requested_at,
+        candidate.latest_run_started_at,
+        candidate.latest_run_completed_at,
+    ])
+    .or_else(|| ms(&candidate.thread, "createdAt"))
+    .unwrap_or_default()
+}
+
+/// `resolveAutoSettlementAt`. `found` is what a host lookup gave, for a thread without links.
+fn auto_settlement_at(
+    candidate: &Candidate,
+    now: i64,
+    settings: &SettleSettings,
+    found: Option<&Value>,
+) -> Option<i64> {
     let thread = &candidate.thread;
     let links = settlement_links(thread);
     if links.iter().any(|link| link["snapshot"].is_null()) {
@@ -384,18 +401,12 @@ fn auto_settlement_at(candidate: &Candidate, now: i64, settings: &SettleSettings
                 }
             })
             .map(|link| &link["snapshot"])
+            .or(found)
     };
     if !is_candidate(candidate, now) {
         return None;
     }
-    let activity_at = latest(&[
-        candidate.latest_user_message_at,
-        candidate.latest_run_requested_at,
-        candidate.latest_run_started_at,
-        candidate.latest_run_completed_at,
-    ])
-    .or_else(|| ms(thread, "createdAt"))
-    .unwrap_or_default();
+    let activity_at = activity_at(candidate);
     if let Some(snapshot) = pull_request {
         let state = str_field(snapshot, "state");
         let settles = (state == Some("closed") || (state == Some("merged") && settings.on_merge))
@@ -467,7 +478,13 @@ async fn dispatch_settle(state: &SharedState, thread: &Value, settled_at: Option
 }
 
 /// `sweep`: settle every candidate (or the one thread) that is done.
-async fn sweep(state: &SharedState, thread_id: Option<String>) {
+async fn sweep(
+    state: &SharedState,
+    thread_id: Option<String>,
+    merge: Option<&settle_lookup::Merge>,
+) {
+    // A merge and a thread's own events look every branch up at once.
+    let is_scheduled = thread_id.is_none() && merge.is_none();
     let settings =
         crate::server_config::read_settings(&state.orchestrator.engine.config.settings_path());
     let enabled = auto_settlement_configured(&settings);
@@ -489,6 +506,7 @@ async fn sweep(state: &SharedState, thread_id: Option<String>) {
         }
     }
     let now = now_ms();
+    let mut open = Vec::new();
     for candidate in candidates {
         let delegated = is_delegated(&candidate.thread);
         if !(enabled || delegated) || !is_candidate(&candidate, now) {
@@ -502,17 +520,64 @@ async fn sweep(state: &SharedState, thread_id: Option<String>) {
         }
         let project = str_field(&candidate.thread, "projectId").unwrap_or_default();
         let resolved = settle_settings(&settings, project);
-        let Some(settled_at) = auto_settlement_at(&candidate, now_ms(), &resolved) else {
-            continue;
-        };
-        // Retention needs the branch lookup, which this server does not make.
-        let no_links = candidate.thread["pullRequests"]
-            .as_array()
-            .is_none_or(|links| links.iter().all(|link| link["source"] == "stack-dismissed"));
-        if resolved.keep_pull_requests && !candidate.thread["branch"].is_null() && no_links {
-            continue;
+        let settled_at = auto_settlement_at(&candidate, now_ms(), &resolved, None);
+        let needs_lookup = settle_lookup::needs_one(&candidate.thread);
+        // An open pull request that is not linked keeps its thread too.
+        let is_deferred = resolved.keep_pull_requests
+            && !candidate.thread["branch"].is_null()
+            && settle_lookup::has_no_links(&candidate.thread);
+        match settled_at {
+            Some(at) if !is_deferred => {
+                dispatch_settle(state, &candidate.thread, Some(at)).await;
+            }
+            _ if needs_lookup => open.push((candidate, resolved, settled_at)),
+            _ => {}
         }
-        dispatch_settle(state, &candidate.thread, Some(settled_at)).await;
+    }
+    if open.is_empty() {
+        return;
+    }
+    let linked = settle_lookup::linked_keys(state).await;
+    let threads: Vec<(&Value, i64)> = open
+        .iter()
+        .map(|(candidate, _, _)| (&candidate.thread, activity_at(candidate)))
+        .collect();
+    let due = is_scheduled.then(|| settle_lookup::due_branches(&threads));
+    for some in open.chunks(LOOKUPS_AT_ONCE) {
+        let settle = some.iter().map(|(candidate, resolved, by_age)| {
+            let lookup = settle_lookup::Lookup {
+                linked: &linked,
+                due: due.as_ref(),
+                merge,
+                is_deferred: by_age.is_some(),
+            };
+            settle_by_lookup(state, candidate, resolved, *by_age, lookup)
+        });
+        futures_util::future::join_all(settle).await;
+    }
+}
+
+/// Settles a thread by its branch's pull request, or by its age when none is open. `by_age` is
+/// when it settled, should nothing keep it.
+async fn settle_by_lookup(
+    state: &SharedState,
+    candidate: &Candidate,
+    settings: &SettleSettings,
+    by_age: Option<i64>,
+    lookup: settle_lookup::Lookup<'_>,
+) {
+    let would_settle =
+        |found: &Value| auto_settlement_at(candidate, now_ms(), settings, Some(found)).is_some();
+    let found = settle_lookup::find(state, &candidate.thread, lookup, would_settle).await;
+    let settled_at = match &found {
+        Err(()) => by_age,
+        Ok(Some(found)) if by_age.is_none() || found["state"] == "open" => {
+            auto_settlement_at(candidate, now_ms(), settings, Some(found))
+        }
+        Ok(_) => by_age,
+    };
+    if let Some(at) = settled_at {
+        dispatch_settle(state, &candidate.thread, Some(at)).await;
     }
 }
 
@@ -557,40 +622,117 @@ fn sweep_for(kind: &str, payload: &Value) -> Option<bool> {
     }
 }
 
+/// Whether the agent merged or closed a pull request with its host's CLI.
+fn ends_by_shell(kind: &str, item: &Value) -> bool {
+    kind == "turn-item.updated"
+        && item["type"] == "command_execution"
+        && item["status"] == "completed"
+        && crate::forge::shell_commands::is_close_command(
+            item["input"].as_str().unwrap_or_default(),
+        )
+}
+
+enum Request {
+    Full,
+    Thread(String),
+    Merged(settle_lookup::Merge),
+}
+
+static REQUESTS: OnceLock<mpsc::UnboundedSender<Request>> = OnceLock::new();
+
+/// After a merge here: threads without a link settle through their branch's lookup.
+pub(crate) fn sweep_after_merge(merge: settle_lookup::Merge) {
+    settle_lookup::pause_quiet_reads();
+    if let Some(requests) = REQUESTS.get() {
+        let _ = requests.send(Request::Merged(merge));
+    }
+}
+
+/// `autoSettlementSettingsKey`.
+fn settings_key(settings: &serde_json::Map<String, Value>) -> Vec<Value> {
+    let keys = [
+        "sidebarAutoSettleOnMerge",
+        "sidebarAutoSettleAfterDays",
+        "sidebarAutoSettleKeepPullRequests",
+    ];
+    let of = |entry: &serde_json::Map<String, Value>| json!(keys.map(|key| entry.get(key)));
+    let mut key = vec![of(settings)];
+    if let Some(projects) = settings
+        .get("projectSettingsOverrides")
+        .and_then(Value::as_object)
+    {
+        let set = projects.iter().filter_map(|(id, entry)| {
+            let entry = entry.as_object()?;
+            keys.iter()
+                .any(|key| entry.contains_key(*key))
+                .then(|| json!([id, of(entry)]))
+        });
+        key.extend(set);
+    }
+    key
+}
+
 /// Starts the sweeps: a full one now and every minute, and one per thread whose events may have
 /// ended its work. Sweeps run one at a time; queued requests coalesce.
 pub fn start(state: &SharedState) {
-    let (sender, mut receiver) = mpsc::unbounded_channel::<Option<String>>();
+    let (sender, mut receiver) = mpsc::unbounded_channel::<Request>();
     let worker_state = state.clone();
     tokio::spawn(async move {
         while let Some(first) = receiver.recv().await {
-            let mut full = first.is_none();
+            let mut full = false;
             let mut threads = BTreeSet::new();
-            threads.extend(first);
-            while let Ok(next) = receiver.try_recv() {
-                match next {
-                    None => full = true,
-                    Some(thread) => {
+            let mut merges = Vec::new();
+            let mut next = Some(first);
+            while let Some(request) = next {
+                match request {
+                    Request::Full => full = true,
+                    Request::Thread(thread) => {
                         threads.insert(thread);
                     }
+                    Request::Merged(merge) => merges.push(merge),
                 }
+                next = receiver.try_recv().ok();
+            }
+            for merge in &merges {
+                sweep(&worker_state, None, Some(merge)).await;
             }
             if full {
-                sweep(&worker_state, None).await;
-            } else {
+                sweep(&worker_state, None, None).await;
+            } else if merges.is_empty() {
                 for thread in threads {
-                    sweep(&worker_state, Some(thread)).await;
+                    sweep(&worker_state, Some(thread), None).await;
                 }
             }
         }
     });
+    let _ = REQUESTS.set(sender.clone());
     let ticker = sender.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             tick.tick().await;
-            if ticker.send(None).is_err() {
+            if ticker.send(Request::Full).is_err() {
                 return;
+            }
+        }
+    });
+    let requests = sender.clone();
+    let mut changes = state.host.settings.subscribe();
+    let mut last = settings_key(&crate::server_config::read_settings(
+        &state.orchestrator.engine.config.settings_path(),
+    ));
+    let changed = state.clone();
+    tokio::spawn(async move {
+        use tokio::sync::broadcast::error::RecvError;
+        while !matches!(changes.recv().await, Err(RecvError::Closed)) {
+            let key = settings_key(&crate::server_config::read_settings(
+                &changed.orchestrator.engine.config.settings_path(),
+            ));
+            if key != last {
+                last = key;
+                if requests.send(Request::Full).is_err() {
+                    return;
+                }
             }
         }
     });
@@ -616,6 +758,9 @@ pub fn start(state: &SharedState) {
                         let mut full = false;
                         let mut one = false;
                         for stored in events {
+                            if ends_by_shell(stored.event.kind, &stored.event.payload) {
+                                settle_lookup::note_shell_close(thread_id);
+                            }
                             if stored.event.kind == "thread.settled" {
                                 let _ = settled.send(Some(thread_id.clone()));
                             }
@@ -626,9 +771,9 @@ pub fn start(state: &SharedState) {
                             }
                         }
                         let request = if full {
-                            Some(None)
+                            Some(Request::Full)
                         } else {
-                            one.then(|| Some(thread_id.clone()))
+                            one.then(|| Request::Thread(thread_id.clone()))
                         };
                         if let Some(request) = request
                             && sender.send(request).is_err()
@@ -639,7 +784,7 @@ pub fn start(state: &SharedState) {
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     let _ = settled.send(None);
-                    if sender.send(None).is_err() {
+                    if sender.send(Request::Full).is_err() {
                         return;
                     }
                 }
@@ -677,22 +822,22 @@ mod tests {
         let now = 8 * DAY_MS;
         let thread = json!({"createdAt": format_iso(0), "pullRequests": []});
         assert_eq!(
-            auto_settlement_at(&candidate(thread.clone()), now, &settings),
+            auto_settlement_at(&candidate(thread.clone()), now, &settings, None),
             Some(1_000)
         );
         assert_eq!(
-            auto_settlement_at(&candidate(thread.clone()), 3 * DAY_MS, &settings),
+            auto_settlement_at(&candidate(thread.clone()), 3 * DAY_MS, &settings, None),
             None
         );
         let mut snoozed = thread.clone();
         snoozed["snoozedUntil"] = json!(format_iso(9 * DAY_MS));
         assert_eq!(
-            auto_settlement_at(&candidate(snoozed), now, &settings),
+            auto_settlement_at(&candidate(snoozed), now, &settings, None),
             None
         );
         let mut busy = candidate(thread);
         busy.pending_background_tasks = vec![json!({"taskId": "t", "kind": "subagent"})];
-        assert_eq!(auto_settlement_at(&busy, now, &settings), None);
+        assert_eq!(auto_settlement_at(&busy, now, &settings, None), None);
     }
 
     #[test]
@@ -707,7 +852,7 @@ mod tests {
             "pullRequests": [{"linkedAt": format_iso(10), "snapshot": {"state": "merged", "mergedAt": format_iso(500)}}],
         });
         assert_eq!(
-            auto_settlement_at(&candidate(thread), 2_000, &settings),
+            auto_settlement_at(&candidate(thread), 2_000, &settings, None),
             Some(1_000)
         );
     }

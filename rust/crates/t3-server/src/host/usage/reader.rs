@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::record::{Provider, Record, dedupe_within_file};
-use super::{claude, codex};
+use super::{claude, codex, muse, pi};
 
 #[derive(Default)]
 pub struct Interner(HashMap<String, Arc<str>>);
@@ -43,12 +43,16 @@ fn is_transcript(name: &str) -> bool {
 
 /// Transcript files under `root` changed since `since_ms`, in `readdir` order (sorted by name, as
 /// libuv does) so first-seen deduplication matches Node.
-pub fn list_files(root: &str, since_ms: f64) -> Listing {
+pub fn list_files(root: &str, provider: Provider, since_ms: f64) -> Listing {
     let mut failed_paths = 0;
     let mut candidates = Vec::new();
     walk(Path::new(root), &mut candidates, &mut failed_paths);
     let mut files = Vec::new();
     for path in candidates {
+        // Muse keeps files of other kinds beside its sessions.
+        if provider == Provider::Muse && !path.ends_with("/session.jsonl") {
+            continue;
+        }
         match fs::metadata(&path) {
             Ok(meta) => {
                 let mtime_ms = meta.mtime() as f64 * 1000.0 + meta.mtime_nsec() as f64 / 1e6;
@@ -104,7 +108,17 @@ fn carries_usage(provider: Provider, line: &str) -> bool {
     match provider {
         Provider::Claude => line.contains(claude::USAGE_MARKER),
         Provider::Codex => codex::MARKERS.iter().any(|marker| line.contains(marker)),
+        Provider::Pi => pi::MARKERS.iter().any(|marker| line.contains(marker)),
+        Provider::Muse => muse::MARKERS.iter().any(|marker| line.contains(marker)),
+        Provider::OpenCode => false,
     }
+}
+
+/// What earlier lines of a file say about later ones.
+#[derive(Clone, Default)]
+struct State {
+    codex: codex::State,
+    pi_session: Arc<str>,
 }
 
 /// None when the file cannot be read; caching that as empty would hide its usage.
@@ -112,7 +126,7 @@ pub fn parse_file(path: &str, provider: Provider) -> Option<Parsed> {
     let file = fs::File::open(path).ok()?;
     let mut reader = BufReader::with_capacity(1 << 20, file);
     let mut strings = Interner::default();
-    let mut codex_state = codex::State::default();
+    let mut state = State::default();
     let mut records = Vec::new();
     let mut buffer = Vec::new();
     let mut tail_line: Option<Vec<u8>> = None;
@@ -127,16 +141,10 @@ pub fn parse_file(path: &str, provider: Provider) -> Option<Parsed> {
             break;
         }
         buffer.pop();
-        parse_line(
-            &buffer,
-            provider,
-            &mut codex_state,
-            &mut strings,
-            &mut records,
-        );
+        parse_line(&buffer, provider, &mut state, &mut strings, &mut records);
     }
     let mut tail_records = Vec::new();
-    let mut tail_state = codex_state;
+    let mut tail_state = state;
     if let Some(line) = tail_line {
         parse_line(
             &line,
@@ -149,14 +157,14 @@ pub fn parse_file(path: &str, provider: Provider) -> Option<Parsed> {
     Some(Parsed {
         records: dedupe_within_file(records),
         tail_records,
-        malformed: tail_state.malformed_timestamps().to_vec(),
+        malformed: tail_state.codex.malformed_timestamps().to_vec(),
     })
 }
 
 fn parse_line(
     bytes: &[u8],
     provider: Provider,
-    state: &mut codex::State,
+    state: &mut State,
     strings: &mut Interner,
     out: &mut Vec<Record>,
 ) {
@@ -167,7 +175,10 @@ fn parse_line(
     }
     match provider {
         Provider::Claude => out.extend(claude::parse_line(&text, strings)),
-        Provider::Codex => out.extend(codex::parse_line(&text, state, strings)),
+        Provider::Codex => out.extend(codex::parse_line(&text, &mut state.codex, strings)),
+        Provider::Pi => out.extend(pi::parse_line(&text, &mut state.pi_session, strings)),
+        Provider::Muse => out.extend(muse::parse_line(&text, strings)),
+        Provider::OpenCode => {}
     }
 }
 
@@ -201,7 +212,7 @@ mod tests {
         fs::write(dir.path().join("a.jsonl"), claude_line(2, 5)).expect("a");
         fs::write(nested.join("m.jsonl"), claude_line(3, 5)).expect("m");
         fs::write(nested.join("unrelated.zst"), "x").expect("zst");
-        let listed = list_files(dir.path().to_str().expect("utf8"), 0.0);
+        let listed = list_files(dir.path().to_str().expect("utf8"), Provider::Claude, 0.0);
         let names: Vec<_> = listed
             .files
             .iter()
@@ -210,7 +221,7 @@ mod tests {
         assert_eq!(names, ["a.jsonl", "m.jsonl", "z.jsonl"]);
         assert_eq!(listed.failed_paths, 0);
         assert!(
-            list_files(dir.path().to_str().expect("utf8"), 1e15)
+            list_files(dir.path().to_str().expect("utf8"), Provider::Claude, 1e15)
                 .files
                 .is_empty()
         );

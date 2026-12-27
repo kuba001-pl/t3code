@@ -159,6 +159,7 @@ mod status_cursor;
 mod status_flavors;
 mod status_merge;
 mod status_muse;
+pub(crate) use status_muse::usage_home as muse_usage_home;
 mod status_opencode;
 mod status_pi;
 pub mod stream_json;

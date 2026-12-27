@@ -36,6 +36,7 @@ fn hub() -> &'static Mutex<RefreshHub> {
 
 /// `emitRefresh`.
 pub fn emit_refresh(scope: Option<Value>, reason: Option<&str>) {
+    crate::orchestration::settle_lookup::pause_quiet_reads();
     let mut hub = hub().lock().expect("refresh hub");
     hub.sequence += 1;
     let mut event = json!({"revision": hub.sequence, "streamId": hub.stream_id});
@@ -292,13 +293,17 @@ fn forget_reads() {
     super::pr_activity::forget(None);
 }
 
-/// `refreshProjectState`: after an action that can move several pull requests at once. It is
-/// unscoped, as T3's is while its workspace index is not fresh; this server keeps no index.
-pub fn refresh_project_state() {
+/// `refreshProjectState`: after a turn, a push or an action that can move several pull requests at
+/// once. It is unscoped, as T3's is while its workspace index is not fresh; this server keeps no
+/// index. A push can open or move one, while a plain turn leaves the lists to their age.
+pub fn refresh_project_state(pushed: bool) {
+    if pushed {
+        super::pr_list::bump_listings();
+    }
     super::pr_reads::invalidate_all();
     forget_reads();
     super::pr_checks::forget_diffs(None);
-    emit_refresh(None, Some("turn"));
+    emit_refresh(None, Some(if pushed { "turn-pushed" } else { "turn" }));
 }
 
 /// `invalidate` with `notifyReaders`.

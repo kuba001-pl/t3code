@@ -15,6 +15,7 @@ use super::pr_reads::{Ref, github_failure};
 use super::pr_writes::{node_id, pinned_head};
 use super::pull_requests::ListProject;
 use crate::SharedState;
+use crate::orchestration::settle_lookup::Merge;
 use crate::orchestration::workspace::project_setting;
 
 const ACTIONS: [&str; 11] = [
@@ -656,7 +657,7 @@ async fn perform(
     .await?;
     if stack {
         let ran = super::pr_stack_actions::run(&settings, project, number, payload).await;
-        super::pull_requests::refresh_project_state();
+        super::pull_requests::refresh_project_state(false);
         return ran
             .map(|_| None)
             .map_err(|e| github_failure(operation, "runAction", &e));
@@ -698,16 +699,27 @@ pub async fn dispatch(
     let summary = result?;
     // A merge can merely enqueue the pull request. Reading a merged one here moves its links, and
     // with them the threads it settles, without waiting for the next sync.
-    if payload["action"] == "merge"
-        && !summary
-            .as_ref()
-            .is_some_and(|s| s["state"] == "merged" && !s["mergedAt"].is_null())
-    {
-        let options = super::pr_reads::SummaryOptions {
-            bypass_cache: true,
-            ..Default::default()
-        };
-        let _ = super::pr_reads::summary_with(state, reference, options).await;
+    if payload["action"] == "merge" {
+        let mut merged = summary.clone().filter(|s| s["state"] == "merged");
+        if merged.as_ref().is_none_or(|s| s["mergedAt"].is_null()) {
+            let options = super::pr_reads::SummaryOptions {
+                bypass_cache: true,
+                ..Default::default()
+            };
+            let read = super::pr_reads::summary_with(state, reference, options).await;
+            merged = read.ok().filter(|s| s["state"] == "merged").or(merged);
+        }
+        if let Some(merged) = merged {
+            crate::orchestration::settlement::sweep_after_merge(Merge {
+                project_id: reference.project_id.clone(),
+                repository: reference.repository.clone(),
+                number: reference.number,
+                merged_at: merged["mergedAt"].as_str().map_or_else(
+                    || crate::time::format_iso(crate::time::now_ms()),
+                    str::to_owned,
+                ),
+            });
+        }
     }
     Ok(if payload["replyWithSummary"] == json!(true) {
         summary.unwrap_or(Value::Null)
