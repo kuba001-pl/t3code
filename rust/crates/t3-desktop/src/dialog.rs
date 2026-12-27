@@ -74,7 +74,7 @@ impl ConfirmFocus {
 }
 
 /// Keeps Tab and Shift+Tab on a dialog's controls, in order and around the ends.
-fn trap_focus<E: InteractiveElement>(root: E, stops: Vec<FocusHandle>) -> E {
+pub fn trap_focus<E: InteractiveElement>(root: E, stops: Vec<FocusHandle>) -> E {
     let stops = Rc::new(stops);
     let step = move |back: bool, window: &mut Window, cx: &mut App| {
         let len = stops.len();

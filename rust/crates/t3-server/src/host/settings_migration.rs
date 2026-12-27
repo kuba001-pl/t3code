@@ -219,24 +219,47 @@ pub fn read_project_rows(database: &Path) -> rusqlite::Result<Vec<ProjectRow>> {
 }
 
 /// `ModelSelection` decoding of a stored JSON selection (`provider` names the instance on old rows).
-fn decode_model_selection(text: &str) -> Option<Value> {
+pub fn decode_model_selection(text: &str) -> Option<Value> {
     let raw: Map<String, Value> = serde_json::from_str(text).ok()?;
     let instance_id = match raw.get("instanceId") {
         Some(Value::String(id)) => id.clone(),
         Some(_) => return None,
         None => raw.get("provider")?.as_str()?.to_owned(),
     };
-    let model = raw.get("model")?.as_str()?;
-    if instance_id.trim().is_empty() || model.trim().is_empty() {
+    let instance_id = instance_id.trim();
+    let model = raw.get("model")?.as_str()?.trim();
+    // `ProviderInstanceId` is a slug.
+    let is_slug = instance_id.len() <= 64
+        && instance_id.starts_with(|first: char| first.is_ascii_alphabetic())
+        && (instance_id.bytes()).all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte));
+    if !is_slug || model.is_empty() {
         return None;
     }
     let mut selection = json!({"instanceId": instance_id, "model": model});
     match raw.get("options") {
         None | Some(Value::Null) => {}
-        Some(options @ Value::Array(_)) => selection["options"] = options.clone(),
-        Some(_) => return None,
+        Some(options) => {
+            let mut options = options.clone();
+            crate::mcp::legacy_options_to_array(&mut options);
+            selection["options"] = option_selections(&options)?;
+        }
     }
     Some(selection)
+}
+
+/// `Schema.Array(ProviderOptionSelection)`.
+fn option_selections(options: &Value) -> Option<Value> {
+    let text = |value: &Value| {
+        let text = value.as_str()?.trim();
+        (!text.is_empty()).then(|| Value::from(text))
+    };
+    let selection = |option: &Value| {
+        let value = &option["value"];
+        let value = value.as_bool().map(Value::from).or_else(|| text(value))?;
+        Some(json!({"id": text(&option["id"])?, "value": value}))
+    };
+    let selections: Option<Vec<Value>> = options.as_array()?.iter().map(selection).collect();
+    selections.map(Value::from)
 }
 
 /// `Schema.Array(ProjectScript)` decoding of a stored scripts list, reduced to its shape.

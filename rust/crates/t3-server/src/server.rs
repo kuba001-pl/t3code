@@ -153,13 +153,30 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         .prepare_directories()
         .map_err(io(format!("prepare {}", config.base_dir.display())))?;
     self_update::find_launcher().map_err(ServeError::Launcher)?;
+    crate::host::desktop_app::find(&config).map_err(io(String::from("reach the desktop app")))?;
     if self_update::service_is_updating(&config.base_dir) {
         return Err(ServeError::ServiceUpdating(
             config.base_dir.display().to_string(),
         ));
     }
     let ownership = Ownership::acquire(&config.state_dir)?;
-    let db = Arc::new(Db::open(&config.db_path())?);
+    let runtime = config.base_dir.join("runtime");
+    crate::cli::app_release::put_back_database(&runtime, crate::server_version())
+        .map_err(io("put the database back that an update changed"))?;
+    let listener = bind(&config).await?;
+    let address = listener.local_addr().map_err(io("local address"))?;
+    let port = address.port();
+    let upgrade = crate::starting::Upgrade::default();
+    let private_only = config.private_network_only;
+    let starting = crate::starting::Starting::on(listener, private_only, upgrade.clone());
+    let database = config.db_path();
+    let opened = tokio::task::spawn_blocking(move || {
+        crate::host::storage::run_requested_reclaim(&database);
+        let db = Db::open_reporting(&database, &|progress| upgrade.set(progress))?;
+        crate::orchestration::legacy_import::run(&db)?;
+        Ok::<_, crate::persistence::DbError>(db)
+    });
+    let db = Arc::new(opened.await.expect("database task panicked")?);
     crate::host::settings::SettingsStore::new(config.settings_path(), config.secrets_dir())
         .with_database(config.db_path())
         .start()
@@ -172,11 +189,8 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     let environment_id = environment::load_or_create_environment_id(&config.state_dir)
         .map_err(io("read environment-id"))?;
 
-    let listener = bind(&config).await?;
-    let port = listener.local_addr().map_err(io("local address"))?.port();
     let auth = Auth::new(&config, port, &environment_id, signing_key);
     let orchestrator = Orchestrator::new(db.clone(), config.clone());
-    let address = listener.local_addr().map_err(io("local address"))?;
     orchestrator
         .providers
         .mcp
@@ -283,6 +297,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     let private_only = config
         .private_network_only
         .then(crate::lan::PrivateOnly::default);
+    let listener = starting.finish().await.map_err(io("local address"))?;
     let listener = axum::serve::ListenerExt::tap_io(listener, move |stream| {
         let _ = stream.set_nodelay(true);
         if let Some(private_only) = &private_only {
@@ -315,6 +330,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
             tokio::select! {
                 () = shutdown_signal() => {}
                 () = launcher_loss(launcher) => {}
+                () = serving.host.database_storage.wants_restart() => {}
             }
         } => {
             serving.connect.runtime.begin_shutdown();

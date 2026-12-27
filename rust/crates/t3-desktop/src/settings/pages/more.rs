@@ -266,10 +266,11 @@ pub fn about(
     });
     let mut app: Vec<AnyElement> = managed.into_iter().collect();
     app.push(
-        version_row(theme, cx)
+        version_row(view, theme, cx)
             .title_element(version_title)
             .render(theme),
     );
+    app.extend(crate::update_everything::track_row(view, theme, cx));
     app.extend(command);
     app.extend([
         Row::new(title("mobile-app"))
@@ -344,8 +345,9 @@ pub fn about(
 }
 
 /// `AboutVersionSection`: the version, and the button for its updates.
-fn version_row(theme: &Theme, cx: &mut Context<SettingsView>) -> Row {
+fn version_row(view: &SettingsView, theme: &Theme, cx: &mut Context<SettingsView>) -> Row {
     use crate::app_update::{Action, Status};
+    use crate::update_everything::{check_providers, is_app_off_track, managed_denial};
     let current = t("Current version of the application.");
     let Some(updates) = crate::app_update::of(cx) else {
         return Row::new("").description(current);
@@ -357,25 +359,38 @@ fn version_row(theme: &Theme, cx: &mut Context<SettingsView>) -> Row {
         (Action::Install, _) => t("Install"),
         (_, Status::Checking) => t("Checking…"),
         (_, Status::Downloading) => t("Downloading…"),
-        (_, Status::UpToDate) => t("Up to Date"),
+        // Off its track, "up to date" only means that no change of it is pending.
+        (_, Status::UpToDate) if !is_app_off_track(&state) => t("Up to Date"),
         _ => t("Check for Updates"),
     };
-    let reason = state.disabled_reason();
+    let session = view.host.clone();
+    let managed = managed_denial(session.read(cx));
+    let reason = state.disabled_reason(managed.clone());
+    let lock = super::super::lock::only_locked(managed.clone());
     let description = match (action, &reason) {
         (Action::None, Some(reason)) => reason.clone(),
         (Action::None, None) => current.into(),
         _ => t("Update available.").into(),
     };
     let is_locked = action == Action::None && !state.can_check();
-    let button = widgets::outline_button("app-update-check", None, label, true, theme)
+    let button = widgets::outline_button("app-update-check", None, label, false, theme)
         .when(is_locked, |button| button.opacity(0.64).cursor_default())
         .when(!is_locked, |button| {
             button.on_click(move |_, _, cx| {
-                updates.update(cx, |updates, cx| updates.press(false, cx));
+                if action == Action::None {
+                    check_providers(&session, false, cx).detach();
+                }
+                let managed = managed.clone();
+                updates.update(cx, |updates, cx| updates.press(false, managed, cx));
             })
         })
-        .when(reason.is_none(), |button| button.tip(state.tooltip()));
-    Row::new("").description(description).control(button)
+        .when(action != Action::None || reason.is_none(), |button| {
+            button.tip(state.tooltip())
+        });
+    Row::new("")
+        .description(description)
+        .reset(lock)
+        .control(button)
 }
 
 /// `PageEmptyTile`.

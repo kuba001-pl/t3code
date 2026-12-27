@@ -278,13 +278,18 @@ impl<'a> Backup<'a> {
         made
     }
 
+    pub fn exists(&self) -> bool {
+        self.dir.exists()
+    }
+
     /// Whether putting the copy back was cut short, which leaves a database nobody may open.
     pub fn is_restoring(&self) -> bool {
         self.dir.join(RESTORE_MARKER).exists()
     }
 
     pub fn restore(&self) -> io::Result<()> {
-        if !self.dir.exists() {
+        // Half a copy would take the database away instead of giving it back.
+        if !self.dir.join("database").exists() {
             return Ok(());
         }
         File::create(self.dir.join(RESTORE_MARKER))?.sync_all()?;
@@ -304,10 +309,16 @@ impl<'a> Backup<'a> {
         sync_dir(database.parent().unwrap_or(Path::new("/")))
     }
 
+    /// Out of the way at once: a removal that is cut short must not leave half a copy to restore.
     pub fn discard(&self) -> io::Result<()> {
         if self.dir.exists() {
-            fs::remove_dir_all(&self.dir)?;
+            let staging = self.staging();
+            if staging.exists() {
+                fs::remove_dir_all(&staging)?;
+            }
+            fs::rename(&self.dir, &staging)?;
             sync_dir(&self.root)?;
+            fs::remove_dir_all(staging)?;
         }
         Ok(())
     }
@@ -355,6 +366,9 @@ mod tests {
         assert!(backup.is_restoring());
         assert_eq!(read(), "before the stop");
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        fs::remove_file(backup.dir.join("database")).unwrap();
+        backup.restore().unwrap();
+        assert_eq!(read(), "before the stop");
         backup.discard().unwrap();
         assert!(!backup.is_restoring());
         backup.restore().unwrap();

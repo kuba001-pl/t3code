@@ -10,10 +10,11 @@
 //!
 //! The signature is checked with the key the program was built with, so whoever holds the server,
 //! the domain or the connection cannot make a release. The archive is hashed while it is written
-//! to a staging folder, unpacked there, asked whether it runs on this database, flushed to the
-//! disk and marked complete, and only then renamed to `versions/<version>`. Nothing before that
-//! rename is ever started, and nothing after it changes the folder. Which version runs is another
-//! file: `service-state.json` for the service, the `app` link for the desktop app.
+//! to a staging folder, unpacked there and flushed to the disk, and its `t3` is asked once whether
+//! it runs on this database ([`preflight`]), which writes nothing. Only then is it marked complete
+//! and renamed to `versions/<version>`; no version serves from anywhere else, and nothing changes
+//! the folder after that. Which version runs is another file: `service-state.json` for the
+//! service, the `app` link for the desktop app.
 
 use std::io::{Seek as _, SeekFrom};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -34,6 +35,7 @@ use super::managed_policy::Policy;
 use crate::cli::service::launcher::INSTALL_COMPLETE;
 use crate::cli::service::manager::is_exact_version;
 use crate::cli::service::state::{create_private_dir, sync_dir};
+use crate::persistence::migrations;
 
 pub const BASE_URL_ENV: &str = "T3CODE_RELEASE_BASE_URL";
 pub const PREFLIGHT: &str = "__service-preflight";
@@ -70,11 +72,27 @@ pub struct Archive {
     pub sha256: String,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Manifest {
     pub version: String,
     /// By target.
     pub archives: std::collections::BTreeMap<String, Archive>,
+    /// The newest database migration its server knows, which a track switch compares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_migration: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_date: Option<String>,
+    /// Of this release and those before it, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<Note>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Note {
+    pub version: String,
+    /// Markdown or the HTML GitHub makes of it.
+    pub note: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -471,16 +489,23 @@ struct Staging(PathBuf);
 
 const STAGING: &str = ".staging-";
 
+/// The process that made the folder. The Node server names its folders otherwise.
+fn staging_owner(name: &str) -> Option<u64> {
+    let owner = name.strip_prefix(STAGING)?.split('-').next()?;
+    owner.parse().ok()
+}
+
+/// Whether an install, which a slow line can keep going for hours, still fills the folder.
+pub fn is_staging_in_use(name: &str) -> bool {
+    staging_owner(name).is_some_and(crate::ownership::is_pid_alive)
+}
+
 impl Staging {
     fn new(versions: &Path) -> Result<Self, ReleaseError> {
-        // One of a process that was killed. The process's id is in the name.
+        // One of a process that was killed.
         for entry in std::fs::read_dir(versions).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let owner = name
-                .strip_prefix(STAGING)
-                .and_then(|rest| rest.split('-').next());
-            let owner = owner.and_then(|pid| pid.parse::<u64>().ok());
-            if owner.is_some_and(|pid| !crate::ownership::is_pid_alive(pid)) {
+            if staging_owner(&name).is_some_and(|pid| !crate::ownership::is_pid_alive(pid)) {
                 let _ = std::fs::remove_dir_all(entry.path());
             }
         }
@@ -562,6 +587,10 @@ fn put_in_place(folder: &Path, place: &Path, version: &str) -> Result<(), Releas
     )
     .map_err(&step)?;
     std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755)).map_err(&step)?;
+    if is_complete(place, version) {
+        // Another process, such as `t3 update`, was faster, and it may run from there already.
+        return Ok(());
+    }
     if place.exists() {
         // Of an install that was cut short, since a finished one is used as it is.
         std::fs::remove_dir_all(place).map_err(&step)?;
@@ -617,8 +646,17 @@ struct Contents {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
 enum Preflight {
-    Ready { version: String },
-    Blocked { version: String, reason: String },
+    #[serde(rename_all = "camelCase")]
+    Ready {
+        version: String,
+        /// Read by `release.py`, which writes it into the manifest.
+        #[serde(default)]
+        database_migration: Option<i64>,
+    },
+    Blocked {
+        version: String,
+        reason: String,
+    },
 }
 
 /// `runStagedServicePreflight`: asks an unpacked version whether it starts here at all, which it
@@ -648,22 +686,33 @@ pub async fn preflight(
         Err(_) => return blocked("did not answer".into()),
     };
     match serde_json::from_slice(&output.stdout) {
-        Ok(Preflight::Ready { version: own }) if own == version => Ok(()),
+        Ok(Preflight::Ready { version: own, .. }) if own == version => Ok(()),
         Ok(Preflight::Blocked { reason, .. }) => Err(ReleaseError::Blocked(reason)),
         _ => blocked("is not the version it was packed as".into()),
+    }
+}
+
+/// The newest migration an unpacked version knows, as it says itself.
+pub fn known_migration(folder: &Path) -> Option<i64> {
+    let mut command = std::process::Command::new(folder.join("t3"));
+    let output = command.arg(PREFLIGHT).stdin(Stdio::null()).output().ok()?;
+    match serde_json::from_slice(&output.stdout).ok()? {
+        Preflight::Ready {
+            database_migration, ..
+        } => database_migration,
+        Preflight::Blocked { .. } => None,
     }
 }
 
 /// `t3 __service-preflight [database]`.
 pub fn print_preflight(database: Option<&Path>) {
     let version = crate::server_version().to_owned();
-    let checked = database.map_or(Ok(()), crate::persistence::Db::check);
-    let answer = match checked {
-        Ok(()) => Preflight::Ready { version },
-        Err(error) => Preflight::Blocked {
-            reason: format!("t3@{version} cannot run on this database: {error}"),
+    let answer = match database.and_then(|path| migrations::refusal(path, &version)) {
+        None => Preflight::Ready {
             version,
+            database_migration: Some(crate::persistence::MIGRATION_HEAD),
         },
+        Some(reason) => Preflight::Blocked { version, reason },
     };
     println!("{}", serde_json::to_string(&answer).unwrap_or_default());
 }

@@ -122,6 +122,7 @@ mod time;
 mod timeline;
 mod toast;
 mod ui;
+mod update_everything;
 mod usage;
 mod voice;
 mod welcome;

@@ -76,6 +76,9 @@ pub struct ConnectOptions {
     pub ping_timeout: Duration,
     /// Reconnect and resubscribe after socket loss.
     pub reconnect: bool,
+    /// Talks to a server of another protocol version too, which answers nothing but the calls that
+    /// update it.
+    pub any_protocol: bool,
     pub frame_tap: Option<FrameTap>,
 }
 
@@ -97,6 +100,7 @@ impl Default for ConnectOptions {
             ping_idle: Duration::from_secs(5),
             ping_timeout: Duration::from_secs(15),
             reconnect: true,
+            any_protocol: false,
             frame_tap: None,
         }
     }

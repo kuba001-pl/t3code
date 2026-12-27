@@ -60,6 +60,10 @@ uuid.workspace = true
 cpal = { version = "0.18.2", default-features = false, features = ["pulseaudio"] }
 accesskit = "0.25.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Tells when the computer wakes up; GPUI's file dialogs already bring this version.
+zbus = "5"
+
 [build-dependencies]
 flate2 = "1"
 serde_json.workspace = true

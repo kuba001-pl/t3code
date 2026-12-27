@@ -9,6 +9,7 @@ use nix::unistd::Pid;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::app_update::Track;
 use crate::i18n::t;
 
 #[derive(Clone, Debug)]
@@ -98,6 +99,7 @@ pub struct Settings {
     pub tailscale_port: u16,
     /// The address pairing links use, when the user chose one.
     pub endpoint: Option<String>,
+    pub update_track: Track,
 }
 
 impl Settings {
@@ -114,8 +116,24 @@ impl Settings {
                 .filter(|port| *port > 0)
                 .unwrap_or(443),
             endpoint: (document.get(ENDPOINT).and_then(Value::as_str)).map(str::to_owned),
+            update_track: update_track(document),
         }
     }
+}
+
+/// The saved track counts when the user picked it. Older versions wrote it down without that, and
+/// only a nightly one was a choice then.
+fn update_track(document: &Map<String, Value>) -> Track {
+    let saved = match document.get("updateChannel").and_then(Value::as_str) {
+        Some("latest") => Some(Track::Stable),
+        Some("nightly") => Some(Track::Nightly),
+        _ => None,
+    };
+    let is_chosen = match document.get("updateChannelConfiguredByUser") {
+        Some(chosen) => chosen.as_bool() == Some(true),
+        None => saved == Some(Track::Nightly),
+    };
+    saved.filter(|_| is_chosen).unwrap_or_else(Track::own)
 }
 
 /// `server-runtime.json`, as far as it says who has the home.
@@ -305,6 +323,7 @@ mod tests {
                 tailscale_serve: false,
                 tailscale_port: 8443,
                 endpoint: None,
+                update_track: Track::Stable,
             }
         );
         assert_eq!(home.settings_document()["wslOnly"], true);

@@ -45,6 +45,8 @@ pub struct Theme {
     pub sidebar_foreground: Hsla,
     pub sidebar_muted_foreground: Hsla,
     pub sidebar_row_hover: Hsla,
+    /// `--sidebar-control-surface`: round buttons and fields in the sidebar.
+    pub sidebar_control_surface: Hsla,
     /// `--sidebar-row-active`: the open thread's card.
     pub sidebar_row_active: Hsla,
     /// `--sidebar-row-selected`: the settings nav's current page.
@@ -253,6 +255,7 @@ impl Theme {
             sidebar_foreground: hex(0xf1_f3_f7),
             sidebar_muted_foreground: hex(0xa1_a1_a1),
             sidebar_row_hover: alpha(0xf1_f3_f7, 0.08),
+            sidebar_control_surface: alpha(0xff_ff_ff, 0.03),
             sidebar_row_active: alpha(0xf1_f3_f7, 0.11),
             sidebar_row_selected: alpha(0xff_ff_ff, 0.031),
             settings_nav: hex(0x11_11_11),
@@ -299,6 +302,7 @@ impl Theme {
             sidebar_foreground: hex(0x18_18_1b),
             sidebar_muted_foreground: hex(0x71_71_7b),
             sidebar_row_hover: hex(0xfc_fc_fc),
+            sidebar_control_surface: hex(0xf4_f4_f5),
             sidebar_row_active: hex(0xff_ff_ff),
             sidebar_row_selected: hex(0xff_ff_ff),
             settings_nav: hex(0xfa_fa_fa),
@@ -430,6 +434,7 @@ impl Theme {
             "sidebarMutedForeground",
         );
         set(&mut theme.sidebar_row_hover, "sidebarRowHover");
+        set(&mut theme.sidebar_control_surface, "sidebarControlSurface");
         set(&mut theme.sidebar_row_active, "sidebarRowActive");
         set(&mut theme.sidebar_row_selected, "sidebarRowSelected");
         set(&mut theme.ring, "focus");
