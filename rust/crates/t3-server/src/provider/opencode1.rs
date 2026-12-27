@@ -20,6 +20,7 @@ use super::opencode::{
     agent_feedback, command_of, host_cwd, instance, load_key, trim_message_text,
 };
 use super::opencode_adapter::{self as adapter, Ctx, DRIVER, native_ref};
+use super::opencode_runs::RunOutput;
 use super::opencode1_server::{self as server, CallError, Client, Connection};
 use super::opencode1_state::{
     self as state, Begin, Idle, Signal, State, Wake, permission_rules, question_answers, same_rules,
@@ -115,6 +116,8 @@ pub struct Session {
     own_thread_id: Mutex<Option<String>>,
     lease: Mutex<Option<super::mcp::McpLease>>,
     turns: AtomicU64,
+    /// When the session last ran a turn or OpenCode last reported something of it.
+    last_activity: Mutex<tokio::time::Instant>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
 }
 
@@ -172,6 +175,13 @@ impl Sessions {
         self.by_id.lock().await.keys().cloned().collect()
     }
 
+    /// `hasPendingBackgroundWork`; `None` when there is no such session.
+    pub async fn has_background_work(&self, provider_session_id: &str) -> Option<bool> {
+        let session = self.by_id.lock().await.get(provider_session_id).cloned()?;
+        let works = lock(&session.state).has_background_work();
+        Some(works)
+    }
+
     pub async fn is_live(&self, provider_session_id: &str) -> bool {
         self.by_id.lock().await.contains_key(provider_session_id)
     }
@@ -192,6 +202,7 @@ impl Sessions {
         if let Some(live) = self.get(id).await {
             return Ok((live, false));
         }
+        let _installed = providers.installations.hold(opening.instance_id()).await;
         let session = Session::open(providers, launch, opening, id)
             .await
             .map_err(|error| super::open_failure(DRIVER, id, error))?;
@@ -288,10 +299,13 @@ async fn follow(session: Weak<Session>, mut events: mpsc::UnboundedReceiver<Valu
 /// Stops a session no turn used since `generation`.
 fn schedule_idle_stop(session: &Arc<Session>) {
     let generation = session.turns.load(Ordering::SeqCst);
+    *lock(&session.last_activity) = tokio::time::Instant::now();
     let session = Arc::downgrade(session);
     tokio::spawn(async move {
+        let mut pin = super::idle::Pin::default();
+        let mut wait = super::IDLE_TIMEOUT;
         loop {
-            tokio::time::sleep(super::IDLE_TIMEOUT).await;
+            tokio::time::sleep(wait).await;
             let Some(session) = session.upgrade() else {
                 return;
             };
@@ -305,9 +319,17 @@ fn schedule_idle_stop(session: &Arc<Session>) {
             if !idle(&session) {
                 return;
             }
-            // Closing the session would kill background work, or a dev server its agent started.
-            if lock(&session.state).has_background_work()
-                || has_agent_server_for_threads(vec![session.thread_id.clone()]).await
+            let last_activity = *lock(&session.last_activity);
+            let quiet = last_activity.elapsed();
+            if quiet < super::IDLE_TIMEOUT {
+                wait = super::IDLE_TIMEOUT.saturating_sub(quiet);
+                continue;
+            }
+            wait = super::IDLE_TIMEOUT;
+            // Closing the session would kill a dev server its agent started.
+            let serves = has_agent_server_for_threads(vec![session.thread_id.clone()]).await;
+            if (serves || lock(&session.state).has_background_work())
+                && pin.holds(last_activity, serves)
             {
                 continue;
             }
@@ -420,6 +442,7 @@ impl Session {
             own_thread_id: Mutex::default(),
             lease: Mutex::default(),
             turns: AtomicU64::new(0),
+            last_activity: Mutex::new(tokio::time::Instant::now()),
             tasks: Mutex::default(),
         });
         session.keep(tokio::spawn(follow(session.me.clone(), events)));
@@ -488,9 +511,11 @@ impl Session {
             return;
         };
         let loose = lock(&self.state).flush(providers.engine());
-        if !loose.is_empty()
-            && let Err(error) = providers.engine().write(loose, Vec::new()).await
-        {
+        if loose.is_empty() {
+            return;
+        }
+        *lock(&self.last_activity) = tokio::time::Instant::now();
+        if let Err(error) = providers.engine().write(loose, Vec::new()).await {
             eprintln!("opencode: failed to record a session update: {error}");
         }
     }
@@ -866,6 +891,16 @@ impl Session {
             lock(&self.state).settle_launched(&session_id, Some("failed"));
             self.publish().await;
         }
+        // The release is the last word on the session, after what its turns said.
+        let said: Vec<_> = {
+            let state = lock(&self.state);
+            state
+                .runs
+                .values()
+                .filter_map(RunOutput::committed)
+                .collect()
+        };
+        futures_util::future::join_all(said).await;
         self.release().await;
     }
 
@@ -1931,9 +1966,22 @@ pub(super) async fn start_turn(
 
     // The adapter's own record carries no context usage; only the run start's write does.
     started.provider_thread["contextUsage"] = Value::Null;
-    let text = handoffs.prompt(&start.text);
+    // OpenCode goes on with the conversation it has when a prompt brings nothing.
+    let resumes = handoffs.resumes_natively(&start, true);
+    let text = if resumes {
+        String::new()
+    } else {
+        handoffs.prompt(&start.text)
+    };
     let begun = session
-        .begin_turn(&start, started.clone(), &session_id, own_thread_id, text)
+        .begin_turn(
+            &start,
+            started.clone(),
+            &session_id,
+            own_thread_id,
+            text,
+            resumes,
+        )
         .await;
     let (turn, prompt) = match begun {
         Ok(begun) => begun,
@@ -2013,6 +2061,7 @@ impl Session {
         session_id: &str,
         own_thread_id: Option<String>,
         text: String,
+        resumes: bool,
     ) -> Result<(u64, Option<Prompt>), String> {
         let providers = self.providers.upgrade().ok_or(STREAM_GONE)?;
         let ready = || {
@@ -2041,7 +2090,7 @@ impl Session {
         self.note_compaction_model(session_id, start.model()).await;
         let continuation = start.provider_continuation;
         let compaction = !continuation && text.trim() == "/compact" && start.attachments.is_empty();
-        let parts = if continuation || compaction {
+        let parts = if continuation || compaction || resumes {
             Vec::new()
         } else {
             let parts = prompt_parts(&providers, &text, &start.attachments);

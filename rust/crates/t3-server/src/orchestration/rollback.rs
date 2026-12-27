@@ -2,6 +2,8 @@
 //! conversation moves back to the checkpoint, the thread's folder and its repositories are restored
 //! to their snapshots when asked, and the later runs are marked rolled back.
 
+use std::collections::HashSet;
+
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 
@@ -296,7 +298,7 @@ pub fn is_restore_isolated(
          ORDER BY thread_id ASC",
         [thread_id],
     )?;
-    let mut checked = std::collections::HashSet::new();
+    let mut checked = HashSet::new();
     for other in &others {
         let other_id = str_field(other, "id").unwrap_or_default();
         let active: bool = connection.query_row(
@@ -946,32 +948,126 @@ pub fn events(
         );
     }
     for run in &prepared.runs_to_rollback {
-        let run_id = str_field(run, "id");
-        let run_instance = str_field(run, "providerInstanceId");
-        let root = prepared
-            .root_nodes
-            .iter()
-            .find(|node| str_field(node, "id") == str_field(run, "rootNodeId"));
-        let mut rolled_back = run.clone();
-        rolled_back["status"] = json!("rolled_back");
-        rolled_back["completedAt"] = json!(now);
-        events.push(
-            Event::new(thread_id, "run.updated", &now, rolled_back)
-                .run(run_id)
-                .node(root.and_then(|node| str_field(node, "id")))
-                .instance(run_instance),
-        );
-        if let Some(root) = root {
-            let mut node = root.clone();
-            node["status"] = json!("rolled_back");
-            node["completedAt"] = json!(now);
-            events.push(
-                Event::new(thread_id, "node.updated", &now, node)
-                    .run(run_id)
-                    .node(str_field(root, "id"))
-                    .instance(run_instance),
-            );
-        }
+        events.extend(rolled_back(thread_id, run, &prepared.root_nodes, &now));
     }
     events
+}
+
+/// A run taken back, and its root node.
+fn rolled_back(thread_id: &str, run: &Value, nodes: &[Value], now: &str) -> Vec<Event> {
+    let run_id = str_field(run, "id");
+    let instance = str_field(run, "providerInstanceId");
+    let root = nodes
+        .iter()
+        .find(|node| str_field(node, "id") == str_field(run, "rootNodeId"));
+    let mark = |row: &Value| {
+        let mut row = row.clone();
+        row["status"] = json!("rolled_back");
+        row["completedAt"] = json!(now);
+        row
+    };
+    let mut events = vec![
+        Event::new(thread_id, "run.updated", now, mark(run))
+            .run(run_id)
+            .node(root.and_then(|node| str_field(node, "id")))
+            .instance(instance),
+    ];
+    events.extend(root.map(|root| {
+        Event::new(thread_id, "node.updated", now, mark(root))
+            .run(run_id)
+            .node(str_field(root, "id"))
+            .instance(instance)
+    }));
+    events
+}
+
+/// `rollBackRewoundRuns`: the provider itself went back to an earlier turn, so the runs whose
+/// turns are no longer on its branch (`retained`) are taken back. `reporting` is the run that
+/// tells of it.
+pub fn native_rewind(
+    connection: &Connection,
+    provider_thread: &Value,
+    retained: &HashSet<String>,
+    reporting: &str,
+) -> rusqlite::Result<Vec<Event>> {
+    let thread_id = str_field(provider_thread, "appThreadId").unwrap_or_default();
+    let rows = |table: &str, order: &str| {
+        payloads(
+            connection,
+            &format!(
+                "SELECT payload_json FROM orchestration_v2_projection_{table}
+                 WHERE thread_id = ?1 ORDER BY {order}"
+            ),
+            [thread_id],
+        )
+    };
+    let attempts = rows("run_attempts", "rowid")?;
+    let turns = rows("provider_turns", "rowid")?;
+    let native_turn = |run: &Value| {
+        let attempt = attempts
+            .iter()
+            .find(|attempt| attempt["id"] == run["activeAttemptId"])?;
+        let turn = turns.iter().find(|turn| {
+            turn["id"] == attempt["providerTurnId"] || turn["runAttemptId"] == attempt["id"]
+        })?;
+        let native = &turn["nativeTurnRef"];
+        (native["strength"] == "strong")
+            .then(|| str_field(native, "nativeId").map(str::to_owned))
+            .flatten()
+    };
+    let settled: Vec<(Value, Option<String>)> = rows("runs", "ordinal")?
+        .into_iter()
+        .filter(|run| {
+            run["providerThreadId"] == provider_thread["id"]
+                && run["id"] != reporting
+                && matches!(
+                    str_field(run, "status"),
+                    Some("completed" | "interrupted" | "failed")
+                )
+        })
+        .map(|run| {
+            let native = native_turn(&run);
+            (run, native)
+        })
+        .collect();
+    let is_kept = |native: &Option<String>| native.as_ref().is_some_and(|id| retained.contains(id));
+    let last_kept = settled
+        .iter()
+        .filter(|(_, native)| is_kept(native))
+        .filter_map(|(run, _)| run["ordinal"].as_i64())
+        .max()
+        .unwrap_or(0);
+    let dropped: Vec<&Value> = settled
+        .iter()
+        .filter(|(run, native)| match native {
+            None => run["ordinal"].as_i64() > Some(last_kept),
+            Some(_) => !is_kept(native),
+        })
+        .map(|(run, _)| run)
+        .collect();
+    if dropped.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = now_iso();
+    let mut events = Vec::new();
+    for mut checkpoint in rows("checkpoints", "scope_id, ordinal_within_scope")? {
+        let is_dropped = checkpoint["status"] == "ready"
+            && dropped.iter().any(|run| run["id"] == checkpoint["runId"]);
+        if !is_dropped {
+            continue;
+        }
+        checkpoint["status"] = json!("stale");
+        let (run, node) = (checkpoint["runId"].clone(), checkpoint["nodeId"].clone());
+        events.push(
+            Event::new(thread_id, "checkpoint.captured", &now, checkpoint)
+                .run(run.as_str())
+                .node(node.as_str())
+                .instance(str_field(provider_thread, "providerInstanceId")),
+        );
+    }
+    let nodes = rows("nodes", "rowid")?;
+    for run in dropped {
+        events.extend(rolled_back(thread_id, run, &nodes, &now));
+    }
+    Ok(events)
 }

@@ -90,7 +90,7 @@ pub fn transcript_is_empty(config_dir: &Path, session_id: &str) -> bool {
     found
 }
 
-fn parse_lines(text: &str) -> Vec<Value> {
+pub(super) fn parse_lines(text: &str) -> Vec<Value> {
     text.lines()
         .filter(|line| !line.trim().is_empty())
         .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
@@ -164,7 +164,7 @@ fn index_of(entries: &[&Value], id: &str) -> Option<usize> {
 }
 
 /// `Hd` without compaction relinking: the conversation chain from its newest leaf to the root.
-fn conversation_chain<'a>(entries: &[&'a Value]) -> Vec<&'a Value> {
+pub(super) fn conversation_chain<'a>(entries: &[&'a Value]) -> Vec<&'a Value> {
     let mut by_uuid: HashMap<&str, &Value> = HashMap::new();
     let mut order: HashMap<&str, usize> = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {

@@ -76,6 +76,8 @@ pub struct LaunchOptions {
     pub sandbox: bool,
     /// The profile kept between launches; without one, a folder that goes with the browser.
     pub profile: Option<PathBuf>,
+    /// The name of a scope that keeps the browser out of the server's memory protection.
+    pub scope: Option<&'static str>,
 }
 
 /// A started browser process and the folders that belong to it.
@@ -140,19 +142,26 @@ impl Logs {
 }
 
 #[cfg(unix)]
-fn command(options: &LaunchOptions, args: &[OsString]) -> tokio::process::Command {
+async fn command(options: &LaunchOptions, args: &[OsString]) -> tokio::process::Command {
+    use crate::agent_scope::{Agent, as_it_is, wrap};
+    let executable = options.executable.to_string_lossy();
+    let launch = match options.scope {
+        Some(name) => wrap(&Agent::named(name), &executable, &[], &[]).await,
+        None => as_it_is(&executable, &[]),
+    };
     // Chromium reads commands on descriptor 3 and answers on 4; the shell moves the pipes there.
     let mut command = tokio::process::Command::new("/bin/sh");
     command
         .args(["-c", "exec \"$@\" 3<&0 4>&1 </dev/null >&2", "sh"])
-        .arg(&options.executable)
+        .arg(&launch.command)
+        .args(&launch.args)
         .args(args)
         .process_group(0);
     command
 }
 
 #[cfg(not(unix))]
-fn command(options: &LaunchOptions, args: &[OsString]) -> tokio::process::Command {
+async fn command(options: &LaunchOptions, args: &[OsString]) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(&options.executable);
     command.args(args);
     command
@@ -177,7 +186,7 @@ pub(super) async fn start(options: &LaunchOptions) -> Result<(Connection, Proces
     };
     let args = arguments(options, &profile);
     let logs = Logs::default();
-    let mut command = command(options, &args);
+    let mut command = command(options, &args).await;
     if let Some(env) = &options.env {
         command.env_clear().envs(env.iter().cloned());
     }

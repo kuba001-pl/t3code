@@ -587,7 +587,7 @@ fn decide_bare_launch(
     root: &str,
     settings: &Map<String, Value>,
 ) -> Result<Plan, Refusal> {
-    let _ = (connection, settings);
+    let _ = settings;
     let instance_id = launch.model_selection.instance_id.clone();
     let created_by = match launch.extra.get("createdBy").and_then(Value::as_str) {
         Some("agent") => "agent",
@@ -624,16 +624,73 @@ fn decide_bare_launch(
     }
     stamp_launch_origin(&mut thread, launch);
     thread["deletedAt"] = Value::Null;
-    Ok(Plan {
-        events: vec![
+    let mut events = vec![
+        Event::new(
+            thread_id,
+            "thread.created",
+            &now,
+            super::mutations::canonical_thread(thread),
+        )
+        .instance(Some(&instance_id)),
+    ];
+    if let Some(imported) = launch.extra.get("importedNativeThread") {
+        let driver = str_field(&imported["ref"], "driver").unwrap_or_default();
+        let native_id = str_field(&imported["ref"], "nativeId").unwrap_or_default();
+        let own_id = format!(
+            "provider-thread:provider:{driver}:provider-instance:{}:native-thread:{}",
+            ids::enc(&instance_id),
+            ids::enc(native_id)
+        );
+        // A deleted thread keeps the provider threads its runs refer to.
+        let is_retained = read_payload(
+            connection,
+            "orchestration_v2_projection_provider_threads",
+            "provider_thread_id",
+            &own_id,
+        )
+        .map_err(sql)?
+        .is_some();
+        let id = if is_retained {
+            format!(
+                "provider-thread:reimport:{}:{}",
+                ids::enc(thread_id),
+                ids::enc(&own_id)
+            )
+        } else {
+            own_id
+        };
+        let row = json!({
+            "id": id,
+            "driver": driver,
+            "providerInstanceId": instance_id,
+            "providerSessionId": null,
+            "appThreadId": thread_id,
+            "ownerNodeId": null,
+            "nativeThreadRef": imported["ref"],
+            "nativeConversationHeadRef": null,
+            "status": "not_loaded",
+            "firstRunOrdinal": null,
+            "lastRunOrdinal": null,
+            "handoffIds": [],
+            "forkedFrom": null,
+            "contextUsage": null,
+            "nativeMetadata": imported["metadata"],
+            "createdAt": now,
+            "updatedAt": now,
+        });
+        events.push(
             Event::new(
                 thread_id,
-                "thread.created",
+                "provider-thread.updated",
                 &now,
-                super::mutations::canonical_thread(thread),
+                canonical_provider_thread(row),
             )
+            .driver(Some(driver))
             .instance(Some(&instance_id)),
-        ],
+        );
+    }
+    Ok(Plan {
+        events,
         effects: Vec::new(),
     })
 }
@@ -1268,7 +1325,9 @@ pub(super) fn stamp_run(
         "createdBy": message_actor(command),
         "creationSource": creation_source,
         "senderThreadId": command.extra.get("senderThreadId"),
-        "notification": command.extra.get("notification"),
+        // A resume's notice is T3's own; the person who asked for it starts new work.
+        "notification": command.extra.get("notification")
+            .filter(|_| !command.extra.contains_key("manualContinuationOfRunId")),
         "delegatedCompletion": command.extra.get("delegatedCompletion"),
     });
     if let Some(started) = super::delivery::wake_work_started_at(
@@ -1570,6 +1629,8 @@ pub fn decide_message_dispatch(
             });
         }
     }
+    let resume = super::manual_resume::without_text(command);
+    let command = resume.as_ref().unwrap_or(command);
     let extra = |key: &str| command.extra.get(key).and_then(Value::as_str);
     if let Some(source) = extra("manualContinuationOfRunId") {
         super::limit_recovery::check_manual(
@@ -1658,6 +1719,10 @@ pub fn decide_message_dispatch(
             }
         };
     }
+    if let Some(target) = super::steer::ended_target(connection, command, &thread, settings)? {
+        // Refuses it, and says why.
+        return decide_steer(connection, command, &target, false, live_sessions, settings);
+    }
     // A steer whose run already ended still keeps its place in the queue.
     if let Some(source) = command
         .extra
@@ -1740,23 +1805,14 @@ pub fn decide_message_dispatch(
     let ordinal = next_run_ordinal(connection, thread_id)?;
     let now = crate::time::now_iso();
     let scope_id = ids::root_scope(thread_id);
-    let mut scope = read_payload(
-        connection,
-        "orchestration_v2_projection_checkpoint_scopes",
-        "scope_id",
-        &scope_id,
-    )
-    .map_err(sql)?;
-    if let Some(scope) = scope.as_mut() {
-        // The thread may have moved since the scope was stored.
-        scope["cwd"] = match str_field(&thread, "worktreePath") {
-            Some(worktree) => json!(worktree),
-            None => json!(project_root(
-                connection,
-                str_field(&thread, "projectId").unwrap_or_default(),
-            )?),
-        };
-    }
+    // Not a stored scope's folder: the thread may have moved since.
+    let cwd = match str_field(&thread, "worktreePath") {
+        Some(worktree) => worktree.to_owned(),
+        None => project_root(
+            connection,
+            str_field(&thread, "projectId").unwrap_or_default(),
+        )?,
+    };
     let mut fresh_detaches = (Vec::new(), Vec::new());
     if fresh {
         // `/clear`: a new native conversation on a new provider thread and session.
@@ -1789,10 +1845,11 @@ pub fn decide_message_dispatch(
             "createdAt": now,
             "updatedAt": now,
         });
-        if let Some(scope) = scope.as_mut() {
-            scope["providerThreadId"] = json!(provider_thread_id);
-        }
     } else {
+        if provider_thread["providerSessionId"].is_null() {
+            provider_thread["providerSessionId"] =
+                json!(ids::provider_session(&instance_id, thread_id));
+        }
         provider_thread["lastRunOrdinal"] = json!(ordinal);
         if provider_thread.get("pendingBackgroundTasks").is_none() {
             provider_thread["pendingBackgroundTasks"] = json!([]);
@@ -1830,6 +1887,39 @@ pub fn decide_message_dispatch(
             provider_thread["firstRunOrdinal"] = json!(ordinal);
         }
     }
+    let legacy = if fresh || merge.is_some() || !provider_thread["nativeThreadRef"].is_null() {
+        None
+    } else {
+        let records = super::handoff_turn::Records::load(connection, thread_id).map_err(sql)?;
+        let imported = super::handoff_turn::legacy_import_items(
+            connection,
+            &thread,
+            records.context_boundary(),
+        )
+        .map_err(sql)?;
+        let has_completed = records
+            .runs
+            .iter()
+            .any(|run| str_field(run, "status") == Some("completed"));
+        (!has_completed && !imported.is_empty()).then(|| {
+            super::handoff::prepare_legacy_import(
+                thread_id,
+                &ids::run(thread_id, ordinal),
+                &provider_thread_id,
+                &instance_id,
+                &imported,
+                &now,
+            )
+        })
+    };
+    if let Some(legacy) = &legacy {
+        let mut handoff_ids = provider_thread["handoffIds"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        handoff_ids.push(legacy["id"].clone());
+        provider_thread["handoffIds"] = json!(handoff_ids);
+    }
     let driver = str_field(&provider_thread, "driver").map(str::to_owned);
     let creation_source = enum_text(&command.creation_source).unwrap_or_else(|| "web".into());
     let start = RunStart {
@@ -1844,7 +1934,7 @@ pub fn decide_message_dispatch(
         creation_source: &creation_source,
         created_by: message_actor(command),
         status: "starting",
-        checkpoint_scope_id: scope.as_ref().map(|_| scope_id.as_str()),
+        checkpoint_scope_id: Some(&scope_id),
         now: &now,
         context: command.extra.get("context").filter(|c| c.is_object()),
     };
@@ -1870,11 +1960,21 @@ pub fn decide_message_dispatch(
     if let Some(merge) = &merge {
         events.extend(merge.events(thread_id, &run, &instance_id, &now));
     }
+    if let Some(legacy) = &legacy {
+        events.push(
+            Event::new(thread_id, "context-handoff.updated", &now, legacy.clone())
+                .run(Some(&run))
+                .instance(Some(&instance_id)),
+        );
+    }
     let mut run_events = start.events(None);
-    if let Some(merge) = &merge
+    if let Some(handoff) = merge
+        .as_ref()
+        .map(|merge| &merge.handoff)
+        .or(legacy.as_ref())
         && let Some(created) = run_events.iter_mut().find(|e| e.kind == "run.created")
     {
-        created.payload["contextHandoffId"] = merge.handoff["id"].clone();
+        created.payload["contextHandoffId"] = handoff["id"].clone();
     }
     if let Some(created) = run_events.iter_mut().find(|e| e.kind == "run.created") {
         stamp_run(connection, command, &creation_source, &mut created.payload)?;
@@ -1884,19 +1984,25 @@ pub fn decide_message_dispatch(
         created.payload = canonical_run(created.payload.take());
     }
     events.extend(run_events);
-    if let Some(scope) = scope.as_mut() {
-        // `prepareRootRunScope`: a rewind to the thread start may have moved to a new thread.
-        scope["providerThreadId"] = json!(provider_thread_id);
-        scope["runId"] = json!(run);
-        scope["nodeId"] = json!(node);
-        scope["createdAt"] = json!(now);
-        events.push(
-            Event::new(thread_id, "checkpoint-scope.created", &now, scope.clone())
-                .run(Some(&run))
-                .node(Some(&node))
-                .instance(Some(&instance_id)),
-        );
-    }
+    let scope = json!({
+        "id": scope_id,
+        "threadId": thread_id,
+        "runId": run,
+        "nodeId": node,
+        "parentScopeId": null,
+        "providerThreadId": provider_thread_id,
+        "kind": "root_run",
+        "ordinalWithinParent": 0,
+        "advancesAppRunCount": true,
+        "cwd": cwd,
+        "createdAt": now,
+    });
+    events.push(
+        Event::new(thread_id, "checkpoint-scope.created", &now, scope)
+            .run(Some(&run))
+            .node(Some(&node))
+            .instance(Some(&instance_id)),
+    );
     if let Some(merge) = &merge {
         events.push(
             super::fork_dispatch::HandoffItem {

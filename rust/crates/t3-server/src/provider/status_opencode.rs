@@ -13,7 +13,7 @@ use super::opencode_catalog;
 use super::opencode_server::{self, Conn, HttpError, Launch, location};
 use super::opencode_usage;
 use super::opencode1_server::{self, CallError, Client};
-use super::status::{PROBE_ENV, parse_version};
+use super::status::{PROBE_ENV, parse_version, probe_limit};
 use super::workspace_snapshots::{Found, Models, SCAN_TIMEOUT};
 
 /// `OPENCODE_2_CATALOG_SETTLE_TIMEOUT_MS`.
@@ -458,9 +458,13 @@ pub async fn binary_version(launch: &Launch) -> Result<String, String> {
         .env(PROBE_ENV.0, PROBE_ENV.1)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(VERSION_TIMEOUT, command.output())
+    let limit = probe_limit(&launch.env, "OPENCODE", VERSION_TIMEOUT);
+    let output = tokio::time::timeout(limit, command.output())
         .await
-        .map_err(|_| "OpenCode CLI version probe timed out after 10 seconds.".to_owned())?
+        .map_err(|_| {
+            let seconds = limit.as_millis() as f64 / 1000.0;
+            format!("OpenCode CLI version probe timed out after {seconds} seconds.")
+        })?
         .map_err(|error| {
             let reason = if error.kind() == std::io::ErrorKind::NotFound {
                 format!("spawn {} ENOENT", launch.binary)
@@ -715,11 +719,12 @@ pub(super) async fn scan(instance_id: &str, instance: &Value, cwd: &Path) -> Opt
             }),
         });
     }
+    let wait = probe_limit(&launch.env, "OPENCODE", LIST_TIMEOUT);
     let read =
         opencode1_server::with_client(instance_id, &launch, &folder, |client, _| async move {
             let limit = |path: &'static str| {
                 let client = &client;
-                async move { tokio::time::timeout(LIST_TIMEOUT, client.get(path)).await }
+                async move { tokio::time::timeout(wait, client.get(path)).await }
             };
             tokio::join!(
                 client.get("/skill"),
@@ -729,7 +734,7 @@ pub(super) async fn scan(instance_id: &str, instance: &Value, cwd: &Path) -> Opt
             )
         });
     let (skills, commands, providers, agents) =
-        tokio::time::timeout(SCAN_TIMEOUT, read).await.ok()?.ok()?;
+        tokio::time::timeout(wait * 2, read).await.ok()?.ok()?;
     let models = match (providers, agents) {
         (Ok(Ok(providers)), Ok(agents)) => {
             let models = models_v1(&providers, &agents.unwrap_or_default());

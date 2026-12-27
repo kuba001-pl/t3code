@@ -632,9 +632,16 @@ async fn compact_copy(
         scope.effort(model, options).as_deref(),
         &copy_id,
     );
-    let (client, inbound) =
-        StreamJsonClient::spawn(&launch.binary, &args, Path::new(&session.cwd), &launch.env)
-            .map_err(|error| unable(error.to_string()))?;
+    let _installed = providers.installations.hold(&source.instance_id).await;
+    let (client, inbound) = StreamJsonClient::open(
+        &launch.binary,
+        &args,
+        Path::new(&session.cwd),
+        &launch.env,
+        None,
+    )
+    .await
+    .map_err(|error| unable(error.to_string()))?;
     let (after, at_cut) =
         tokio::time::timeout(COMPACT_TIMEOUT, run_compact(&client, inbound, launch))
             .await

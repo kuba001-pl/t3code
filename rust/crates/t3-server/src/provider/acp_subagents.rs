@@ -1,9 +1,11 @@
 //! Subagents an ACP agent runs itself (fx, Kiro): each one gets a child thread with its task, what
 //! it says and the tools it uses (`emitSubagent` in provider-acp's adapter.ts).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
+use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -11,6 +13,7 @@ use sha2::{Digest, Sha256};
 use super::acp_adapter::AcpTurn;
 use super::acp_flavor::FlavorKind;
 use super::acp_tools::{self, Pace, ToolState};
+use super::antigravity;
 use super::codex_subagents::subagent_child_thread;
 use super::notification::Report;
 use crate::orchestration::delegation::subagent_thread_title;
@@ -35,6 +38,7 @@ pub struct SubagentUpdate {
 
 #[derive(Default)]
 struct ChildTool {
+    session: String,
     state: Option<ToolState>,
     pace: Pace,
     started_at: Option<String>,
@@ -42,32 +46,43 @@ struct ChildTool {
 }
 
 /// `ActiveAcpSubagent`.
-struct Subagent {
+pub(super) struct Subagent {
     /// The `subagent.updated` payload as last written.
-    task: Value,
-    child_thread_id: String,
-    child_root_node_id: String,
-    child_session_id: Option<String>,
+    pub(super) task: Value,
+    pub(super) child_thread_id: String,
+    pub(super) child_root_node_id: String,
+    pub(super) child_session_id: Option<String>,
     /// Text by native message id; the latest one is the child's reply so far.
-    messages: HashMap<String, String>,
-    latest_text: String,
-    unwritten: BTreeSet<String>,
+    pub(super) messages: HashMap<String, String>,
+    pub(super) latest_text: String,
+    unwritten: IndexSet<String>,
     ordinals: HashMap<String, i64>,
-    tools: HashMap<String, ChildTool>,
+    tools: IndexMap<String, ChildTool>,
+    /// Antigravity's own record of what the child does.
+    pub(super) follow: antigravity::Follow,
 }
 
 /// The turn's subagents.
 #[derive(Default)]
 pub struct Subagents {
-    by_task: HashMap<String, Subagent>,
-    by_session: HashMap<String, String>,
+    pub(super) by_task: IndexMap<String, Subagent>,
+    pub(super) by_session: HashMap<String, String>,
     /// What sessions said before the call that names them arrived.
     early: HashMap<String, Vec<Value>>,
+    /// The profile whose records tell what Antigravity's subagents do.
+    pub(super) profile: Option<PathBuf>,
+    /// Idle subagents of earlier turns, which may get new work (`idleOutlivingSubagents`).
+    pub(super) idle: IndexMap<String, Subagent>,
 }
 
 impl Subagents {
     pub fn is_empty(&self) -> bool {
         self.by_task.is_empty()
+    }
+
+    /// The turn's own and the idle ones it may take up again.
+    pub(super) fn all(&self) -> impl Iterator<Item = &Subagent> {
+        self.by_task.values().chain(self.idle.values())
     }
 
     fn known(&self, update: &SubagentUpdate) -> Option<String> {
@@ -79,8 +94,11 @@ impl Subagents {
     }
 }
 
-fn terminal(status: &str) -> bool {
-    matches!(status, "completed" | "failed" | "interrupted" | "cancelled")
+pub(super) fn terminal(status: &str) -> bool {
+    matches!(
+        status,
+        "completed" | "failed" | "interrupted" | "cancelled" | "idle"
+    )
 }
 
 /// `fxSubagentOutcome`: fx clips a tool result to 199 bytes, so a long reply arrives as cut JSON.
@@ -232,6 +250,71 @@ fn kiro_update(tool: &ToolState) -> Option<SubagentUpdate> {
     })
 }
 
+/// The task of Claude's `Agent` tool, once the agent has written all of it.
+struct ClaudeTask {
+    prompt: String,
+    title: Option<String>,
+    model: Option<String>,
+    is_background: bool,
+}
+
+fn claude_task(input: Option<&Value>) -> Option<ClaudeTask> {
+    let input = input?;
+    let text = |key: &str| match input.get(key) {
+        None => Some(None),
+        Some(value) => Some(Some(value.as_str()?.to_owned())),
+    };
+    Some(ClaudeTask {
+        prompt: text("prompt")??,
+        title: text("description")?,
+        model: text("model")?,
+        is_background: match input.get("run_in_background") {
+            None => false,
+            Some(value) => value.as_bool()?,
+        },
+    })
+}
+
+fn is_claude_agent(tool: &ToolState) -> bool {
+    matches!(
+        tool.data.get("name").and_then(Value::as_str),
+        Some("Agent" | "Task")
+    )
+}
+
+/// `isClaudeProvisionalSubagentTool`: the call whose task is still being written.
+pub(super) fn is_provisional(flavor: FlavorKind, tool: &ToolState) -> bool {
+    flavor == FlavorKind::Claude
+        && is_claude_agent(tool)
+        && !matches!(tool.status, Some("failed" | "completed"))
+        && claude_task(tool.data.get("rawInput")).is_none()
+}
+
+/// `extractClaudeSubagentUpdate`: a background task's call ends long before the task.
+fn claude_update(tool: &ToolState) -> Option<SubagentUpdate> {
+    if !is_claude_agent(tool) {
+        return None;
+    }
+    let task = claude_task(tool.data.get("rawInput"))?;
+    let is_async = tool
+        .data
+        .get("meta")
+        .is_some_and(|meta| meta["claudeCode"]["toolResponse"]["isAsync"] == true);
+    Some(SubagentUpdate {
+        task_id: tool.id.clone(),
+        child_session_id: None,
+        prompt: task.prompt,
+        title: task.title,
+        model: task.model,
+        status: match tool.status {
+            Some("failed") => "failed",
+            Some("completed") if !task.is_background && !is_async => "completed",
+            _ => "running",
+        },
+        result: None,
+    })
+}
+
 /// The subagent a tool call runs, for agents that have them.
 pub fn update_of(flavor: FlavorKind, tool: &ToolState) -> Option<SubagentUpdate> {
     match flavor {
@@ -239,6 +322,8 @@ pub fn update_of(flavor: FlavorKind, tool: &ToolState) -> Option<SubagentUpdate>
         FlavorKind::Kiro => kiro_update(tool),
         FlavorKind::Devin => super::acp_devin::subagent_update(tool),
         FlavorKind::Copilot => super::acp_copilot::subagent_update(tool),
+        FlavorKind::Antigravity => antigravity::subagent_update(tool),
+        FlavorKind::Claude => claude_update(tool),
         FlavorKind::Generic => None,
     }
 }
@@ -257,7 +342,10 @@ impl AcpTurn {
         if session == root_session {
             return self.on_update(update);
         }
-        if self.ctx.flavor == FlavorKind::Generic {
+        if matches!(
+            self.ctx.flavor,
+            FlavorKind::Generic | FlavorKind::Claude | FlavorKind::Antigravity
+        ) {
             return Vec::new();
         }
         let Some(task_id) = self.subagents.by_session.get(session).cloned() else {
@@ -305,7 +393,62 @@ impl AcpTurn {
         }
     }
 
-    fn child_event(&self, thread: &str, kind: &'static str, node: &str, payload: Value) -> Event {
+    /// What a session of its own says of a subagent's work (`projectNativeChildFrame`).
+    pub(super) fn on_native_child_update(
+        &mut self,
+        task_id: &str,
+        session: &str,
+        update: &Value,
+    ) -> Vec<Event> {
+        match update["sessionUpdate"].as_str() {
+            Some(kind @ ("tool_call" | "tool_call_update")) => {
+                let fallback = (kind == "tool_call").then_some("pending");
+                let Some(mut tool) = acp_tools::parse(update, fallback) else {
+                    return Vec::new();
+                };
+                if self.ctx.flavor == FlavorKind::Devin {
+                    super::acp_devin::normalize_tool(&mut tool);
+                }
+                self.child_tool(task_id, session, tool, None)
+            }
+            Some("tool_call_content_chunk") if update["content"]["type"] == "content" => {
+                let text = acp_tools::display_text(&update["content"]["content"]);
+                let (Some(text), Some(id)) = (
+                    text.filter(|text| !text.is_empty()),
+                    update["toolCallId"].as_str(),
+                ) else {
+                    return Vec::new();
+                };
+                let known = self.subagents.by_task.get(task_id).and_then(|subagent| {
+                    let key = subagent.tool_key(task_id, session, id);
+                    subagent.tools.get(&key)?.state.clone()
+                });
+                let new = || acp_tools::parse(&json!({"toolCallId": id}), None);
+                match known.or_else(new) {
+                    Some(tool) => {
+                        self.child_tool(task_id, session, tool.with_more_content(&text), None)
+                    }
+                    None => Vec::new(),
+                }
+            }
+            Some("agent_message") => {
+                let message = update["messageId"].as_str().unwrap_or("result");
+                match super::acp_updates::message_text(update) {
+                    Some(text) => self.replace_child_text(task_id, message, text),
+                    None => Vec::new(),
+                }
+            }
+            _ => self.on_child_update(task_id, session, update),
+        }
+    }
+
+    pub(super) fn child_event(
+        &self,
+        thread: &str,
+        kind: &'static str,
+        node: &str,
+        payload: Value,
+    ) -> Event {
         Event::new(thread, kind, &now_iso(), payload)
             .run(Some(&self.ctx.run_id))
             .node(Some(node))
@@ -322,7 +465,18 @@ impl AcpTurn {
         text: &str,
         ordinal: i64,
     ) -> Vec<Event> {
-        let now = now_iso();
+        self.child_message_at(subagent, native_id, role, text, ordinal, &now_iso())
+    }
+
+    pub(super) fn child_message_at(
+        &self,
+        subagent: &Subagent,
+        native_id: &str,
+        role: &str,
+        text: &str,
+        ordinal: i64,
+        now: &str,
+    ) -> Vec<Event> {
         let key = self.key(native_id);
         let message_id = ids::provider_message(&self.ctx.driver, &key);
         let user = role == "user";
@@ -400,11 +554,32 @@ impl AcpTurn {
         }
     }
 
+    fn replace_child_text(&mut self, task_id: &str, message: &str, text: String) -> Vec<Event> {
+        let native_id = format!("{task_id}:message:{message}");
+        let Some(subagent) = self.subagents.by_task.get_mut(task_id) else {
+            return Vec::new();
+        };
+        subagent.latest_text.clone_from(&text);
+        subagent.messages.insert(native_id.clone(), text);
+        self.write_child_text(task_id, &native_id)
+    }
+
+    /// The subagent begins anew: what it said and its result no longer count.
+    pub(super) fn restart_subagent(&mut self, task_id: &str) -> Vec<Event> {
+        let events = self.flush_child(task_id);
+        if let Some(subagent) = self.subagents.by_task.get_mut(task_id) {
+            subagent.task["result"] = Value::Null;
+            subagent.latest_text.clear();
+            subagent.messages.clear();
+        }
+        events
+    }
+
     fn write_child_text(&mut self, task_id: &str, native_id: &str) -> Vec<Event> {
         let Some(subagent) = self.subagents.by_task.get_mut(task_id) else {
             return Vec::new();
         };
-        subagent.unwritten.remove(native_id);
+        subagent.unwritten.shift_remove(native_id);
         let ordinal = subagent.ordinal_of(native_id);
         let Some(text) = subagent.messages.get(native_id).cloned() else {
             return Vec::new();
@@ -454,12 +629,9 @@ impl AcpTurn {
         let Some(subagent) = self.subagents.by_task.get_mut(task_id) else {
             return Vec::new();
         };
-        let key = if subagent.child_session_id.as_deref() == Some(session) {
-            format!("{task_id}:tool:{}", next.id)
-        } else {
-            format!("{task_id}:session:{session}:tool:{}", next.id)
-        };
+        let key = subagent.tool_key(task_id, session, &next.id);
         let tool = subagent.tools.entry(key.clone()).or_default();
+        session.clone_into(&mut tool.session);
         let merged = acp_tools::merge(tool.state.as_ref(), next);
         let mut status = forced.or_else(|| {
             (interrupted_turn && merged.status == Some("failed")).then_some("interrupted")
@@ -572,12 +744,22 @@ impl AcpTurn {
             .as_deref()
             .map(str::trim)
             .filter(|model| !model.is_empty());
-        if let (Some(model), Some(subagent)) = (model, self.subagents.by_task.get_mut(&task_id)) {
-            subagent.task["model"] = json!(model);
+        let ended = json!(terminal(update.status).then(|| now.clone()));
+        if let Some(subagent) = self.subagents.by_task.get_mut(&task_id) {
+            if let Some(model) = model {
+                subagent.task["model"] = json!(model);
+            }
+            subagent.task["status"] = json!(update.status);
+            if let Some(result) = &update.result {
+                subagent.task["result"] = json!(result);
+            }
+            subagent.task["completedAt"] = ended;
+            subagent.task["updatedAt"] = json!(now);
         }
         if let Some(session) = &update.child_session_id {
             events.extend(self.bind_child_session(&task_id, session, &now));
         }
+        events.extend(self.follow_status(&task_id, update.status));
         events.extend(self.flush_child(&task_id));
         let silent = self
             .subagents
@@ -599,11 +781,43 @@ impl AcpTurn {
             .result
             .or_else(|| subagent.task["result"].as_str().map(str::to_owned))
             .or_else(|| (!subagent.latest_text.is_empty()).then(|| subagent.latest_text.clone()));
-        subagent.task["status"] = json!(update.status);
         subagent.task["result"] = json!(result);
-        subagent.task["completedAt"] = json!(terminal(update.status).then(|| now.clone()));
         subagent.task["updatedAt"] = json!(now);
         events.extend(self.subagent_events(&task_id));
+        events
+    }
+
+    fn open_child_tools(&self, task_id: &str) -> Vec<(String, ToolState)> {
+        let tools = self
+            .subagents
+            .by_task
+            .get(task_id)
+            .map(|it| it.tools.values());
+        tools
+            .into_iter()
+            .flatten()
+            .filter_map(|tool| Some((tool.session.clone(), tool.state.clone()?)))
+            .filter(|(_, state)| !state.ended())
+            .collect()
+    }
+
+    /// `terminalizeSubagentTools`.
+    pub(super) fn end_child_tools(&mut self, task_id: &str) -> Vec<Event> {
+        let mut events = Vec::new();
+        for (session, mut tool) in self.open_child_tools(task_id) {
+            tool.status = Some("failed");
+            events.extend(self.child_tool(task_id, &session, tool, Some("interrupted")));
+        }
+        events
+    }
+
+    /// Writes the subagent's running tools again.
+    pub(super) fn repeat_child_tools(&mut self, task_id: &str) -> Vec<Event> {
+        let mut events = Vec::new();
+        for (session, tool) in self.open_child_tools(task_id) {
+            let status = tool.item_status(false);
+            events.extend(self.child_tool(task_id, &session, tool, Some(status)));
+        }
         events
     }
 
@@ -613,13 +827,6 @@ impl AcpTurn {
         let mut events = Vec::new();
         for task_id in tasks {
             let subagent = &self.subagents.by_task[&task_id];
-            let session = subagent.child_session_id.clone().unwrap_or_default();
-            let open: Vec<ToolState> = subagent
-                .tools
-                .values()
-                .filter_map(|tool| tool.state.clone())
-                .filter(|tool| !tool.ended())
-                .collect();
             let task = &subagent.task;
             let text = |key: &str| task[key].as_str().map(str::to_owned);
             let update = (task["status"] == "running").then(|| SubagentUpdate {
@@ -631,10 +838,7 @@ impl AcpTurn {
                 status,
                 result: text("result"),
             });
-            for mut tool in open {
-                tool.status = Some("failed");
-                events.extend(self.child_tool(&task_id, &session, tool, Some("interrupted")));
-            }
+            events.extend(self.end_child_tools(&task_id));
             if let Some(update) = update {
                 events.extend(self.emit_subagent(update, false));
             }
@@ -758,9 +962,10 @@ impl AcpTurn {
             child_session_id: None,
             messages: HashMap::new(),
             latest_text: String::new(),
-            unwritten: BTreeSet::new(),
+            unwritten: IndexSet::new(),
             ordinals: HashMap::new(),
-            tools: HashMap::new(),
+            tools: IndexMap::new(),
+            follow: antigravity::Follow::default(),
         };
         let mut events = vec![self.child_event(
             &child_thread_id,
@@ -937,8 +1142,20 @@ impl AcpTurn {
 }
 
 impl Subagent {
+    fn tool_key(&self, task_id: &str, session: &str, tool: &str) -> String {
+        if self.child_session_id.as_deref() == Some(session) {
+            format!("{task_id}:tool:{tool}")
+        } else {
+            format!("{task_id}:session:{session}:tool:{tool}")
+        }
+    }
+
+    pub(super) fn has_row(&self, native_id: &str) -> bool {
+        self.ordinals.contains_key(native_id)
+    }
+
     /// `resolveSubagentChildOrdinal`: the task is 100, what follows counts up.
-    fn ordinal_of(&mut self, native_id: &str) -> i64 {
+    pub(super) fn ordinal_of(&mut self, native_id: &str) -> i64 {
         let next = 101 + i64::try_from(self.ordinals.len()).unwrap_or(i64::MAX - 101);
         *self.ordinals.entry(native_id.to_owned()).or_insert(next)
     }

@@ -17,6 +17,12 @@ pub const QUIET: Duration = Duration::from_secs(3);
 /// Ends the kept messages a run was given.
 pub const REPLAYED: &str = "_t3/wake/replayed";
 
+/// `ACP_OPEN_REPLY_QUIET_LIMIT`.
+const OPEN_REPLY_QUIET: Duration = Duration::from_mins(2);
+
+/// What the registry flavor calls Antigravity's own CLI set up as a local ACP agent.
+pub const AGY: &str = "agy";
+
 /// How T3 knows that such work is over.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EndOfWork {
@@ -26,11 +32,18 @@ pub enum EndOfWork {
     Foreground,
     /// Nothing says so; the agent is quiet for a while (Hermes).
     Quiet,
+    /// Quiet too, but each reply ends with a `usage_update` (`replyEndsWithUsageUpdate`): the agy
+    /// CLI as a plain ACP agent.
+    Reply,
+    /// Antigravity's turn decides itself when it is over.
+    Settled,
 }
 
 impl EndOfWork {
     pub fn of(flavor: &Flavor, initialize: &Value) -> Option<Self> {
-        if !flavor.kind.is_registry() {
+        if flavor.kind == super::acp_flavor::FlavorKind::Antigravity {
+            Some(Self::Settled)
+        } else if !flavor.kind.is_registry() {
             None
         } else if initialize["protocolVersion"] == 2 {
             Some(Self::State)
@@ -38,10 +51,40 @@ impl EndOfWork {
             Some(Self::Foreground)
         } else if initialize["agentInfo"]["name"] == "hermes-agent" {
             Some(Self::Quiet)
+        } else if flavor.agent == AGY {
+            Some(Self::Reply)
         } else {
             None
         }
     }
+
+    /// Whether only silence ends the work.
+    pub fn is_quiet(self) -> bool {
+        matches!(self, Self::Quiet | Self::Reply)
+    }
+
+    /// How long the agent must be silent after `reply_open` or its end.
+    pub fn silence(self, reply_open: bool) -> Duration {
+        if self == Self::Reply && reply_open {
+            OPEN_REPLY_QUIET
+        } else {
+            QUIET
+        }
+    }
+}
+
+/// Whether a reply is still open after `message`, `None` when it says nothing about that.
+pub fn reply_open(root: &str, message: &Inbound) -> Option<bool> {
+    let Inbound::Notification { method, params } = message else {
+        return None;
+    };
+    if method != "session/update" || str_field(params, "sessionId") != Some(root) {
+        return None;
+    }
+    if params["update"]["sessionUpdate"] == "usage_update" {
+        return Some(false);
+    }
+    has_output(&params["update"]).then_some(true)
 }
 
 #[derive(Default)]
@@ -120,9 +163,35 @@ impl Wake {
         }
     }
 
+    /// A reply can end before the run it calls for starts; its end is given to that run with it.
+    pub fn keep_end_of_reply(&mut self, root: &str, message: &Inbound) {
+        if let Inbound::Notification { method, params } = message
+            && method == "session/update"
+            && str_field(params, "sessionId") == Some(root)
+            && params["update"]["sessionUpdate"] == "usage_update"
+            && !self.buffer.is_empty()
+        {
+            self.buffer.push(Inbound::Notification {
+                method: method.clone(),
+                params: params.clone(),
+            });
+        }
+    }
+
+    /// Whether what is kept is worth a run by itself.
+    pub fn calls_for_run(&self) -> bool {
+        self.buffer.iter().any(|message| match message {
+            Inbound::Notification { params, .. } => calls_for_run(&params["update"]),
+            _ => false,
+        })
+    }
+
     /// Whether a question asked while no run is open gets a run of its own.
     pub fn takes_requests(&self) -> bool {
-        self.ends == Some(EndOfWork::State) && !self.stopped
+        matches!(
+            self.ends,
+            Some(EndOfWork::State | EndOfWork::Settled | EndOfWork::Reply)
+        ) && !self.stopped
     }
 
     /// Whether the agent has work that its process must stay up for.
@@ -183,7 +252,7 @@ fn is_chatter(update: &Value) -> bool {
 }
 
 /// `acpPostSettleContinuationOfferEvidence`: a reply or a tool that ended.
-fn calls_for_run(update: &Value) -> bool {
+pub(super) fn calls_for_run(update: &Value) -> bool {
     match str_field(update, "sessionUpdate") {
         Some("agent_message_chunk") => true,
         Some("tool_call" | "tool_call_update") => {

@@ -92,7 +92,7 @@ impl CodexCliAuth {
     async fn open(&self, operation: &str) -> Result<Client, SetupError> {
         let spawned = self
             .launch
-            .spawn(&self.server_cwd, "codex app-server")
+            .spawn(&self.server_cwd, "codex app-server", None)
             .await;
         let (client, inbound) = spawned.map_err(|error| match error {
             AcpError::Spawn(_) => SetupError::new(

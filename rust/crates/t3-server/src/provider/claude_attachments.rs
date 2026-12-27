@@ -23,6 +23,17 @@ pub struct UserContent {
     pub pages: i64,
 }
 
+impl UserContent {
+    /// Text of T3's own, which takes nothing from the budget.
+    pub fn text(text: &str) -> Self {
+        Self {
+            content: json!([{"type": "text", "text": text}]),
+            bytes: 0,
+            pages: 0,
+        }
+    }
+}
+
 fn byte_len(value: &Value) -> i64 {
     serde_json::to_string(value).map_or(0, |text| text.len() as i64)
 }

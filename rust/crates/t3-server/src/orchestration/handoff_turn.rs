@@ -135,12 +135,72 @@ impl Records {
     }
 
     /// Attempts whose provider turn reached the provider (`isDeliveredProviderTurn`).
-    fn accepted_attempt_ids(&self) -> HashSet<&str> {
+    pub fn accepted_attempt_ids(&self) -> HashSet<&str> {
         self.provider_turns
             .iter()
             .filter(|turn| turn["promptDropped"] != json!(true))
             .filter_map(|turn| str_field(turn, "runAttemptId"))
             .collect()
+    }
+
+    /// Whether a prompt reached the native conversation `native` before (`nativeThreadHasTurns`).
+    /// Attempts from before native ids were recorded count while no newer one was accepted.
+    pub fn has_native_turns(&self, provider_thread: &Value, native: &str) -> bool {
+        let accepted_ids = self.accepted_attempt_ids();
+        let accepted: Vec<Option<&str>> = self
+            .attempts
+            .iter()
+            .filter(|attempt| {
+                attempt["providerThreadId"] == provider_thread["id"]
+                    && str_field(attempt, "id").is_some_and(|id| accepted_ids.contains(id))
+            })
+            .map(|attempt| str_field(attempt, "nativeThreadId"))
+            .collect();
+        accepted.contains(&Some(native))
+            || (!accepted.is_empty()
+                && accepted.iter().all(Option::is_none)
+                && native_id(provider_thread) == Some(native))
+    }
+
+    /// The runs and provider turns of the stops before `ordinal` whose request the provider may not
+    /// have kept, the latest first. Each counts only if the provider dropped the one after it, since
+    /// a session carries a stopped request into its next turn.
+    pub fn cut_turns(&self, ordinal: i64, provider_thread: &Value) -> Vec<(&Value, &Value)> {
+        std::iter::successors(self.cut_turn(ordinal, provider_thread), |(run, _)| {
+            self.cut_turn(run["ordinal"].as_i64()?, provider_thread)
+        })
+        .collect()
+    }
+
+    /// `unsettledStoppedProviderTurn`: the latest stop before `ordinal` when no adapter said
+    /// whether the provider kept its request.
+    fn cut_turn(&self, ordinal: i64, provider_thread: &Value) -> Option<(&Value, &Value)> {
+        let stopped = |record: &Value| {
+            matches!(
+                str_field(record, "status"),
+                Some("cancelled" | "interrupted")
+            )
+        };
+        let earlier = self.runs.iter().rev().filter(|run| {
+            run["ordinal"].as_i64() < Some(ordinal)
+                && run["providerThreadId"] == provider_thread["id"]
+                && !run["startedAt"].is_null()
+        });
+        let (run, turn) = earlier
+            .filter(|run| !run["activeAttemptId"].is_null())
+            .find_map(|run| {
+                let turn = self.provider_turns.iter().rev().find(|turn| {
+                    turn["runAttemptId"] == run["activeAttemptId"]
+                        && turn["providerThreadId"] == provider_thread["id"]
+                })?;
+                (turn["promptDropped"] != json!(true)).then_some((run, turn))
+            })?;
+        let native = &provider_thread["nativeThreadRef"]["nativeId"];
+        let elsewhere = turn
+            .get("nativeThreadRef")
+            .is_some_and(|thread| thread["nativeId"] != *native);
+        let known = turn["nativeTurnRef"]["nativeId"].is_string();
+        (stopped(run) && stopped(turn) && known && !elsewhere).then_some((run, turn))
     }
 
     /// Why the run must leave its native session for a fresh one, though a resume would succeed:
@@ -427,6 +487,25 @@ pub fn switch_history(
          WHERE thread_id = ?1 AND run_id IN (SELECT value FROM json_each(?2))
          ORDER BY +ordinal ASC, turn_item_id ASC",
         params![thread_id, json!(run_ids).to_string()],
+    )
+}
+
+/// The rows an imported thread had before its first run, while no `/clear` cut them off
+/// (`legacyImportItems`).
+pub fn legacy_import_items(
+    connection: &Connection,
+    thread: &Value,
+    context_boundary: i64,
+) -> rusqlite::Result<Vec<Value>> {
+    if str_field(thread, "historyOrigin") != Some("v1_import") || context_boundary != 0 {
+        return Ok(Vec::new());
+    }
+    payloads(
+        connection,
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items
+         WHERE thread_id = ?1 AND run_id IS NULL
+         ORDER BY +ordinal ASC, turn_item_id ASC",
+        [str_field(thread, "id").unwrap_or_default()],
     )
 }
 

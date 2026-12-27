@@ -25,6 +25,7 @@ use super::{
     Event, ProviderError, Providers, canonical_session, failed, instance_entry, lock,
     session_events,
 };
+use crate::agent_scope::Agent;
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::mcp::client_input::ApprovalRequests;
 use crate::mcp::sessions::McpProviderSessionConfig;
@@ -1060,6 +1061,24 @@ impl Sessions {
         }
     }
 
+    /// The shared app-server stops, with every thread it serves.
+    pub async fn release(&self, provider_session_id: &str) -> bool {
+        let Some(session) = self.find(provider_session_id).await else {
+            return false;
+        };
+        let instance_id = {
+            let sessions = self.by_instance.lock().await;
+            sessions
+                .iter()
+                .find(|(_, live)| Arc::ptr_eq(live, &session))
+                .map(|(id, _)| id.clone())
+        };
+        match instance_id {
+            Some(id) => !self.release_instance(&id).await.is_empty(),
+            None => false,
+        }
+    }
+
     /// `closeInstance`: the instance's shared app-server stops; its id, for the release records.
     pub async fn release_instance(&self, instance_id: &str) -> Vec<String> {
         let Some(session) = self.by_instance.lock().await.remove(instance_id) else {
@@ -1134,10 +1153,16 @@ impl Sessions {
 
 pub(crate) async fn open_session(
     providers: &Arc<Providers>,
+    thread_id: &str,
     instance_id: &str,
     cwd: &str,
     model: &str,
 ) -> Result<Arc<CodexSession>, ProviderError> {
+    let is_open = (providers.codex.by_instance.lock().await).contains_key(instance_id);
+    let _installed = match is_open {
+        true => None,
+        false => Some(providers.installations.hold(instance_id).await),
+    };
     let mut sessions = providers.codex.by_instance.lock().await;
     if let Some(session) = sessions.get(instance_id) {
         *lock(&session.last_activity) = tokio::time::Instant::now();
@@ -1151,10 +1176,17 @@ pub(crate) async fn open_session(
         entry = runtime.entry;
         lease = Some(runtime.lease);
     }
+    let agent = Agent {
+        thread_id: Some(thread_id),
+        shared: true,
+        ..Agent::named("codex")
+    };
     let launch = super::codex_launch::launch(&entry);
     let zone = super::codex_failure::time_zone(&launch.env);
     let server_cwd = providers.engine().config.cwd.clone();
-    let (client, mut inbound) = launch.spawn(&server_cwd, "codex app-server").await?;
+    let (client, mut inbound) = launch
+        .spawn(&server_cwd, "codex app-server", Some(agent))
+        .await?;
     let initialized = tokio::time::timeout(
         Duration::from_secs(120),
         client.request("initialize", initialize_params(true)),
@@ -1426,10 +1458,12 @@ pub(crate) async fn open_session(
 
 /// Why the app-server's connection closed, as its runs and session show it.
 pub(super) async fn exit_message(client: &AcpClient) -> String {
-    format!(
-        "The provider event stream closed unexpectedly: the {}",
-        client.exit_reason().await
-    )
+    let reason = client.exit_reason().await;
+    // Codex's client reads no exit code when a signal ended the app-server.
+    if client.exit_status().contains("after signal") {
+        return super::failure::STREAM_CLOSED.to_owned();
+    }
+    format!("The provider event stream closed unexpectedly: the {reason}")
 }
 
 /// The base `thread/start`/`thread/resume` config (`codexThreadRuntimeParams`).
@@ -2457,6 +2491,7 @@ async fn release_when_idle(
 ) {
     let thread_id = &started.thread_id;
     let mut unloaded = false;
+    let mut pin = super::idle::Pin::default();
     tokio::time::sleep(super::IDLE_TIMEOUT).await;
     loop {
         if !unloaded && lock(&session.thread_turns).get(thread_id).copied() != generation {
@@ -2483,7 +2518,8 @@ async fn release_when_idle(
         if !lock(&session.turns).is_empty() {
             return;
         }
-        let quiet = lock(&session.last_activity).elapsed();
+        let last_activity = *lock(&session.last_activity);
+        let quiet = last_activity.elapsed();
         if quiet < super::IDLE_TIMEOUT {
             tokio::time::sleep(super::IDLE_TIMEOUT.saturating_sub(quiet)).await;
             continue;
@@ -2494,7 +2530,9 @@ async fn release_when_idle(
             awaited |= child_archive(providers.engine(), thread).await
                 == Some(ChildArchive::AwaitingDelivery);
         }
-        if awaited || session.has_pending_work(None) || has_agent_server_for_threads(bound).await {
+        let is_working =
+            session.has_pending_work(None) || has_agent_server_for_threads(bound).await;
+        if (is_working || awaited) && pin.holds(last_activity, is_working) {
             tokio::time::sleep(super::IDLE_TIMEOUT).await;
             continue;
         }

@@ -575,6 +575,19 @@ pub(crate) fn first_child_run(
         .get("workspaceStrategy")
         .filter(|s| !s.is_null())
         .cloned();
+    let imported = super::handoff_turn::legacy_import_items(connection, child, 0)
+        .map_err(|error| Refusal(error.to_string()))?;
+    let legacy = (!imported.is_empty()).then(|| {
+        super::handoff::prepare_legacy_import(
+            child_id,
+            &run_id,
+            &provider_thread_id,
+            first.instance,
+            &imported,
+            &now,
+        )
+    });
+    let handoff_id = legacy.as_ref().map(|legacy| legacy["id"].clone());
     events.push(
         Event::new(
             child_id,
@@ -592,7 +605,7 @@ pub(crate) fn first_child_run(
                 "status": "not_loaded",
                 "firstRunOrdinal": 1,
                 "lastRunOrdinal": 1,
-                "handoffIds": [],
+                "handoffIds": handoff_id.iter().collect::<Vec<_>>(),
                 "forkedFrom": null,
                 "createdAt": now,
                 "updatedAt": now,
@@ -601,6 +614,13 @@ pub(crate) fn first_child_run(
         .driver(Some(first.driver))
         .instance(Some(first.instance)),
     );
+    if let Some(legacy) = legacy {
+        events.push(
+            Event::new(child_id, "context-handoff.updated", &now, legacy)
+                .run(Some(&run_id))
+                .instance(Some(first.instance)),
+        );
+    }
     let scope_id = ids::root_scope(child_id);
     let tag = |event: Event| {
         event
@@ -624,7 +644,7 @@ pub(crate) fn first_child_run(
         "startedAt": null,
         "completedAt": null,
         "checkpointId": null,
-        "contextHandoffId": null,
+        "contextHandoffId": handoff_id,
     });
     if let Some(strategy) = &strategy {
         run["workspacePreparation"] = strategy.clone();

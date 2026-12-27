@@ -625,7 +625,7 @@ impl CodexSession {
         &self,
         native: &str,
         run_id: &str,
-        continuation: bool,
+        restarted: bool,
     ) -> Result<(bool, Vec<Event>), String> {
         let (loaded, owns, gave_up) = self.goals.with(native, |goal| {
             let load = goal.restart.as_ref();
@@ -635,7 +635,7 @@ impl CodexSession {
                 load.is_some_and(|load| load.ended && load.loaded),
             )
         });
-        if gave_up || (!continuation && !owns) {
+        if gave_up || (!restarted && !owns) {
             if !loaded {
                 return Ok((false, Vec::new()));
             }

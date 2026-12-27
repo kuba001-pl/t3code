@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::child::{GroupChild, next_line};
 use super::lock;
+use crate::agent_scope::{self, Agent};
 
 pub(super) const IDLE_TTL: Duration = Duration::from_secs(30);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -37,7 +38,7 @@ pub struct Conn {
     /// The owned process's exit code once it exits; a configured server never does.
     pub exited: watch::Receiver<Option<i32>>,
     /// `T3CODE_OPENCODE_PROBE_TIMEOUT_MS`.
-    longer_probes: Option<Duration>,
+    longer_probes: Option<String>,
 }
 
 /// An HTTP failure: the status (0 when the server was not reached) and the decoded body.
@@ -108,17 +109,13 @@ impl Conn {
             }),
             http,
             exited: watch::channel(None).1,
-            longer_probes: launch
-                .env_value("T3CODE_OPENCODE_PROBE_TIMEOUT_MS")
-                .and_then(|value| value.trim().parse().ok())
-                .filter(|millis| *millis <= 2_147_483_647)
-                .map(Duration::from_millis),
+            longer_probes: launch.env_value("T3CODE_OPENCODE_PROBE_TIMEOUT_MS"),
         })
     }
 
     /// `resolveProviderProbeTimeoutMs`: a setting for slow machines only extends a deadline.
     pub(super) fn probe_timeout(&self, default: Duration) -> Duration {
-        self.longer_probes.map_or(default, |own| own.max(default))
+        super::status::probe_timeout(default, self.longer_probes.as_deref())
     }
 
     fn endpoint(&self, path: &str, query: &[(&str, &str)]) -> String {
@@ -436,13 +433,19 @@ async fn start_attempt(launch: &Launch, env: &[(&str, &str)]) -> Result<Process,
     let config = launch
         .env_value("OPENCODE_CONFIG_CONTENT")
         .unwrap_or_else(|| "{}".to_owned());
-    let mut command = Command::new(&launch.binary);
+    let args = [
+        "serve".to_owned(),
+        "--hostname=127.0.0.1".to_owned(),
+        format!("--port={port}"),
+    ];
+    let agent = Agent {
+        shared: true,
+        ..Agent::named("opencode")
+    };
+    let scoped = agent_scope::wrap(&agent, &launch.binary, &args, &launch.env).await;
+    let mut command = Command::new(&scoped.command);
     command
-        .args([
-            "serve".to_owned(),
-            "--hostname=127.0.0.1".to_owned(),
-            format!("--port={port}"),
-        ])
+        .args(&scoped.args)
         .current_dir(&launch.cwd)
         .envs(launch.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .env("OPENCODE_CONFIG_CONTENT", config)
@@ -450,7 +453,7 @@ async fn start_attempt(launch: &Launch, env: &[(&str, &str)]) -> Result<Process,
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = GroupChild::spawn(&mut command)
+    let mut child = GroupChild::spawn_in(&mut command, scoped.unit)
         .map_err(|error| plain(format!("Failed to spawn OpenCode server process: {error}")))?;
     let stdout = Arc::new(Mutex::new(Some(String::new())));
     let stderr = Arc::new(Mutex::new(Some(String::new())));
@@ -464,7 +467,8 @@ async fn start_attempt(launch: &Launch, env: &[(&str, &str)]) -> Result<Process,
         ),
         read_output(child.inner().stderr.take(), stderr.clone(), None),
     ];
-    let started = tokio::time::timeout(STARTUP_TIMEOUT, async {
+    let limit = super::status::probe_limit(&launch.env, "OPENCODE", STARTUP_TIMEOUT);
+    let started = tokio::time::timeout(limit, async {
         tokio::select! {
             biased;
             url = url_rx.recv() => Ok(url.unwrap_or_default()),
@@ -500,7 +504,7 @@ async fn start_attempt(launch: &Launch, env: &[(&str, &str)]) -> Result<Process,
             child.stop(true, TERMINATE_GRACE).await;
             return Err(plain(format!(
                 "Timed out waiting for OpenCode server start after {}ms.",
-                STARTUP_TIMEOUT.as_millis()
+                limit.as_millis()
             )));
         }
     };

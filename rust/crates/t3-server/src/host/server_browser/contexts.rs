@@ -164,6 +164,7 @@ impl Contexts {
             env: None,
             sandbox: !sandbox_disabled(),
             profile,
+            scope: Some("preview-browser"),
         })
     }
 

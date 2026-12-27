@@ -53,7 +53,7 @@ pub(crate) struct InstallError {
     pub detail: String,
 }
 
-fn failed(operation: &'static str, detail: impl Into<String>) -> InstallError {
+pub(super) fn failed(operation: &'static str, detail: impl Into<String>) -> InstallError {
     InstallError {
         operation,
         detail: detail.into(),
@@ -241,7 +241,11 @@ fn read_record(path: &Path) -> Result<Value, InstallError> {
 }
 
 /// `wrapFailure`: an unforeseen failure in the words of the step it stopped.
-fn or_failed(error: InstallError, operation: &'static str, detail: &str) -> InstallError {
+pub(super) fn or_failed(
+    error: InstallError,
+    operation: &'static str,
+    detail: &str,
+) -> InstallError {
     if error.operation.is_empty() {
         failed(operation, detail)
     } else {
@@ -249,11 +253,11 @@ fn or_failed(error: InstallError, operation: &'static str, detail: &str) -> Inst
     }
 }
 
-fn unforeseen<E>(_: E) -> InstallError {
+pub(super) fn unforeseen<E>(_: E) -> InstallError {
     failed("", String::new())
 }
 
-fn is_executable(info: &std::fs::Metadata) -> bool {
+pub(super) fn is_executable(info: &std::fs::Metadata) -> bool {
     info.is_file() && info.len() > 0 && info.permissions().mode() & 0o111 != 0
 }
 
@@ -344,7 +348,7 @@ fn from_directory(
 
 /// `isLauncherExecutable`: a script or a version manager's shim, whose own file does not show
 /// which Codex it runs.
-fn is_launcher(real: &Path) -> bool {
+pub(super) fn is_launcher(real: &Path) -> bool {
     use std::io::Read;
     let shim = real.file_name().and_then(|name| name.to_str());
     if shim.is_some_and(|name| {
@@ -372,7 +376,7 @@ fn npm_version(path: &Path, real: &Path) -> Option<String> {
 }
 
 /// `localBinaryFingerprint`.
-fn fingerprint(real: &Path, info: &std::fs::Metadata, extra: Option<&str>) -> String {
+pub(super) fn fingerprint(real: &Path, info: &std::fs::Metadata, extra: Option<&str>) -> String {
     let mtime = info.mtime() * 1000 + (info.mtime_nsec() + 500_000) / 1_000_000;
     let (size, ino) = (info.size(), info.ino());
     format!(

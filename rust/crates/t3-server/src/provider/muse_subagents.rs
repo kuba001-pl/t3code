@@ -37,9 +37,9 @@ pub struct Shared {
     /// `finishedBackground`: what ended while no turn of its own ran, for the next wake.
     finished: Vec<Report>,
     /// A turn Muse started by itself, held for its continuation run.
-    pub wake: Option<Wake>,
+    wake: Option<Wake>,
     /// The continuation run to ask for.
-    pub offer: Option<Value>,
+    pub offer: Option<super::continuations::Offer>,
     /// Requests T3 answers for the user (full access).
     pub auto_approve: Vec<String>,
     /// The run that records the provider thread while another turn's child publishes.
@@ -65,6 +65,7 @@ struct Child {
 pub struct Wake {
     pub native_id: String,
     pub events: Vec<(String, Value)>,
+    held: super::continuations::Held,
 }
 
 impl Shared {
@@ -77,7 +78,20 @@ impl Shared {
 
     /// `hasPendingBackgroundWork`.
     pub fn busy(&self) -> bool {
-        !self.observed.is_empty() || self.wake.is_some()
+        !self.observed.is_empty() || self.wake().is_some()
+    }
+
+    /// The wake a continuation run was asked for, unless none can start.
+    pub fn wake(&self) -> Option<&Wake> {
+        self.wake.as_ref().filter(|wake| !wake.held.is_refused())
+    }
+
+    pub fn wake_mut(&mut self) -> Option<&mut Wake> {
+        self.wake.as_mut().filter(|wake| !wake.held.is_refused())
+    }
+
+    pub fn take_wake(&mut self) -> Option<Wake> {
+        self.wake.take().filter(|wake| !wake.held.is_refused())
     }
 
     /// Whether the last run still records what its background work reports.
@@ -314,21 +328,23 @@ impl MuseTurn {
     /// `turn/started` for a turn T3 did not start, while none runs: its events are held for the
     /// continuation run this asks for.
     pub fn hold_wake(&mut self, native_id: &str) {
-        self.shared.wake = Some(Wake {
-            native_id: native_id.to_owned(),
-            events: Vec::new(),
-        });
         let notification = background_work_notification(&std::mem::take(&mut self.shared.finished))
             .unwrap_or_else(|| {
                 json!({"source": {"kind": "background_task"}, "outcome": "updated",
                     "summary": "Background activity updated"})
             });
-        self.shared.offer = Some(super::continuations::dispatch_command(
+        let held = super::continuations::Held::default();
+        self.shared.offer = Some(held.offer(super::continuations::dispatch_command(
             &self.ctx.thread_id,
             "Background task completed.",
             notification,
             "provider",
-        ));
+        )));
+        self.shared.wake = Some(Wake {
+            native_id: native_id.to_owned(),
+            events: Vec::new(),
+            held,
+        });
     }
 
     /// An event of this run on a child thread.

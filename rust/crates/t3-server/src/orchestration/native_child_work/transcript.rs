@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 
 use super::records::{Child, managed_path};
 
-const TRANSCRIPT_CAP: u64 = 256 * 1024;
+pub(crate) const TRANSCRIPT_CAP: u64 = 256 * 1024;
 /// Shared by a batch, so the answer stays small however many children ran.
 const BATCH_CAP: u64 = 512 * 1024;
 const STEP_TEXT_CAP: usize = 4_000;
@@ -19,12 +19,29 @@ pub(super) struct Transcript {
     pub truncated: bool,
 }
 
-pub(super) fn byte_cap(children: usize) -> u64 {
+pub(crate) fn byte_cap(children: usize) -> u64 {
     TRANSCRIPT_CAP.min(BATCH_CAP / children.max(1) as u64)
 }
 
-/// The tail of the transcript, at the named child's own path and nowhere else.
+/// The end of a transcript, from the start of a line.
+pub(crate) struct Tail {
+    pub contents: String,
+    /// Earlier steps were cut off.
+    pub truncated: bool,
+    /// The whole file's size.
+    pub size: u64,
+}
+
 pub(super) fn read(profile: &Path, child: &Child, prompt: &str, cap: u64) -> Option<Transcript> {
+    let tail = tail(profile, child, cap)?;
+    Some(Transcript {
+        steps: steps(&tail.contents, prompt.trim()),
+        truncated: tail.truncated,
+    })
+}
+
+/// Reads at the named child's own path and nowhere else.
+pub(crate) fn tail(profile: &Path, child: &Child, cap: u64) -> Option<Tail> {
     let path = managed_path(
         profile,
         &[
@@ -67,9 +84,10 @@ pub(super) fn read(profile: &Path, child: &Child, prompt: &str, cap: u64) -> Opt
     } else {
         0
     };
-    Some(Transcript {
-        steps: steps(&String::from_utf8_lossy(&bytes[start..]), prompt.trim()),
+    Some(Tail {
+        contents: String::from_utf8_lossy(&bytes[start..]).into_owned(),
         truncated,
+        size: stat.len(),
     })
 }
 
@@ -125,7 +143,7 @@ fn step(line: &str, launch_prompt: &str) -> Option<Value> {
 }
 
 /// The runtime records each argument's value as JSON text.
-fn arguments(args: Option<&Value>) -> Value {
+pub(crate) fn arguments(args: Option<&Value>) -> Value {
     match args {
         Some(Value::Object(args)) => Value::Object(
             args.iter()
@@ -143,7 +161,7 @@ fn arguments(args: Option<&Value>) -> Value {
     }
 }
 
-fn capped(text: &str, limit: usize) -> String {
+pub(crate) fn capped(text: &str, limit: usize) -> String {
     let kept = crate::mcp_oauth::utf16_prefix(text, limit);
     if kept.len() == text.len() {
         text.to_owned()

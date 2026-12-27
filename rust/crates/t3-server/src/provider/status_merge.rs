@@ -188,13 +188,13 @@ fn merge_models(provider: &Value, previous: &[Value], next: &[Value]) -> Vec<Val
 }
 
 /// `retainsReadyCatalog`: one failed check after a ready one keeps offering its catalog.
-fn retains_ready_catalog(previous: &Value, next: &Value, models: &[Value]) -> bool {
+fn retains_ready_catalog(previous: &Value, next: &Value, status: &str, models: &[Value]) -> bool {
     is(next, "enabled")
         && is(next, "installed")
-        && matches!(status(next), "error" | "warning")
+        && matches!(status, "error" | "warning")
         && auth_status(next) != "unauthenticated"
         && !models.is_empty()
-        && (status(previous) == "ready"
+        && (previous["status"] == "ready"
             || (is(previous, "modelsRetained") && previous["checkedAt"] == next["checkedAt"]))
 }
 
@@ -296,7 +296,26 @@ pub fn apply_usage_read(
     true
 }
 
-/// `mergeProviderSnapshot` without workspace snapshots or saved Antigravity accounts.
+/// `carrySavedAntigravityAccount`: a check opens no session, so an account a session of this sign-in
+/// proved counts on. Returns the account and the status shown with it.
+fn saved_account(previous: &Value, next: &Value) -> Option<(Value, String)> {
+    let kind = &next["auth"]["type"];
+    if driver(next) != "antigravity"
+        || driver(previous) != "antigravity"
+        || !is(next, "enabled")
+        || auth_status(next) != "unknown"
+        || auth_status(previous) != "authenticated"
+        || (!kind.is_null() && *kind != previous["auth"]["type"])
+        || (!is(next, "installed") && status(next) != "warning")
+    {
+        return None;
+    }
+    let is_ready = is(next, "installed") && status(next) == "warning";
+    let status = if is_ready { "ready" } else { status(next) };
+    Some((previous["auth"].clone(), status.to_owned()))
+}
+
+/// `mergeProviderSnapshot`; the folders' snapshots are held apart ([`super::workspace_snapshots`]).
 pub fn merge(previous: Option<&Value>, next: Value) -> Value {
     let Some(previous) = previous else {
         return next;
@@ -307,7 +326,9 @@ pub fn merge(previous: Option<&Value>, next: Value) -> Value {
         previous["models"].as_array().unwrap_or(&empty),
         next["models"].as_array().unwrap_or(&empty),
     );
-    let retained = retains_ready_catalog(previous, &next, &models);
+    let saved = saved_account(previous, &next);
+    let shown = saved.as_ref().map_or(status(&next), |(_, status)| status);
+    let retained = retains_ready_catalog(previous, &next, shown, &models);
     let opencode_metadata = driver(&next) == "opencode" && retains_missing_models(&next);
     let mut merged = match next {
         Value::Object(map) => map,
@@ -323,6 +344,13 @@ pub fn merge(previous: Option<&Value>, next: Value) -> Value {
                 merged.insert(key.into(), previous[key].clone());
             }
         }
+    }
+    if let Some((auth, status)) = saved {
+        if status == "ready" {
+            merged.shift_remove("message");
+        }
+        merged.insert("auth".into(), auth);
+        merged.insert("status".into(), json!(status));
     }
     merged.insert("models".into(), Value::Array(models));
     if retained {

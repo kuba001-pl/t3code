@@ -99,7 +99,9 @@ fn method(tag: &str) -> Option<(&'static str, Kind)> {
         "server.searchAcpRegistry"
         | "server.listAcpRegistrySessions"
         | "server.listAcpRegistryProviders" => (READ, Kind::Unary),
-        "server.deleteAcpRegistrySession" => ("orchestration:operate", Kind::Unary),
+        "server.importAcpRegistrySession" | "server.deleteAcpRegistrySession" => {
+            ("orchestration:operate", Kind::Unary)
+        }
         "provider.install.subscribe" => (READ, Kind::Stream),
         "provider.auth.subscribe" | "provider.chatgpt.handoff.subscribe" => {
             ("providers:manage", Kind::Stream)
@@ -373,6 +375,16 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
                 Err(error) => Reply::Exit(fail(error)),
             }
         }
+        "server.importAcpRegistrySession" => {
+            let input = match crate::provider::acp_import::decode(&payload) {
+                Ok(input) => input,
+                Err(issue) => return Reply::Exit(die(issue)),
+            };
+            match crate::provider::acp_import::import(&state.orchestrator, &input).await {
+                Ok(value) => success(value),
+                Err(error) => Reply::Exit(fail(error)),
+            }
+        }
         "server.listAcpRegistrySessions"
         | "server.deleteAcpRegistrySession"
         | "server.listAcpRegistryProviders"
@@ -451,9 +463,10 @@ pub async fn dispatch(state: &SharedState, session: &Session, tag: &str, payload
             }
         }
         "server.refreshProviders" => {
-            let providers =
-                crate::provider::workspace_snapshots::refresh_providers(state, &payload).await;
-            success(json!({"providers": providers}))
+            match crate::provider::workspace_snapshots::refresh_providers(state, &payload).await {
+                Ok(providers) => success(json!({"providers": providers})),
+                Err(error) => Reply::Exit(fail(error)),
+            }
         }
         "orchestration.subscribeShell" => {
             let Some(options) = shell_stream::Options::decode(&payload) else {
@@ -1327,6 +1340,7 @@ async fn launch_thread(state: &SharedState, mut payload: Value) -> Reply {
     launch.extra.remove("createdBy");
     launch.extra.remove("titleRenamed");
     launch.extra.remove("workflowRun");
+    launch.extra.remove("importedNativeThread");
     if let Some(message) = launch.initial_message.as_mut() {
         message.extra.remove("senderThreadId");
     }

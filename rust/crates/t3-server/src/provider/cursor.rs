@@ -20,13 +20,14 @@ use super::{
     superseded_events,
 };
 use crate::host::local_servers::has_agent_server_for_threads;
+use crate::orchestration::handoff_turn::Records;
 use crate::orchestration::sink::Event;
 use crate::orchestration::{ids, str_field};
 use crate::time::now_iso;
 
 /// How long an interrupted run gets to report its end before the turn is ended for it.
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
-const WORKER_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const WORKER_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 const T3_MCP_SERVER: &str = "t3-code";
 /// `CURSOR_AGENT_SETTING_SOURCES`.
 const SETTING_SOURCES: [&str; 5] = ["project", "user", "team", "mdm", "plugins"];
@@ -125,11 +126,12 @@ struct Interrupted {
     agent: String,
     run_id: String,
     text: String,
+    message: Value,
     runtime_instructions: Option<String>,
 }
 
 /// One open Cursor agent in the worker (`CursorLiveAgent` with the process runner's session).
-struct LiveAgent {
+pub(super) struct LiveAgent {
     worker: Arc<Worker>,
     session_id: u64,
     agent_id: String,
@@ -146,35 +148,49 @@ impl LiveAgent {
         frame["sessionId"] = json!(self.session_id);
         self.worker.request(frame, method).await
     }
+
+    pub(super) async fn stop_shell(&self, id: &str) {
+        let frame = json!({"type": "stopBackgroundShell", "shellId": id});
+        let _ = self.request(frame, "shell.stop").await;
+    }
 }
 
-enum Command {
+pub(super) enum Command {
     Interrupt,
+    /// The background shells changed.
+    Shells,
     Steer {
         text: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
 }
 
-struct ActiveTurn {
+pub(super) struct ActiveTurn {
     provider_turn_id: String,
-    commands: mpsc::UnboundedSender<Command>,
+    pub(super) run_id: String,
+    pub(super) commands: mpsc::UnboundedSender<Command>,
+    /// Cursor reported the turn's end, though the run may still settle.
+    pub(super) ended: AtomicBool,
 }
 
 pub struct CursorSession {
-    thread_id: String,
-    instance_id: String,
+    pub(super) thread_id: String,
+    pub(super) instance_id: String,
     provider_session_id: String,
     payload: Mutex<Value>,
     live: Mutex<Option<Arc<LiveAgent>>>,
     told: Mutex<Option<Told>>,
     interrupted: Mutex<Option<Interrupted>>,
+    /// The agent whose last run was a native resume: that run may stop before it checkpoints,
+    /// though the request it continued is still in the history.
+    resumed: Mutex<Option<String>>,
     blocked: Mutex<BTreeSet<String>>,
     startup_phase: Mutex<Option<String>>,
-    active: Mutex<Option<Arc<ActiveTurn>>>,
+    pub(super) active: Mutex<Option<Arc<ActiveTurn>>>,
+    pub(super) shells: Mutex<super::cursor_shells::Shells>,
     turns: AtomicU64,
     mcp: Mutex<Option<McpLease>>,
-    gone: AtomicBool,
+    pub(super) gone: AtomicBool,
 }
 
 #[derive(Default)]
@@ -184,7 +200,7 @@ pub struct Sessions {
 }
 
 impl Sessions {
-    async fn get(&self, provider_session_id: &str) -> Option<Arc<CursorSession>> {
+    pub(super) async fn get(&self, provider_session_id: &str) -> Option<Arc<CursorSession>> {
         self.by_session
             .lock()
             .await
@@ -194,6 +210,17 @@ impl Sessions {
 
     pub async fn live_ids(&self) -> Vec<String> {
         self.by_session.lock().await.keys().cloned().collect()
+    }
+
+    /// The sessions with shells left running (`hasPendingBackgroundWork`).
+    pub async fn busy_ids(&self) -> Vec<String> {
+        self.by_session
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, session)| session.runs_shells())
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     pub async fn interrupt(&self, provider_session_id: &str, provider_turn_id: &str) -> bool {
@@ -299,7 +326,7 @@ impl Sessions {
 }
 
 impl CursorSession {
-    fn live(&self) -> Option<Arc<LiveAgent>> {
+    pub(super) fn live(&self) -> Option<Arc<LiveAgent>> {
         lock(&self.live).clone()
     }
 
@@ -308,6 +335,7 @@ impl CursorSession {
         self.gone.store(true, Ordering::SeqCst);
         let live = lock(&self.live).take();
         if let Some(live) = live {
+            self.end_shells(&live).await;
             close_agent(pool, &live).await;
         }
         lock(&self.mcp).take();
@@ -678,6 +706,7 @@ async fn open_agent(
     start: &RunStartContext,
     agent_id: Option<&str>,
     store_cwd: Option<String>,
+    reports_launch: bool,
     emitted: &mut Vec<Event>,
 ) -> Result<Arc<LiveAgent>, String> {
     let operation = if agent_id.is_some() {
@@ -705,7 +734,9 @@ async fn open_agent(
         close_agent(&providers.cursor.pool, &live).await;
         lock(&session.live).take();
     }
-    emitted.extend(session.startup_phase_event(Some("launch")));
+    if reports_launch {
+        emitted.extend(session.startup_phase_event(Some("launch")));
+    }
     let opened = async {
         let key = api_key(providers, start.instance_id())?;
         let options = agent_options(
@@ -756,6 +787,12 @@ async fn open_agent(
     match opened {
         Ok(live) => {
             *lock(&session.live) = Some(live.clone());
+            super::cursor_shells::follow(
+                Arc::downgrade(providers),
+                Arc::downgrade(session),
+                live.clone(),
+                live.worker.listen_shells(live.session_id),
+            );
             Ok(live)
         }
         Err(error) => {
@@ -841,6 +878,13 @@ fn resolve_user_message(
     })
 }
 
+/// How a stopped turn goes on without a message.
+enum Resume {
+    /// Cursor kept the request; the instructions it was sent with.
+    Native(Option<String>),
+    Replay(Interrupted),
+}
+
 /// A started SDK run.
 struct SentRun {
     send_id: u64,
@@ -855,6 +899,7 @@ async fn send(
     message: &Value,
     options: Value,
     summarize: bool,
+    resume: bool,
 ) -> Result<SentRun, WorkerFailure> {
     let send_id = live.worker.next_id();
     let items = live.worker.register_run(send_id);
@@ -865,12 +910,16 @@ async fn send(
         "message": message,
         "options": options,
         "summarize": summarize,
-        "resume": false,
+        "resume": resume,
         "listenBackgroundShells": true,
     });
     match live
         .worker
-        .request_with_id(send_id, frame, "run.start")
+        .request_with_id(
+            send_id,
+            frame,
+            if resume { "run.resume" } else { "run.start" },
+        )
         .await
     {
         Ok(started) => Ok(SentRun {
@@ -935,9 +984,11 @@ fn new_session(start: &RunStartContext, provider_session_id: &str) -> Arc<Cursor
         live: Mutex::new(None),
         told: Mutex::new(None),
         interrupted: Mutex::new(None),
+        resumed: Mutex::new(None),
         blocked: Mutex::new(BTreeSet::new()),
         startup_phase: Mutex::new(None),
         active: Mutex::new(None),
+        shells: Mutex::default(),
         turns: AtomicU64::new(0),
         mcp: Mutex::new(None),
         gone: AtomicBool::new(false),
@@ -989,27 +1040,43 @@ pub(crate) async fn start_turn(
             *held = Some(providers.mcp.hold(credential));
         }
     }
-    // A thread binding to the session announces it at once; a turn on a bound thread
-    // republishes it once the thread has loaded.
-    if attached {
-        let payload = canonical_session(session.reported_payload());
-        engine
-            .write(
-                session_events(&start.thread_id, DRIVER, &instance_id, &payload, true),
-                Vec::new(),
-            )
-            .await
-            .map_err(|error| failed(error.to_string()))?;
-    }
-    if super::background_compaction::nothing_to_compact(providers, &start, run_id, None).await? {
-        return Ok(());
-    }
     let native = start.provider_thread["nativeThreadRef"]["nativeId"]
         .as_str()
         .map(str::to_owned);
     let store_cwd = start.provider_thread["nativeMetadata"]["cursorStoreCwd"]
         .as_str()
         .map(str::to_owned);
+    // The session still holding a stopped request replays it on this turn itself.
+    let holds = |turn: &str| {
+        lock(&session.interrupted).as_ref().is_some_and(|held| {
+            held.run_id == turn && Some(held.agent.as_str()) == native.as_deref()
+        })
+    };
+    let mut cut_turns = match &native {
+        Some(_) => providers.cut_turns(&start).await?,
+        None => Vec::new(),
+    };
+    if cut_turns.first().is_some_and(|turn| holds(turn)) {
+        cut_turns.clear();
+    }
+    // Asking whether Cursor kept a stopped request opens the agent without saying so.
+    let is_silent = !cut_turns.is_empty();
+    // A thread binding to the session announces it at once; a turn on a bound thread
+    // republishes it once the thread has loaded.
+    if attached {
+        let payload = canonical_session(session.reported_payload());
+        let mut events = session_events(&start.thread_id, DRIVER, &instance_id, &payload, true);
+        if is_silent {
+            events.truncate(1);
+        }
+        engine
+            .write(events, Vec::new())
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+    }
+    if super::background_compaction::nothing_to_compact(providers, &start, run_id, None).await? {
+        return Ok(());
+    }
     let mut emitted = Vec::new();
     let agent = open_agent(
         providers,
@@ -1017,11 +1084,33 @@ pub(crate) async fn start_turn(
         &start,
         native.as_deref(),
         store_cwd,
+        !is_silent,
         &mut emitted,
     )
     .await
     .map_err(|error| start.load_failure(error))?;
-    if !attached {
+    let checkpointed = async |run_id: Option<&str>| {
+        let mut frame = json!({"type": "runCheckpointed"});
+        if let Some(run_id) = run_id {
+            frame["runId"] = json!(run_id);
+        }
+        agent
+            .request(frame, "agent.run.get")
+            .await
+            .is_ok_and(|result| result == true)
+    };
+    let mut lost = 0;
+    for turn in &cut_turns {
+        if holds(turn) || checkpointed(Some(turn)).await {
+            break;
+        }
+        lost += 1;
+    }
+    if lost > 0 {
+        providers.drop_cut_turns(&start, lost).await?;
+        return Err(ProviderError::CutTurnSettled);
+    }
+    if !attached || is_silent {
         let payload = canonical_session(session.reported_payload());
         emitted.extend(session_events(
             &start.thread_id,
@@ -1074,28 +1163,57 @@ pub(crate) async fn start_turn(
         .map_err(|error| failed(error.to_string()))?;
 
     // A conversation this process has not sent to was told on its first run.
-    let delivered = lock(&session.told)
+    let known = lock(&session.told)
         .clone()
-        .filter(|told| told.agent == agent.agent_id)
-        .unwrap_or_else(|| Told {
-            orchestration: start.provider_turn_ordinal > 1 && !start.recover,
-            ..Told::forgotten(&agent.agent_id)
-        });
+        .filter(|told| told.agent == agent.agent_id);
+    let delivered = match known {
+        Some(known) => known,
+        None => {
+            let (thread_id, provider_thread, native) = (
+                start.thread_id.clone(),
+                start.provider_thread.clone(),
+                agent.agent_id.clone(),
+            );
+            let has_turns = engine
+                .read(move |connection| {
+                    let records = Records::load(connection, &thread_id)?;
+                    Ok(records.has_native_turns(&provider_thread, &native))
+                })
+                .await
+                .map_err(|error| failed(error.to_string()))?;
+            Told {
+                orchestration: has_turns,
+                ..Told::forgotten(&agent.agent_id)
+            }
+        }
+    };
     let interrupted = lock(&session.interrupted)
         .clone()
         .filter(|previous| previous.agent == agent.agent_id);
-    let dropped = match interrupted {
-        Some(previous) => {
-            let checkpointed = agent
-                .request(
-                    json!({"type": "runCheckpointed", "runId": previous.run_id}),
-                    "agent.run.get",
-                )
-                .await
-                .is_ok_and(|result| result == true);
-            (!checkpointed).then_some(previous)
-        }
-        None => None,
+    let dropped = match interrupted.clone() {
+        Some(previous) if !checkpointed(Some(&previous.run_id)).await => Some(previous),
+        _ => None,
+    };
+    // Cursor continues from its latest checkpoint, which only holds a stopped request once that
+    // run checkpointed; an earlier stop replays the request it dropped.
+    let resume = if !handoffs.resumes_natively(&start, true) {
+        None
+    } else if let Some(dropped) = dropped.clone() {
+        Some(Resume::Replay(dropped))
+    } else if interrupted.is_some()
+        || lock(&session.resumed).as_deref() == Some(agent.agent_id.as_str())
+        || checkpointed(None).await
+    {
+        Some(Resume::Native(
+            interrupted.and_then(|previous| previous.runtime_instructions),
+        ))
+    } else {
+        return super::record_failed_start(
+            &engine,
+            &started,
+            &ProviderError::ResumeUnsupported.to_string(),
+        )
+        .await;
     };
     let raw_text = handoffs.prompt(&start.text);
     let initially_blocked: BTreeSet<String> = lock(&session.blocked).clone();
@@ -1117,18 +1235,31 @@ pub(crate) async fn start_turn(
                 .as_ref()
                 .is_some_and(|(_, caps)| caps.iter().any(|c| c == "preview")),
         };
-        let prepared = match resolve_user_message(
-            providers,
-            &start,
-            &raw_text,
-            tools,
-            &delivered,
-            dropped.as_ref().map(|previous| previous.text.as_str()),
-        ) {
-            Ok(prepared) => prepared,
-            Err(detail) => break Err(detail),
+        let prepared = match &resume {
+            // A replay resends the stopped request as written, T3 instructions included.
+            Some(Resume::Replay(stopped)) => Prepared {
+                message: stopped.message.clone(),
+                prompt: Some(stopped.text.clone()),
+                runtime_instructions: stopped.runtime_instructions.clone(),
+            },
+            Some(Resume::Native(instructions)) => Prepared {
+                message: json!(""),
+                prompt: None,
+                runtime_instructions: instructions.clone(),
+            },
+            None => match resolve_user_message(
+                providers,
+                &start,
+                &raw_text,
+                tools,
+                &delivered,
+                dropped.as_ref().map(|previous| previous.text.as_str()),
+            ) {
+                Ok(prepared) => prepared,
+                Err(detail) => break Err(detail),
+            },
         };
-        let compacted = prepared.prompt.is_none();
+        let compacted = resume.is_none() && prepared.prompt.is_none();
         // Every inline server goes only here, read again each turn: Cursor checks an agent's
         // own servers against team MCP policy on every run.
         let mut turn_servers = super::cursor_skills::workspace_mcp_servers(
@@ -1152,7 +1283,9 @@ pub(crate) async fn start_turn(
         if !turn_servers.is_empty() {
             options["mcpServers"] = Value::Object(turn_servers);
         }
-        match send(&agent, &prepared.message, options, compacted).await {
+        let native = matches!(resume, Some(Resume::Native(_)));
+        session.shells_belong_to(run_id);
+        match send(&agent, &prepared.message, options, compacted, native).await {
             Ok(run) => break Ok((run, prepared, tools, compacted)),
             Err(error) => {
                 let blocked = error.blocked_mcp_servers();
@@ -1179,20 +1312,28 @@ pub(crate) async fn start_turn(
     if !notice_servers.is_empty() {
         *lock(&session.blocked) = skipped;
     }
-    *lock(&session.told) = Some(Told {
-        agent: agent.agent_id.clone(),
-        orchestration: !compacted && (delivered.orchestration || tools.mcp),
-        device: !compacted && tools.device,
-        browser: !compacted && tools.browser,
-        background_wait: !compacted && (delivered.background_wait || tools.mcp),
-        runtime: if compacted {
-            None
-        } else {
-            delivered.runtime.clone()
-        },
-    });
+    // A resume sends no new instructions.
+    if resume.is_none() {
+        *lock(&session.told) = Some(Told {
+            agent: agent.agent_id.clone(),
+            orchestration: !compacted && (delivered.orchestration || tools.mcp),
+            device: !compacted && tools.device,
+            browser: !compacted && tools.browser,
+            background_wait: !compacted && (delivered.background_wait || tools.mcp),
+            runtime: if compacted {
+                None
+            } else {
+                delivered.runtime.clone()
+            },
+        });
+    }
     if !compacted {
-        *lock(&session.interrupted) = None;
+        // A native resume still continues the stopped request.
+        let native = matches!(resume, Some(Resume::Native(_)));
+        *lock(&session.resumed) = native.then(|| agent.agent_id.clone());
+        if !native {
+            *lock(&session.interrupted) = None;
+        }
     }
     let app_thread = {
         let thread_id = start.thread_id.clone();
@@ -1231,15 +1372,21 @@ pub(crate) async fn start_turn(
         compacted,
     );
     let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+    let (shells, started_shells) = session.opening_shells(run_id);
     *lock(&session.active) = Some(Arc::new(ActiveTurn {
         provider_turn_id: turn.provider_turn_id().to_owned(),
+        run_id: run_id.to_owned(),
         commands: commands_tx,
+        ended: AtomicBool::new(false),
     }));
     let mut opening = vec![turn.running_turn_event()];
     opening.push(turn.thread_event(
         json!({"providerSessionId": provider_session_id, "status": "active"}),
-        json!([]),
+        shells,
     ));
+    if let Some(shells) = started_shells {
+        opening.push(turn.thread_event(json!({}), shells));
+    }
     if !notice_servers.is_empty() {
         opening.extend(turn.notice(&blocked_notice(&notice_servers)));
     }
@@ -1261,6 +1408,143 @@ pub(crate) async fn start_turn(
     Ok(())
 }
 
+/// `rollbackThread`: Cursor rewinds its agent to the end of the kept run; with no run kept, a new
+/// agent takes the thread over.
+pub(super) async fn rollback_thread(
+    providers: &Arc<Providers>,
+    target: &super::rollback::RollbackTarget<'_>,
+    start: RunStartContext,
+    provider_session_id: &str,
+) -> Result<(Vec<Event>, Value), ProviderError> {
+    let live_session = providers
+        .cursor
+        .get(provider_session_id)
+        .await
+        .filter(|session| !session.gone.load(Ordering::SeqCst));
+    let mut events = Vec::new();
+    let session = match live_session {
+        Some(session) => session,
+        None => {
+            let session = new_session(&start, provider_session_id);
+            if let Some((credential, _)) = &start.prepare_mcp(providers, true).await {
+                *lock(&session.mcp) = Some(providers.mcp.hold(credential));
+            }
+            providers
+                .cursor
+                .by_session
+                .lock()
+                .await
+                .insert(provider_session_id.to_owned(), session.clone());
+            events = session_events(
+                target.thread_id,
+                DRIVER,
+                start.instance_id(),
+                &canonical_session(session.reported_payload()),
+                true,
+            );
+            session
+        }
+    };
+    let generation = session.turns.fetch_add(1, Ordering::SeqCst) + 1;
+    let rewound = if target.rewind {
+        rewind(providers, target, &start, &session).await
+    } else {
+        Ok(target.provider_thread.clone())
+    };
+    schedule_idle_stop(
+        providers.clone(),
+        session,
+        provider_session_id.to_owned(),
+        generation,
+    );
+    Ok((events, rewound?))
+}
+
+async fn rewind(
+    providers: &Arc<Providers>,
+    target: &super::rollback::RollbackTarget<'_>,
+    start: &RunStartContext,
+    session: &Arc<CursorSession>,
+) -> Result<Value, ProviderError> {
+    let provider_thread = target.provider_thread;
+    let provider_thread_id = str_field(provider_thread, "id").unwrap_or_default();
+    if let Some(active) = lock(&session.active).as_ref() {
+        return Err(failed(format!(
+            "Cannot roll back Grok Build provider thread {provider_thread_id} while turn {} is active.",
+            active.provider_turn_id
+        )));
+    }
+    let store_cwd = provider_thread["nativeMetadata"]["cursorStoreCwd"].as_str();
+    let native = provider_thread["nativeThreadRef"]["nativeId"].as_str();
+    // The kept turns may predate a compaction, so the instructions are sent again.
+    let forget = |live: &Arc<LiveAgent>| {
+        *lock(&session.told) = Some(Told::forgotten(&live.agent_id));
+        *lock(&session.interrupted) = None;
+        *lock(&session.resumed) = None;
+        session.discard_shells(live);
+    };
+    let mut snapshot = provider_thread.clone();
+    snapshot["providerSessionId"] = json!(session.provider_session_id);
+    let mut unreported = Vec::new();
+    if let Some(turn) = target.target_turn {
+        let kept_run = turn["nativeTurnRef"]["nativeId"].as_str().ok_or_else(|| {
+            failed(format!(
+                "Provider turn {} has no Grok Build run id.",
+                str_field(turn, "id").unwrap_or_default()
+            ))
+        })?;
+        let live = open_agent(
+            providers,
+            session,
+            start,
+            native,
+            store_cwd.map(str::to_owned),
+            false,
+            &mut unreported,
+        )
+        .await
+        .map_err(failed)?;
+        live.request(
+            json!({"type": "rewindAfterRun", "runId": kept_run}),
+            "agent.rewind",
+        )
+        .await
+        .map_err(|error| failed(error.detailed_message()))?;
+        forget(&live);
+        close_agent(&providers.cursor.pool, &live).await;
+        lock(&session.live).take();
+    } else {
+        // The first run starts without a checkpoint, so there is nothing to rewind onto.
+        let live = open_agent(
+            providers,
+            session,
+            start,
+            None,
+            None,
+            false,
+            &mut unreported,
+        )
+        .await
+        .map_err(failed)?;
+        forget(&live);
+        snapshot["nativeThreadRef"] =
+            json!({"driver": DRIVER, "nativeId": live.agent_id, "strength": "strong"});
+        snapshot["nativeConversationHeadRef"] = Value::Null;
+        let mut metadata = provider_thread["nativeMetadata"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        metadata.insert("cursorStoreCwd".into(), json!(live.store_cwd));
+        snapshot["nativeMetadata"] = Value::Object(metadata);
+    }
+    snapshot["status"] = json!("idle");
+    snapshot["updatedAt"] = json!(now_iso());
+    if snapshot.get("pendingBackgroundTasks").is_some() {
+        snapshot["pendingBackgroundTasks"] = session.pending_shells();
+    }
+    Ok(snapshot)
+}
+
 fn schedule_idle_stop(
     providers: Arc<Providers>,
     session: Arc<CursorSession>,
@@ -1274,8 +1558,10 @@ fn schedule_idle_stop(
             {
                 return;
             }
-            // Closing the session would kill a dev server its agent started.
-            if !has_agent_server_for_threads(vec![session.thread_id.clone()]).await {
+            // Closing the session would kill its shells, or a dev server its agent started.
+            if !session.runs_shells()
+                && !has_agent_server_for_threads(vec![session.thread_id.clone()]).await
+            {
                 break;
             }
         }
@@ -1338,7 +1624,7 @@ async fn run_turn(
     generation: u64,
 ) {
     let engine = providers.engine().clone();
-    let writer = Writer::new(engine.clone(), started.streaming);
+    let writer = Writer::new(engine.clone(), &started);
     let stopped = super::settled_by_command(&engine, &started.run_id);
     tokio::pin!(stopped);
     let mut stop_seen = false;
@@ -1352,12 +1638,20 @@ async fn run_turn(
         };
         tokio::select! {
             item = run.items.recv() => match item {
-                Some(RunItem::Delta(update)) => writer.emit(turn.on_update(&update)),
+                Some(RunItem::Delta(update)) => {
+                    writer.emit(turn.on_update(&update));
+                    if let Some(active) = lock(&session.active).as_ref() {
+                        active.ended.store(turn.turn_ended, Ordering::SeqCst);
+                    }
+                }
                 Some(RunItem::StartupPhase(_)) => {}
                 Some(RunItem::Done(result)) => break result,
                 None => break Err(WorkerFailure::new("run.wait", "Cursor SDK session was closed.")),
             },
             Some(command) = commands.recv() => match command {
+                Command::Shells => {
+                    writer.emit(vec![turn.thread_event(json!({}), session.pending_shells())]);
+                }
                 Command::Interrupt => {
                     if !turn.interrupted {
                         turn.interrupted = true;
@@ -1469,13 +1763,14 @@ async fn run_turn(
         let instance_id = started.instance_id.clone();
         tokio::spawn(async move { status.refresh_usage(&instance_id).await });
     }
+    let (shells, shells_seen) = session.settled_shells();
     let ended = turn.finish(
         status,
         failure,
         context_usage,
         prompt_dropped,
         &run_ordinal,
-        json!([]),
+        shells,
     );
     if turn.summary_completed {
         *lock(&session.told) = Some(Told::forgotten(&turn.agent_id));
@@ -1502,6 +1797,7 @@ async fn run_turn(
             agent: turn.agent_id.clone(),
             run_id: turn.native_run_id.clone(),
             text: prompt.clone(),
+            message: turn.message.clone(),
             runtime_instructions: if turn.compacted {
                 None
             } else {
@@ -1510,6 +1806,9 @@ async fn run_turn(
         });
     }
     // A restart starts the next turn as soon as this one is recorded ended.
+    if !agent.is_alive() {
+        session.cut_shells();
+    }
     *lock(&session.active) = None;
     let restarted = superseded(&engine, &started).await;
     writer.emit(if restarted {
@@ -1536,6 +1835,9 @@ async fn run_turn(
         let terminal = finalize(&engine, &started, status, terminal).await;
         writer.finish(terminal, checkpoint_effects(&started)).await;
     }
+    session
+        .shells_outlive_turn(&providers, turn.thread.clone(), shells_seen)
+        .await;
     schedule_idle_stop(providers, session, provider_session_id, generation);
 }
 

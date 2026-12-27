@@ -36,6 +36,7 @@ pub mod link_request;
 pub mod live;
 pub mod lost_runtime;
 pub mod maintenance;
+pub mod manual_resume;
 pub mod mcp_apps;
 pub mod mcp_tools;
 pub mod mutations;

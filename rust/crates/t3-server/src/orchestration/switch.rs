@@ -298,6 +298,11 @@ pub fn decide_switch_dispatch(
     } else {
         "delta_since_target_last_seen"
     };
+    let imported = handoff_turn::legacy_import_items(connection, thread, boundary).map_err(sql)?;
+    let has_completed = records
+        .runs
+        .iter()
+        .any(|run| str_field(run, "status") == Some("completed"));
     let handoff = match (covered.first(), covered.last(), latest_source) {
         (Some(first), Some(last), Some(latest)) => {
             let run_ids: Vec<String> = covered
@@ -309,6 +314,9 @@ pub fn decide_switch_dispatch(
             } else {
                 Vec::new()
             };
+            if needs_full && has_completed {
+                items.extend(imported.iter().cloned());
+            }
             items.extend(
                 handoff_turn::switch_history(connection, thread_id, Some(&run_ids)).map_err(sql)?,
             );
@@ -357,6 +365,20 @@ pub fn decide_switch_dispatch(
         &capabilities,
         &now,
     )?;
+    let legacy = (resumed.is_none()
+        && ensured["nativeThreadRef"].is_null()
+        && !has_completed
+        && !imported.is_empty())
+    .then(|| {
+        handoff::prepare_legacy_import(
+            thread_id,
+            &run_id,
+            &provider_thread_id,
+            instance,
+            &imported,
+            &now,
+        )
+    });
     let mut provider_thread = ensured.clone();
     if str_field(&provider_thread, "status") != Some("error") {
         provider_thread["status"] = json!("active");
@@ -365,14 +387,18 @@ pub fn decide_switch_dispatch(
         provider_thread["firstRunOrdinal"] = json!(ordinal);
     }
     provider_thread["lastRunOrdinal"] = json!(ordinal);
-    if let Some((prepared, _, _)) = &handoff {
-        let mut handoff_ids = provider_thread["handoffIds"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        handoff_ids.push(prepared["id"].clone());
-        provider_thread["handoffIds"] = json!(handoff_ids);
-    }
+    let mut handoff_ids = provider_thread["handoffIds"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    handoff_ids.extend(
+        handoff
+            .iter()
+            .map(|(prepared, _, _)| prepared)
+            .chain(&legacy)
+            .map(|prepared| prepared["id"].clone()),
+    );
+    provider_thread["handoffIds"] = json!(handoff_ids);
     provider_thread["updatedAt"] = json!(now);
 
     let creation_source = enum_text(&command.creation_source).unwrap_or_else(|| "web".into());
@@ -414,6 +440,14 @@ pub fn decide_switch_dispatch(
         )
         .instance(Some(instance)),
     );
+    if let Some(legacy) = &legacy {
+        events.push(tag(Event::new(
+            thread_id,
+            "context-handoff.updated",
+            &now,
+            legacy.clone(),
+        )));
+    }
     if let Some((prepared, transfer, latest)) = &handoff {
         events.push(tag(Event::new(
             thread_id,
@@ -456,6 +490,8 @@ pub fn decide_switch_dispatch(
         run_events[0].payload["contextHandoffId"] = prepared["id"].clone();
     } else if let Some(merge) = &merge {
         run_events[0].payload["contextHandoffId"] = merge.handoff["id"].clone();
+    } else if let Some(legacy) = &legacy {
+        run_events[0].payload["contextHandoffId"] = legacy["id"].clone();
     }
     super::commands::stamp_run(
         connection,
@@ -494,7 +530,9 @@ pub fn decide_switch_dispatch(
             &merge.handoff,
             vec![&merge.source_run],
         )),
-        (None, None) => None,
+        (None, None) => legacy
+            .as_ref()
+            .map(|legacy| ("Imported context", legacy, Vec::new())),
     };
     if let Some((title, handoff, source_runs)) = &shown {
         events.push(

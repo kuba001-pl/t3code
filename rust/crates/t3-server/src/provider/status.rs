@@ -10,16 +10,18 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
+use super::antigravity::{self, Instances};
 use super::codex_managed::{ManagedCodex, is_managed};
 use super::model_manifest::Refresh;
 use super::opencode_catalog::{self, Notice};
+use super::vendor_install::VendorInstalls;
 use super::workspace_snapshots::Workspaces;
 use super::{claude_catalog, codex, model_manifest, status_codex};
 use crate::config::ServerConfig;
@@ -29,9 +31,35 @@ use crate::time::now_iso;
 
 /// How soon a failed periodic check is repeated.
 const FAILED_CHECK_RECHECK_DELAY: Duration = Duration::from_secs(30);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
-/// These probes bound each of their steps themselves; an ACP agent's may install the agent first.
-const SELF_BOUNDED_TIMEOUT: Duration = Duration::from_secs(1_800);
+
+/// Every probe bounds its own steps (an ACP agent's may install the agent first), so this only
+/// ends one that hangs outside them.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(1_800);
+
+/// `resolveProviderProbeTimeoutMs`: the instance's `T3CODE_<PROVIDER>_PROBE_TIMEOUT_MS`, which can
+/// only extend a deadline.
+pub(super) fn probe_timeout(default: Duration, chosen: Option<&str>) -> Duration {
+    let chosen: f64 = chosen
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or_default();
+    let is_longer = chosen > default.as_millis() as f64 && chosen <= f64::from(i32::MAX);
+    if chosen.fract() == 0.0 && is_longer {
+        Duration::from_millis(chosen as u64)
+    } else {
+        default
+    }
+}
+
+/// [`probe_timeout`] with what the instance's environment, or else the server's, sets.
+pub(super) fn probe_limit(env: &[(String, String)], provider: &str, default: Duration) -> Duration {
+    let name = format!("T3CODE_{provider}_PROBE_TIMEOUT_MS");
+    let chosen = env
+        .iter()
+        .rfind(|(key, _)| *key == name)
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var(&name).ok());
+    probe_timeout(default, chosen.as_deref())
+}
 
 /// Each driver's presentation and static defaults (`*_PRESENTATION`, `buildServerProvider`
 /// inputs that do not come from a probe).
@@ -406,6 +434,15 @@ impl Shared {
         if known.is_some_and(|known| known["models"] != snapshot["models"]) {
             self.workspaces.expect_models(instance_id);
         }
+        let mut kept = None;
+        if snapshot["driver"] == "antigravity" {
+            self.workspaces.report(instance_id, snapshot);
+            kept = Some(snapshot.clone());
+        }
+        if let Some(kept) = &mut kept {
+            kept["workspaceSnapshots"] = json!([]);
+        }
+        let snapshot = kept.as_ref().unwrap_or(snapshot);
         if let Ok(text) = serde_json::to_string_pretty(snapshot) {
             let path = self.caches.join(format!("{instance_id}.json"));
             let _ = crate::ownership::write_atomically(&path, text.as_bytes());
@@ -497,6 +534,9 @@ pub struct Status {
     rescans: mpsc::UnboundedSender<(String, String)>,
     reported: std::sync::Mutex<Option<mpsc::UnboundedReceiver<(String, String)>>>,
     pub(super) managed: Arc<ManagedCodex>,
+    pub(crate) antigravity: Arc<Instances>,
+    pub(super) vendors: VendorInstalls,
+    me: Weak<Self>,
     shared: Arc<Shared>,
 }
 
@@ -512,7 +552,10 @@ impl Status {
         });
         let managed = Arc::new(ManagedCodex::new(&config));
         let (rescans, reported) = mpsc::unbounded_channel();
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
+            antigravity: Arc::new(Instances::new(&config)),
+            vendors: VendorInstalls::new(),
+            me: me.clone(),
             rescans,
             reported: std::sync::Mutex::new(Some(reported)),
             config,
@@ -573,6 +616,50 @@ impl Status {
         super::instance_entry(&self.config, instance_id)
     }
 
+    /// The Antigravity instance of an id, `None` when it is another driver's or none.
+    pub(crate) fn antigravity(&self, instance_id: &str) -> Option<Arc<antigravity::Instance>> {
+        let settings = read_settings(&self.config.settings_path());
+        let entry = settings.get("providerInstances")?.get(instance_id)?;
+        (entry["driver"] == "antigravity").then(|| {
+            let entry = self.instance_entry(instance_id);
+            self.antigravity.of(&self.me, instance_id, &entry)
+        })
+    }
+
+    /// An instance's snapshot before anything was checked.
+    pub(super) fn placeholder(&self, instance_id: &str) -> Value {
+        let settings = read_settings(&self.config.settings_path());
+        server_config::read_providers(Path::new("/nonexistent"), &settings)
+            .into_iter()
+            .find(|placeholder| placeholder["instanceId"] == instance_id)
+            .unwrap_or(Value::Null)
+    }
+
+    /// The snapshot an instance made of its own accord. Without `with_usage` the limits shown stay.
+    pub(super) fn publish_card(&self, instance_id: &str, snapshot: Value, with_usage: bool) {
+        let state = self.shared.instance(instance_id);
+        let _snapshot = super::lock(&state.enrichment);
+        let known = cached_snapshot(&self.config.caches_dir(), instance_id);
+        let known = known.filter(|known| {
+            known["driver"] == snapshot["driver"] && known["enabled"] == snapshot["enabled"]
+        });
+        let mut next = super::status_merge::merge(known.as_ref(), snapshot);
+        if !with_usage && let Some(fields) = next.as_object_mut() {
+            match known.as_ref().and_then(|known| known.get("usageLimits")) {
+                Some(usage) => fields.insert("usageLimits".into(), usage.clone()),
+                None => fields.shift_remove("usageLimits"),
+            };
+        }
+        self.shared.publish_probe(instance_id, next);
+    }
+
+    /// Shows other limits, whatever was known.
+    pub(super) fn replace_usage(&self, instance_id: &str, usage: Value) {
+        self.report_session(instance_id, |snapshot, _| {
+            snapshot["usageLimits"] = usage;
+        });
+    }
+
     /// Adds what is known of single project folders to a provider list.
     pub fn attach_workspaces(&self, providers: &mut [Value]) {
         self.workspaces.attach(providers);
@@ -581,6 +668,15 @@ impl Status {
     /// `ManagedServerProvider.refreshUsage`: Codex, Claude and Cursor read their usage without a whole
     /// check.
     pub async fn refresh_usage(&self, instance_id: &str) {
+        self.read_usage(instance_id, false).await;
+    }
+
+    /// `fresh`: the user asked, so a recent read does not count.
+    async fn read_usage(&self, instance_id: &str, fresh: bool) {
+        if let Some(instance) = self.antigravity(instance_id) {
+            instance.refresh_usage(fresh).await;
+            return;
+        }
         let caches = self.config.caches_dir();
         let Some(mut snapshot) = cached_snapshot(&caches, instance_id) else {
             return;
@@ -650,13 +746,13 @@ impl Status {
     }
 
     /// `refreshUsageLimits`.
-    pub(super) async fn refresh_limits(&self, only: Option<&str>) {
+    pub(super) async fn refresh_limits(&self, only: Option<&str>, fresh: bool) {
         let providers = self.providers();
         let ids = providers
             .iter()
             .filter_map(|provider| str_field(provider, "instanceId"))
             .filter(|id| only.is_none_or(|only| only == *id));
-        futures_util::future::join_all(ids.map(|id| self.refresh_usage(id))).await;
+        futures_util::future::join_all(ids.map(|id| self.read_usage(id, fresh))).await;
     }
 
     /// `applyUsageLimits`: usage windows an agent reported during a turn.
@@ -817,6 +913,9 @@ impl Status {
                 super::status_acp::forget_learned(&self.config.caches_dir(), id);
                 self.forget_test(id);
             }
+            if provider["driver"] == "antigravity" && only.is_none_or(|only| only == id) {
+                self.antigravity.installation().invalidate();
+            }
             if provider["driver"] == "claudeAgent" && only.is_none_or(|only| only == id) {
                 super::claude_probe::forget_answer(id);
             }
@@ -825,6 +924,10 @@ impl Status {
             super::maintenance::invalidate_all();
             return;
         };
+        if let Some(instance) = self.antigravity(instance_id) {
+            super::maintenance::invalidate(&instance.maintenance().await);
+            return;
+        }
         let instance = self.instance_entry(instance_id);
         let driver = str_field(&instance, "driver")
             .unwrap_or_default()
@@ -942,12 +1045,15 @@ impl Status {
                     let check = |how| {
                         let (config, shared) = (self.config.clone(), self.shared.clone());
                         let managed = self.managed.clone();
+                        let antigravity = (placeholder["driver"] == "antigravity")
+                            .then(|| self.antigravity.of(&self.me, &instance_id, &instance));
                         let (placeholder, id) = (placeholder.clone(), instance_id.clone());
                         let instance = instance.clone();
                         Self::probe_one(
                             config,
                             shared,
                             managed,
+                            antigravity,
                             placeholder,
                             id,
                             instance,
@@ -973,6 +1079,7 @@ impl Status {
         config: ServerConfig,
         shared: Arc<Shared>,
         managed: Arc<ManagedCodex>,
+        antigravity: Option<Arc<antigravity::Instance>>,
         placeholder: Value,
         instance_id: String,
         instance: Value,
@@ -1033,7 +1140,10 @@ impl Status {
             }
             let is_managed = is_managed(&instance) && placeholder["driver"] == "codex";
             let probed = async {
-                if is_managed && placeholder["enabled"] == true {
+                if let Some(antigravity) = antigravity {
+                    let check = antigravity.check(placeholder, how == Check::Periodic);
+                    Some(check.await)
+                } else if is_managed && placeholder["enabled"] == true {
                     let check = managed.check(&instance_id, &instance, placeholder, &config.cwd);
                     let mut snapshot = check.await?;
                     snapshot["checkedAt"] = json!(now_iso());
@@ -1202,12 +1312,7 @@ async fn probe_instance(placeholder: Value, instance: &Value, server: &ServerCon
     if snapshot["enabled"] != true {
         return snapshot;
     }
-    let limit = if matches!(driver.as_str(), "acpRegistry" | "claudeAgent") {
-        SELF_BOUNDED_TIMEOUT
-    } else {
-        PROBE_TIMEOUT
-    };
-    let probed = tokio::time::timeout(limit, async {
+    let probed = tokio::time::timeout(PROBE_TIMEOUT, async {
         match driver.as_str() {
             "codex" => status_codex::probe(instance, cwd).await,
             "claudeAgent" => super::claude_probe::check(&instance_id, instance, cwd).await,
@@ -1231,7 +1336,7 @@ async fn probe_instance(placeholder: Value, instance: &Value, server: &ServerCon
             "installed": true,
             "status": "error",
             "auth": {"status": "unknown"},
-            "message": format!("Timed out after {}s while checking provider status.", limit.as_secs()),
+            "message": format!("Timed out after {}s while checking provider status.", PROBE_TIMEOUT.as_secs()),
         }),
     };
     add_checked(&mut snapshot, fields);
@@ -1263,9 +1368,10 @@ pub(super) async fn run_version(
     binary: &str,
     cwd: &Path,
     env: &[(String, String)],
+    limit: Duration,
 ) -> Result<(bool, Option<String>), std::io::Error> {
     let output = tokio::time::timeout(
-        Duration::from_secs(20),
+        limit,
         Command::new(binary)
             .arg("--version")
             .current_dir(cwd)
@@ -1550,7 +1656,7 @@ async fn probe_binary_only(driver: &str, config: &Value, cwd: &Path) -> Value {
         return json!({"installed": false, "version": null, "status": "warning",
             "auth": {"status": "unknown"}, "message": unsupported});
     };
-    match run_version(&binary, cwd, &[]).await {
+    match run_version(&binary, cwd, &[], Duration::from_secs(20)).await {
         Ok((_, version)) => json!({"installed": true, "version": version, "status": "warning",
             "auth": {"status": "unknown"}, "message": unsupported}),
         Err(_) => json!({"installed": false, "version": null, "status": "warning",

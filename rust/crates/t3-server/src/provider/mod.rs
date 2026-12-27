@@ -9,11 +9,13 @@
 
 pub mod acp;
 pub mod acp_adapter;
+mod acp_children;
 mod acp_copilot;
 mod acp_devin;
 mod acp_elicitation;
 pub mod acp_flavor;
 mod acp_forms;
+pub(crate) mod acp_import;
 mod acp_kimi;
 mod acp_kiro;
 pub(crate) mod acp_permission;
@@ -25,6 +27,7 @@ mod acp_subagents;
 mod acp_terminals;
 pub(crate) mod acp_tools;
 mod acp_updates;
+mod acp_usage;
 mod acp_v2;
 mod acp_wake;
 pub mod attachments;
@@ -35,10 +38,12 @@ pub mod child;
 pub mod command_output;
 pub mod document_text;
 pub(crate) mod failure;
+mod installation_gate;
 mod rollback;
 pub(crate) use native_fork::is_compaction_run;
 pub use rollback::RollbackTarget;
 mod agent_text;
+pub(crate) mod antigravity;
 pub mod app_context;
 mod chatgpt_auth;
 pub mod chatgpt_broker;
@@ -53,6 +58,7 @@ mod claude_compaction;
 mod claude_echo;
 mod claude_fork;
 mod claude_goals;
+mod claude_history;
 mod claude_launch;
 mod claude_memory_undo;
 mod claude_modes;
@@ -60,6 +66,7 @@ pub(crate) use claude_modes::mode_limits;
 mod claude_outcome;
 mod claude_output_tail;
 mod claude_probe;
+mod claude_process;
 mod claude_roster;
 mod claude_routes;
 mod claude_skills;
@@ -91,12 +98,14 @@ pub(crate) mod continuations;
 pub mod cursor;
 pub mod cursor_adapter;
 mod cursor_auth;
+mod cursor_shells;
 mod cursor_skills;
 mod cursor_subagents;
 pub mod cursor_worker;
 pub(crate) mod feedback_upload;
 mod fx_skills;
 mod handoffs;
+mod idle;
 pub mod instructions;
 pub(crate) mod maintenance;
 pub(crate) mod maintenance_runner;
@@ -156,10 +165,11 @@ pub mod stream_json;
 pub mod streaming;
 pub mod suggestions;
 pub mod text_generation;
+pub(crate) mod vendor_install;
 pub(crate) mod vendor_path;
 pub(crate) mod workspace_snapshots;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -172,10 +182,13 @@ use tokio::sync::mpsc;
 
 use self::acp::{AcpClient, Inbound};
 use self::acp_adapter::{AcpTurn, PendingRequest, TurnContext};
+use crate::agent_scope::{self, Agent};
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::commands::{self, canonical_provider_thread, checkpoint_capture_effect};
 use crate::orchestration::engine::{CommitError, Engine, Published, Refusal};
+use crate::orchestration::goal_command::{self, GoalCommand};
 use crate::orchestration::lost_runtime::{self, Released};
+use crate::orchestration::manual_resume;
 use crate::orchestration::mutations::canonical_thread;
 use crate::orchestration::sink::{Effect, Event, read_payload};
 use crate::orchestration::start_note;
@@ -196,6 +209,10 @@ pub enum ProviderError {
     /// `ProviderSessionOpenError`: the run fails with a "Provider session failed to open" item.
     #[error("{0}")]
     SessionOpen(String),
+    /// `ProviderAdapterOpenSessionError.requiresSignIn`: a session that another attempt opens no
+    /// better. Without a text of its own it reads as any session that failed to open.
+    #[error("{0}")]
+    SignInRequired(String),
     /// A failure with text of T3's own (`knownProviderFailureMessage`), shown as it is.
     #[error("{0}")]
     Known(String),
@@ -213,6 +230,12 @@ pub enum ProviderError {
     /// `ProviderAdapterInterruptTimeoutError`: the agent may still be running.
     #[error("{0}")]
     Unresponsive(String),
+    /// The provider has no resume of its own and there is nothing to send it (`resume-unsupported`).
+    #[error("This provider cannot resume without a new message. Send a message to continue.")]
+    ResumeUnsupported,
+    /// The start settled turns an earlier stop had left open: it begins again and reads them so.
+    #[error("The start has to begin again.")]
+    CutTurnSettled,
     /// An interrupt cancelled the start before it reached the running transition.
     #[error("The run was interrupted before its provider start.")]
     StartCancelled,
@@ -230,6 +253,11 @@ pub(crate) fn open_failure(
 ) -> ProviderError {
     eprintln!("provider: {driver} session failed to open: {error}");
     ProviderError::SessionOpen(match error {
+        ProviderError::SignInRequired(text) if text.is_empty() => {
+            let text = open_failure_text(driver, provider_session_id);
+            return ProviderError::SignInRequired(text);
+        }
+        ProviderError::SignInRequired(_) => return error,
         ProviderError::Known(message) => message,
         _ => open_failure_text(driver, provider_session_id),
     })
@@ -351,10 +379,16 @@ struct Session {
     /// The thread's record while no turn runs, for updates the agent sends then. Held while a
     /// turn settles or opens, so those updates wait for its records.
     idle_thread: tokio::sync::Mutex<Option<IdleThread>>,
+    /// What the agent replayed of its thread as the session loaded, for the first turn.
+    replayed: Mutex<Map<String, Value>>,
     /// The `provider-session` record as last committed.
     payload: Mutex<Value>,
     /// Bumped by every turn start, so an idle stop knows the session stayed idle.
     turns: AtomicU64,
+    /// When the session last ran a turn or its agent last said something.
+    last_activity: Mutex<tokio::time::Instant>,
+    /// Whether the agent can open its sessions again; one that cannot may idle for longer.
+    can_reopen: bool,
     flavor: acp_flavor::Flavor,
     /// `configOptions`, `models` and `modes` as the agent last reported them.
     config: Arc<Mutex<acp_flavor::ConfigState>>,
@@ -363,11 +397,14 @@ struct Session {
     delivered: Mutex<(Option<instructions::AcpInstructionState>, Option<String>)>,
     /// How often the conversation lost those notes to a compaction.
     compactions: AtomicU64,
+    app_notes: Mutex<app_context::Ledger>,
     /// The MCP credential this agent holds while it runs.
     _mcp_lease: Option<mcp::McpLease>,
     mcp_over_acp: Option<Arc<mcp_bridge::McpOverAcp>>,
     /// Commands Devin runs through T3.
     terminals: Option<Arc<acp_terminals::ClientTerminals>>,
+    /// What an Antigravity session holds beside the protocol.
+    agy: Option<Arc<antigravity::live::Live>>,
     /// The agent advertises `session/close`, so stopping closes the session first.
     can_close: bool,
     /// Kiro names each prompt (`forkFromTurn.nativeTurnId`).
@@ -382,6 +419,8 @@ struct Session {
     wake: Mutex<acp_wake::Wake>,
     /// Settled turns whose subagents still run (`carryoverSubagents`).
     carried: Mutex<Vec<AcpTurn>>,
+    /// The sessions an ACP v2 agent runs under this one.
+    children: Mutex<acp_children::Children>,
     /// The last turn left subagents running, whether or not they ended since.
     left_subagents: AtomicBool,
     /// Prompts whose run ended before the agent answered them (`pendingWirePrompts`).
@@ -394,16 +433,38 @@ struct Session {
     accepts_http_mcp: bool,
     /// The user's HTTP servers last said to be skipped (`noticedSkippedMcpServers`).
     skipped_mcp_notice: Mutex<String>,
-    /// Force stop killed the agent: its turn waits for the force stop's settlement instead of
-    /// failing the run.
-    force_stopped: AtomicBool,
     /// The agent process exited and its `launch` phase was recorded.
     gone: AtomicBool,
-    /// Flips once a force stop released the killed session (recorded it stopped).
-    released: tokio::sync::watch::Sender<bool>,
 }
 
 impl Session {
+    fn idle_timeout(&self) -> Duration {
+        if self.can_reopen {
+            IDLE_TIMEOUT
+        } else {
+            idle::NO_RESUME_TIMEOUT
+        }
+    }
+
+    /// `startFreshSession` on the running agent: a new native session takes the thread over.
+    async fn start_over(&self, cwd: &str) -> Result<String, ProviderError> {
+        let params = self.flavor.session_params(
+            json!({"cwd": cwd}),
+            self.mcp_servers.clone(),
+            &self.extra_directories,
+        );
+        let result = self.client.request("session/new", params).await?;
+        let native_id = str_field(&result, "sessionId")
+            .ok_or_else(|| failed("session/new returned no sessionId"))?
+            .to_owned();
+        *lock(&self.native_id) = native_id.clone();
+        // The fresh session starts on the agent's defaults; the next turn sets it up.
+        *lock(&self.delivered) = (None, None);
+        *self.configured.lock().await = None;
+        *self.idle_thread.lock().await = None;
+        Ok(native_id)
+    }
+
     fn native_id(&self) -> String {
         lock(&self.native_id).clone()
     }
@@ -442,6 +503,18 @@ impl Session {
         }
     }
 
+    /// `cancelBehavior: "wait-for-prompt"`.
+    fn confirms_cancel(&self) -> bool {
+        self.agy.is_some() || self.flavor.kind == acp_flavor::FlavorKind::Fx
+    }
+
+    /// Stops the process of an agent that ignored a cancel, after telling who waits for the Stop.
+    async fn stop_deaf(&self, answer: StopAnswer) {
+        eprintln!("The ACP agent did not finish cancellation. Its process was stopped.");
+        let _ = answer.send(Err(self.unresponsive()));
+        self.client.shutdown(KILL_GRACE).await;
+    }
+
     fn unresponsive(&self) -> ProviderError {
         ProviderError::Unresponsive(format!(
             "The agent did not stop within {} s.",
@@ -451,7 +524,7 @@ impl Session {
 
     /// `compactViaAdvertisedCommand`: registry agents take `/compact` when they list it.
     async fn lists_compact(&self) -> bool {
-        if !self.flavor.kind.is_registry() {
+        if !self.flavor.kind.is_registry() && self.agy.is_none() {
             return false;
         }
         let mut listed = self.compact_command.subscribe();
@@ -465,6 +538,8 @@ impl Session {
         lock(&self.wake).pending()
             || !lock(&self.held_prompts).is_empty()
             || !lock(&self.carried).is_empty()
+            || lock(&self.children).works_under(&self.native_id())
+            || self.agy.as_ref().is_some_and(|live| live.works())
     }
 
     /// `offerContinuationRun`.
@@ -504,6 +579,7 @@ impl Session {
     ) {
         if let Inbound::Request { id, method, params } = &request
             && method == "session/request_permission"
+            && self.agy.is_none()
             && let Some(last) = last
             && let Err(option) = AcpTurn::new(last).begin_approval(id.clone(), params)
         {
@@ -515,6 +591,37 @@ impl Session {
         }
         lock(&self.wake).buffer.push(request);
         self.offer_run(providers);
+    }
+
+    /// What an ACP v2 agent's child sessions do. `None` when the message is not theirs.
+    fn child_events(
+        self: &Arc<Self>,
+        providers: &Providers,
+        live: Option<&mut AcpTurn>,
+        message: &Inbound,
+    ) -> Option<Vec<Event>> {
+        let Inbound::Notification { method, params } = message else {
+            return None;
+        };
+        let stopped = {
+            let wake = lock(&self.wake);
+            if method != "session/update" || wake.ends != Some(acp_wake::EndOfWork::State) {
+                return None;
+            }
+            wake.stopped
+        };
+        let root = self.native_id();
+        let has_turn = live.is_some();
+        let mut children = lock(&self.children);
+        if stopped {
+            return children.owns(&root, params).then(Vec::new);
+        }
+        let (events, calls) = children.follow(live, &root, params)?;
+        drop(children);
+        if calls && !has_turn {
+            self.offer_run(providers);
+        }
+        Some(events)
     }
 
     /// A subagent of a settled turn says something or ends.
@@ -566,10 +673,29 @@ impl Session {
         idle: &mut IdleThread,
         message: Inbound,
     ) -> Vec<Event> {
+        if let Some(events) = self.child_events(providers, None, &message) {
+            return events;
+        }
         if let Some(events) = self.carried_events(&message) {
             return events;
         }
         let native_id = self.native_id();
+        if let Some(live) = &self.agy {
+            if lock(&self.wake).stopped {
+                // What the agent still says after a Stop is dropped.
+            } else if let Some(events) = live.released_update(&message) {
+                if let Inbound::Notification { params, .. } = &message
+                    && acp_wake::calls_for_run(&params["update"])
+                {
+                    self.offer_run(providers);
+                }
+                return events;
+            } else {
+                lock(&self.wake).keep_end_of_reply(&native_id, &message);
+            }
+        } else if lock(&self.wake).ends == Some(acp_wake::EndOfWork::Reply) {
+            lock(&self.wake).keep_end_of_reply(&native_id, &message);
+        }
         if let Some(event) = idle_thread_update(idle, &native_id, &message) {
             return vec![event];
         }
@@ -607,10 +733,37 @@ impl Session {
         }
     }
 
+    /// The agent has the notes of this prompt, unless it compacted its conversation since.
+    fn note_delivered(&self, parts: AcpPrompt) {
+        if self.compactions.load(Ordering::SeqCst) != parts.compactions {
+            return;
+        }
+        let mut delivered = lock(&self.delivered);
+        if let Some(state) = parts.state {
+            delivered.0 = Some(state);
+        }
+        if let Some(notes) = parts.notes {
+            delivered.1 = Some(notes);
+        }
+    }
+
+    fn settle_app_notes(&self, offer: Option<app_context::Offer>, is_held: bool) {
+        let Some(offer) = offer else {
+            return;
+        };
+        let mut ledger = lock(&self.app_notes);
+        if is_held {
+            ledger.deliver(offer);
+        } else {
+            ledger.take_back(offer);
+        }
+    }
+
     /// `markSessionCompacted`: the next prompt carries T3's notes again.
     fn forget_delivered(&self) {
         *lock(&self.delivered) = (None, None);
         self.compactions.fetch_add(1, Ordering::SeqCst);
+        lock(&self.app_notes).forget();
     }
 
     /// Answers a `terminal/*` request beside the turn: a wait lasts as long as its command.
@@ -672,7 +825,13 @@ impl continuations::Waiting for OfferedRun {
 
 /// How long an agent has to stop before the user is offered Force stop.
 const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an agent that must confirm a cancel has for it before its process is stopped
+/// (`cancelBehavior: "wait-for-prompt"`).
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(15);
+const KILL_GRACE: Duration = Duration::from_secs(1);
 /// How long a restart waits for the interrupted turn to end.
+/// How long a killed agent's turn waits for the force stop to settle its run.
+const KILL_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
 const INTERRUPT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct ActiveTurn {
@@ -687,15 +846,23 @@ struct ActiveTurn {
     answered: tokio::sync::Notify,
     /// Flips once the turn's terminal events are written (`interruptAndAwaitTerminal`).
     ended: tokio::sync::watch::Sender<bool>,
-    /// The turn wrote what it reports before a force stop settles the run.
-    exit_reported: tokio::sync::watch::Sender<bool>,
+    /// Commands the agent said it waits for, or no longer does (`awaitBackgroundTasks`).
+    waits: mpsc::UnboundedSender<BackgroundWait>,
+}
+
+struct BackgroundWait {
+    awaited: bool,
+    /// Whether the turn runs anything such a wait can mean.
+    matched: tokio::sync::oneshot::Sender<bool>,
 }
 
 /// Hears whether an ACP v2 agent closed its session; dropped when the turn is only cancelled.
 type StopAnswer = tokio::sync::oneshot::Sender<Result<(), ProviderError>>;
 
 struct PromptSteer {
+    message_id: String,
     blocks: Vec<Value>,
+    app_notes: Option<app_context::Offer>,
     sent: tokio::sync::oneshot::Sender<bool>,
 }
 
@@ -717,6 +884,8 @@ pub struct Providers {
     muse: muse::Sessions,
     cursor: cursor::Sessions,
     opencode: opencode::Sessions,
+    /// Keeps CLI starts and CLI updates apart.
+    pub(crate) installations: installation_gate::InstallationGate,
     /// Provider status probes for the config's provider list.
     pub status: Arc<status::Status>,
     /// Thread-bound credentials for T3's own MCP server.
@@ -787,6 +956,8 @@ pub(crate) struct RunStartContext {
     pub will_retry: bool,
     /// The run a provider asked for to ingest work its agent started on its own.
     pub provider_continuation: bool,
+    /// Continue the turn that was stopped (`manualResume`), whose message the provider has.
+    pub resume: bool,
     /// The app started the run for a delegated task that ended (`acpIsAppOwnedWakeTurn`).
     pub app_wake: bool,
     /// The native session was lost: this start opens a fresh one and carries the history.
@@ -907,8 +1078,28 @@ fn load_run_start(
         .optional()?
         .and_then(|payload| parse_payload(&payload).ok())
         .unwrap_or(Value::Null);
-    let raw_text = str_field(&message, "text").unwrap_or_default().to_owned();
-    let mut attachments = attachments::of_message(&message);
+    // A resume of a run whose message never reached the provider sends that message.
+    let mut resume = manual_resume::is_resume(&run, &attempt);
+    let mut unsent = None;
+    if resume {
+        let records = crate::orchestration::handoff_turn::Records::load(connection, &thread_id)?;
+        if let Some(source) = manual_resume::unsent_source(&records, &run) {
+            unsent = read_payload(
+                connection,
+                "orchestration_v2_projection_messages",
+                "message_id",
+                str_field(source, "userMessageId").unwrap_or_default(),
+            )?;
+            resume = unsent.is_none();
+        }
+    }
+    let content = unsent.as_ref().unwrap_or(&message);
+    let raw_text = str_field(content, "text").unwrap_or_default().to_owned();
+    let mut attachments = if resume {
+        Vec::new()
+    } else {
+        attachments::of_message(content)
+    };
     let own_attachments = attachments.len();
     // A missed run's images ride ahead of this prompt's (`prepareRetryHandoff`).
     if !crate::orchestration::handoff::is_slash_command("user", &raw_text) {
@@ -925,12 +1116,12 @@ fn load_run_start(
         missed.append(&mut attachments);
         attachments = missed;
     }
-    let context_records = message["context"]["records"]
+    let context_records = content["context"]["records"]
         .as_array()
         .cloned()
         .unwrap_or_default();
     let text = crate::orchestration::handoff::with_sender_note(
-        &message,
+        content,
         &crate::orchestration::composer_context::project_for_provider(&raw_text, &context_records),
     );
     // A turn asked for a result is told its shape and how to hand it back.
@@ -987,6 +1178,7 @@ fn load_run_start(
         app_wake: message["createdBy"] == "agent" && message["creationSource"] == "server",
         provider_continuation: message["createdBy"] == "agent"
             && message["creationSource"] == "provider",
+        resume,
         recover: false,
     };
     Ok((start, worktree))
@@ -1273,8 +1465,14 @@ struct TurnStart {
     waking: bool,
     /// The message to a registry agent that starts with `/compact` (`isCompactCommand`).
     compact_command: Option<String>,
+    /// How many updates of the agent's own work the run takes over.
+    replays: usize,
+    /// The run was offered for such work.
+    offered: bool,
 }
 
+/// Claude's ACP agent speaks ACP v2 only when told to.
+const CLAUDE_ACP_V2: &str = "CLAUDE_AGENT_ACP_EXPERIMENTAL_V2";
 const HANDOFF_TOO_LARGE: &str = "handoff_budget_exhausted";
 const BACKGROUND_WORK: &str = "The target provider still has background work running. Wait for it to finish or stop it before retrying the handoff.";
 
@@ -1299,6 +1497,7 @@ impl Providers {
             muse: muse::Sessions::default(),
             cursor: cursor::Sessions::default(),
             opencode: opencode::Sessions::default(),
+            installations: installation_gate::InstallationGate::default(),
             status,
             mcp: Arc::default(),
             closing: AtomicBool::new(false),
@@ -1318,6 +1517,7 @@ impl Providers {
             return;
         };
         auth::warm(self);
+        setup::follow_installs(self);
         let _guard = runtime.enter();
         self.status.follow_reports();
         let providers = self.clone();
@@ -1402,6 +1602,9 @@ impl Providers {
             None => self.start_with(&driver, start, run_id).await,
         };
         match started {
+            Err(ProviderError::CutTurnSettled) => {
+                return Box::pin(self.start_turn(run_id, will_retry)).await;
+            }
             Err(ProviderError::ResumeLost(reason)) => {
                 eprintln!(
                     "provider: recovering {driver} context in a fresh native session: {reason}"
@@ -1498,8 +1701,10 @@ impl Providers {
             return Ok((abandoned, false));
         };
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let session_id = text(&start.provider_thread["providerSessionId"]);
+        self.cursor.stop_shells(&session_id).await;
         self.interrupt(
-            &text(&start.provider_thread["providerSessionId"]),
+            &session_id,
             &text(&start.provider_thread["id"]),
             &text(&last["id"]),
         )
@@ -1532,7 +1737,10 @@ impl Providers {
         if let Some(codex) = self.codex.find(session).await {
             return codex.has_pending_work(native);
         }
-        self.claude.has_background_work(session).await
+        if let Some(works) = self.opencode.works_in(session, native).await {
+            return works;
+        }
+        self.runs_background_work(session).await
     }
 
     /// `loadProviderThread` after a failed resume: a fresh native session takes over the thread.
@@ -1566,12 +1774,28 @@ impl Providers {
         Box::pin(self.start_with(driver, start, run_id)).await
     }
 
+    /// A scope only answers for the session that launched it, even when the next session shares
+    /// another thread's process.
+    async fn forget_scope(&self, driver: &str, start: &RunStartContext) {
+        let session = str_field(&start.provider_thread, "providerSessionId");
+        let is_live = match session {
+            Some(session) => self.is_live(session).await,
+            None => false,
+        };
+        if !is_live {
+            agent_scope::clear(&start.thread_id).await;
+        } else if matches!(driver, "codex" | "opencode" | "cursor") {
+            agent_scope::clear_own(&start.thread_id).await;
+        }
+    }
+
     async fn start_with(
         self: &Arc<Self>,
         driver: &str,
         start: RunStartContext,
         run_id: &str,
     ) -> Result<(), ProviderError> {
+        self.forget_scope(driver, &start).await;
         match driver {
             "codex" => codex_start::start_turn(self, start, run_id).await,
             "claudeAgent" => claude::start_turn(self, start, run_id).await,
@@ -1596,14 +1820,7 @@ impl Providers {
         let model = start.model().to_owned();
         let mut events = Vec::new();
         let existing = {
-            let mut sessions = self.sessions.lock().await;
-            // An agent a force stop killed and left unreleased is replaced.
-            if sessions
-                .get(&provider_session_id)
-                .is_some_and(|session| session.force_stopped.load(Ordering::SeqCst))
-            {
-                sessions.remove(&provider_session_id);
-            }
+            let sessions = self.sessions.lock().await;
             sessions.get(&provider_session_id).cloned()
         };
         // The agent exited since the last turn: this turn launches its replacement after the run
@@ -1615,6 +1832,18 @@ impl Providers {
         if let Some(dead) = &relaunch {
             // The record still names the exit's `launch` phase.
             lock(&dead.payload)["startupPhase"] = json!("launch");
+        }
+        if let Some(live) = &existing {
+            let known = start.provider_thread["nativeThreadRef"]["nativeId"].as_str();
+            if start.recover {
+                live.start_over(&start.cwd).await?;
+            } else if !live.can_reopen
+                && let Some(known) = known.filter(|known| *known != live.native_id())
+            {
+                return Err(ProviderError::ResumeLost(format!(
+                    "ACP driver cannot load or resume session {known}"
+                )));
+            }
         }
         let mut session = match existing.or_else(|| relaunch.clone()) {
             Some(session) => {
@@ -1661,7 +1890,8 @@ impl Providers {
             .iter()
             .position(|event: &Event| event.kind == "provider-session.attached")
             .map(|at| events[at].clone());
-        if background_compaction::nothing_to_compact(self, &start, run_id, attached).await? {
+        if background_compaction::nothing_to_compact(self, &start, run_id, attached.clone()).await?
+        {
             return Ok(());
         }
         // A fork's first run forks the source's session (`loadProviderThread`).
@@ -1702,17 +1932,30 @@ impl Providers {
         }
 
         // ACP agents cannot truncate: a rollback left a fresh session the summary must refill.
-        let handoffs = self
+        let mut handoffs = match self
             .prepare_handoffs(&start, &session.native_id(), false, false)
-            .await?;
-        let (started, mut begun) = begin_run(
+            .await
+        {
+            Ok(handoffs) => handoffs,
+            // The session is open whether or not the turn starts.
+            Err(error) => {
+                self.engine
+                    .write(attached.into_iter().collect(), Vec::new())
+                    .await
+                    .map_err(|error| failed(error.to_string()))?;
+                return Err(error);
+            }
+        };
+        // What was known about an earlier session says nothing about the one opened now.
+        let is_new = start.provider_thread["nativeThreadRef"]["nativeId"].is_null();
+        let (mut started, mut begun) = begin_run(
             &start,
             run_id,
             driver,
             &provider_session_id,
             &session.native_id(),
             |thread| {
-                if thread.get("nativeMetadata").is_none_or(Value::is_null) {
+                if is_new || thread.get("nativeMetadata").is_none_or(Value::is_null) {
                     thread["nativeMetadata"] = json!({"itemIdentityVersion": 2});
                 }
                 handoffs.shape_running_thread(&start, thread, true);
@@ -1728,14 +1971,8 @@ impl Providers {
             .write(std::mem::take(&mut events), Vec::new())
             .await
             .map_err(|error| failed(error.to_string()))?;
-        let mut delivered = handoffs.marked(&start, run_id, "pending");
-        delivered.extend(handoffs.marked(&start, run_id, "inline"));
-        for event in delivered {
-            self.engine
-                .write(vec![event], Vec::new())
-                .await
-                .map_err(|error| failed(error.to_string()))?;
-        }
+        self.write_each(handoffs.marked(&start, run_id, "pending"))
+            .await?;
         // `configureSession` + `validateModelSelection` run inside the started turn, so a model
         // the agent does not take fails the turn.
         let picked = Configured::of(&start);
@@ -1769,10 +2006,16 @@ impl Providers {
             match configured {
                 Ok(()) => *session.configured.lock().await = Some(picked),
                 Err(error) => {
-                    let message = match error {
-                        acp_flavor::ConfigureError::ModelRejected => model_refused(&model),
-                        acp_flavor::ConfigureError::Acp(_) => START_FAILED.to_owned(),
+                    let (message, is_unsent) = match error {
+                        acp_flavor::ConfigureError::ModelRejected => (model_refused(&model), true),
+                        acp_flavor::ConfigureError::Acp(error) => (
+                            START_FAILED.to_owned(),
+                            matches!(error, acp::AcpError::Closed),
+                        ),
                     };
+                    if is_unsent {
+                        self.write_each(handoffs.unsent(&start, run_id)).await?;
+                    }
                     return record_failed_start(&self.engine, &started, &message).await;
                 }
             }
@@ -1789,14 +2032,40 @@ impl Providers {
                 )
                 .await
             {
-                Some(replacement) => session = replacement,
+                Some(replacement) if !replacement.can_reopen && !start.recover => {
+                    // The next turn finds the conversation lost and retells it.
+                    eprintln!("provider: {driver} cannot load or resume the thread's session");
+                    self.write_each(handoffs.unsent(&start, run_id)).await?;
+                    let mut events = failed_start_terminal(&self.engine, &started).await;
+                    events.push(session_update(&replacement, |_| {}));
+                    return self
+                        .engine
+                        .write(events, checkpoint_effects(&started))
+                        .await
+                        .map_err(|error| failed(error.to_string()));
+                }
+                Some(replacement) => {
+                    session = replacement;
+                    if started.provider_thread["nativeThreadRef"]["nativeId"]
+                        != session.native_id().as_str()
+                    {
+                        self.write_each(handoffs.unsent(&start, run_id)).await?;
+                        handoffs = self
+                            .recover_lost_session(&mut start, &mut started, &session.native_id())
+                            .await?;
+                    }
+                }
                 None => {
+                    self.write_each(handoffs.unsent(&start, run_id)).await?;
                     self.fail_relaunched_turn(&started, dead).await;
                     return Ok(());
                 }
             }
         }
 
+        if let Some(live) = &session.agy {
+            live.serve_folders(&start.cwd, &start.workspace.extra_roots);
+        }
         // The prompt resolves before the turn is installed, so a bad attachment cannot strand it.
         let mut text = handoffs.prompt(&start.text);
         if let Some(terminals) = &session.terminals {
@@ -1811,14 +2080,18 @@ impl Providers {
         if compact && !session.compacts && !session.lists_compact().await {
             // `ProviderCompactionUnsupportedError`.
             let message = "This provider does not support /compact. Start a new thread to continue with a fresh context.";
+            self.write_each(handoffs.unsent(&start, run_id)).await?;
             return record_failed_start(&self.engine, &started, message).await;
         }
+        self.write_each(handoffs.marked(&start, run_id, "inline"))
+            .await?;
         let waking = start.provider_continuation && lock(&session.wake).ends.is_some();
         let prompt = if waking || (compact && session.compacts) {
             None
         } else {
             Some(
                 self.acp_prompt(&session, &start, &model, &text)
+                    .await
                     .map_err(failed)?,
             )
         };
@@ -1842,11 +2115,29 @@ impl Providers {
             "completedAt": null,
         });
         let mut turn_thread = started.provider_thread.clone();
-        turn_thread["pendingBackgroundTasks"] = json!([]);
         turn_thread["goal"] = Value::Null;
+        if session.agy.is_none() || !turn_thread["pendingBackgroundTasks"].is_array() {
+            turn_thread["pendingBackgroundTasks"] = json!([]);
+        }
+        if session.agy.is_some()
+            && antigravity::runs_goals(&instance_id)
+            && let Some(GoalCommand::Set(objective)) =
+                goal_command::parse(&start.raw_text, start.attachments.len())
+        {
+            // ACP reports no goal state: a native /goal runs as long as the prompt that set it.
+            turn_thread["goal"] = json!({"objective": objective, "status": "active"});
+        }
         turn_thread["updatedAt"] = json!(turn_started);
         // What the agent sent before it took the settings belongs to no turn.
         session.client.caught_up().await;
+        for (field, value) in std::mem::take(&mut *lock(&session.replayed)) {
+            if let (Value::Object(known), Value::Object(value)) = (&mut turn_thread[&field], &value)
+            {
+                known.extend(value.clone());
+            } else {
+                turn_thread[field] = value;
+            }
+        }
         let mut idle_thread = session.idle_thread.lock().await;
         if let Some(idle) = idle_thread.take() {
             if !idle.record["contextUsage"].is_null() {
@@ -1857,6 +2148,9 @@ impl Providers {
             }
         }
         let turn_thread = canonical_provider_thread(turn_thread);
+        for field in ["contextUsage", "nativeMetadata"] {
+            started.provider_thread[field] = turn_thread[field].clone();
+        }
         events.push(
             started
                 .tag(Event::new(
@@ -1914,6 +2208,7 @@ impl Providers {
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let (interrupt_tx, interrupt_rx) = mpsc::unbounded_channel();
         let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+        let (wait_tx, wait_rx) = mpsc::unbounded_channel();
         let active = Arc::new(ActiveTurn {
             provider_turn_id,
             inbound: inbound_tx,
@@ -1923,12 +2218,16 @@ impl Providers {
             answered: tokio::sync::Notify::new(),
             pending: Mutex::new(HashMap::new()),
             ended: tokio::sync::watch::channel(false).0,
-            exit_reported: tokio::sync::watch::channel(false).0,
+            waits: wait_tx,
         });
+        let (mut replays, mut offered) = (0, false);
         {
             let mut wake = lock(&session.wake);
             wake.stopped = false;
             if waking {
+                offered = wake.offered;
+                let is_update = |kept: &&Inbound| matches!(kept, Inbound::Notification { .. });
+                replays = wake.buffer.iter().filter(is_update).count();
                 for message in std::mem::take(&mut wake.buffer) {
                     let _ = active.inbound.send(message);
                 }
@@ -1952,12 +2251,27 @@ impl Providers {
             provider_turn,
             native_prompt_id: None,
             waking,
-            compact_command: (session.flavor.kind.is_registry() && start.attachments.is_empty())
-                .then(|| start.raw_text.trim())
-                .filter(|text| text.split_whitespace().next() == Some("/compact"))
-                .map(str::to_owned),
+            replays,
+            offered,
+            compact_command: ((session.flavor.kind.is_registry() || session.agy.is_some())
+                && start.attachments.is_empty())
+            .then(|| start.raw_text.trim())
+            .filter(|text| text.split_whitespace().next() == Some("/compact"))
+            .map(str::to_owned),
         };
         session.turns.fetch_add(1, Ordering::Relaxed);
+        if let Some(live) = session.agy.clone() {
+            let inputs = antigravity::turn::Inputs {
+                inbound: inbound_rx,
+                interrupts: interrupt_rx,
+                steers: steer_rx,
+                waits: wait_rx,
+            };
+            let turn =
+                antigravity::turn::run(self.clone(), session, live, active, inputs, turn, prompt);
+            tokio::spawn(turn);
+            return Ok(());
+        }
         tokio::spawn(run_turn(
             self.clone(),
             session,
@@ -2014,7 +2328,7 @@ impl Providers {
             .as_str()
             .ok_or("session/fork returned no sessionId")?;
         *lock(&session.native_id) = id.to_owned();
-        *lock(&session.delivered) = (None, None);
+        session.forget_delivered();
         *session.configured.lock().await = None;
         let driver = &session.flavor.driver;
         let instance_id = start.instance_id();
@@ -2067,9 +2381,11 @@ impl Providers {
         model: &str,
         dead: &Session,
     ) -> Option<Arc<Session>> {
-        let resume = session_update(dead, |payload| payload["startupPhase"] = json!("resume"));
-        *lock(&dead.payload) = resume.payload.clone();
-        let _ = self.engine.write(vec![resume], Vec::new()).await;
+        if dead.can_reopen {
+            let resume = session_update(dead, |payload| payload["startupPhase"] = json!("resume"));
+            *lock(&dead.payload) = resume.payload.clone();
+            let _ = self.engine.write(vec![resume], Vec::new()).await;
+        }
         let opened = self
             .open_session(start, instance_id, driver, provider_session_id, model, true)
             .await;
@@ -2083,7 +2399,9 @@ impl Providers {
         match opened {
             Ok((session, _)) => {
                 *lock(&session.payload) = cleared.payload.clone();
-                let _ = self.engine.write(vec![cleared], Vec::new()).await;
+                if session.can_reopen {
+                    let _ = self.engine.write(vec![cleared], Vec::new()).await;
+                }
                 Some(session)
             }
             Err(error) => {
@@ -2092,6 +2410,75 @@ impl Providers {
                 None
             }
         }
+    }
+
+    /// `recoverLostNativeSession`: the agent died between turns and its replacement no longer has
+    /// the thread's session, so this run goes on in the fresh one with the conversation retold.
+    async fn recover_lost_session(
+        self: &Arc<Self>,
+        start: &mut RunStartContext,
+        started: &mut Started,
+        native_id: &str,
+    ) -> Result<handoffs::Handoffs, ProviderError> {
+        start.recover = true;
+        start.provider_thread["nativeThreadRef"] = Value::Null;
+        let handoffs = self
+            .prepare_handoffs(start, native_id, false, false)
+            .await?;
+        let thread = &mut started.provider_thread;
+        thread["nativeMetadata"] = json!({"itemIdentityVersion": 2});
+        thread["nativeThreadRef"] = json!(
+            {"driver": started.driver, "nativeId": native_id, "strength": "strong"});
+        thread["nativeConversationHeadRef"] = Value::Null;
+        thread["contextUsage"] = handoffs.context_usage.clone();
+        thread["updatedAt"] = json!(now_iso());
+        *thread = canonical_provider_thread(thread.take());
+        started.attempt["nativeThreadId"] = json!(native_id);
+        let mut events = vec![
+            started
+                .tag(Event::new(
+                    &started.thread_id,
+                    "provider-thread.updated",
+                    &now_iso(),
+                    started.provider_thread.clone(),
+                ))
+                .driver(Some(&started.driver)),
+            started
+                .tag(Event::new(
+                    &started.thread_id,
+                    "run-attempt.updated",
+                    &now_iso(),
+                    started.attempt.clone(),
+                ))
+                .driver(Some(&started.driver)),
+        ];
+        if let Some(item) = &handoffs.recovery_item {
+            let item = Event::new(
+                &started.thread_id,
+                "turn-item.updated",
+                &now_iso(),
+                item.clone(),
+            );
+            events.insert(0, started.tag(item).driver(Some(&started.driver)));
+        }
+        self.engine
+            .write(events, Vec::new())
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        self.write_each(handoffs.marked(start, &started.run_id, "pending"))
+            .await?;
+        Ok(handoffs)
+    }
+
+    /// Writes each event on its own, as Node persists handoffs.
+    async fn write_each(&self, events: Vec<Event>) -> Result<(), ProviderError> {
+        for event in events {
+            self.engine
+                .write(vec![event], Vec::new())
+                .await
+                .map_err(|error| failed(error.to_string()))?;
+        }
+        Ok(())
     }
 
     /// `startRootRun`'s failed terminal for a turn whose agent could not be relaunched: the run
@@ -2152,12 +2539,20 @@ impl Providers {
                 default["aliases"][0].as_str().map(str::to_owned)
             })
             .unwrap_or_else(|| "auto".into());
+        let antigravity = self
+            .status
+            .antigravity(instance_id)
+            .filter(|_| flavor.kind == acp_flavor::FlavorKind::Antigravity);
+        let antigravity_default = match &antigravity {
+            Some(instance) => instance.default_model().await,
+            None => None,
+        };
         let options = start.run["modelSelection"]["options"]
             .as_array()
             .cloned()
             .unwrap_or_default();
         let state = configurer.state;
-        configurer
+        let configured = configurer
             .configure(
                 flavor,
                 &acp_flavor::Selection {
@@ -2167,9 +2562,14 @@ impl Providers {
                     plan_mode: start.interaction_mode == "plan",
                     may_pick_mode: start.runtime_mode == "full-access" || !start.delegated,
                     kiro_default: &kiro_default,
+                    antigravity_default: antigravity_default.as_deref(),
                 },
             )
-            .await?;
+            .await;
+        if let Some(instance) = antigravity {
+            instance.options_chosen(&lock(state).clone().config_options);
+        }
+        configured?;
         self.publish_configuration(flavor, instance_id, state);
         Ok(())
     }
@@ -2214,7 +2614,7 @@ impl Providers {
         }
     }
 
-    fn acp_prompt(
+    async fn acp_prompt(
         &self,
         session: &Session,
         start: &RunStartContext,
@@ -2224,9 +2624,16 @@ impl Providers {
         let dir = self.engine.config.attachments_dir();
         let text = &attachments::text_with_paths(user_text, &start.attachments, &dir);
         // Without image prompts the saved path in the text is how the agent reaches the image.
-        let images = if session.image_prompts {
+        let natives = if let Some(live) = &session.agy {
+            antigravity::attachment_blocks(&dir, &start.attachments, &live.takes)?
+        } else if session.image_prompts {
             attachments::native_images(&dir, &start.attachments)
                 .map_err(|error| error.detail(false))?
+                .into_iter()
+                .map(|image| {
+                    json!({"type": "image", "data": image.data, "mimeType": image.mime_type})
+                })
+                .collect()
         } else {
             Vec::new()
         };
@@ -2249,6 +2656,7 @@ impl Providers {
             feedback,
             &start.workspace_instructions(),
         );
+        let app_notes = app_context::of_thread(self, &start.thread_id).await;
         let compactions = session.compactions.load(Ordering::SeqCst);
         let (previous_state, previous_notes) = lock(&session.delivered).clone();
         let slash = user_text.trim_start().starts_with('/');
@@ -2256,20 +2664,31 @@ impl Providers {
             instructions::acp_prompt_with_instructions(text, &state, previous_state.as_ref());
         let send_notes = !slash && previous_notes.as_deref() != Some(notes.as_str());
         let mut blocks = Vec::new();
-        if !wrapped.is_empty() {
-            blocks.push(json!({"type": "text", "text": wrapped}));
+        let shown = match &session.agy {
+            Some(_) => opencode::trim_message_text(&wrapped),
+            None => wrapped.clone(),
+        };
+        if !shown.is_empty() {
+            blocks.push(json!({"type": "text", "text": shown}));
         }
-        blocks.extend(images.into_iter().map(
-            |image| json!({"type": "image", "data": image.data, "mimeType": image.mime_type}),
-        ));
+        blocks.extend(natives);
         if blocks.is_empty() {
             return Err("ACP turn requires non-empty text or attachments".into());
         }
         if send_notes {
             blocks.push(json!({"type": "text", "text": notes}));
         }
+        let app_notes = {
+            let mut ledger = lock(&session.app_notes);
+            ledger.begin_turn();
+            ledger.offer(app_notes, slash)
+        };
+        if let Some(offer) = &app_notes {
+            blocks.splice(0..0, offer.blocks());
+        }
         Ok(AcpPrompt {
             blocks,
+            app_notes,
             state: (wrapped != *text).then_some(state),
             notes: send_notes.then_some(notes),
             compactions,
@@ -2285,7 +2704,8 @@ impl Providers {
         model: &str,
         relaunch: bool,
     ) -> Result<(Arc<Session>, Value), ProviderError> {
-        let flavor = self.flavor(driver, instance_id).await?;
+        let _installed = self.installations.hold(instance_id).await;
+        let mut flavor = self.flavor(driver, instance_id).await?;
         let credential = start
             .prepare_mcp(self, false)
             .await
@@ -2294,138 +2714,67 @@ impl Providers {
         let cwd = PathBuf::from(&start.cwd);
         let mut env = flavor.env.clone();
         env.extend(context.process_env.iter().cloned());
-        let spawn = || {
-            AcpClient::spawn_with(&acp::Spawn {
-                command: &flavor.command,
-                args: &flavor.args,
-                cwd: &cwd,
-                env: env.clone(),
-                env_remove: Vec::new(),
-                jsonrpc_member: true,
-                log_label: "acp agent",
-            })
-        };
-        // What an agent that dies or wants a sign-in while its session opens fails it with.
-        let opened = async |client: &AcpClient, result: Result<Value, acp::AcpError>| match result {
-            Ok(value) => Ok(value),
-            Err(acp::AcpError::Closed) => Err(ProviderError::Known(format!(
-                "The provider session could not be opened: the {}",
-                client.exit_reason().await
-            ))),
-            Err(acp::AcpError::Rpc { code: -32000, .. }) => {
-                Err(ProviderError::Known(failure::SIGN_IN.to_owned()))
-            }
-            Err(error) => Err(error.into()),
-        };
-        let (mut client, mut inbound) = spawn()?;
-        // A session that fails to open takes its agent down with it.
-        let mut killer = KillOnDrop(Some(client.clone()));
-        let answer = client
-            .request("initialize", flavor.initialize_params())
-            .await;
-        let mut initialize = opened(&client, answer).await?;
-        let mut servers = context.session_servers(&initialize);
+        env.extend(claude_acp_env(&flavor, &env));
         // A provider thread that already has a native session resumes it.
         let resume = start.provider_thread["nativeThreadRef"]["nativeId"]
             .as_str()
             .map(str::to_owned);
-        let extra_directories = |initialize: &Value| {
-            if initialize["agentCapabilities"]["sessionCapabilities"]["additionalDirectories"]
-                .is_null()
-            {
-                Vec::new()
-            } else {
-                start.workspace.extra_roots.clone()
-            }
-        };
-        let reopen_method = |initialize: &Value| {
-            let can_load = initialize["agentCapabilities"]["loadSession"] == true;
-            if !can_load
-                && !initialize["agentCapabilities"]["sessionCapabilities"]["resume"].is_null()
-            {
-                "session/resume"
-            } else {
-                "session/load"
-            }
-        };
-        let resumed = match resume.as_ref().filter(|_| !relaunch) {
-            Some(native_id) => {
-                let method = reopen_method(&initialize);
-                let params = flavor.session_params(
-                    json!({"sessionId": native_id, "cwd": start.cwd}),
-                    servers.clone(),
-                    &extra_directories(&initialize),
-                );
-                Some(
-                    signed_in_request(&client, &flavor, &initialize, method, params)
-                        .await
-                        .map(|result| (native_id.clone(), result)),
-                )
-            }
-            None => None,
-        };
-        let (native_id, setup) = match resumed {
-            Some(Ok(resumed)) => resumed,
-            resumed => {
-                // A native session that no longer loads leaves this agent behind: a new agent
-                // starts a new session, and a turn on the lost one fails with the load error.
-                let load_failure = match resumed {
-                    Some(Err(error)) => {
-                        if let Some(old) = killer.0.take() {
-                            old.kill().await;
-                        }
-                        (client, inbound) = spawn()?;
-                        killer.0 = Some(client.clone());
-                        let answer = client
-                            .request("initialize", flavor.initialize_params())
-                            .await;
-                        initialize = opened(&client, answer).await?;
-                        servers = context.session_servers(&initialize);
-                        Some(error)
-                    }
-                    _ => None,
+        let opened = match self.status.antigravity(instance_id) {
+            Some(instance) if driver == "antigravity" => {
+                let opening = antigravity::live::Opening {
+                    cwd: &start.cwd,
+                    extra_roots: &start.workspace.extra_roots,
+                    attachments: self.engine.config.attachments_dir(),
+                    env,
+                    context: &context,
+                    resume,
+                    relaunch,
                 };
-                let params = flavor.session_params(
-                    json!({"cwd": start.cwd}),
-                    servers.clone(),
-                    &extra_directories(&initialize),
-                );
-                let answer =
-                    signed_in_request(&client, &flavor, &initialize, "session/new", params).await;
-                let result = opened(&client, answer).await?;
-                let native_id = str_field(&result, "sessionId")
-                    .ok_or_else(|| failed("session/new returned no sessionId"))?
-                    .to_owned();
-                if let Some(error) = load_failure
-                    && resume.as_deref() != Some(native_id.as_str())
-                {
-                    return Err(ProviderError::ResumeLost(error.to_string()));
-                }
-                // A replacement agent starts a session, then activates the thread's own
-                // (`restartAcpRuntime`, then `activateSession`).
-                match resume.filter(|old| relaunch && *old != native_id) {
-                    Some(old) => {
-                        let loaded = client
-                            .request(
-                                reopen_method(&initialize),
-                                flavor.session_params(
-                                    json!({"sessionId": old, "cwd": start.cwd}),
-                                    servers.clone(),
-                                    &extra_directories(&initialize),
-                                ),
-                            )
-                            .await?;
-                        let mut setup = result;
-                        if let (Value::Object(setup), Value::Object(loaded)) = (&mut setup, loaded)
-                        {
-                            setup.extend(loaded);
-                        }
-                        (old, setup)
+                antigravity::live::open(instance, &mut flavor, opening).await?
+            }
+            _ => {
+                let reopening = if relaunch {
+                    Reopening::Relaunch
+                } else {
+                    Reopening::Turn
+                };
+                let open = |env, resume| {
+                    open_agent(
+                        &start.cwd,
+                        &start.workspace.extra_roots,
+                        &flavor,
+                        &context,
+                        env,
+                        resume,
+                        reopening,
+                    )
+                };
+                match open(env.clone(), resume).await {
+                    Err(ProviderError::ResumeLost(reason)) if relaunch => {
+                        eprintln!("provider: the replaced {driver} agent did not start: {reason}");
+                        open(env, None).await?
                     }
-                    None => (native_id, result),
+                    opened => opened?,
                 }
             }
         };
+        let Opened {
+            client,
+            mut inbound,
+            early,
+            mut killer,
+            initialize,
+            setup,
+            native_id,
+            servers,
+            extra_directories,
+            env,
+            agy,
+        } = opened;
+        // Its older protocol tells too little of its subagents to show them.
+        if flavor.kind == acp_flavor::FlavorKind::Claude && initialize["protocolVersion"] != 2 {
+            flavor.kind = acp_flavor::FlavorKind::Generic;
+        }
         let config = client.config.clone();
         let mcp_over_acp = match (&context.endpoint, &context.authorization) {
             (Some(endpoint), Some(authorization))
@@ -2439,14 +2788,25 @@ impl Providers {
             }
             _ => None,
         };
+        let mut replay = VecDeque::new();
+        while let Ok(message) = inbound.try_recv() {
+            replay.push_back(message);
+        }
+        let replayed = replayed_state(&native_id, replay.iter());
         // MCP over ACP and configuration updates are handled here; the rest goes to whichever
         // turn is running.
         let (routed_tx, routed_rx) = mpsc::unbounded_channel();
+        for message in early {
+            let _ = routed_tx.send(message);
+        }
         {
             let client = client.clone();
             let bridge = mcp_over_acp.clone();
             tokio::spawn(async move {
-                while let Some(message) = inbound.recv().await {
+                while let Some(message) = match replay.pop_front() {
+                    Some(message) => Some(message),
+                    None => inbound.recv().await,
+                } {
                     match &message {
                         Inbound::Notification { method, params } if method == "mcp/message" => {
                             if let Some(bridge) = bridge.clone() {
@@ -2500,6 +2860,10 @@ impl Providers {
             acp_flavor::ConfigureError::Acp(error) => error.into(),
             acp_flavor::ConfigureError::ModelRejected => ProviderError::Known(model_refused(model)),
         })?;
+        let mut capabilities = flavor.capabilities(&initialize, &setup);
+        if let Some(live) = &agy {
+            capabilities["turns"]["supportsNativeGoals"] = json!(live.instance.has_goals());
+        }
         let now = now_iso();
         let payload = json!({
             "id": provider_session_id,
@@ -2508,7 +2872,7 @@ impl Providers {
             "status": "ready",
             "cwd": start.cwd,
             "model": model,
-            "capabilities": flavor.capabilities(&initialize, &setup),
+            "capabilities": capabilities,
             "createdAt": now,
             "updatedAt": now,
             "lastError": null,
@@ -2529,34 +2893,38 @@ impl Providers {
             thread_id: start.thread_id.clone(),
             configured: tokio::sync::Mutex::new(Some(Configured::of(start))),
             mcp_servers: servers,
-            extra_directories: extra_directories(&initialize),
+            extra_directories,
             active: Mutex::new(None),
             idle_thread: tokio::sync::Mutex::new(None),
+            replayed: Mutex::new(replayed),
             payload: Mutex::new(payload.clone()),
             turns: AtomicU64::new(0),
+            last_activity: Mutex::new(tokio::time::Instant::now()),
+            can_reopen: can_reopen(&initialize),
             flavor,
             config,
             delivered: Mutex::new((None, None)),
             compactions: AtomicU64::new(0),
+            app_notes: Mutex::default(),
             compact_command: tokio::sync::watch::channel(None).0,
             _mcp_lease: lease,
             mcp_over_acp,
             terminals,
+            agy,
             can_close: !initialize["agentCapabilities"]["sessionCapabilities"]["close"].is_null(),
             wake: Mutex::new(acp_wake::Wake {
                 ends,
                 ..Default::default()
             }),
             carried: Mutex::default(),
+            children: Mutex::default(),
             left_subagents: AtomicBool::new(false),
             held_prompts: Mutex::default(),
             work: Arc::default(),
             image_prompts: initialize["agentCapabilities"]["promptCapabilities"]["image"] == true,
             accepts_http_mcp: initialize["agentCapabilities"]["mcpCapabilities"]["http"] == true,
             skipped_mcp_notice: Mutex::new(String::new()),
-            force_stopped: AtomicBool::new(false),
             gone: AtomicBool::new(false),
-            released: tokio::sync::watch::channel(false).0,
             steers_with_prompt: flavor_kind == acp_flavor::FlavorKind::Fx
                 && acp_flavor::fx_steers(&initialize),
             compacts: flavor_kind == acp_flavor::FlavorKind::Kiro
@@ -2594,6 +2962,13 @@ impl Providers {
                     None => message,
                 };
                 let root = session.native_id();
+                let message = match &session.agy {
+                    Some(live) => match live.route(&session.client, &root, message).await {
+                        Some(message) => message,
+                        None => continue,
+                    },
+                    None => message,
+                };
                 let message = match &mut copilot {
                     Some(copilot) => match copilot.route(&root, message) {
                         acp_copilot::Routed::Message(message) => message,
@@ -2635,6 +3010,7 @@ impl Providers {
                     }
                     None => message,
                 };
+                *lock(&session.last_activity) = tokio::time::Instant::now();
                 match message {
                     Inbound::Request { id, method, params }
                         if lock(&session.wake).takes_requests()
@@ -2696,24 +3072,35 @@ impl Providers {
                     .filter(|live| Weak::ptr_eq(&Arc::downgrade(live), &routed))
                     .cloned();
                 if let Some(session) = exited {
-                    // A force stop releases the session itself once it settled the run.
-                    if !session.force_stopped.load(Ordering::SeqCst) {
-                        sessions.remove(&routed_session_id);
-                        drop(sessions);
-                        providers
-                            .gone
-                            .lock()
-                            .await
-                            .insert(routed_session_id.clone(), session.clone());
-                    } else {
-                        drop(sessions);
-                    }
+                    sessions.remove(&routed_session_id);
+                    drop(sessions);
+                    providers
+                        .gone
+                        .lock()
+                        .await
+                        .insert(routed_session_id.clone(), session.clone());
                     if let Some(bridge) = &session.mcp_over_acp {
                         bridge.dispose().await;
                     }
-                    if !session.gone.swap(true, Ordering::SeqCst) {
-                        let event = launch_phase(&session);
-                        if let Err(error) = providers.engine.write(vec![event], Vec::new()).await {
+                    if let Some(live) = &session.agy {
+                        live.note_exit();
+                    }
+                    // An Antigravity turn writes the exit itself, once it has ended.
+                    let by_turn = session.agy.is_some() && lock(&session.active).is_some();
+                    if !by_turn && !session.gone.swap(true, Ordering::SeqCst) {
+                        let mut events = vec![launch_phase(&session)];
+                        let root = session.native_id();
+                        events.extend(lock(&session.children).fail(None, &root));
+                        if let Some(live) = &session.agy {
+                            events.extend(live.end_work("failed"));
+                            let mut idle = session.idle_thread.lock().await;
+                            events.extend(idle.as_mut().and_then(antigravity::live::forget_tasks));
+                            *lock(&session.wake) = acp_wake::Wake {
+                                ends: Some(acp_wake::EndOfWork::Settled),
+                                ..Default::default()
+                            };
+                        }
+                        if let Err(error) = providers.engine.write(events, Vec::new()).await {
                             eprintln!("provider: failed to record the agent's exit: {error}");
                         }
                     }
@@ -2858,7 +3245,12 @@ impl Providers {
             }
             let (answer, answered) = tokio::sync::oneshot::channel();
             let _ = active.interrupt.send(answer);
-            return match tokio::time::timeout(STOP_CONFIRM_TIMEOUT, answered).await {
+            let limit = if session.confirms_cancel() {
+                CANCEL_TIMEOUT + KILL_GRACE
+            } else {
+                STOP_CONFIRM_TIMEOUT
+            };
+            return match tokio::time::timeout(limit, answered).await {
                 Ok(Ok(stopped)) => stopped,
                 Ok(Err(_)) => Ok(()),
                 Err(_) => Err(session.unresponsive()),
@@ -2867,6 +3259,27 @@ impl Providers {
         let follows_state = lock(&session.wake).ends == Some(acp_wake::EndOfWork::State);
         if follows_state {
             session.confirm_close().await?;
+        }
+        if let Some(live) = &session.agy {
+            if !session.works_on() {
+                return Ok(());
+            }
+            self.retire(provider_session_id, &session).await;
+            session.end().await;
+            let mut events = vec![launch_phase(&session)];
+            events.extend(live.end_work("interrupted"));
+            *lock(&session.wake) = acp_wake::Wake {
+                ends: Some(acp_wake::EndOfWork::Settled),
+                stopped: true,
+                ..Default::default()
+            };
+            lock(&session.held_prompts).clear();
+            return self
+                .engine
+                .write(events, Vec::new())
+                .await
+                .map(drop)
+                .map_err(|error| failed(error.to_string()));
         }
         // Work that outlived its turn runs in the agent, so Stop retires it; the next turn
         // launches a new one.
@@ -2898,6 +3311,7 @@ impl Providers {
         provider_turn_id: &str,
     ) -> Result<(), ProviderError> {
         let deadline = tokio::time::Instant::now() + STOP_CONFIRM_TIMEOUT;
+        self.cursor.stop_shells(provider_session_id).await;
         self.interrupt(provider_session_id, provider_thread_id, provider_turn_id)
             .await?;
         if !self
@@ -2908,6 +3322,7 @@ impl Providers {
         {
             return Ok(());
         }
+        let deadline = deadline.max(tokio::time::Instant::now() + INTERRUPT_CONFIRMATION_TIMEOUT);
         self.await_turn_settled(provider_turn_id, None, deadline)
             .await
             .map_err(ProviderError::Unresponsive)
@@ -3016,8 +3431,15 @@ impl Providers {
             .ok_or_else(inactive)?;
         let text =
             attachments::text_with_paths(&message.text, &message.attachments, attachments_dir);
+        let notes = app_context::of_thread(self, &session.thread_id).await;
+        let is_command = message.text.trim_start().starts_with('/');
         if session.flavor.kind == acp_flavor::FlavorKind::Kiro && message.attachments.is_empty() {
-            return acp_kiro::steer(
+            let offer = lock(&session.app_notes).offer(notes, is_command);
+            let text = match &offer {
+                Some(offer) => offer.before_text(&text),
+                None => text,
+            };
+            let read = acp_kiro::steer(
                 &session.client,
                 &session.native_id(),
                 &text,
@@ -3025,22 +3447,41 @@ impl Providers {
                 provider_turn_id,
             )
             .await;
+            // A steer still unread may yet be dropped, so its notes go out again.
+            let is_held = matches!(read, Ok(true)) && !active.progress.borrow().stopped;
+            session.settle_app_notes(offer, is_held);
+            return read.map(|_| ());
         }
-        if !session.steers_with_prompt {
+        if !session.steers_with_prompt && !session.agy.as_ref().is_some_and(|live| live.steers) {
             return Err(format!(
                 "Provider session cannot steer turn {provider_turn_id} in place."
             ));
         }
         let mut blocks = vec![json!({"type": "text", "text": text})];
-        if session.image_prompts {
+        if let Some(live) = &session.agy {
+            blocks.extend(antigravity::attachment_blocks(
+                attachments_dir,
+                &message.attachments,
+                &live.takes,
+            )?);
+        } else if session.image_prompts {
             let images = attachments::native_images(attachments_dir, &message.attachments)
                 .map_err(|error| error.detail(false))?;
             blocks.extend(images.into_iter().map(
                 |image| json!({"type": "image", "data": image.data, "mimeType": image.mime_type}),
             ));
         }
+        let app_notes = lock(&session.app_notes).offer(notes, is_command);
+        if let Some(offer) = &app_notes {
+            blocks.splice(0..0, offer.blocks());
+        }
         let (sent, taken) = tokio::sync::oneshot::channel();
-        let _ = active.steer.send(PromptSteer { blocks, sent });
+        let _ = active.steer.send(PromptSteer {
+            message_id: message.message_id.clone(),
+            blocks,
+            app_notes,
+            sent,
+        });
         match taken.await {
             Ok(true) => Ok(()),
             _ => Err(inactive()),
@@ -3075,10 +3516,14 @@ impl Providers {
             .lock()
             .await
             .iter()
-            .filter(|(_, session)| lock(&session.active).is_some())
+            .filter(|(_, session)| lock(&session.active).is_some() || session.works_on())
             .map(|(id, _)| id.clone())
             .collect();
         busy.extend(self.claude.busy_ids(thread_id).await);
+        busy.extend(self.opencode.busy_ids(thread_id).await);
+        busy.extend(self.cursor.busy_ids().await);
+        busy.extend(self.muse.busy_ids().await);
+        busy.extend(self.pi.busy_ids().await);
         busy.extend(self.codex.busy_ids(&self.engine, thread_id).await);
         busy
     }
@@ -3091,7 +3536,15 @@ impl Providers {
                 .lock()
                 .await
                 .get(provider_session_id)
-                .is_some_and(|session| lock(&session.active).is_some())
+                .is_some_and(|session| lock(&session.active).is_some() || session.works_on())
+            || self.runs_other_work(provider_session_id).await
+    }
+
+    async fn runs_other_work(&self, provider_session_id: &str) -> bool {
+        let id = provider_session_id.to_owned();
+        self.cursor.busy_ids().await.contains(&id)
+            || self.muse.busy_ids().await.contains(&id)
+            || self.pi.busy_ids().await.contains(&id)
     }
 
     /// `providerTurnControl.interruptAndAwaitTerminal`: cancels the turn and returns once its
@@ -3176,42 +3629,25 @@ impl Providers {
     }
 
     /// Force stop's `agentScope.kill`: the agent processes serving only `thread_id` among
-    /// `provider_session_ids` are killed at once; an ACP session is recorded stopped when the
-    /// force stop releases it ([`Self::detach`]). Codex's shared app-server is never killed for
-    /// one thread. Whether any process was killed.
+    /// `provider_session_ids` are killed at once. Pi and Muse notice their process's end before
+    /// the run settles; the others are released afterwards ([`Self::release`]). Codex's shared
+    /// app-server is never killed for one thread. Whether any process was killed.
     pub async fn kill_thread(&self, thread_id: &str, provider_session_ids: &[String]) -> bool {
-        let mut killed = false;
-        for id in provider_session_ids {
-            let session = {
-                let sessions = self.sessions.lock().await;
-                match sessions.get(id) {
-                    Some(session) if session.thread_id == thread_id => Some(session.clone()),
-                    _ => None,
-                }
-            };
-            // The session stays until the force stop releases it, after settling the run.
-            if let Some(session) = session {
-                session.force_stopped.store(true, Ordering::SeqCst);
-                let active = lock(&session.active).clone();
-                session.client.kill().await;
-                // Its turn reports the dead agent before the force stop settles the run.
-                if let Some(active) = active {
-                    let mut reported = active.exit_reported.subscribe();
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        reported.wait_for(|reported| *reported),
-                    )
-                    .await;
-                }
-                killed = true;
-            } else if self.claude.detach(id).await
-                || self.pi.detach(id).await
-                || self.muse.detach(id).await
-            {
-                killed = true;
-            }
+        let pi = self.pi.expect_kill(provider_session_ids).await;
+        self.muse.expect_kill(provider_session_ids, true).await;
+        // Without a scope of its own the agent only ends with the session's release.
+        let killed = agent_scope::kill(thread_id).await;
+        for session in pi {
+            session.after_kill(killed).await;
         }
-        killed
+        if !killed {
+            self.muse.expect_kill(provider_session_ids, false).await;
+            return false;
+        }
+        for id in provider_session_ids {
+            self.muse.detach(id).await;
+        }
+        true
     }
 
     /// `providerSessions.isLive`.
@@ -3275,6 +3711,25 @@ impl Providers {
                 let _ = tx.send((matched, None));
                 answer
             }
+            None if let Some(matched) = self
+                .cursor
+                .await_background_tasks(self, &session, task_ids, awaited, needs_user_action)
+                .await =>
+            {
+                let (tx, answer) = tokio::sync::oneshot::channel();
+                let _ = tx.send((matched, None));
+                answer
+            }
+            None if let Some(matched) = self.antigravity_wait(&session, awaited).await => {
+                let (tx, answer) = tokio::sync::oneshot::channel();
+                let matched = if matched {
+                    task_ids.to_vec()
+                } else {
+                    Vec::new()
+                };
+                let _ = tx.send((matched, None));
+                answer
+            }
             // Other live sessions have no wait this port can mark.
             None if self.is_live(&session).await => return Err(("unsupported", None)),
             None => return Err(("unavailable", None)),
@@ -3288,6 +3743,23 @@ impl Providers {
         }
         let unmatched: Vec<&String> = task_ids.iter().filter(|id| !matched.contains(id)).collect();
         Ok(json!({"matched": matched, "unmatched": unmatched}))
+    }
+
+    /// Whether an Antigravity turn runs a command such a wait can mean; `None` for others.
+    async fn antigravity_wait(&self, provider_session_id: &str, awaited: bool) -> Option<bool> {
+        let session = self
+            .sessions
+            .lock()
+            .await
+            .get(provider_session_id)
+            .cloned()?;
+        session.agy.as_ref()?;
+        let Some(active) = lock(&session.active).clone() else {
+            return Some(false);
+        };
+        let (matched, answer) = tokio::sync::oneshot::channel();
+        let _ = active.waits.send(BackgroundWait { awaited, matched });
+        Some(answer.await.unwrap_or(false))
     }
 
     /// `ProviderTurnControlService.applyThreadTitle`: best effort, for the thread's active provider
@@ -3384,15 +3856,29 @@ impl Providers {
             .await
     }
 
-    /// Stops a session that ran no turn since `generation` (`idle_timeout`).
+    /// Stops a session that ran no turn since `generation`.
     async fn stop_idle(&self, session: &Arc<Session>, generation: u64) {
-        while session.turns.load(Ordering::Relaxed) == generation
-            && lock(&session.active).is_none()
-            && (session.works_on()
-                || has_agent_server_for_threads(vec![session.thread_id.clone()]).await)
-        {
-            // Closing the session would kill its background work or a dev server it started.
-            tokio::time::sleep(IDLE_TIMEOUT).await;
+        let mut pin = idle::Pin::default();
+        loop {
+            let last_activity = *lock(&session.last_activity);
+            tokio::time::sleep_until(last_activity + session.idle_timeout()).await;
+            if session.turns.load(Ordering::Relaxed) != generation
+                || lock(&session.active).is_some()
+            {
+                return;
+            }
+            let last_activity = *lock(&session.last_activity);
+            if last_activity.elapsed() < session.idle_timeout() {
+                continue;
+            }
+            // Closing the session would kill a dev server it started, and Antigravity's work.
+            let is_working = session.works_on();
+            let ends_with_session = (is_working && session.agy.is_some())
+                || has_agent_server_for_threads(vec![session.thread_id.clone()]).await;
+            if !(is_working || ends_with_session) || !pin.holds(last_activity, ends_with_session) {
+                break;
+            }
+            tokio::time::sleep(session.idle_timeout()).await;
         }
         if session.turns.load(Ordering::Relaxed) != generation || lock(&session.active).is_some() {
             return;
@@ -3529,16 +4015,54 @@ impl Providers {
             }
             if let Some(session) = session {
                 session.close().await;
-                // Force stop's release (`releaseEntry`, `manual_shutdown`).
-                if session.force_stopped.load(Ordering::SeqCst) {
-                    self.record_stopped(&session).await;
-                    let _ = session.released.send(true);
-                }
             }
         }
         end_released(&self.engine, released, released_at).await;
         if revoke_mcp {
             self.mcp.clear(thread_id, None);
+        }
+    }
+
+    /// Whether a force stop has this session to release: it is open, or its agent exited without
+    /// the session being released.
+    pub async fn holds_session(&self, provider_session_id: &str) -> bool {
+        self.is_live(provider_session_id).await
+            || self.gone.lock().await.contains_key(provider_session_id)
+    }
+
+    /// Whether the dead agent's own end settles its turn (`Pi`, `Muse`): the others are
+    /// released before they tell it.
+    pub async fn reports_kill(&self, provider_session_id: &str) -> bool {
+        let id = provider_session_id.to_owned();
+        self.pi.live_ids().await.contains(&id) || self.muse.live_ids().await.contains(&id)
+    }
+
+    /// `releaseUnlessBusy` for a force stop (`manual_shutdown`): the session goes away whole, with
+    /// its process, and is recorded stopped on every thread it served.
+    pub async fn release(&self, provider_session_id: &str) {
+        let id = provider_session_id;
+        let session = self.sessions.lock().await.remove(id);
+        let dead = self.gone.lock().await.remove(id);
+        let is_acp = session.is_some() || dead.is_some();
+        for session in session.into_iter().chain(dead) {
+            let released_at = now_iso();
+            let threads = vec![session.thread_id.clone()];
+            let released = released_work(&self.engine, threads, id, false).await;
+            session.close().await;
+            self.record_stopped(&session).await;
+            end_released(&self.engine, released, released_at).await;
+        }
+        if is_acp {
+            return;
+        }
+        if self.codex.release(id).await
+            || self.claude.detach(id).await
+            || self.pi.detach(id).await
+            || self.muse.detach(id).await
+            || self.cursor.detach(id).await
+            || self.opencode.release(id).await
+        {
+            self.record_released(vec![id.to_owned()]).await;
         }
     }
 
@@ -3621,6 +4145,11 @@ impl Providers {
         released.extend(self.muse.release_instance(instance_id).await);
         released.extend(self.cursor.release_instance(instance_id).await);
         released.extend(self.opencode.release_instance(instance_id).await);
+        self.record_released(released).await;
+    }
+
+    /// The release records of sessions that are gone already.
+    async fn record_released(&self, released: Vec<String>) {
         if released.is_empty() {
             return;
         }
@@ -3740,12 +4269,21 @@ enum Batch {
 
 struct GateState {
     engine: Arc<Engine>,
+    run_id: String,
     filter: streaming::Filter,
     placed: HashSet<String>,
     tx: mpsc::UnboundedSender<Batch>,
 }
 
 type Gate = Arc<Mutex<GateState>>;
+
+impl GateState {
+    /// Closing the sessions ends their ingestion first, and the shutdown reconcile settles the
+    /// runs; a force stop settles its run and releases the session itself.
+    fn is_closed(&self) -> bool {
+        self.engine.stopping.load(Ordering::SeqCst) || self.engine.is_cut(&self.run_id)
+    }
+}
 
 /// A streaming assistant or reasoning item, whose snapshots the filter may hold.
 fn streamed_item(event: &Event) -> Option<&str> {
@@ -3828,11 +4366,12 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    pub fn new(engine: Arc<Engine>, mode: streaming::Mode) -> Self {
+    pub fn new(engine: Arc<Engine>, started: &Started) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let gate = Arc::new(Mutex::new(GateState {
             engine: engine.clone(),
-            filter: streaming::Filter::new(mode),
+            run_id: started.run_id.clone(),
+            filter: streaming::Filter::new(started.streaming),
             placed: HashSet::new(),
             tx,
         }));
@@ -3855,9 +4394,14 @@ impl Writer {
 
     /// Waits until everything emitted so far is committed.
     pub async fn flush(&self) {
+        let _ = self.committed().await;
+    }
+
+    /// Answers once everything emitted so far is committed.
+    fn committed(&self) -> tokio::sync::oneshot::Receiver<()> {
         let (done, committed) = tokio::sync::oneshot::channel();
         let _ = lock(&self.gate).tx.send(Batch::Flush(done));
-        let _ = committed.await;
+        committed
     }
 
     /// Queues the last batch and waits until everything is committed. Settling the run closes
@@ -3888,8 +4432,7 @@ fn send(
     let now = epoch.elapsed().as_secs_f64() * 1000.0;
     let mut gate = lock(gate);
     let gate = &mut *gate;
-    // Closing the sessions ends their ingestion first; the shutdown reconcile settles the runs.
-    if gate.engine.stopping.load(Ordering::SeqCst) {
+    if gate.is_closed() {
         return;
     }
     let due = gate.filter.next_idle_flush_at();
@@ -3951,7 +4494,7 @@ async fn idle_flushes(gate: Gate, epoch: tokio::time::Instant, wake: Arc<tokio::
                 let now = epoch.elapsed().as_secs_f64() * 1000.0;
                 let mut gate = lock(&gate);
                 let events = gate.filter.take_idle_flushes(now);
-                if !events.is_empty() {
+                if !events.is_empty() && !gate.is_closed() {
                     let _ = gate.tx.send(Batch::Write(events, Vec::new()));
                 }
             }
@@ -4043,7 +4586,8 @@ fn settled_status(status: Option<&str>) -> bool {
 
 /// Resolves once a command settles the run while its provider turn is still starting: Stop
 /// found no provider turn and settled the run itself (Node also cancels the start effect), so
-/// the turn must stop. Subscribes before reading, so a commit in between is not missed.
+/// the turn must stop. Subscribes before reading, so a commit in between is not missed. A run a
+/// force stop cut never resolves: its session is released instead.
 pub(crate) fn settled_by_command(
     engine: &Arc<Engine>,
     run_id: &str,
@@ -4052,33 +4596,25 @@ pub(crate) fn settled_by_command(
     let engine = engine.clone();
     let run_id = run_id.to_owned();
     async move {
-        if run_settled(&engine, &run_id).await {
-            return;
-        }
-        loop {
-            match commits.recv().await {
-                Ok(published) => {
-                    let Published::Thread { events, .. } = &*published else {
-                        continue;
-                    };
-                    let settles = events.iter().any(|stored| {
+        let mut settled = run_settled(&engine, &run_id).await;
+        while !settled {
+            settled = match commits.recv().await {
+                Ok(published) => match &*published {
+                    Published::Thread { events, .. } => events.iter().any(|stored| {
                         stored.event.kind == "run.updated"
                             && str_field(&stored.event.payload, "id") == Some(run_id.as_str())
                             && settled_status(str_field(&stored.event.payload, "status"))
-                    });
-                    if settles {
-                        return;
-                    }
-                }
+                    }),
+                    _ => false,
+                },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    if run_settled(&engine, &run_id).await {
-                        return;
-                    }
+                    run_settled(&engine, &run_id).await
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    std::future::pending::<()>().await;
-                }
-            }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+        }
+        if !settled || engine.is_cut(&run_id) {
+            std::future::pending::<()>().await;
         }
     }
 }
@@ -4413,6 +4949,21 @@ fn idle_thread_update(idle: &mut IdleThread, native_id: &str, message: &Inbound)
     )
 }
 
+/// What the history a loading agent replays says of its thread: the first turn shows it.
+fn replayed_state<'a>(
+    native_id: &str,
+    messages: impl Iterator<Item = &'a Inbound>,
+) -> Map<String, Value> {
+    let mut state = Map::new();
+    for message in messages {
+        let metadata = state.get("nativeMetadata").and_then(Value::as_object);
+        if let Some((field, value)) = reported_thread_state(native_id, metadata, message) {
+            state.insert(field.to_owned(), value);
+        }
+    }
+    state
+}
+
 /// The provider thread field a session update changes, and its new value.
 fn reported_thread_state(
     native_id: &str,
@@ -4517,6 +5068,250 @@ async fn signed_in_request(
     client.request(method, params).await
 }
 
+/// The second protocol of `claude-acp`, which tells of its subagents, unless the user set it.
+fn claude_acp_env(
+    flavor: &acp_flavor::Flavor,
+    env: &[(String, String)],
+) -> Option<(String, String)> {
+    let is_open = flavor.kind == acp_flavor::FlavorKind::Claude
+        && !env.iter().any(|(name, _)| name == CLAUDE_ACP_V2)
+        && std::env::var_os(CLAUDE_ACP_V2).is_none();
+    is_open.then(|| (CLAUDE_ACP_V2.to_owned(), "1".to_owned()))
+}
+
+/// Launches an ACP agent and opens the thread's session: its own, or a new one.
+/// What an agent opens the thread's own session for.
+#[derive(Clone, Copy, PartialEq)]
+enum Reopening {
+    /// A turn, which fails when the session no longer loads.
+    Turn,
+    /// Its history, which a new agent is asked for once more when the first cannot load it.
+    History,
+    /// A replacement of an agent that died.
+    Relaunch,
+}
+
+async fn open_agent(
+    cwd: &str,
+    extra_roots: &[String],
+    flavor: &acp_flavor::Flavor,
+    context: &acp_flavor::McpContext,
+    env: Vec<(String, String)>,
+    resume: Option<String>,
+    reopening: Reopening,
+) -> Result<Opened, ProviderError> {
+    let folder = PathBuf::from(cwd);
+    let spawn = async || {
+        AcpClient::spawn_with(&acp::Spawn {
+            command: &flavor.command,
+            args: &flavor.args,
+            cwd: &folder,
+            env: env.clone(),
+            env_remove: Vec::new(),
+            clean_env: false,
+            watch: None,
+            jsonrpc_member: true,
+            log_label: "acp agent",
+            agent: Some(Agent {
+                thread_id: agent_scope::thread_in(&env),
+                ..Agent::named("acp")
+            }),
+        })
+        .await
+    };
+    // A replacement that cannot take the thread's session over goes on in a fresh one.
+    let may_lose = reopening == Reopening::Relaunch && resume.is_some();
+    // What an agent that dies or wants a sign-in while its session opens fails it with.
+    let opened = async |client: &AcpClient, result: Result<Value, acp::AcpError>| match result {
+        Ok(value) => Ok(value),
+        Err(acp::AcpError::Closed) if may_lose => Err(ProviderError::ResumeLost(format!(
+            "the {}",
+            client.exit_reason().await
+        ))),
+        Err(acp::AcpError::Closed) => Err(ProviderError::Known(format!(
+            "The provider session could not be opened: the {}",
+            client.exit_reason().await
+        ))),
+        Err(acp::AcpError::Rpc { code: -32000, .. }) => {
+            Err(ProviderError::Known(failure::SIGN_IN.to_owned()))
+        }
+        Err(error) => Err(error.into()),
+    };
+    let (mut client, mut inbound) = spawn().await?;
+    let mut killer = KillOnDrop(Some(client.clone()));
+    let answer = client
+        .request("initialize", flavor.initialize_params())
+        .await;
+    let mut initialize = opened(&client, answer).await?;
+    let mut servers = context.session_servers(&initialize);
+    let extra_directories = |initialize: &Value| {
+        if initialize["agentCapabilities"]["sessionCapabilities"]["additionalDirectories"].is_null()
+        {
+            Vec::new()
+        } else {
+            extra_roots.to_vec()
+        }
+    };
+    let reopen_method = |initialize: &Value| {
+        let can_load = initialize["agentCapabilities"]["loadSession"] == true;
+        if !can_load && !initialize["agentCapabilities"]["sessionCapabilities"]["resume"].is_null()
+        {
+            "session/resume"
+        } else {
+            "session/load"
+        }
+    };
+    // Node fails every later message of such a thread; the conversation can be retold instead.
+    if resume.is_some() && reopening == Reopening::Turn && !can_reopen(&initialize) {
+        return Err(ProviderError::ResumeLost(
+            "ACP agent does not advertise session/load or session/resume support".into(),
+        ));
+    }
+    let resumed = match resume.as_ref().filter(|_| reopening != Reopening::Relaunch) {
+        Some(native_id) => {
+            let method = reopen_method(&initialize);
+            let params = flavor.session_params(
+                json!({"sessionId": native_id, "cwd": cwd}),
+                servers.clone(),
+                &extra_directories(&initialize),
+            );
+            Some(
+                signed_in_request(&client, flavor, &initialize, method, params)
+                    .await
+                    .map(|result| (native_id.clone(), result)),
+            )
+        }
+        None => None,
+    };
+    if reopening == Reopening::History && matches!(resumed, Some(Err(acp::AcpError::Closed))) {
+        opened(&client, Err(acp::AcpError::Closed)).await?;
+    }
+    let (native_id, setup) = match resumed {
+        Some(Ok(resumed)) => resumed,
+        resumed => {
+            // A native session that no longer loads leaves this agent behind: a new agent
+            // starts a new session, and a turn on the lost one fails with the load error.
+            let load_failure = match resumed {
+                Some(Err(error)) => {
+                    if let Some(old) = killer.0.take() {
+                        old.kill().await;
+                    }
+                    (client, inbound) = spawn().await?;
+                    killer.0 = Some(client.clone());
+                    let answer = client
+                        .request("initialize", flavor.initialize_params())
+                        .await;
+                    initialize = opened(&client, answer).await?;
+                    servers = context.session_servers(&initialize);
+                    Some(error)
+                }
+                _ => None,
+            };
+            let params = flavor.session_params(
+                json!({"cwd": cwd}),
+                servers.clone(),
+                &extra_directories(&initialize),
+            );
+            let answer =
+                signed_in_request(&client, flavor, &initialize, "session/new", params).await;
+            let result = opened(&client, answer).await?;
+            let native_id = str_field(&result, "sessionId")
+                .ok_or_else(|| failed("session/new returned no sessionId"))?
+                .to_owned();
+            let old = resume.filter(|old| *old != native_id);
+            match (old, load_failure) {
+                (Some(_), Some(error)) if reopening == Reopening::Turn => {
+                    return Err(ProviderError::ResumeLost(error.to_string()));
+                }
+                (Some(_), None) if !can_reopen(&initialize) => (native_id, result),
+                (Some(_), Some(_)) if reopen_method(&initialize) != "session/load" => {
+                    return Err(failed("ACP driver does not support session/load snapshots"));
+                }
+                // A replacement agent starts a session, then activates the thread's own
+                // (`restartAcpRuntime`, then `activateSession`; `readThreadSnapshot`).
+                (Some(old), _) => {
+                    let loaded = client
+                        .request(
+                            reopen_method(&initialize),
+                            flavor.session_params(
+                                json!({"sessionId": old, "cwd": cwd}),
+                                servers.clone(),
+                                &extra_directories(&initialize),
+                            ),
+                        )
+                        .await;
+                    let loaded = match loaded {
+                        Err(error @ acp::AcpError::Rpc { .. }) if may_lose => {
+                            eprintln!("provider: the agent no longer has session {old}: {error}");
+                            None
+                        }
+                        loaded if may_lose => Some(opened(&client, loaded).await?),
+                        loaded => Some(loaded?),
+                    };
+                    if let Some(loaded) = loaded {
+                        let mut setup = result;
+                        if let (Value::Object(setup), Value::Object(loaded)) = (&mut setup, loaded)
+                        {
+                            setup.extend(loaded);
+                        }
+                        (old, setup)
+                    } else {
+                        let params = flavor.session_params(
+                            json!({"cwd": cwd}),
+                            servers.clone(),
+                            &extra_directories(&initialize),
+                        );
+                        let answer =
+                            signed_in_request(&client, flavor, &initialize, "session/new", params)
+                                .await;
+                        let fresh = opened(&client, answer).await?;
+                        let id = str_field(&fresh, "sessionId")
+                            .ok_or_else(|| failed("session/new returned no sessionId"))?
+                            .to_owned();
+                        (id, fresh)
+                    }
+                }
+                (None, _) => (native_id, result),
+            }
+        }
+    };
+    Ok(Opened {
+        client,
+        inbound,
+        early: Vec::new(),
+        killer,
+        extra_directories: extra_directories(&initialize),
+        initialize,
+        setup,
+        native_id,
+        servers,
+        env,
+        agy: None,
+    })
+}
+
+fn can_reopen(initialize: &Value) -> bool {
+    let agent = &initialize["agentCapabilities"];
+    agent["loadSession"] == true || !agent["sessionCapabilities"]["resume"].is_null()
+}
+
+/// An agent with an open session, before T3 configures it.
+struct Opened {
+    client: Arc<AcpClient>,
+    inbound: mpsc::UnboundedReceiver<Inbound>,
+    /// What was read from `inbound` while the session opened.
+    early: Vec<Inbound>,
+    /// A session that fails to open takes its agent down with it.
+    killer: KillOnDrop,
+    initialize: Value,
+    setup: Value,
+    native_id: String,
+    servers: Value,
+    extra_directories: Vec<String>,
+    env: Vec<(String, String)>,
+    agy: Option<Arc<antigravity::live::Live>>,
+}
+
 /// Kills an agent whose session setup failed (disarmed once the session is live).
 struct KillOnDrop(Option<Arc<AcpClient>>);
 
@@ -4555,6 +5350,7 @@ fn session_update(session: &Session, change: impl FnOnce(&mut Value)) -> Event {
 /// A turn's `session/prompt` content and what it delivers once the agent takes it.
 struct AcpPrompt {
     blocks: Vec<Value>,
+    app_notes: Option<app_context::Offer>,
     state: Option<instructions::AcpInstructionState>,
     notes: Option<String>,
     /// `Session::compactions` when it was built.
@@ -4610,6 +5406,14 @@ fn used_tokens(thread: &Value) -> Option<Value> {
     (!used.is_null()).then(|| used.clone())
 }
 
+/// Whether the agent kept the prompt it answered with `result`.
+fn takes_notes(result: &Value) -> bool {
+    !matches!(
+        result["stopReason"].as_str(),
+        Some("cancelled" | "refusal" | "error")
+    )
+}
+
 fn forget_usage(start: &mut TurnStart) {
     start.turn_thread["contextUsage"] = Value::Null;
     start.started.provider_thread["contextUsage"] = Value::Null;
@@ -4624,10 +5428,10 @@ async fn run_turn(
     mut interrupts: mpsc::UnboundedReceiver<StopAnswer>,
     mut steers: mpsc::UnboundedReceiver<PromptSteer>,
     mut start: TurnStart,
-    prompt_parts: Option<AcpPrompt>,
+    mut prompt_parts: Option<AcpPrompt>,
 ) {
     let engine = providers.engine.clone();
-    let writer = Writer::new(engine.clone(), start.started.streaming);
+    let writer = Writer::new(engine.clone(), &start.started);
     let emit = |events: Vec<Event>| writer.emit(events);
     let mut turn = AcpTurn::new(start.ctx.clone()).with_session(session.work.clone());
     let carries_subagents =
@@ -4638,6 +5442,9 @@ async fn run_turn(
     let native_id = session.native_id();
     if let Some(notice) = skipped_mcp_servers_notice(&providers, &session, &turn) {
         emit(vec![notice]);
+    }
+    if lock(&session.wake).ends == Some(acp_wake::EndOfWork::State) {
+        emit(lock(&session.children).attach(&mut turn, &native_id));
     }
     let kimi = (session.flavor.agent == "kimi-code")
         .then(|| {
@@ -4654,8 +5461,10 @@ async fn run_turn(
     let mut accepted = false;
     let mut replayed = false;
     let mut quiet_at: Option<tokio::time::Instant> = None;
+    let quiet_ends = ends.filter(|ends| ends.is_quiet());
+    // Nothing replayed: the reply the run was asked for is still to come.
+    let mut reply_open = true;
     let mut resend_at: Option<tokio::time::Instant> = None;
-    let compactions = prompt_parts.as_ref().map_or(0, |parts| parts.compactions);
     // Its answer arrives on `inbound` after every update the agent sent before it.
     let mut prompt = match &prompt_parts {
         Some(parts) => {
@@ -4668,9 +5477,16 @@ async fn run_turn(
         None => Ok(None),
     };
     let sent_at = tokio::time::Instant::now();
+    // The app notes in the prompt that settles the turn, and in those a steer took over from.
+    let mut app_notes = prompt_parts
+        .as_mut()
+        .and_then(|parts| parts.app_notes.take());
+    let mut older_notes: HashMap<i64, app_context::Offer> = HashMap::new();
     // The steer now on the wire, sent again as a plain prompt if the turn ended before it.
     let mut steering: Option<Vec<Value>> = None;
     let mut cancel_at: Option<tokio::time::Instant> = None;
+    // Until when a stopped prompt may still end by itself, and who waits for it.
+    let mut cancelled: Option<(tokio::time::Instant, StopAnswer)> = None;
     let mut flush_at: Option<tokio::time::Instant> = None;
     let mut child_flush_at: Option<tokio::time::Instant> = None;
     let due = async |at: Option<tokio::time::Instant>| match at {
@@ -4711,13 +5527,17 @@ async fn run_turn(
                     }
                     break result;
                 }
+                Some(Inbound::Response { id, result }) if older_notes.contains_key(&id) => {
+                    let is_held = !turn.interrupted && result.as_ref().is_ok_and(takes_notes);
+                    session.settle_app_notes(older_notes.remove(&id), is_held);
+                }
                 Some(Inbound::Exited) | None => break Err(acp::AcpError::Closed),
                 Some(Inbound::Notification { method, .. }) if method == acp_wake::REPLAYED => {
                     replayed = true;
                     let wake = lock(&session.wake);
                     match (ends, wake.working) {
-                        (Some(acp_wake::EndOfWork::Quiet), _) => {
-                            quiet_at = Some(tokio::time::Instant::now() + acp_wake::QUIET);
+                        (Some(ends), _) if ends.is_quiet() => {
+                            quiet_at = Some(tokio::time::Instant::now() + ends.silence(reply_open));
                         }
                         (Some(acp_wake::EndOfWork::State), Some(false))
                             if lock(&active.pending).is_empty() =>
@@ -4744,8 +5564,9 @@ async fn run_turn(
                     let idle = (start.waking && replayed)
                         .then(|| acp_wake::idle_state(&native_id, &message))
                         .flatten();
-                    if replayed && ends == Some(acp_wake::EndOfWork::Quiet) {
-                        quiet_at = Some(tokio::time::Instant::now() + acp_wake::QUIET);
+                    reply_open = acp_wake::reply_open(&native_id, &message).unwrap_or(reply_open);
+                    if replayed && let Some(ends) = quiet_ends {
+                        quiet_at = Some(tokio::time::Instant::now() + ends.silence(reply_open));
                     }
                     if cancel_at.is_some() && active.progress.borrow().started {
                         cancel_at = Some(tokio::time::Instant::now());
@@ -4754,7 +5575,7 @@ async fn run_turn(
                         emit(vec![event]);
                         turn.context_used = used_tokens(&start.turn_thread);
                     } else {
-                        handle_inbound(&mut turn, &active, &session, &native_id, message, &emit).await;
+                        handle_inbound(&providers, &mut turn, &active, &session, &native_id, message, &emit).await;
                         if std::mem::take(&mut turn.compacted) {
                             forget_usage(&mut start);
                         }
@@ -4775,11 +5596,24 @@ async fn run_turn(
                 {
                     break Ok(acp_v2::end_of(&wake.idle));
                 }
+                // The agent goes on with its reply once the question is answered.
+                if ends == Some(acp_wake::EndOfWork::Reply) {
+                    reply_open = true;
+                    quiet_at = Some(tokio::time::Instant::now() + acp_wake::EndOfWork::Reply.silence(true));
+                }
             }
             Some(steer) = steers.recv() => {
                 if turn.interrupted {
+                    session.settle_app_notes(steer.app_notes, false);
                     let _ = steer.sent.send(false);
                     continue;
+                }
+                let before = std::mem::replace(&mut app_notes, steer.app_notes);
+                match (prompt_id, before) {
+                    (Some(id), Some(before)) => {
+                        older_notes.insert(id, before);
+                    }
+                    (_, before) => session.settle_app_notes(before, false),
                 }
                 prompt = client
                     .request_in_order(
@@ -4800,6 +5634,7 @@ async fn run_turn(
                 let _ = client.notify("session/cancel", json!({"sessionId": native_id})).await;
             }
             Some(answer) = interrupts.recv() => {
+                let mut answer = Some(answer);
                 // Cancelling leaves an ACP v2 agent's own subagents alive; closing its session
                 // confirms that all of it stopped. A refused close leaves the turn running.
                 let closes = ends == Some(acp_wake::EndOfWork::State)
@@ -4807,21 +5642,25 @@ async fn run_turn(
                 if closes {
                     let closed = session.confirm_close().await;
                     let refused = closed.is_err();
-                    let _ = answer.send(closed);
+                    if let Some(answer) = answer.take() {
+                        let _ = answer.send(closed);
+                    }
                     if refused {
                         continue;
                     }
                     while let Ok(message) = inbound.try_recv() {
                         if matches!(message, Inbound::Notification { .. }) {
-                            handle_inbound(&mut turn, &active, &session, &native_id, message, &emit).await;
+                            handle_inbound(&providers, &mut turn, &active, &session, &native_id, message, &emit).await;
                         }
                     }
                     let id = str_field(&lock(&session.payload), "id").unwrap_or_default().to_owned();
                     if providers.retire(&id, &session).await {
                         emit(vec![launch_phase(&session)]);
                     }
+                    emit(lock(&session.children).stop());
                 }
                 turn.interrupted = true;
+                active.progress.send_modify(|progress| progress.stopped = true);
                 if closes {
                     // The closed session has no prompt left to cancel.
                 } else if session.flavor.kind == acp_flavor::FlavorKind::Kiro
@@ -4847,6 +5686,23 @@ async fn run_turn(
                 {
                     break Ok(json!({"stopReason": "cancelled"}));
                 }
+                if session.confirms_cancel()
+                    && let Some(answer) = answer
+                {
+                    let at = cancelled.take().map_or_else(
+                        || tokio::time::Instant::now() + CANCEL_TIMEOUT,
+                        |(at, _)| at,
+                    );
+                    cancelled = Some((at, answer));
+                }
+            }
+            () = due(cancelled.as_ref().map(|(at, _)| *at)) => {
+                if let Some((_, answer)) = cancelled.take() {
+                    let id = str_field(&lock(&session.payload), "id").unwrap_or_default().to_owned();
+                    providers.retire(&id, &session).await;
+                    session.stop_deaf(answer).await;
+                    break Ok(json!({"stopReason": "cancelled"}));
+                }
             }
             () = due(resend_at) => {
                 resend_at = None;
@@ -4855,7 +5711,8 @@ async fn run_turn(
                     prompt = client.request_in_order("session/prompt", params).await.map(Some);
                 }
             }
-            () = due(quiet_at) => break Ok(json!({"stopReason": "end_turn"})),
+            () = due(quiet_at), if ends != Some(acp_wake::EndOfWork::Reply)
+                || lock(&active.pending).is_empty() => break Ok(json!({"stopReason": "end_turn"})),
             () = &mut stopped, if !settled_by_stop => {
                 settled_by_stop = true;
                 let _ = active.interrupt.send(tokio::sync::oneshot::channel().0);
@@ -4905,7 +5762,10 @@ async fn run_turn(
             {
                 emit(vec![event]);
             } else {
-                handle_inbound(&mut turn, &active, &session, &native_id, message, &emit).await;
+                handle_inbound(
+                    &providers, &mut turn, &active, &session, &native_id, message, &emit,
+                )
+                .await;
                 if std::mem::take(&mut turn.compacted) {
                     forget_usage(&mut start);
                 }
@@ -4960,15 +5820,16 @@ async fn run_turn(
         writer.finish(Vec::new(), Vec::new()).await;
         return;
     }
-    let force_stopped = session.force_stopped.load(Ordering::SeqCst);
-    // The agent process is gone (crashed or force stopped): its open tools fail and its
+    // The agent process is gone: its open tools fail and its
     // unanswered questions and approvals are cancelled (`clearTerminatedBackgroundWork`).
     let gone = matches!(outcome, Err(acp::AcpError::Closed)) && !turn.interrupted;
     let mut events = Vec::new();
+    let mut failed_children = Vec::new();
     if gone {
         if !session.gone.swap(true, Ordering::SeqCst) {
             emit(vec![launch_phase(&session)]);
         }
+        failed_children = lock(&session.children).fail(Some(&mut turn), &native_id);
         events.extend(turn.fail_open_tools());
         events.extend(turn.end_open_subagents("failed"));
         for mut carried in std::mem::take(&mut *lock(&session.carried)) {
@@ -4980,6 +5841,8 @@ async fn run_turn(
         }
     } else if matches!(outcome, Err(acp::AcpError::Rpc { .. })) && !turn.interrupted {
         events.extend(turn.fail_unstarted_tools());
+    } else if outcome.is_ok() && ends == Some(acp_wake::EndOfWork::State) && failure.is_some() {
+        events.extend(turn.fail_open_tools());
     }
     match status {
         "completed" => events.extend(turn.complete_open_tools()),
@@ -5019,8 +5882,76 @@ async fn run_turn(
         forget_usage(&mut start);
         events.push(turn.compaction_item(&start.provider_turn["startedAt"]));
     }
-    let mut events = turn.without_stored_nodes(events);
+    let events = turn.without_stored_nodes(events);
+    let mut events = [failed_children, events].concat();
     events.extend(agent_mode_changes(&engine, &session, &start.started).await);
+    let has_subagents = carries_subagents || turn.has_subagents();
+    // Cancelled, refused or failed prompts may have been dropped: their notes go out again.
+    let took_notes = outcome.as_ref().is_ok_and(takes_notes);
+    session.settle_app_notes(app_notes, took_notes && !turn.interrupted);
+    let mut usage = acp_usage::Usage::default();
+    if session.flavor.agent == "glm-acp-agent"
+        && let Ok(result) = &outcome
+    {
+        usage.add(&result["usage"]);
+    }
+    let ending = Ending {
+        status,
+        failure,
+        events,
+        model: None,
+        usage: usage.report(status == "completed", has_subagents, None, false),
+        settled_by_stop,
+    };
+    if took_notes && let Some(parts) = prompt_parts {
+        session.note_delivered(parts);
+    }
+    conclude(
+        &providers,
+        &session,
+        &active,
+        &mut inbound,
+        writer,
+        start,
+        turn,
+        ending,
+    )
+    .await;
+}
+
+/// How a turn ended, for [`conclude`].
+struct Ending {
+    status: &'static str,
+    failure: Option<Value>,
+    /// What the turn still writes before its terminal events.
+    events: Vec<Event>,
+    /// The model that answered, when the agent tells.
+    model: Option<String>,
+    usage: Value,
+    settled_by_stop: bool,
+}
+
+/// Settles a turn: its terminal events, its run and what the agent goes on with.
+#[allow(clippy::too_many_arguments)]
+async fn conclude(
+    providers: &Arc<Providers>,
+    session: &Arc<Session>,
+    active: &ActiveTurn,
+    inbound: &mut mpsc::UnboundedReceiver<Inbound>,
+    writer: Writer,
+    mut start: TurnStart,
+    turn: AcpTurn,
+    ending: Ending,
+) {
+    let engine = providers.engine.clone();
+    let Ending {
+        status,
+        failure,
+        mut events,
+        model,
+        usage,
+        settled_by_stop,
+    } = ending;
     // The adapter's terminal provider-turn update.
     let completed_at = now_iso();
     let mut provider_turn = start.provider_turn.clone();
@@ -5031,7 +5962,10 @@ async fn run_turn(
             json!({"driver": start.started.driver, "nativeId": prompt_id, "strength": "strong"});
     }
     provider_turn["completedAt"] = json!(completed_at);
-    provider_turn["turnTokenUsage"] = json!({"usageScope": "main_agent", "hasSubagents": carries_subagents || turn.has_subagents(), "usageStatus": "unavailable"});
+    if let Some(model) = model {
+        provider_turn["model"] = json!(model);
+    }
+    provider_turn["turnTokenUsage"] = usage;
     let mut turn_thread = start.turn_thread.clone();
     turn_thread["updatedAt"] = json!(completed_at);
     let started = &start.started;
@@ -5056,35 +5990,12 @@ async fn run_turn(
     if let Some(failure) = failure {
         terminal.push(turn.failure_item(failure));
     }
-    // A force-stopped agent's turn ends before the force stop settles the run; its failure row
-    // follows the settlement.
-    if outcome.is_err() && !settled_by_stop && force_stopped {
-        if gone {
-            let mut failed_turn = terminal[0].clone();
-            failed_turn.id = ids::event();
-            events.push(failed_turn);
-            emit(std::mem::take(&mut events));
-            writer.flush().await;
-            terminal.retain(|event| event.kind != "provider-thread.updated");
-        }
-        let _ = active.exit_reported.send(true);
-        settled_by_stop = tokio::time::timeout(Duration::from_secs(10), &mut stopped)
-            .await
-            .is_ok();
-        // The force stop releases the session right after settling; the failure row follows.
-        if gone && settled_by_stop {
-            let mut released = session.released.subscribe();
-            let _ = tokio::time::timeout(
-                Duration::from_secs(5),
-                released.wait_for(|released| *released),
-            )
-            .await;
-        }
-    }
     let mut idle_thread = session.idle_thread.lock().await;
     *lock(&session.active) = None;
     let mut record = start.turn_thread.clone();
-    record["status"] = json!("idle");
+    if record["status"] != "error" {
+        record["status"] = json!("idle");
+    }
     let metadata = record["nativeMetadata"].as_object().cloned();
     let mut idle = IdleThread {
         record,
@@ -5092,35 +6003,26 @@ async fn run_turn(
         last: Some(turn.ctx.clone()),
     };
     lock(&session.wake).stopped = turn.interrupted;
-    if status == "completed" && turn.has_running_subagents() {
-        lock(&session.carried).push(turn);
-    }
-    let leaves_subagents = !lock(&session.carried).is_empty();
+    let leaves_subagents =
+        turn.has_running_subagents() || lock(&session.children).works_under(&session.native_id());
     session
         .left_subagents
         .store(leaves_subagents, Ordering::SeqCst);
+    if let Some(live) = &session.agy {
+        live.keep(turn, status == "completed");
+    } else if lock(&session.wake).ends == Some(acp_wake::EndOfWork::State) {
+        lock(&session.children).keep(turn, status == "completed");
+    } else if status == "completed" && turn.has_running_subagents() {
+        lock(&session.carried).push(turn);
+    }
     let mut late = Vec::new();
     while let Ok(message) = inbound.try_recv() {
-        late.extend(session.idle_message(&providers, &mut idle, message));
+        if let Inbound::Response { id, .. } = &message {
+            lock(&session.held_prompts).remove(id);
+        }
+        late.extend(session.idle_message(providers, &mut idle, message));
     }
     *idle_thread = Some(idle);
-    // Cancelled, refused or failed prompts may have been dropped: their notes go out again.
-    if let Ok(result) = &outcome
-        && !matches!(
-            result["stopReason"].as_str(),
-            Some("cancelled" | "refusal" | "error")
-        )
-        && session.compactions.load(Ordering::SeqCst) == compactions
-    {
-        let mut delivered = lock(&session.delivered);
-        let (state, notes) = prompt_parts.map_or((None, None), |parts| (parts.state, parts.notes));
-        if let Some(state) = state {
-            delivered.0 = Some(state);
-        }
-        if let Some(notes) = notes {
-            delivered.1 = Some(notes);
-        }
-    }
     if superseded(&engine, started).await {
         // The run moved to another attempt (a steering restart): only this turn ends.
         events.extend(terminal.into_iter().take(1));
@@ -5145,11 +6047,11 @@ async fn run_turn(
         eprintln!("provider: failed to record an idle agent's update: {error}");
     }
     drop(idle_thread);
-    let _ = active.exit_reported.send(true);
     let _ = active.ended.send(true);
     let generation = session.turns.load(Ordering::Relaxed);
+    *lock(&session.last_activity) = tokio::time::Instant::now();
+    let (providers, session) = (providers.clone(), session.clone());
     tokio::spawn(async move {
-        tokio::time::sleep(IDLE_TIMEOUT).await;
         providers.stop_idle(&session, generation).await;
     });
 }
@@ -5242,9 +6144,10 @@ fn permission_answer(option: Option<String>) -> Value {
 }
 
 async fn handle_inbound(
+    providers: &Providers,
     turn: &mut AcpTurn,
     active: &ActiveTurn,
-    session: &Session,
+    session: &Arc<Session>,
     native_id: &str,
     message: Inbound,
     emit: &impl Fn(Vec<Event>),
@@ -5255,6 +6158,9 @@ async fn handle_inbound(
         _ => None,
     };
     let child = child.as_deref();
+    if let Some(events) = session.child_events(providers, Some(turn), &message) {
+        return emit(events);
+    }
     if child.is_some_and(|child| child != native_id && !turn.runs_session(child))
         && let Some(events) = session.carried_events(&message)
     {
@@ -5281,6 +6187,15 @@ async fn handle_inbound(
             if method == "session/update" {
                 let events = turn.on_session_update(native_id, &params);
                 emit(turn.without_stored_nodes(events));
+                if turn.has_subagents()
+                    && lock(&session.wake).ends == Some(acp_wake::EndOfWork::State)
+                    && matches!(
+                        str_field(&params["update"], "sessionUpdate"),
+                        Some("tool_call" | "tool_call_update")
+                    )
+                {
+                    emit(lock(&session.children).attach(turn, native_id));
+                }
             }
         }
         Inbound::Request { id, method, params } => match method.as_str() {
@@ -5358,6 +6273,22 @@ pub(crate) async fn superseded(engine: &Engine, started: &Started) -> bool {
         .is_some_and(|run| str_field(&run, "activeAttemptId") != Some(attempt_id.as_str()))
 }
 
+/// A turn whose agent the system killed for memory fails with that instead of the lost connection.
+/// The turn's own failure comes last; a row the adapter wrote before it keeps what it says.
+async fn tell_out_of_memory(thread_id: &str, events: &mut [Event]) {
+    let is_failure = |event: &Event| {
+        event.kind == "turn-item.updated"
+            && event.payload["type"] == "error"
+            && event.payload["status"] == "failed"
+    };
+    if let Some(event) = events.iter_mut().rfind(|event| is_failure(event))
+        && agent_scope::oom_killed(thread_id).await
+    {
+        event.payload["failure"]["message"] = json!("Killed: out of memory.");
+        event.payload["failure"]["code"] = json!("oom_kill");
+    }
+}
+
 /// `RunExecutionService.finalizeRun` after the adapter's own terminal events (`terminal`): the
 /// attempt, the interrupt result, the run and root node settle and the provider thread idles.
 pub(crate) async fn finalize(
@@ -5379,6 +6310,9 @@ pub(crate) async fn finalize_with_reason(
     provider_reason: Option<String>,
 ) -> Vec<Event> {
     let mut events = terminal;
+    if status == "failed" {
+        tell_out_of_memory(&started.thread_id, &mut events).await;
+    }
     let run_status = status;
     let settled_at = now_iso();
     let settle = |mut value: Value| {

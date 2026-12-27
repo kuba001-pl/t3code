@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::lock;
 use super::opencode_adapter as adapter;
 use super::opencode_server::{self as server, Launch, Process};
+use super::status::probe_limit;
 
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// The SDK's `sseDefaultRetryDelay` and its cap.
@@ -107,6 +108,7 @@ pub async fn server_version(launch: &Launch) -> Result<String, String> {
         .filter(|url| matches!(url.scheme(), "http" | "https"))
         .ok_or(BAD_URL)?;
     let http = client()?;
+    let limit = probe_limit(&launch.env, "OPENCODE", HEALTH_TIMEOUT);
     for path in ["/api/info", "/global/health"] {
         let mut url = base.clone();
         url.set_path(&format!("{}{path}", base.path().trim_end_matches('/')));
@@ -114,7 +116,7 @@ pub async fn server_version(launch: &Launch) -> Result<String, String> {
         if !launch.server_password.is_empty() {
             request = request.header("authorization", basic_auth(&launch.server_password));
         }
-        let answer = tokio::time::timeout(HEALTH_TIMEOUT, async {
+        let answer = tokio::time::timeout(limit, async {
             let response = request.send().await?;
             let status = response.status().as_u16();
             let json = is_json(&response);
@@ -321,8 +323,9 @@ impl Client {
     }
 
     /// `verifyOpenCodeServerVersion`.
-    async fn version(&self) -> Result<String, String> {
-        let health = tokio::time::timeout(HEALTH_TIMEOUT, self.get("/global/health"))
+    async fn version(&self, launch: &Launch) -> Result<String, String> {
+        let limit = probe_limit(&launch.env, "OPENCODE", HEALTH_TIMEOUT);
+        let health = tokio::time::timeout(limit, self.get("/global/health"))
             .await
             .map_err(|_| TIMED_OUT.to_owned())?
             .map_err(|error| error.to_string())?;
@@ -471,7 +474,7 @@ pub async fn connect(launch: &Launch, directory: &str) -> Result<Connection, Str
     let configured = Some(launch.server_password.as_str()).filter(|password| !password.is_empty());
     if !launch.server_url.is_empty() {
         let client = Client::new(&launch.server_url, configured, directory)?;
-        let version = client.version().await?;
+        let version = client.version(launch).await?;
         return Ok(Connection {
             client,
             version,
@@ -487,7 +490,7 @@ pub async fn connect(launch: &Launch, directory: &str) -> Result<Connection, Str
     let process = server::start_process(launch, &[("OPENCODE_SERVER_PASSWORD", &password)]).await?;
     let ready = async {
         let client = Client::new(&process.url, Some(&password), directory)?;
-        let version = client.version().await?;
+        let version = client.version(launch).await?;
         Ok::<_, String>((client, version))
     }
     .await;
