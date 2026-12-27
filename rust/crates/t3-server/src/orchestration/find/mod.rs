@@ -194,13 +194,15 @@ pub async fn search(state: &SharedState, payload: &Value, is_stream: bool) -> Re
     tokio::spawn(async move {
         let used = finder.clone();
         let sender = is_stream.then_some(frames);
-        let result = state
-            .read(move |connection| Ok(finder.search(connection, input, &providers, sender)))
+        let engine = &state.orchestrator.engine;
+        let result = engine
+            .read_thread(&thread_id, move |connection| {
+                finder.search(connection, input, &providers, sender)
+            })
             .await;
         let answer = match result {
-            Ok(Ok(value)) => Exit::Success { value },
-            Ok(Err(error)) => failed(&thread_id, &error),
-            Err(error) => failed(&thread_id, &ThreadReadError::Sqlite(error)),
+            Ok(value) => Exit::Success { value },
+            Err(error) => failed(&thread_id, &error),
         };
         drop(exit.send(answer));
         used.forget_when_idle().await;

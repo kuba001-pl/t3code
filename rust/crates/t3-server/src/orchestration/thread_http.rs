@@ -58,11 +58,13 @@ async fn snapshot(
     if let Err(refusal) = orchestration_reader(&state, &headers).await {
         return refusal;
     }
-    let read = state
-        .read(move |connection| Ok(read_thread_snapshot(connection, &thread_id)))
-        .await
-        .map_err(ThreadReadError::from)
-        .and_then(|inner| inner);
+    let id = thread_id.clone();
+    let engine = &state.orchestrator.engine;
+    let read = engine
+        .read_thread(&id, move |connection| {
+            read_thread_snapshot(connection, &thread_id)
+        })
+        .await;
     match read {
         Ok(snapshot) => {
             let mut answer = json!({"snapshotSequence": snapshot.snapshot_sequence});
@@ -81,11 +83,13 @@ async fn transcript(
     if let Err(refusal) = orchestration_reader(&state, &headers).await {
         return refusal;
     }
-    let read = state
-        .read(move |connection| Ok(read_thread_transcript(connection, &thread_id)))
-        .await
-        .map_err(ThreadReadError::from)
-        .and_then(|inner| inner);
+    let id = thread_id.clone();
+    let engine = &state.orchestrator.engine;
+    let read = engine
+        .read_thread(&id, move |connection| {
+            read_thread_transcript(connection, &thread_id)
+        })
+        .await;
     match read {
         Ok(Some(transcript)) => json_response(StatusCode::OK, transcript),
         Ok(None) => request_invalid("thread_transcript_too_large"),
@@ -123,19 +127,16 @@ async fn bounded(
         turn_items: asked("compactTurnItems"),
         ids: asked("compactIds"),
     };
-    let read = state
-        .read(move |connection| {
-            let snapshot = match read_window(connection, &thread_id, window, fold) {
-                Ok(snapshot) => snapshot,
-                Err(error) => return Ok(Err(error)),
-            };
+    let id = thread_id.clone();
+    let engine = &state.orchestrator.engine;
+    let read = engine
+        .read_thread(&id, move |connection| {
+            let snapshot = read_window(connection, &thread_id, window, fold)?;
             let sequence = snapshot.snapshot_sequence;
             let bounded = bounded_projection(snapshot.projection, sequence, window.prune_messages);
-            Ok(Ok(bounded_snapshot(bounded, sequence, compactions)))
+            Ok(bounded_snapshot(bounded, sequence, compactions))
         })
-        .await
-        .map_err(ThreadReadError::from)
-        .and_then(|inner| inner);
+        .await;
     let mut answer = match read {
         Ok(snapshot) => encode_id_table(snapshot, Some("projection")),
         Err(error) => return failed(&error, "orchestration_thread_bounded_snapshot_failed"),

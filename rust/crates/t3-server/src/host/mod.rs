@@ -70,7 +70,7 @@ const ACCESS_WRITE: &str = "access:write";
 pub struct HostState {
     pub settings: Arc<settings::SettingsStore>,
     pub connections: access::Connections,
-    lifecycle: Vec<Value>,
+    pub lifecycle: lifecycle::Lifecycle,
     preview_themes: Mutex<HashMap<String, Vec<(u64, Value)>>>,
     next_theme: std::sync::atomic::AtomicU64,
     pub cleanup: cleanup::Cleanup,
@@ -83,16 +83,12 @@ pub struct HostState {
     agent_sessions: agent_sessions::Cache,
     /// Browser tabs the clients show.
     pub previews: Arc<preview::Previews>,
-    /// What startup opened for the folder it runs in, for the welcome event.
-    pub bootstrap_targets: std::sync::OnceLock<Map<String, Value>>,
-    /// How the update that led to this server went, for the ready event.
-    pub update_outcome: std::sync::OnceLock<Value>,
     pub browser_profiles: Arc<preview::Profiles>,
     pub browser: Arc<server_browser::ServerBrowser>,
 }
 
 impl HostState {
-    pub fn new(config: &crate::config::ServerConfig, environment: &Value) -> Self {
+    pub fn new(config: &crate::config::ServerConfig) -> Self {
         let previews = Arc::new(preview::Previews::default());
         let profiles = Arc::new(preview::Profiles::new(&config.state_dir));
         Self {
@@ -101,7 +97,7 @@ impl HostState {
                     .with_database(config.db_path()),
             ),
             connections: access::Connections::default(),
-            lifecycle: lifecycle::events(config, environment, &crate::time::now_iso()),
+            lifecycle: lifecycle::Lifecycle::default(),
             preview_themes: Mutex::new(HashMap::new()),
             next_theme: std::sync::atomic::AtomicU64::new(0),
             cleanup: cleanup::Cleanup::default(),
@@ -112,8 +108,6 @@ impl HostState {
             browser: server_browser::ServerBrowser::new(config, previews.clone(), profiles.clone()),
             previews,
             browser_profiles: profiles,
-            bootstrap_targets: Default::default(),
-            update_outcome: Default::default(),
         }
     }
 
@@ -334,11 +328,10 @@ async fn handle(
             }
         }
         "subscribeServerConfig" => subscribe_server_config(state, session, payload).await,
-        "subscribeServerLifecycle" => Reply::Stream(lifecycle::with_targets(
-            &host.lifecycle,
-            host.bootstrap_targets.get(),
-            host.update_outcome.get(),
-        )),
+        "subscribeServerLifecycle" => {
+            let (events, live) = host.lifecycle.subscribe();
+            Reply::Live(events, live)
+        }
         "subscribeAuthAccess" => access::subscribe(state, &session.session_id).await,
         "server.reportClientActivity" => {
             background::get().report(&session.session_id, session.rpc_client_id, payload);

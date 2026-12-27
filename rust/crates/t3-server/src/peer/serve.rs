@@ -94,7 +94,11 @@ async fn stream(State(state): State<SharedState>, request: Request) -> Response 
         Err(response) => return response,
     };
     let thread_id = admitted.thread_id;
-    let published = state.orchestrator.engine.subscribe();
+    let engine = &state.orchestrator.engine;
+    if engine.ensure_transcript(&thread_id).await.is_err() {
+        return refusal(500, "thread_read_failed");
+    }
+    let published = engine.subscribe();
     let read_id = thread_id.clone();
     let snapshot = state
         .read(move |connection| {
@@ -203,9 +207,12 @@ async fn item(State(state): State<SharedState>, request: Request) -> Response {
     else {
         return refusal(400, "invalid_request");
     };
-    let thread_id = admitted.thread_id;
-    match state
-        .read(move |connection| read_turn_item(connection, &thread_id, &item_id))
+    let thread_id = admitted.thread_id.clone();
+    let engine = &state.orchestrator.engine;
+    match engine
+        .read_thread(&admitted.thread_id, move |connection| {
+            Ok(read_turn_item(connection, &thread_id, &item_id)?)
+        })
         .await
     {
         Ok(body) => with_link_expiry(json_answer(200, &body), admitted.link_expires_at),

@@ -795,6 +795,11 @@ pub async fn read(state: &SharedState, caller: &Caller, args: &Value) -> ToolRes
     service_caller(state, caller).await?;
     let requested = str_field(args, "threadId").unwrap_or_default().to_owned();
     let lookup = requested.clone();
+    let engine = &state.orchestrator.engine;
+    engine
+        .ensure_transcript(&requested)
+        .await
+        .map_err(|_| unavailable())?;
     let found = state
         .read(move |connection| {
             let exact = read_thread_shell(connection, &lookup)?;

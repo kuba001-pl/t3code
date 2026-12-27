@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 use std::process::Stdio;
 
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
 
 use crate::config::{Mode, StartupPresentation};
 use crate::host_address;
@@ -20,7 +20,7 @@ fn info(message: &str) {
 
 /// `resolveAutoBootstrapWelcomeTargets`: a project for the folder the server runs in, with a
 /// thread to type into, both named in the welcome event.
-pub async fn open_working_directory(state: &SharedState) {
+pub async fn open_working_directory(state: &SharedState) -> Map<String, Value> {
     let root = state.config.cwd.to_string_lossy().into_owned();
     let found = state
         .read({
@@ -64,14 +64,14 @@ pub async fn open_working_directory(state: &SharedState) {
                     crate::cli::warn(&format!(
                         "Skipped bootstrap project {{ detail: '{detail}' }}"
                     ));
-                    return;
+                    return Map::new();
                 }
                 Err(error) => {
                     crate::cli::warn(&format!(
                         "Skipped bootstrap project {{ detail: '{}' }}",
                         error.message()
                     ));
-                    return;
+                    return Map::new();
                 }
             }
         }
@@ -87,7 +87,7 @@ pub async fn open_working_directory(state: &SharedState) {
         targets.insert("bootstrapThreadId".into(), json!(thread));
         targets.insert("bootstrapThreadCreated".into(), json!(created));
     }
-    let _ = state.host.bootstrap_targets.set(targets);
+    targets
 }
 
 /// The project's newest thread that the sidebar lists.

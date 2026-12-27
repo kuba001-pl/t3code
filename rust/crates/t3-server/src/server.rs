@@ -7,12 +7,12 @@ use std::sync::Arc;
 
 use crate::auth::{self, Auth};
 use crate::config::{DEFAULT_PORT, ServerConfig};
-use crate::host::{managed_policy, self_update};
+use crate::host::{lifecycle, managed_policy, self_update};
 use crate::orchestration::runtime::Orchestrator;
 use crate::ownership::{Ownership, OwnershipError};
 use crate::persistence::Db;
 use crate::secrets::SecretStore;
-use crate::{AppState, SharedState, environment, http, server_config};
+use crate::{AppState, SharedState, environment, http};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
@@ -71,11 +71,9 @@ fn assemble(
     mcp_oauth: crate::mcp_oauth::McpOAuth,
     orchestrator: Arc<Orchestrator>,
 ) -> SharedState {
-    let settings = server_config::read_settings(&config.settings_path());
     let label = environment::machine_label(&config.cwd);
     let machine_descriptor = environment::descriptor(&environment_id, &label, config.mode);
-    let named = environment::named(&machine_descriptor, &settings);
-    let host = crate::host::HostState::new(&config, &named);
+    let host = crate::host::HostState::new(&config);
     Arc::new(AppState {
         speech: crate::speech::Speech::new(&config, host.settings.clone()),
         port: address.port(),
@@ -173,10 +171,11 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     let opened = tokio::task::spawn_blocking(move || {
         crate::host::storage::run_requested_reclaim(&database);
         let db = Db::open_reporting(&database, &|progress| upgrade.set(progress))?;
-        crate::orchestration::legacy_import::run(&db)?;
-        Ok::<_, crate::persistence::DbError>(db)
+        let old_threads = crate::orchestration::legacy_import::import_threads(&db)?;
+        Ok::<_, crate::persistence::DbError>((db, old_threads))
     });
-    let db = Arc::new(opened.await.expect("database task panicked")?);
+    let (db, old_threads) = opened.await.expect("database task panicked")?;
+    let db = Arc::new(db);
     crate::host::settings::SettingsStore::new(config.settings_path(), config.secrets_dir())
         .with_database(config.db_path())
         .start()
@@ -234,8 +233,8 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         orchestrator.clone(),
     );
     orchestrator.attach(&state);
-    if let Some(outcome) = update_outcome {
-        let _ = state.host.update_outcome.set(outcome);
+    if old_threads > 0 {
+        state.host.lifecycle.legacy_threads("running", old_threads);
     }
     state
         .connect
@@ -285,9 +284,12 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     // Editor discovery probes helpers; warm its cache before the first config read.
     std::thread::spawn(crate::workspace::editor::available_editors);
 
-    if config.auto_bootstrap_project {
-        crate::startup::open_working_directory(&state).await;
-    }
+    let opened = if config.auto_bootstrap_project {
+        crate::startup::open_working_directory(&state).await
+    } else {
+        Default::default()
+    };
+    lifecycle::announce(&state, opened, update_outcome);
     ownership.publish(&config, port);
 
     let app = http::router(state).into_make_service_with_connect_info::<SocketAddr>();
@@ -317,6 +319,14 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
         None => None,
     };
     crate::startup::announce(&serving, tailscale.is_some()).await?;
+    let importing = tokio::spawn({
+        let state = serving.clone();
+        async move {
+            if state.orchestrator.engine.import_transcripts().await && old_threads > 0 {
+                state.host.lifecycle.legacy_threads("complete", old_threads);
+            }
+        }
+    });
     let mut server = tokio::spawn(async move {
         axum::serve(listener, app)
             .with_graceful_shutdown(async move { stopped.notified().await })
@@ -346,6 +356,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     // Before the orchestrator, which the engine's steps still call into.
     serving.workflows.shutdown().await;
     orchestrator.shutdown().await;
+    let _ = importing.await;
     serving.speech.close().await;
     serving.host.browser.stop().await;
     serving.traces.flush();
