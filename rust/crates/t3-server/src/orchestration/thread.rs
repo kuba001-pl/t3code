@@ -12,7 +12,7 @@ use super::shell::{decode_app_thread, inherited_run_fork};
 use super::wire::{project_context_handoff, project_rewind_checkpoint, turn_item_for_wire};
 use super::{default_key, locale_compare, normalize_dates, parse_payload, str_field};
 use crate::guest::folding::{Fold, with_deferred_work};
-use crate::guest::paging::{Window, window_edge};
+use crate::guest::paging::{Window, bounded_projection, window_edge};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ThreadReadError {
@@ -879,18 +879,33 @@ const PROJECTION_FIELDS: [&str; 15] = [
 
 /// `orchestration.getThreadProjection`: the wire projection, sliced to `fields` when given
 /// (the thread itself always, `visibleTurnItems` never) and without checkpoint file lists when
-/// `omitCheckpointFiles` is set. Unlike T3 the unsliced form is not windowed, as with
-/// `subscribeThread`.
+/// `omitCheckpointFiles` is set. A slice with messages or turn items is the bounded window a
+/// thread opens with.
 pub fn read_thread_projection_slice(
     connection: &Connection,
     input: &Value,
     thread_id: &str,
 ) -> Result<Value, ThreadReadError> {
-    let mut projection = read_thread_snapshot(connection, thread_id)?.projection;
+    let fields = input.get("fields").and_then(Value::as_array);
+    let is_records = fields.is_some_and(|fields| {
+        !fields
+            .iter()
+            .any(|field| field == "turnItems" || field == "messages")
+    });
+    let prune = input.get("acceptPrunedOffWindowMessages") == Some(&json!(true));
+    let snapshot = if is_records {
+        read_thread_snapshot(connection, thread_id)?
+    } else {
+        super::thread_stream::read_window(connection, thread_id, Window::owner(prune), None)?
+    };
+    let mut projection = snapshot.projection;
     if input.get("omitCheckpointFiles") == Some(&json!(true)) {
         omit_checkpoint_files(&mut projection);
     }
-    let Some(fields) = input.get("fields").and_then(Value::as_array) else {
+    if !is_records {
+        projection = bounded_projection(projection, snapshot.snapshot_sequence, prune).projection;
+    }
+    let Some(fields) = fields else {
         return Ok(projection);
     };
     let requested: HashSet<&str> = fields.iter().filter_map(Value::as_str).collect();
