@@ -102,7 +102,7 @@ impl Listing {
         Some(listing)
     }
 
-    fn has(&self, id: &str) -> bool {
+    pub(super) fn has(&self, id: &str) -> bool {
         self.entries.contains_key(id)
     }
 
@@ -448,6 +448,7 @@ pub(super) fn short_lived(
         Path::new(cwd),
         &env,
         &built.env_remove,
+        None,
     )
     .map(|(client, _inbound)| client)
     .map_err(|error| format!("Failed to start Pi: {error}"))

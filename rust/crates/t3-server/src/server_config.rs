@@ -52,8 +52,9 @@ const DEFAULT_DISABLED_DRIVERS: [&str; 7] = [
     "antigravity",
 ];
 
-fn display_name(driver: &str) -> &str {
-    match driver {
+/// `PROVIDER_DISPLAY_NAMES`.
+pub fn driver_name(driver: &str) -> Option<&'static str> {
+    Some(match driver {
         "antigravity" => "Antigravity",
         "codex" => "Codex",
         "claudeAgent" => "Claude",
@@ -65,8 +66,12 @@ fn display_name(driver: &str) -> &str {
         "acpRegistry" => "ACP Registry",
         "pi" => "Pi",
         "opencode" => "OpenCode",
-        other => other,
-    }
+        _ => return None,
+    })
+}
+
+fn display_name(driver: &str) -> &str {
+    driver_name(driver).unwrap_or(driver)
 }
 
 /// `settings.json`: the sparse (non-default) settings the Node server persists.
@@ -320,17 +325,25 @@ fn placeholder(
     enabled: bool,
     checked_at: &str,
 ) -> Value {
-    let message = if enabled {
-        format!("{name} provider status has not been checked in this session yet.")
-    } else {
-        format!("{name} is disabled in T3 Code settings.")
+    // `buildInitial…ProviderSnapshot`: these drivers count as installed until the check says else.
+    let checking = match driver {
+        "fx" => Some(("fx", true)),
+        "kiro" => Some(("Kiro", true)),
+        "pi" => Some(("Pi", true)),
+        "muse" => Some(("Muse Code", false)),
+        _ => None,
+    };
+    let message = match checking {
+        _ if !enabled => format!("{name} is disabled in T3 Code settings."),
+        Some((name, _)) => format!("Checking {name} CLI availability..."),
+        None => format!("{name} provider status has not been checked in this session yet."),
     };
     let mut provider = json!({
         "instanceId": instance_id,
         "driver": driver,
         "displayName": name,
         "enabled": enabled,
-        "installed": false,
+        "installed": enabled && checking.is_some_and(|(_, installed)| installed),
         "version": null,
         "status": if enabled { "warning" } else { "disabled" },
         "auth": {"status": "unknown"},

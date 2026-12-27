@@ -15,6 +15,7 @@ use super::acp_flavor::Flavor;
 use super::auth_flow::{FlowCtx, SetupError, acp_request_cause};
 use super::lock;
 use super::status::Status;
+use crate::agent_scope;
 use crate::config::ServerConfig;
 use crate::orchestration::str_field;
 
@@ -187,9 +188,13 @@ impl RegistryAuth {
             cwd: &self.config.cwd,
             env: flavor.env.clone(),
             env_remove: Vec::new(),
+            clean_env: false,
+            watch: None,
             jsonrpc_member: true,
             log_label: "acp provider auth",
+            agent: Some(agent_scope::Agent::named("acp")),
         })
+        .await
         .map_err(|error| {
             failure(
                 operation,

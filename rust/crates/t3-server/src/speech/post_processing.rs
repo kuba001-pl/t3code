@@ -157,6 +157,7 @@ pub(crate) async fn process(state: &SharedState, request: Request) -> Result<Str
             selection,
             project_id: String::new(),
             attachments: Vec::new(),
+            investigates_for: None,
         })
         .await
         .map_err(Failure::Generation)?;

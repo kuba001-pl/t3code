@@ -92,12 +92,66 @@ pub(super) fn codex_family(slug: &str) -> &str {
         .unwrap_or(slug)
 }
 
-/// `applyCodexModelCatalog`: marks the legacy models Codex lists, moves its default to the
-/// catalogue's, and names the current models it is too old to list.
+/// `applyModelCatalog`: marks the legacy models an agent lists and moves its default to the
+/// catalogue's. `family` is the catalogue's name for a listed model.
+pub(super) fn classify(driver: &str, models: &mut [Value], family: &dyn Fn(&str) -> String) {
+    let manifest = current();
+    let catalog = &manifest["providers"][driver];
+    let Some(known) = catalog["models"].as_array() else {
+        return;
+    };
+    let slug_of = |model: &Value| model["slug"].as_str().unwrap_or_default().to_owned();
+    let own = |model: &Value| model["isCustom"] != true;
+    for model in models.iter_mut().filter(|model| own(model)) {
+        let slug = slug_of(model);
+        let find = |slug: &str| known.iter().find(|entry| entry["slug"] == slug);
+        let legacy = find(&slug)
+            .or_else(|| find(&family(&slug)))
+            .is_some_and(|entry| entry["status"] == "legacy");
+        if legacy {
+            model["isLegacy"] = json!(true);
+        }
+    }
+    let Some(wanted) = catalog["defaults"]["chat"].as_str() else {
+        return;
+    };
+    let exact = models
+        .iter()
+        .position(|model| own(model) && model["slug"] == wanted);
+    let next = exact.or_else(|| {
+        let is_family = |model: &Value| family(&slug_of(model)) == family(wanted);
+        models
+            .iter()
+            .position(|model| own(model) && is_family(model))
+    });
+    let previous = models.iter().position(|model| model["isDefault"] == true);
+    if let (Some(next), Some(previous)) = (next, previous)
+        && next != previous
+    {
+        let mut aliases = models[next]["aliases"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(previous) = models[previous].as_object_mut() {
+            previous.remove("isDefault");
+            let moved = previous.remove("aliases");
+            for alias in moved.iter().filter_map(Value::as_array).flatten() {
+                if !aliases.contains(alias) {
+                    aliases.push(alias.clone());
+                }
+            }
+        }
+        models[next]["isDefault"] = json!(true);
+        if !aliases.is_empty() {
+            models[next]["aliases"] = json!(aliases);
+        }
+    }
+}
+
+/// `applyCodexModelCatalog`: [`classify`], and the current models Codex is too old to list.
 pub(super) fn apply_to_codex(snapshot: &mut Value) {
     let manifest = current();
-    let catalog = &manifest["providers"]["codex"];
-    let Some(known) = catalog["models"].as_array() else {
+    let Some(known) = manifest["providers"]["codex"]["models"].as_array() else {
         return;
     };
     let slug_of = |model: &Value| model["slug"].as_str().unwrap_or_default().to_owned();
@@ -107,50 +161,7 @@ pub(super) fn apply_to_codex(snapshot: &mut Value) {
     let Some(models) = snapshot["models"].as_array_mut() else {
         return;
     };
-    let own = |model: &Value| model["isCustom"] != true;
-    for model in models.iter_mut().filter(|model| own(model)) {
-        let slug = slug_of(model);
-        let find = |slug: &str| known.iter().find(|entry| entry["slug"] == slug);
-        let legacy = find(&slug)
-            .or_else(|| find(codex_family(&slug)))
-            .is_some_and(|entry| entry["status"] == "legacy");
-        if legacy {
-            model["isLegacy"] = json!(true);
-        }
-    }
-    if let Some(wanted) = catalog["defaults"]["chat"].as_str() {
-        let exact = models
-            .iter()
-            .position(|model| own(model) && model["slug"] == wanted);
-        let next = exact.or_else(|| {
-            let is_family = |model: &Value| codex_family(&slug_of(model)) == codex_family(wanted);
-            models
-                .iter()
-                .position(|model| own(model) && is_family(model))
-        });
-        let previous = models.iter().position(|model| model["isDefault"] == true);
-        if let (Some(next), Some(previous)) = (next, previous)
-            && next != previous
-        {
-            let mut aliases = models[next]["aliases"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            if let Some(previous) = models[previous].as_object_mut() {
-                previous.remove("isDefault");
-                let moved = previous.remove("aliases");
-                for alias in moved.iter().filter_map(Value::as_array).flatten() {
-                    if !aliases.contains(alias) {
-                        aliases.push(alias.clone());
-                    }
-                }
-            }
-            models[next]["isDefault"] = json!(true);
-            if !aliases.is_empty() {
-                models[next]["aliases"] = json!(aliases);
-            }
-        }
-    }
+    classify("codex", models, &|slug| codex_family(slug).to_owned());
     let Some(version) = version.filter(|version| is_version(version)) else {
         return;
     };

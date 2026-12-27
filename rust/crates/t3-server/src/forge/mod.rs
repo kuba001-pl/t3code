@@ -32,6 +32,7 @@ pub mod project_clone;
 pub mod pull_requests;
 pub mod remote;
 pub mod repository;
+pub mod review_guide;
 pub mod shell_commands;
 pub mod sign_in;
 pub mod source_control;

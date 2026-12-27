@@ -1190,6 +1190,7 @@ impl Orchestrator {
             selection,
             project_id: inputs.project_id.clone(),
             attachments: attachments.to_vec(),
+            investigates_for: None,
         };
         let orchestrator = self.clone();
         tokio::spawn(async move {

@@ -170,6 +170,15 @@ pub fn run_worker(args: &[String]) -> Option<i32> {
             println!("{result}");
             Ok(())
         }),
+        // What Antigravity starts instead of a browser. It ends well even when nobody reads it any
+        // more, as Antigravity would open a real browser otherwise.
+        crate::provider::antigravity::BROWSER_COMMAND => {
+            use std::io::Write as _;
+            let line =
+                crate::provider::antigravity::browser_line(args.first().map_or("", |url| url));
+            let _ = writeln!(std::io::stderr(), "{line}");
+            Ok(())
+        }
         crate::cloud::ledger::GUARD => super::wait(async {
             if let [state_dir] = args {
                 crate::cloud::ledger::guard(std::path::Path::new(state_dir)).await;

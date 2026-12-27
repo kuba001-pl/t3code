@@ -1153,6 +1153,7 @@ pub(super) fn schedule_idle_release(
     let (providers, session) = (Arc::downgrade(providers), session.me.clone());
     let (thread_id, session_id) = (thread_id.to_owned(), session_id.to_owned());
     tokio::spawn(async move {
+        let mut pin = super::idle::Pin::default();
         loop {
             tokio::time::sleep(super::IDLE_TIMEOUT).await;
             let (Some(providers), Some(session)) = (providers.upgrade(), session.upgrade()) else {
@@ -1161,7 +1162,7 @@ pub(super) fn schedule_idle_release(
             if session.gone.load(Ordering::SeqCst) {
                 return;
             }
-            let quiet = lock(&session.last_activity).elapsed();
+            let last_activity = *lock(&session.last_activity);
             let (all_idle, own_work, any_work) = {
                 let graph = session.graph.lock().await;
                 // The thread's own next turn starts the next wait.
@@ -1175,11 +1176,12 @@ pub(super) fn schedule_idle_release(
                 )
             };
             if all_idle {
-                if quiet < super::IDLE_TIMEOUT || any_work {
+                if last_activity.elapsed() < super::IDLE_TIMEOUT {
                     continue;
                 }
                 let bound = lock(&session.bound).clone();
-                if has_agent_server_for_threads(bound).await {
+                let serves = has_agent_server_for_threads(bound).await;
+                if (serves || any_work) && pin.holds(last_activity, serves) {
                     continue;
                 }
                 release_idle(&providers, &session).await;
@@ -1242,6 +1244,36 @@ impl Sessions {
         self.by_id.lock().await.get(provider_session_id).cloned()
     }
 
+    /// The shared sessions that still run background work of this thread
+    /// (`hasPendingBackgroundWorkForThread`).
+    pub async fn busy_ids(&self, thread_id: &str) -> Vec<String> {
+        let sessions: Vec<(String, Arc<OcSession>)> = {
+            let sessions = self.by_id.lock().await;
+            sessions
+                .iter()
+                .map(|(id, session)| (id.clone(), session.clone()))
+                .collect()
+        };
+        let mut busy = Vec::new();
+        for (id, session) in sessions {
+            if session.graph.lock().await.thread_has_background(thread_id) {
+                busy.push(id);
+            }
+        }
+        busy
+    }
+
+    /// Whether the native session still runs background work; `None` when the provider session
+    /// is not an OpenCode one.
+    pub async fn works_in(&self, provider_session_id: &str, native: Option<&str>) -> Option<bool> {
+        if let Some(works) = self.v1.has_background_work(provider_session_id).await {
+            return Some(works);
+        }
+        let session = self.by_id.lock().await.get(provider_session_id).cloned()?;
+        let graph = session.graph.lock().await;
+        Some(native.is_some_and(|native| graph.has_background(native)))
+    }
+
     pub async fn live_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.by_id.lock().await.keys().cloned().collect();
         ids.extend(self.v1.live_ids().await);
@@ -1257,11 +1289,19 @@ impl Sessions {
         model: &str,
         provider_session_id: &str,
     ) -> Result<Arc<OcSession>, ProviderError> {
+        let is_open = |sessions: &HashMap<String, Arc<OcSession>>| {
+            sessions
+                .get(provider_session_id)
+                .filter(|session| !session.gone.load(Ordering::SeqCst))
+                .cloned()
+        };
+        if let Some(session) = is_open(&*self.by_id.lock().await) {
+            return Ok(session);
+        }
+        let _installed = providers.installations.hold(instance_id).await;
         let mut sessions = self.by_id.lock().await;
-        if let Some(session) = sessions.get(provider_session_id)
-            && !session.gone.load(Ordering::SeqCst)
-        {
-            return Ok(session.clone());
+        if let Some(session) = is_open(&sessions) {
+            return Ok(session);
         }
         if let Some(stale) = sessions.remove(provider_session_id) {
             stale.close().await;
@@ -1441,6 +1481,18 @@ impl Sessions {
         for (name, directory) in user_mcp {
             session.remove_mcp(&name, &directory).await;
         }
+        true
+    }
+
+    /// The session closes, with every thread it serves.
+    pub async fn release(&self, provider_session_id: &str) -> bool {
+        if self.v1.detach(provider_session_id).await {
+            return true;
+        }
+        let Some(session) = self.by_id.lock().await.remove(provider_session_id) else {
+            return false;
+        };
+        session.close().await;
         true
     }
 
@@ -2337,7 +2389,12 @@ pub(crate) async fn start_turn(
         session_id,
         turn_id,
         prompt_id,
-        text: handoffs.prompt(&start.text),
+        // OpenCode goes on with the conversation it has when a prompt brings nothing.
+        text: if handoffs.resumes_natively(&start, true) {
+            String::new()
+        } else {
+            handoffs.prompt(&start.text)
+        },
         attachments: start.attachments.clone(),
         directory: start.cwd.clone(),
     };

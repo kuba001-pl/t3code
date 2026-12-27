@@ -183,6 +183,8 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     let signing_key = SecretStore::new(config.secrets_dir())
         .get_or_create_random("server-signing-key", 32)
         .map_err(io("read secrets/server-signing-key.bin"))?;
+    // Before any run is recovered or continued: a previous server's agents must be gone by then.
+    crate::agent_scope::install(crate::agent_scope::Host::this_machine(), &config.state_dir).await;
     let mcp_oauth = crate::mcp_oauth::McpOAuth::load(&SecretStore::new(config.secrets_dir()))
         .map_err(io("read secrets/mcp-oauth-signing-key.bin"))?;
     let environment_id = environment::load_or_create_environment_id(&config.state_dir)
@@ -355,10 +357,14 @@ pub async fn run(config: ServerConfig) -> Result<(), ServeError> {
     connect.stop().await;
     // Before the orchestrator, which the engine's steps still call into.
     serving.workflows.shutdown().await;
+    crate::forge::review_guide::shutdown().await;
     orchestrator.shutdown().await;
     let _ = importing.await;
     serving.speech.close().await;
     serving.host.browser.stop().await;
+    if let Some(scopes) = crate::agent_scope::current() {
+        scopes.drain().await;
+    }
     serving.traces.flush();
     drop(ownership);
     Ok(())

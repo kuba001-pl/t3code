@@ -22,7 +22,7 @@ use super::{
     run_settled, settled_by_command, steer_item_update,
 };
 use crate::orchestration::sink::Event;
-use crate::orchestration::str_field;
+use crate::orchestration::{rollback, str_field};
 use crate::time::now_iso;
 
 const SETTLE_PROBE_MAX_ATTEMPTS: u32 = 3;
@@ -403,7 +403,7 @@ impl Pump {
             .map_err(|error| error.to_string())?;
         let started_run = started.run_id.clone();
         self.current = Some(Live {
-            writer: Writer::new(engine.clone(), started.streaming),
+            writer: Writer::new(engine.clone(), &started),
             settled_by_command: Box::pin(settled_by_command(engine, &started_run)),
             settled: false,
             stop_refs: None,
@@ -1281,6 +1281,20 @@ impl Pump {
         let mut idle = started.provider_thread.clone();
         idle["status"] = json!("idle");
         idle["updatedAt"] = json!(now);
+        let retained = tree.and_then(|tree| tree.retained);
+        let rewound = match retained {
+            Some(retained) => {
+                let (thread, run_id) = (idle.clone(), started.run_id.clone());
+                let read = self.providers.engine().read(move |connection| {
+                    rollback::native_rewind(connection, &thread, &retained, &run_id)
+                });
+                read.await.unwrap_or_else(|error| {
+                    eprintln!("pi: the turns an extension took back stay: {error}");
+                    Vec::new()
+                })
+            }
+            None => Vec::new(),
+        };
         terminal.push(
             started
                 .tag(Event::new(
@@ -1291,6 +1305,7 @@ impl Pump {
                 ))
                 .driver(Some(DRIVER)),
         );
+        terminal.extend(rewound);
         terminal.extend(failure_row);
         live.turn.settled = true;
         self.last_ended = Some(live.turn.provider_turn_id().to_owned());
@@ -1361,6 +1376,15 @@ impl Pump {
             .current
             .as_ref()
             .is_some_and(|live| live.turn.interrupted);
+        let message = if interrupted {
+            "Pi process was stopped."
+        } else {
+            PROCESS_EXITED
+        };
+        let killed = !closed && session.killed.load(Ordering::SeqCst) && self.current.is_some();
+        if killed {
+            self.write(vec![session.exit_event(message)]).await;
+        }
         let mut unsettled = None;
         if let Some(live) = &mut self.current {
             live.turn.failure = (!interrupted)
@@ -1371,7 +1395,26 @@ impl Pump {
                 let failure_row = ending
                     .terminal
                     .pop_if(|event| event.payload["type"] == "error");
-                let live = &ending.live;
+                let live = &mut ending.live;
+                if killed {
+                    let rest = ending.terminal.split_off(1);
+                    let told = std::mem::replace(&mut ending.terminal, rest);
+                    live.writer.emit(told);
+                    live.writer.flush().await;
+                    session.end_told.send_replace(true);
+                    // The force stop settles the run, and leaves its thread idle, first.
+                    live.settled = tokio::time::timeout(
+                        super::KILL_SETTLE_TIMEOUT,
+                        live.settled_by_command.as_mut(),
+                    )
+                    .await
+                    .is_ok();
+                    if live.settled {
+                        ending
+                            .terminal
+                            .retain(|event| event.kind != "provider-thread.updated");
+                    }
+                }
                 live.writer.emit(std::mem::take(&mut ending.terminal));
                 live.writer.flush().await;
                 ending.terminal.extend(failure_row);
@@ -1389,12 +1432,9 @@ impl Pump {
                 self.write(vec![session.status_event("stopped", None)])
                     .await;
             } else {
-                let message = if interrupted {
-                    "Pi process was stopped."
-                } else {
-                    PROCESS_EXITED
-                };
-                self.write(vec![session.exit_event(message)]).await;
+                if !killed {
+                    self.write(vec![session.exit_event(message)]).await;
+                }
                 let records = vec![session.exit_event(failure::STREAM_CLOSED)];
                 super::record_exit(&engine, records, threads, &session.id, DRIVER).await;
             }
@@ -1403,6 +1443,7 @@ impl Pump {
         if let Some(ending) = unsettled {
             self.finish_run(ending).await;
         }
+        session.end_told.send_replace(true);
         session.ended.send_replace(true);
     }
 }

@@ -68,7 +68,7 @@ pub async fn write_pull_request_guides(
                 number: target.key.number,
                 expected_account_id: None,
             };
-            match crate::forge::pr_dispatch::generate_review_guide(state, &reference).await {
+            match crate::forge::review_guide::generate(state, &reference).await {
                 Ok(result) => {
                     row["outcome"] =
                         json!(if result["started"] == true { "started" } else { "running" });

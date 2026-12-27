@@ -425,6 +425,40 @@ pub fn wake_target(
     Ok((!stop_reached(connection, thread_id, &run_id)?).then_some(run_id))
 }
 
+/// The run a steer names although no run is active any more. One that completed gives the message
+/// a turn of its own; any other cannot be steered.
+pub fn ended_target(
+    connection: &Connection,
+    command: &MessageDispatch,
+    thread: &Value,
+    settings: &Map<String, Value>,
+) -> Result<Option<String>, Refusal> {
+    let DispatchMode::SteerActive { target_run_id } = &command.dispatch_mode else {
+        return Ok(None);
+    };
+    let attachments = command.attachments.len();
+    let selected = match &command.model_selection {
+        Some(selection) => selection.instance_id.as_str(),
+        None => str_field(&thread["modelSelection"], "instanceId").unwrap_or_default(),
+    };
+    let extra = |key: &str| command.extra.get(key).filter(|value| !value.is_null());
+    if command.delivery_intent.is_some()
+        || is_slash_command(&command.text, attachments)
+        || goal_command::native(settings, selected, &command.text, attachments).is_some()
+        || extra("freshContext") == Some(&json!(true))
+        || extra("outputSchema").is_some()
+    {
+        return Ok(None);
+    }
+    let takes_a_turn = match run_by_id(connection, &Value::Null, target_run_id)? {
+        Some(target) => {
+            is_status(&target, &["completed"]) || runs_maintenance(connection, &target)?
+        }
+        None => false,
+    };
+    Ok((!takes_a_turn).then(|| target_run_id.clone()))
+}
+
 /// `resolveMessageDispatch` and the dispatch-mode adjustments before `dispatchSteerIntoRun`, for a
 /// send while `active` (the latest active run, capture hold included) owns the thread.
 pub fn route(

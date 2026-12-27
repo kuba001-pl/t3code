@@ -2,9 +2,9 @@
 //! Antigravity subagent did, from Antigravity's own records. Other providers stream real child
 //! threads and answer with none.
 
-mod launches;
-mod records;
-mod transcript;
+pub(crate) mod launches;
+pub(crate) mod records;
+pub(crate) mod transcript;
 
 use std::path::Path;
 
@@ -16,20 +16,19 @@ use super::engine::Refusal;
 use super::str_field;
 
 /// A batch as T3 stored it: its subagent's title and prompt.
-#[derive(Clone, PartialEq, Eq)]
-struct Batch {
-    title: Option<String>,
-    prompt: String,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Batch {
+    pub title: Option<String>,
+    pub prompt: String,
 }
 
 /// Which records to look for.
-struct Request {
-    profile_key: String,
-    root_session_id: String,
-    native_task_id: String,
-    launch: Batch,
+pub(crate) struct Request {
+    pub root_session_id: String,
+    pub native_task_id: String,
+    pub launch: Batch,
     /// The thread's other batches from the same agent session, by native task id.
-    siblings: Vec<(String, Batch)>,
+    pub siblings: Vec<(String, Batch)>,
 }
 
 pub enum ReadError {
@@ -107,7 +106,18 @@ fn session_of(
     ))
 }
 
-fn request(connection: &Connection, thread_id: &str) -> Result<Option<Request>, ReadError> {
+/// The profile T3 gives an Antigravity instance, below the state directory.
+pub(crate) fn profile_dir(state_dir: &Path, instance_id: &str) -> std::path::PathBuf {
+    let digest = Sha256::digest(instance_id.as_bytes());
+    let key: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    state_dir.join("providers").join("antigravity").join(key)
+}
+
+/// The records to look for, and the instance whose profile holds them.
+fn request(
+    connection: &Connection,
+    thread_id: &str,
+) -> Result<Option<(String, Request)>, ReadError> {
     let thread = payload(
         connection,
         "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
@@ -166,14 +176,13 @@ fn request(connection: &Connection, thread_id: &str) -> Result<Option<Request>, 
             siblings.push((id.to_owned(), batch(other)));
         }
     }
-    let digest = Sha256::digest(instance_id.as_bytes());
-    Ok(Some(Request {
-        profile_key: digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+    let request = Request {
         root_session_id,
         native_task_id: native_task_id.to_owned(),
         launch: batch(subagent),
         siblings,
-    }))
+    };
+    Ok(Some((instance_id.to_owned(), request)))
 }
 
 pub fn read(
@@ -182,21 +191,17 @@ pub fn read(
     thread_id: &str,
 ) -> Result<Value, ReadError> {
     let children = match request(connection, thread_id)? {
-        Some(request) => children(state_dir, &request)?,
+        Some((instance_id, request)) => children(&profile_dir(state_dir, &instance_id), &request)?,
         None => Vec::new(),
     };
     Ok(json!({"children": children}))
 }
 
 /// `readAntigravityChildWork`: nothing unless the records prove which children were launched.
-fn children(state_dir: &Path, request: &Request) -> rusqlite::Result<Vec<Value>> {
+fn children(profile: &Path, request: &Request) -> rusqlite::Result<Vec<Value>> {
     if !records::is_native_id(&request.root_session_id) {
         return Ok(Vec::new());
     }
-    let profile = state_dir
-        .join("providers")
-        .join("antigravity")
-        .join(&request.profile_key);
     let Ok(profile) = std::fs::canonicalize(profile) else {
         return Ok(Vec::new());
     };

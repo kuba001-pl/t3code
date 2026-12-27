@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
-use super::status::{PROBE_ENV, continuation_group_key, run_version};
+use super::status::{PROBE_ENV, continuation_group_key, probe_limit, run_version};
 use super::stream_json::StreamJsonClient;
 use super::workspace_snapshots::{Found, Models};
 use super::{claude, claude_catalog, claude_usage, lock, reset_credits};
@@ -19,6 +19,7 @@ use crate::orchestration::str_field;
 use crate::time::now_iso;
 
 /// `CAPABILITIES_PROBE_TIMEOUT_MS`.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(25);
 /// Usage and settings have a deadline of their own, so a slow one costs only itself.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(4);
@@ -175,12 +176,7 @@ enum Unanswered {
 
 /// `probeClaudeCapabilities`, without the settings when only the usage is wanted.
 async fn ask(launch: &claude::Launch, cwd: &Path, usage_only: bool) -> Result<Answer, Unanswered> {
-    let limit = process_env(launch, "T3CODE_CLAUDE_PROBE_TIMEOUT_MS")
-        .and_then(|ms| ms.trim().parse::<u32>().ok())
-        .filter(|ms| *ms <= i32::MAX as u32)
-        .map(|ms| Duration::from_millis(ms.into()))
-        .filter(|limit| *limit > ANSWER_TIMEOUT)
-        .unwrap_or(ANSWER_TIMEOUT);
+    let limit = probe_limit(&launch.env, "CLAUDE", ANSWER_TIMEOUT);
     let process = control(launch, cwd).ok_or(Unanswered::Failed)?;
     let client = process.client.clone();
     let initialize = client.control(json!({"subtype": "initialize", "systemPrompt": [""]}));
@@ -415,21 +411,29 @@ pub(super) async fn scan(instance: Value, cwd: &Path) -> Option<Found> {
 /// `checkClaudeProviderStatus`.
 pub(super) async fn check(instance_id: &str, instance: &Value, cwd: &Path) -> Value {
     let launch = claude::launch_base(instance);
-    let version = match run_version(&launch.binary, cwd, &launch.env).await {
+    let limit = probe_limit(&launch.env, "CLAUDE", VERSION_TIMEOUT);
+    let version = match run_version(&launch.binary, cwd, &launch.env, limit).await {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return json!({"installed": false, "version": null, "status": "error",
                 "auth": {"status": "unknown"},
                 "models": claude_catalog::all_models(&instance["config"]),
                 "message": "Claude Agent CLI (`claude`) was not found on PATH."});
         }
-        Err(_) => {
+        Err(error) => {
+            let message = if error.kind() == std::io::ErrorKind::TimedOut {
+                "Claude Agent CLI is installed but failed to run. Timed out while running command."
+            } else {
+                "Failed to execute Claude Agent CLI health check."
+            };
             return json!({"installed": true, "version": null, "status": "error",
                 "auth": {"status": "unknown"},
-                "message": "Failed to execute Claude Agent CLI health check."});
+                "models": claude_catalog::all_models(&instance["config"]),
+                "message": message});
         }
         Ok((false, version)) => {
             return json!({"installed": true, "version": version, "status": "error",
                 "auth": {"status": "unknown"},
+                "models": claude_catalog::all_models(&instance["config"]),
                 "message": "Claude Agent CLI is installed but failed to run."});
         }
         Ok((true, version)) => version,

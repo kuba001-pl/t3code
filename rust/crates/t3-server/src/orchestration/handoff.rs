@@ -496,6 +496,96 @@ pub fn prepare_provider_handoff(
     })
 }
 
+/// `makeLegacyImportSummary`: the imported messages, newest first to fit, oldest first to read.
+fn legacy_import_summary(items: &[Value]) -> String {
+    const HEADER: &str = "Imported conversation history from before this thread ran here. Use it as context; do not repeat it unless the user asks.";
+    const MAX_UNITS: usize = 32_000;
+    let is_space = |unit: u16| {
+        char::from_u32(u32::from(unit))
+            .is_some_and(|c| c.is_whitespace() && c != '\u{85}' || c == '\u{feff}')
+    };
+    let mut selected: Vec<String> = Vec::new();
+    let mut remaining = MAX_UNITS - HEADER.len() - 2;
+    for item in items.iter().rev() {
+        let label = match str_field(item, "type") {
+            Some("user_message") => "User",
+            Some("assistant_message") => "Assistant",
+            _ => continue,
+        };
+        if remaining == 0 {
+            break;
+        }
+        let body = str_field(item, "text").unwrap_or_default();
+        let section = format!("{label}:\n{body}");
+        let length = section.encode_utf16().count();
+        if length <= remaining {
+            selected.push(section);
+            remaining = remaining.saturating_sub(length + 2);
+            continue;
+        }
+        let prefix = format!("{label}:\n... ");
+        let Some(budget) = remaining.checked_sub(prefix.len()).filter(|left| *left > 0) else {
+            break;
+        };
+        let units: Vec<u16> = body.encode_utf16().collect();
+        let mut start = units.len().saturating_sub(budget);
+        if start > 0
+            && !is_space(units[start - 1])
+            && !units.get(start).copied().is_some_and(is_space)
+            && let Some(next) = units[start..].iter().position(|unit| is_space(*unit))
+        {
+            start += next;
+        }
+        if start > 0
+            && units
+                .get(start)
+                .is_some_and(|unit| (0xdc00..=0xdfff).contains(unit))
+            && (0xd800..=0xdbff).contains(&units[start - 1])
+        {
+            start += 1;
+        }
+        let suffix = String::from_utf16_lossy(&units[start..]);
+        let suffix = suffix
+            .trim_start_matches(|c: char| c.is_whitespace() && c != '\u{85}' || c == '\u{feff}');
+        if !suffix.is_empty() {
+            selected.push(format!("{prefix}{suffix}"));
+        }
+        break;
+    }
+    let mut parts = vec![HEADER.to_owned()];
+    parts.extend(selected.into_iter().rev());
+    parts.join("\n\n")
+}
+
+/// `prepareLegacyImport`: a conversation from before the thread ran here, for its first run.
+pub fn prepare_legacy_import(
+    thread_id: &str,
+    target_run_id: &str,
+    to_provider_thread_id: &str,
+    to_instance: &str,
+    items: &[Value],
+    created_at: &str,
+) -> Value {
+    let mut prepared = prepare_provider_handoff(
+        &ProviderHandoff {
+            id: super::handoff_turn::handoff_id(thread_id, "legacy", to_instance),
+            thread_id,
+            source_thread_id: None,
+            target_run_id,
+            transfer_id: Value::Null,
+            from_provider_thread_ids: Vec::new(),
+            to_provider_thread_id,
+            covered: (1, 1),
+            strategy: "manual_context",
+            created_at,
+        },
+        items,
+        &[],
+    );
+    prepared["summaryText"] = json!(legacy_import_summary(items));
+    prepared
+}
+
 /// `compactText`: whitespace collapsed, cut to `max` UTF-16 units with an ellipsis.
 fn compact_text(text: &str, max: usize) -> String {
     let compacted = text.split_whitespace().collect::<Vec<_>>().join(" ");

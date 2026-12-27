@@ -1,7 +1,7 @@
 //! The orchestration write path: commits through [`super::sink`] in commit order, publishes what
 //! committed to live subscribers, and wakes the effect worker.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
@@ -114,6 +114,8 @@ pub struct Engine {
     /// written for the next start (restart continuations) wait for it.
     pub stopping: std::sync::atomic::AtomicBool,
     pub(super) transcripts: super::legacy_import::Transcripts,
+    /// Runs a force stop ended: their turns write nothing more ([`Engine::cut_run`]).
+    cut_runs: Mutex<HashSet<String>>,
 }
 
 impl Engine {
@@ -128,11 +130,28 @@ impl Engine {
             work: Notify::new(),
             stopping: std::sync::atomic::AtomicBool::new(false),
             transcripts: Default::default(),
+            cut_runs: Mutex::default(),
         }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<Published>> {
         self.hub.subscribe()
+    }
+
+    /// The run ends by force: the session that still runs it goes away, and what its turn writes
+    /// from here on is dropped.
+    pub fn cut_run(&self, run_id: &str) {
+        self.cuts().insert(run_id.to_owned());
+    }
+
+    pub fn is_cut(&self, run_id: &str) -> bool {
+        self.cuts().contains(run_id)
+    }
+
+    fn cuts(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.cut_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Serializes multi-step work on one thread (launch, run start, command decisions).

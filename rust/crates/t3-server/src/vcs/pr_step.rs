@@ -16,11 +16,13 @@ use crate::forge::github::{self, repository};
 use crate::forge::identity::repository_path_from_remote;
 use crate::forge::kinds;
 use crate::orchestration::title_prompt::js_trim;
+use crate::orchestration::{handoff, thread};
 
 const RANGE_COMMIT_SUMMARY_MAX_OUTPUT_BYTES: usize = 19_000;
 const RANGE_DIFF_SUMMARY_MAX_OUTPUT_BYTES: usize = 19_000;
 const RANGE_DIFF_PATCH_MAX_OUTPUT_BYTES: usize = 59_000;
 const TEMPLATE_MAX_BYTES: usize = 8_000;
+const PR_THREAD_CONTEXT_BYTES: i64 = 16_000;
 const TREE_LIST_MAX_BYTES: usize = 100_000;
 
 /// `sourceControlDefinitions.get(kind).changeRequest`.
@@ -1276,6 +1278,10 @@ async fn generated_content(
     } else {
         None
     };
+    let (thread_context, produced_by) = match &settings.thread_id {
+        Some(thread_id) => read_thread_context(state, thread_id).await,
+        None => (None, Vec::new()),
+    };
     writer::generate_pr_content(
         state,
         settings,
@@ -1287,12 +1293,103 @@ async fn generated_content(
             diff_summary: &writer::limit_context(&diff_summary, 20_000),
             diff_patch: &writer::limit_context(&diff_patch, 60_000),
             template: template.as_deref(),
-            thread_context: None,
-            produced_by: &[],
+            thread_context: thread_context.as_deref(),
+            produced_by: &produced_by,
         },
     )
     .await
     .map_err(|(wire, message)| Failure { wire, message })
+}
+
+/// `readThreadContext`: a digest of the thread that made the change, and every model (with its
+/// harness) behind a turn still visible in it.
+async fn read_thread_context(
+    state: &SharedState,
+    thread_id: &str,
+) -> (Option<String>, Vec<(String, Option<String>)>) {
+    let id = thread_id.to_owned();
+    let read = state.orchestrator.engine.read(move |connection| {
+        let projection = match thread::read_thread_projection(connection, &id) {
+            Ok(projection) => projection,
+            Err(thread::ThreadReadError::Sqlite(error)) => return Err(error),
+            Err(_) => return Ok(None),
+        };
+        let rows = |key: &str| projection[key].as_array().cloned().unwrap_or_default();
+        let mut runs = rows("runs");
+        let mut ancestors: Vec<String> = Vec::new();
+        for row in rows("visibleTurnItems") {
+            let source = row["item"]["threadId"].as_str().unwrap_or_default();
+            if source != id && !ancestors.iter().any(|known| known == source) {
+                ancestors.push(source.to_owned());
+            }
+        }
+        for ancestor in ancestors {
+            let mut statement = connection.prepare_cached(
+                "SELECT payload_json FROM orchestration_v2_projection_runs
+                 WHERE thread_id = ?1 ORDER BY ordinal",
+            )?;
+            let payloads = statement.query_map([ancestor], |row| row.get::<_, String>(0))?;
+            for payload in payloads {
+                runs.extend(serde_json::from_str::<Value>(&payload?));
+            }
+        }
+        Ok(Some((projection, runs)))
+    });
+    let (projection, runs) = match read.await {
+        Ok(Some(found)) => found,
+        Ok(None) => return (None, Vec::new()),
+        Err(error) => {
+            eprintln!("GitManager.readThreadContext failed for {thread_id}: {error}");
+            return (None, Vec::new());
+        }
+    };
+    let visible = projection["visibleTurnItems"].as_array();
+    let items: Vec<&Value> = visible
+        .into_iter()
+        .flatten()
+        .map(|row| &row["item"])
+        .collect();
+    let messages: Vec<Value> = items
+        .iter()
+        .filter_map(|item| handoff::historical_message(&handoff::limit_command_output(item)))
+        .collect();
+    let selected = handoff::select_history(
+        &messages,
+        "Digest of the thread that made this change, oldest first.",
+        0,
+        &[],
+        PR_THREAD_CONTEXT_BYTES,
+    );
+    let mut selections: Vec<&Value> = runs
+        .iter()
+        .filter(|run| {
+            !run["startedAt"].is_null() && items.iter().any(|item| item["runId"] == run["id"])
+        })
+        .map(|run| &run["modelSelection"])
+        .collect();
+    if selections.is_empty() {
+        selections.push(&projection["thread"]["modelSelection"]);
+    }
+    let settings = crate::server_config::read_settings(&state.config.settings_path());
+    let mut produced_by: Vec<(String, Option<String>)> = Vec::new();
+    for selection in selections {
+        let instance = selection["instanceId"].as_str().unwrap_or_default();
+        // The instance's own name is a user label (often an account), not the harness.
+        let driver = settings
+            .get("providerInstances")
+            .and_then(|instances| instances.get(instance)?.get("driver")?.as_str())
+            .unwrap_or(instance);
+        let maker = (
+            selection["model"].as_str().unwrap_or_default().to_owned(),
+            crate::server_config::driver_name(driver).map(str::to_owned),
+        );
+        if !produced_by.contains(&maker) {
+            produced_by.push(maker);
+        }
+    }
+    let history = (!selected.messages.is_empty())
+        .then(|| handoff::render_history(&selected.messages, &selected.context));
+    (history, produced_by)
 }
 
 /// `createPrNeedsPush`: a create without commits pushes first when the remote lacks HEAD.

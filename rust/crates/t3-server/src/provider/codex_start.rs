@@ -108,6 +108,8 @@ struct Starting {
     inline: bool,
     /// The prompt with its history and notes.
     prompt: String,
+    /// Codex continues the stopped turn by itself, without a prompt.
+    resumes: bool,
 }
 
 impl Starting {
@@ -294,8 +296,8 @@ impl Starting {
     async fn first_turn(&mut self) -> Result<Opening, Refused> {
         let raw = self.start.raw_text.clone();
         // A note about lost work makes a continuation an ordinary prompt.
-        let continuation =
-            self.start.run["restartContinuationOfRunId"].is_string() && raw == CONTINUE_PROMPT;
+        let restarted = self.start.run["restartContinuationOfRunId"].is_string();
+        let continuation = self.resumes || restarted && raw == CONTINUE_PROMPT;
         let attachments = self.start.attachments.len();
         if attachments == 0 && raw.trim().eq_ignore_ascii_case("/compact") {
             return self.compact().await;
@@ -307,7 +309,7 @@ impl Starting {
         let run_id = self.started.run_id.clone();
         let (continues, events) = self
             .session
-            .continues_restart(&native, &run_id, continuation)
+            .continues_restart(&native, &run_id, continuation && restarted)
             .await
             .map_err(Refused::Other)?;
         self.keep_goal(events).await;
@@ -782,12 +784,18 @@ pub(crate) async fn start_turn(
 ) -> Result<(), ProviderError> {
     let instance_id = start.instance_id().to_owned();
     let model = start.model().to_owned();
-    let session = open_session(providers, &instance_id, &start.cwd, &model)
-        .await
-        .map_err(|error| {
-            let id = super::session_id_for("codex", &instance_id, "");
-            super::open_failure("codex", &id, error)
-        })?;
+    let session = open_session(
+        providers,
+        &start.thread_id,
+        &instance_id,
+        &start.cwd,
+        &model,
+    )
+    .await
+    .map_err(|error| {
+        let id = super::session_id_for("codex", &instance_id, "");
+        super::open_failure("codex", &id, error)
+    })?;
     let client = session.client();
     let compaction = background_compaction(providers);
     let models = cached_models(providers, &instance_id);
@@ -1055,6 +1063,7 @@ pub(crate) async fn start_turn(
         }
     }
 
+    let resumes = handoffs.resumes_natively(&start, inline);
     // A fork reaches its first turn without being started or resumed.
     if forked.is_some() {
         lock(&session.phase)
@@ -1081,6 +1090,7 @@ pub(crate) async fn start_turn(
         handoffs,
         inline,
         prompt,
+        resumes,
     }
     .open()
     .await;

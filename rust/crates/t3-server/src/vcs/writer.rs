@@ -3,10 +3,13 @@
 //! and `TextGenerationOperations.fromRunner`), generated through the configured text generation
 //! model.
 
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 
 use crate::SharedState;
 use crate::orchestration::title_prompt::{js_trim, limit_section, policy_instruction};
+use crate::orchestration::titles::{generation_enabled, title_settings};
+use crate::orchestration::workspace::project_setting;
 use crate::provider::text_generation::{GenError, TextRequest};
 
 use super::driver::{self, Opts};
@@ -22,6 +25,8 @@ const REPO_CHANGE_REQUESTS: &str = "Follow the repository's established change r
 pub struct WriterSettings {
     pub selection: Value,
     pub project_id: Option<String>,
+    /// The thread that made the change, for the pull request's text.
+    pub thread_id: Option<String>,
     pub mode: String,
     pub custom_instructions: String,
     pub follow_templates: bool,
@@ -34,14 +39,61 @@ pub struct Policy {
     pub change_request_instructions: Option<String>,
 }
 
+/// The project whose overrides a git action runs with (`projectSettingsFor`): the thread's, else
+/// the one named, else the open project at the checkout. `None` while no project overrides anything.
+async fn settings_project(
+    state: &SharedState,
+    settings: &serde_json::Map<String, Value>,
+    input: &Value,
+) -> Option<String> {
+    let overridden = settings
+        .get("projectSettingsOverrides")
+        .and_then(Value::as_object)
+        .is_some_and(|projects| {
+            projects
+                .values()
+                .any(|project| project.as_object().is_some_and(|keys| !keys.is_empty()))
+        });
+    if !overridden {
+        return None;
+    }
+    let text = |key: &str| input[key].as_str().map(str::to_owned);
+    let (thread, named, root) = (text("threadId"), text("projectId"), text("cwd"));
+    let read = state.orchestrator.engine.read(move |connection| {
+        let one = |sql: &str, id: &str| {
+            connection
+                .query_row(sql, [id], |row| row.get::<_, Option<String>>(0))
+                .optional()
+                .map(Option::flatten)
+        };
+        if let Some(thread) = &thread
+            && let Some(project) = one(
+                "SELECT project_id FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+                thread,
+            )?
+        {
+            return Ok(Some(project));
+        }
+        if named.is_some() {
+            return Ok(named);
+        }
+        one(
+            "SELECT project_id FROM projection_projects
+             WHERE workspace_root = ?1 AND deleted_at IS NULL LIMIT 1",
+            root.as_deref().unwrap_or_default(),
+        )
+    });
+    read.await.ok().flatten()
+}
+
 /// `projectSettingsFor` + the writer model choice in `runStackedAction`.
-pub fn writer_settings(state: &SharedState) -> WriterSettings {
+pub async fn writer_settings(state: &SharedState, input: &Value) -> WriterSettings {
     let settings = state.host.settings.get_hydrated();
-    let selection = model_selection(state, &settings, "sourceControlWriterModelSelection");
-    let style = settings
-        .get("sourceControlWritingStyle")
-        .cloned()
-        .unwrap_or(Value::Null);
+    let project_id = settings_project(state, &settings, input).await;
+    let project = project_id.as_deref().unwrap_or_default();
+    let selection = writer_selection(state, &settings, project);
+    let style =
+        project_setting(&settings, project, "sourceControlWritingStyle").unwrap_or(Value::Null);
     let (mode, custom, follow) = match &style {
         // The legacy form: a plain instructions string.
         Value::String(text) => {
@@ -68,42 +120,72 @@ pub fn writer_settings(state: &SharedState) -> WriterSettings {
     };
     WriterSettings {
         selection,
-        project_id: None,
+        project_id,
+        thread_id: input["threadId"].as_str().map(str::to_owned),
         mode,
         custom_instructions: custom,
         follow_templates: follow,
     }
 }
 
-/// The model of the setting `key`, else, when it is unset or cannot run, the text generation
-/// model.
+/// A model setting whose provider is ready in the project. A project's `null` stands for "none"
+/// and hides the server's choice.
+fn ready_selection(
+    state: &SharedState,
+    settings: &serde_json::Map<String, Value>,
+    project_id: &str,
+    key: &str,
+) -> Option<Value> {
+    let selection = settings
+        .get("projectSettingsOverrides")
+        .and_then(|overrides| overrides.get(project_id)?.get(key))
+        .or_else(|| settings.get(key))
+        .filter(|selection| selection.is_object())?;
+    let instance = selection["instanceId"].as_str().unwrap_or_default();
+    (generation_enabled(settings, project_id, instance) && target_usable(state, settings, instance))
+        .then(|| selection.clone())
+}
+
+/// `resolveSourceControlWriterModelSelection`: the writer's own model, else the text generation
+/// model, with the project's settings applied.
+fn writer_selection(
+    state: &SharedState,
+    settings: &serde_json::Map<String, Value>,
+    project_id: &str,
+) -> Value {
+    ready_selection(
+        state,
+        settings,
+        project_id,
+        "sourceControlWriterModelSelection",
+    )
+    .unwrap_or_else(|| title_settings(settings, project_id).0)
+}
+
+/// `resolveReviewGuideModelSelection`: the guides' own model, else the writer's. A model API
+/// cannot read a checkout, so it never writes guides by its own setting.
+pub fn review_guide_selection(
+    state: &SharedState,
+    settings: &serde_json::Map<String, Value>,
+    project_id: &str,
+) -> Value {
+    let generators = settings.get("textGenerators");
+    ready_selection(state, settings, project_id, "reviewGuideModelSelection")
+        .filter(|selection| {
+            let instance = selection["instanceId"].as_str().unwrap_or_default();
+            generators.is_none_or(|known| known.get(instance).is_none())
+        })
+        .unwrap_or_else(|| writer_selection(state, settings, project_id))
+}
+
+/// The model of the server's setting `key`, else, when it is unset or cannot run, the text
+/// generation model.
 pub fn model_selection(
     state: &SharedState,
     settings: &serde_json::Map<String, Value>,
     key: &str,
 ) -> Value {
-    settings
-        .get(key)
-        .filter(|selection| {
-            let instance = selection["instanceId"].as_str().unwrap_or_default();
-            selection.is_object()
-                && selection_enabled(settings, instance)
-                && target_usable(state, settings, instance)
-        })
-        .or_else(|| settings.get("textGenerationModelSelection"))
-        .cloned()
-        .unwrap_or(Value::Null)
-}
-
-/// `resolveTextGenerationSelectionEnabled` without project overrides.
-fn selection_enabled(settings: &serde_json::Map<String, Value>, instance: &str) -> bool {
-    if let Some(generator) = settings.get("textGenerators").and_then(|g| g.get(instance)) {
-        return generator["enabled"].as_bool() != Some(false);
-    }
-    settings
-        .get("providerInstances")
-        .and_then(|instances| instances.get(instance))
-        .is_none_or(|instance| instance["enabled"].as_bool() != Some(false))
+    ready_selection(state, settings, "", key).unwrap_or_else(|| title_settings(settings, "").0)
 }
 
 /// `isTextGenerationTargetUsable`.
@@ -357,6 +439,7 @@ pub async fn generate_commit_message(
             selection: settings.selection.clone(),
             project_id: settings.project_id.clone().unwrap_or_default(),
             attachments: Vec::new(),
+            investigates_for: None,
         })
         .await
         .map_err(|error| text_generation_error("generateCommitMessage", &error))?;
@@ -700,6 +783,7 @@ pub async fn generate_pr_content(
             selection: settings.selection.clone(),
             project_id: settings.project_id.clone().unwrap_or_default(),
             attachments: Vec::new(),
+            investigates_for: None,
         })
         .await
         .map_err(|error| text_generation_error("generatePrContent", &error))?;

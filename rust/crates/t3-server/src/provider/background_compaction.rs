@@ -16,7 +16,7 @@ use crate::orchestration::engine::Published;
 use crate::orchestration::handoff_turn::{self, Records};
 use crate::orchestration::sink::Event;
 use crate::orchestration::switch::same_selection;
-use crate::orchestration::{handoff, str_field};
+use crate::orchestration::{handoff, manual_resume, str_field};
 
 /// `BACKGROUND_COMPACTION_START_RATIO`: where Codex starts its own.
 const START_RATIO: f64 = 0.65;
@@ -889,6 +889,7 @@ pub(super) async fn apply(
     if start.native_fork.is_some()
         || run["freshContext"] == true
         || !run["restartContinuationOfRunId"].is_null()
+        || manual_resume::is_resume(run, &start.attempt)
         || start.attempt["reason"] == "steering_restart"
         || start.provider_thread["status"] == "error"
     {

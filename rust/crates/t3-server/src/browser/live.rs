@@ -73,6 +73,7 @@ async fn a_real_browser_waits_acts_and_reports_as_playwright_does() {
         env: None,
         sandbox: std::env::var_os("T3_TEST_BROWSER_NO_SANDBOX").is_none(),
         profile: None,
+        scope: None,
     };
     let browser = Browser::launch(&options).await.unwrap();
     let context = browser

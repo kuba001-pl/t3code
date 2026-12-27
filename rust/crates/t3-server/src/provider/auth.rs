@@ -97,11 +97,12 @@ impl Backend {
 }
 
 /// An instance's sign-in controller: the shared state machine with a driver backend, or Grok
-/// Build's own (`makeCursorAuth`).
+/// Build's (`makeCursorAuth`) or Antigravity's (`makeAntigravityAuth`) own.
 #[derive(Clone)]
 pub(crate) enum Controller {
     Flow(Arc<AuthFlow>),
     Cursor(Arc<super::cursor_auth::CursorAuth>),
+    Antigravity(Arc<super::antigravity::Instance>),
 }
 
 impl Controller {
@@ -109,6 +110,7 @@ impl Controller {
         match self {
             Self::Flow(flow) => &flow.instance_id,
             Self::Cursor(auth) => &auth.instance_id,
+            Self::Antigravity(instance) => &instance.sign_in.instance_id,
         }
     }
 
@@ -116,6 +118,7 @@ impl Controller {
         match self {
             Self::Flow(flow) => &flow.binding,
             Self::Cursor(auth) => &auth.binding,
+            Self::Antigravity(instance) => &instance.sign_in.binding,
         }
     }
 
@@ -123,6 +126,7 @@ impl Controller {
         match self {
             Self::Flow(flow) => flow.is_changing(),
             Self::Cursor(auth) => auth.is_changing(),
+            Self::Antigravity(instance) => instance.sign_in.is_changing(),
         }
     }
 
@@ -136,6 +140,7 @@ impl Controller {
         match self {
             Self::Flow(flow) => flow.close(),
             Self::Cursor(auth) => auth.close(),
+            Self::Antigravity(instance) => instance.sign_in.close(),
         }
     }
 }
@@ -151,8 +156,6 @@ pub(crate) struct AuthControllers {
 enum Lookup {
     Missing,
     Unsupported,
-    /// Supported by Node, not by this server yet.
-    NotPorted,
     /// The server's own folder cannot be read.
     NoStorage,
     Controller(Controller),
@@ -230,7 +233,10 @@ fn lookup(providers: &Providers, instance_id: &str) -> Lookup {
             follow_sign_in(providers, &flow);
             Controller::Flow(flow)
         }
-        "antigravity" => return Lookup::NotPorted,
+        "antigravity" => match status.antigravity(instance_id) {
+            Some(instance) => Controller::Antigravity(instance),
+            None => return Lookup::Missing,
+        },
         _ => return Lookup::Unsupported,
     };
     let previous =
@@ -351,10 +357,6 @@ fn controller(
             operation,
             "Could not read the saved ChatGPT connection.",
         )),
-        Lookup::NotPorted => Err(SetupError::new(
-            operation,
-            "This server cannot run this provider setup step yet.",
-        )),
     }
 }
 
@@ -433,7 +435,7 @@ fn chatgpt(
             Backend::ChatGpt(auth) => Some((flow.clone(), auth.clone())),
             _ => None,
         },
-        Controller::Cursor(_) => None,
+        Controller::Cursor(_) | Controller::Antigravity(_) => None,
     }
     .ok_or_else(|| SetupError::new(operation, NO_TRANSFER))
 }
@@ -559,46 +561,46 @@ pub(crate) async fn handle(
                         .or_else(|| return_page(providers)),
                 ),
                 Controller::Cursor(auth) => auth.start(owner, stop).await,
+                Controller::Antigravity(instance) => instance.sign_in.start(owner, stop).await,
             }
             .map_err(wire)
         }
         "provider.auth.respond" => {
-            let Controller::Flow(flow) =
-                controller(providers, instance_id, "respond").map_err(wire)?
-            else {
-                return Err(wire(SetupError::new(
+            let interaction = text(input, "interactionId").unwrap_or_default();
+            let response = &input["response"];
+            match controller(providers, instance_id, "respond").map_err(wire)? {
+                Controller::Flow(flow) => flow.respond(owner, flow_id, interaction, response),
+                Controller::Cursor(_) => Err(SetupError::new(
                     "respond",
                     "This provider does not accept this sign-in interaction.",
-                )));
-            };
-            flow.respond(
-                owner,
-                flow_id,
-                text(input, "interactionId").unwrap_or_default(),
-                &input["response"],
-            )
+                )),
+                Controller::Antigravity(instance) => {
+                    instance
+                        .sign_in
+                        .respond(owner, flow_id, interaction, response)
+                }
+            }
             .map_err(wire)
         }
         "provider.auth.complete" => {
-            let Controller::Flow(flow) =
-                controller(providers, instance_id, "complete").map_err(wire)?
-            else {
-                return Err(wire(SetupError::new(
+            let callback = text(input, "callbackUrl").unwrap_or_default();
+            match controller(providers, instance_id, "complete").map_err(wire)? {
+                Controller::Flow(flow) => flow.complete(owner, flow_id, callback),
+                Controller::Cursor(_) => Err(SetupError::new(
                     "complete",
                     "Finish signing in on the page that opened. No redirect URL is needed.",
-                )));
-            };
-            flow.complete(
-                owner,
-                flow_id,
-                text(input, "callbackUrl").unwrap_or_default(),
-            )
+                )),
+                Controller::Antigravity(instance) => {
+                    instance.sign_in.complete(owner, flow_id, callback).await
+                }
+            }
             .map_err(wire)
         }
         "provider.auth.cancel" => {
             match controller(providers, instance_id, "cancel").map_err(wire)? {
                 Controller::Flow(flow) => flow.cancel(owner, flow_id).await,
                 Controller::Cursor(auth) => auth.cancel(owner, flow_id).await,
+                Controller::Antigravity(instance) => instance.sign_in.cancel(owner, flow_id),
             }
             .map_err(wire)
         }
@@ -638,11 +640,12 @@ pub(crate) async fn logout(
     match flow {
         Controller::Flow(flow) => flow.logout(stop).await,
         Controller::Cursor(auth) => auth.logout(stop).await,
+        Controller::Antigravity(instance) => instance.sign_in.logout(stop).await,
     }
 }
 
 /// `tryHandlePromptCommand`: `/logout` sent to a provider that signs out from chat (Grok
-/// Build) signs it out; `false` for any other message.
+/// Build, Antigravity) signs it out; `false` for any other message.
 pub(crate) async fn try_handle_prompt_command(
     providers: &Arc<Providers>,
     instance_id: &str,
@@ -651,8 +654,10 @@ pub(crate) async fn try_handle_prompt_command(
     sent_by_person: bool,
 ) -> Result<bool, SetupError> {
     let is_logout_prompt = |controller: &Controller| {
-        matches!(controller, Controller::Cursor(_))
-            && !has_attachments
+        matches!(
+            controller,
+            Controller::Cursor(_) | Controller::Antigravity(_)
+        ) && !has_attachments
             && crate::orchestration::title_prompt::js_trim(text) == "/logout"
     };
     let Lookup::Controller(found) = lookup(providers, instance_id) else {
@@ -677,6 +682,7 @@ pub(crate) async fn try_handle_prompt_command(
     match controller {
         Controller::Flow(flow) => flow.logout(stop).await,
         Controller::Cursor(auth) => auth.logout(stop).await,
+        Controller::Antigravity(instance) => instance.sign_in.logout(stop).await,
     }?;
     Ok(true)
 }
@@ -686,6 +692,7 @@ impl Controller {
         match self {
             Self::Flow(flow) => flow.subscribe(owner),
             Self::Cursor(auth) => auth.subscribe(owner),
+            Self::Antigravity(instance) => instance.sign_in.subscribe(owner),
         }
     }
 
@@ -693,6 +700,7 @@ impl Controller {
         match (self, other) {
             (Self::Flow(a), Self::Flow(b)) => Arc::ptr_eq(a, b),
             (Self::Cursor(a), Self::Cursor(b)) => Arc::ptr_eq(a, b),
+            (Self::Antigravity(a), Self::Antigravity(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
