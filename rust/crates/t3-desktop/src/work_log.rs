@@ -1013,6 +1013,7 @@ pub fn label(item: &TurnItem, root: &str) -> String {
                     .unwrap_or_else(|| titled(text(item, "toolName").unwrap_or(t("Tool"))))
             }
             "system_notice" => text(item, "message").unwrap_or("").to_owned(),
+            "notification" => titled(text(item, "summary").unwrap_or("notification")),
             "error" => error_label(item),
             "todo_list" => tasks_label(item),
             "thread_created" => t("Created thread").into(),

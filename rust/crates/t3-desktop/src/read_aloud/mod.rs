@@ -430,7 +430,8 @@ impl ReadAloud {
 
     fn set_status(&mut self, status: Status, cx: &mut Context<Self>) {
         self.status = status;
-        if status != Status::Playing {
+        // A paused reading keeps its bars.
+        if !matches!(status, Status::Playing | Status::Paused) {
             self.quiet(cx);
         }
         cx.notify();

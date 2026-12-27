@@ -810,7 +810,9 @@ fn list_row(
         .gap_3()
         .min_h(dp(72.))
         .px_4()
-        .py_3()
+        .pt_3()
+        // A row grows by its line only when its text needs more than 72px.
+        .pb(dp(if first { 12. } else { 13. }))
         .cursor_pointer()
         .when(selected, |row| {
             row.bg(widgets::fade(theme.foreground, 0.06))
