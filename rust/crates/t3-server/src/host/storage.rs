@@ -2,21 +2,23 @@
 //! free pages back to the filesystem every minute, and `server.getDatabaseStorage` /
 //! `server.reclaimDatabaseSpace`.
 //!
-//! This server has no restart hook for an offline repair, so reclaiming always answers with the
-//! `doctor` command to run by hand (Node does the same when run outside the desktop app or a
-//! service).
+//! Only a database that is closed can shrink. The desktop app and the background service start the
+//! server again after it exits, so there it stops itself, and does the repair when it starts, before
+//! it opens the database. The Node server does it as it ends; here a task that still holds the
+//! database then could refuse the repair. A server run by hand names the `doctor` command instead.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::SharedState;
 use crate::cli::invocation::host_cli_command;
 use crate::config::ServerConfig;
 use crate::orchestration::maintenance;
 use crate::persistence::Db;
+use crate::persistence::offline::{self, RepairError};
 use crate::rpc::Reply;
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -28,6 +30,12 @@ const RECLAIM_PAGES_PER_WRITE: u32 = 32;
 /// Work between two rests of a compaction, which then sleeps nine times as long: a tenth of one
 /// core at most.
 const COMPACTION_SLICE: Duration = Duration::from_millis(25);
+/// `reclaimFiles`: that the next start repairs the database, and why the last repair failed.
+const REQUEST: &str = "reclaim-requested";
+const FAILURE: &str = "reclaim-failed";
+/// The answer goes out before the restart closes the connection.
+const REPLY_TIME: Duration = Duration::from_millis(500);
+const IN_USE_RETRIES: usize = 10;
 
 /// The command that repairs this database while no server runs.
 pub fn compact_command(config: &ServerConfig) -> String {
@@ -40,6 +48,11 @@ fn doctor_targets_this_database(config: &ServerConfig) -> bool {
     let db = config.db_path();
     db.file_name()
         .is_some_and(|name| db == config.base_dir.join("userdata").join(name))
+}
+
+/// Whether whoever started this server starts it again after it exits (`ServerRestart`).
+fn starts_again(config: &ServerConfig) -> bool {
+    config.desktop.is_some() || super::self_update::launcher().is_some()
 }
 
 async fn database_status(state: &SharedState) -> Value {
@@ -62,27 +75,44 @@ async fn database_status(state: &SharedState) -> Value {
     let Ok((page_size, auto_vacuum, page_count, free)) = pages else {
         return Value::Null;
     };
-    json!({
+    let mut status = json!({
         "databaseBytes": page_count * page_size,
         "reclaimableBytes": free * page_size,
         "incrementalVacuumEnabled": auto_vacuum == 2,
         "compactCommand": compact_command(&state.config),
-        "canReclaim": false,
-    })
+        "canReclaim": starts_again(&state.config),
+    });
+    if let Ok(failure) = std::fs::read_to_string(state.config.state_dir.join(FAILURE)) {
+        status["reclaimFailure"] = failure.into();
+    }
+    status
 }
 
 /// The current accounting, published after each pass; null until the first read.
-pub struct DatabaseStorage(watch::Sender<Value>);
+pub struct DatabaseStorage {
+    status: watch::Sender<Value>,
+    restart: Notify,
+}
 
 impl Default for DatabaseStorage {
     fn default() -> Self {
-        Self(watch::Sender::new(Value::Null))
+        Self {
+            status: watch::Sender::new(Value::Null),
+            restart: Notify::new(),
+        }
+    }
+}
+
+impl DatabaseStorage {
+    /// Ends when the server has to exit for a repair.
+    pub async fn wants_restart(&self) {
+        self.restart.notified().await;
     }
 }
 
 async fn publish_status(state: &SharedState) {
     let status = database_status(state).await;
-    state.host.database_storage.0.send_if_modified(|last| {
+    (state.host.database_storage.status).send_if_modified(|last| {
         let changed = *last != status;
         *last = status;
         changed
@@ -92,7 +122,7 @@ async fn publish_status(state: &SharedState) {
 /// `DatabaseStorage.status`.
 pub fn subscribe_database_storage(state: &SharedState) -> Reply {
     let (tx, rx) = tokio::sync::mpsc::channel(4);
-    let mut status = state.host.database_storage.0.subscribe();
+    let mut status = state.host.database_storage.status.subscribe();
     tokio::spawn(async move {
         loop {
             let current = status.borrow_and_update().clone();
@@ -137,7 +167,7 @@ fn reclaim(db: &Db) -> rusqlite::Result<()> {
 
 /// `compact`. Even a pass that deletes nothing scans the event store, so the stamp keeps a
 /// restart from starting another before the interval is over.
-fn compact(db: &Db, stamp: &std::path::Path) {
+fn compact(db: &Db, stamp: &Path) {
     let mut slice = Instant::now();
     let mut rest = || {
         let worked = slice.elapsed();
@@ -198,12 +228,85 @@ pub fn start(state: &SharedState) {
     });
 }
 
-/// `DatabaseStorage.requestReclaim` without a restart hook.
-pub fn reclaim_error(config: &ServerConfig) -> Value {
-    json!({
-        "_tag": "DatabaseReclaimError",
-        "reason": format!("Stop T3 Code on this machine, then run: {}", compact_command(config)),
-    })
+/// `DatabaseStorage.requestReclaim`; the error is the reason.
+pub async fn request_reclaim(state: &SharedState) -> Result<Value, Value> {
+    let refused = |reason: String| json!({ "_tag": "DatabaseReclaimError", "reason": reason });
+    let config = &state.config;
+    if !starts_again(config) || !doctor_targets_this_database(config) {
+        let command = compact_command(config);
+        return Err(refused(format!(
+            "Stop T3 Code on this machine, then run: {command}"
+        )));
+    }
+    let unprepared = |_| refused("Could not prepare the repair. Try again.".into());
+    let pragma = |name: &'static str| {
+        state.read(move |connection| {
+            connection.query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0))
+        })
+    };
+    if pragma("auto_vacuum").await.map_err(unprepared)? != 0 {
+        return Err(refused(
+            "This database already shrinks on its own. Nothing to reclaim.".into(),
+        ));
+    }
+    let used = pragma("page_count").await.map_err(unprepared)?
+        - pragma("freelist_count").await.map_err(unprepared)?;
+    let live = used * pragma("page_size").await.map_err(unprepared)?;
+    if let Some(short) = offline::space_shortfall(&config.db_path(), live) {
+        let gib = |bytes: f64| format!("{:.1} GiB", bytes / 1_073_741_824.);
+        return Err(refused(format!(
+            "Reclaiming needs {} of free disk space on this machine. {} is free.",
+            gib(short.needed_bytes),
+            gib(short.free_bytes)
+        )));
+    }
+    let _ = std::fs::remove_file(config.state_dir.join(FAILURE));
+    publish_status(state).await;
+    let now = crate::time::now_ms().to_string();
+    std::fs::write(config.state_dir.join(REQUEST), now)
+        .map_err(|_| refused("Could not prepare the repair. Try again.".into()))?;
+    let restarting = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(REPLY_TIME).await;
+        println!("Restarting to reclaim database space");
+        restarting.host.database_storage.restart.notify_one();
+    });
+    Ok(Value::Null)
+}
+
+/// `runRequestedReclaim`. For the owner of the home, before the database is opened. One attempt a
+/// request, so that a repair killed midway, which rolls back, does not delay every later start.
+pub fn run_requested_reclaim(database: &Path) {
+    let file = |name| database.with_file_name(name);
+    if std::fs::remove_file(file(REQUEST)).is_err() {
+        return;
+    }
+    println!("Reclaiming database space before the restart. This can take minutes.");
+    let mut tries = 0;
+    let result = loop {
+        match offline::compact(database, |_| {}) {
+            Err(RepairError::InUse) if tries < IN_USE_RETRIES => {
+                tries += 1;
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            result => break result,
+        }
+    };
+    match result {
+        Ok(done) => {
+            let _ = std::fs::remove_file(file(FAILURE));
+            let (before, after) = (done.before_bytes, done.after_bytes);
+            println!("Reclaimed database space beforeBytes={before} afterBytes={after}");
+        }
+        Err(error) => {
+            println!("Database space reclamation failed: {error}");
+            let reason = match error {
+                RepairError::InUse => "Another program kept the database open. Close other T3 Code apps and t3 commands on this machine, then try again.".into(),
+                error => error.to_string(),
+            };
+            let _ = std::fs::write(file(FAILURE), reason);
+        }
+    }
 }
 
 #[cfg(test)]

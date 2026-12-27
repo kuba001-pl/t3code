@@ -606,6 +606,11 @@ pub fn outline(theme: &Theme) -> gpui_kit::BoxShadow {
 
 /// The tooltip surface, for popovers placed by their owner (`side="bottom"` and the like).
 pub fn tip_box(text: impl Into<SharedString>, theme: &Theme) -> Div {
+    tip_surface(theme).child(text.into())
+}
+
+/// [`tip_box`] for more than text.
+pub fn tip_surface(theme: &Theme) -> Div {
     crate::assets::base_text(div())
         .font_family(crate::prefs::ui_font())
         .px_2()
@@ -618,7 +623,6 @@ pub fn tip_box(text: impl Into<SharedString>, theme: &Theme) -> Div {
         .text_color(theme.foreground)
         .shadow_md()
         .map(css_blur)
-        .child(text.into())
 }
 
 /// `ThreadHoverCard`: a thread's title over a few lines about it.

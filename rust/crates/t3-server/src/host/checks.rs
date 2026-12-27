@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
+use super::release::{ReleaseError, Source};
 use crate::settings_redaction::{SECRET_REDACTED, is_secret_reference, redact_url};
 
 // ---- secret providers ----
@@ -266,7 +267,33 @@ fn to_release(spec: &str, text: &str) -> ReleaseResult {
     Ok(release)
 }
 
+/// The release servers of this build really install, where one is configured: npm has the ones of
+/// the Node server only.
+async fn configured_release(spec: &str) -> Option<ReleaseResult> {
+    let policy = super::managed_policy::load(&super::managed_policy::path()).ok()?;
+    let source = Source::configured(policy.as_ref()).ok()?;
+    let found = match spec {
+        "latest" => source.newest("stable").await,
+        "nightly" => source.newest("nightly").await,
+        version => source.exact(version).await,
+    };
+    Some(match found {
+        Ok(release) => {
+            let mut answer = json!({"version": release.version});
+            if let Some(migration) = release.database_migration {
+                answer["databaseMigration"] = json!(migration);
+            }
+            Ok(answer)
+        }
+        Err(ReleaseError::NotFound(_)) => Ok(Value::Null),
+        Err(error) => Err(error.to_string()),
+    })
+}
+
 async fn lookup_release(spec: &str) -> ReleaseResult {
+    if let Some(found) = configured_release(spec).await {
+        return found;
+    }
     let Some(npm) = crate::workspace::editor::which("npm") else {
         let unreachable =
             || "npm is not installed and the public npm registry could not be reached.".to_owned();

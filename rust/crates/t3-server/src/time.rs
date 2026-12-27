@@ -69,6 +69,14 @@ pub fn parse_iso(text: &str) -> Option<i64> {
     )
 }
 
+/// `DateTime.make(text)` for what old databases hold beside ISO timestamps: a day, or a time
+/// without a zone, which counts as UTC.
+pub fn parse_date(text: &str) -> Option<i64> {
+    parse_iso(text)
+        .or_else(|| parse_iso(&format!("{text}T00:00:00Z")))
+        .or_else(|| parse_iso(&format!("{}Z", text.replacen(' ', "T", 1))))
+}
+
 /// Re-encodes a `DateTimeUtc` value the way Effect does on the wire; anything unparsable passes
 /// through unchanged.
 pub fn normalize_iso(text: &str) -> String {

@@ -3,7 +3,7 @@
 
 mod app;
 mod app_command;
-mod app_release;
+pub(crate) mod app_release;
 mod auth;
 mod connect;
 mod connect_request;

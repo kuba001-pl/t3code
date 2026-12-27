@@ -14,8 +14,8 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
-use super::managed_policy;
 use super::release::{ReleaseError, Source};
+use super::{desktop_app, managed_policy};
 use crate::SharedState;
 use crate::cli::launcher::{self, Machine};
 use crate::cli::prune::prune;
@@ -201,7 +201,13 @@ pub fn service_is_updating(base_dir: &Path) -> bool {
 /// `resolveServerSelfUpdateCapability` and what goes with it.
 pub fn capabilities(mode: Mode) -> Vec<(&'static str, Value)> {
     if mode == Mode::Desktop {
-        return vec![("serverSelfUpdate", json!("desktop-managed"))];
+        let mut known = vec![("serverSelfUpdate", json!("desktop-managed"))];
+        if desktop_app::app().is_some() {
+            known.push(("serverSelfUpdateProgress", json!(true)));
+            known.push(("desktopAppUpdate", json!(true)));
+            known.push(("desktopAppChannelSwitch", json!(true)));
+        }
+        return known;
     }
     if launcher().is_some() {
         return vec![
@@ -215,7 +221,7 @@ pub fn capabilities(mode: Mode) -> Vec<(&'static str, Value)> {
     installation.into_iter().collect()
 }
 
-fn refused(reason: impl std::fmt::Display) -> Value {
+pub fn refused(reason: impl std::fmt::Display) -> Value {
     json!({"_tag": "ServerSelfUpdateError", "reason": reason.to_string()})
 }
 
@@ -250,6 +256,17 @@ async fn run(
         return Err(refused(reason));
     }
     if state.config.mode == Mode::Desktop {
+        let track = input.get("channel");
+        if track.is_some()
+            && let Some(reason) = track_switch_block(input, target)
+        {
+            return Err(refused(reason));
+        }
+        if let Some(app) = desktop_app::app() {
+            return app
+                .prepare(track.map(|track| (track, target)), progress)
+                .await;
+        }
         return Err(refused(
             "This server is managed by the T3 Code desktop app on its machine; update the desktop app to update it.",
         ));

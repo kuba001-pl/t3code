@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::{dialogs, wizard};
 use crate::dialog::Action;
 use crate::i18n::t;
-use crate::local_server::{self, Exposure, Home, Status, TAILSCALE_HTTPS};
+use crate::local_server::{self, Endpoint, Exposure, Home, NETWORK, Status, TAILSCALE_HTTPS};
 use crate::prefs::dp;
 use crate::session::Machine;
 use crate::settings::SettingsView;
@@ -315,11 +315,14 @@ fn endpoints(
             div()
                 .relative()
                 .flex()
-                .min_h(dp(28.))
+                .min_h(dp(52.))
                 .items_center()
                 .gap_3()
                 .px_4()
                 .py_3()
+                .when(endpoint.is_public(), |row| {
+                    row.bg(theme.muted.opacity(0.15))
+                })
                 .when(is_default, |row| {
                     row.child(
                         div()
@@ -343,7 +346,8 @@ fn endpoints(
                 )
                 .child(
                     div()
-                        .flex_1()
+                        .id(("endpoint-url", index))
+                        .tip(endpoint.url.clone())
                         .min_w_0()
                         .truncate()
                         .text_xs()
@@ -351,6 +355,22 @@ fn endpoints(
                         .text_color(theme.muted_foreground)
                         .child(endpoint.url.clone()),
                 )
+                // Nobody has looked whether it leads here.
+                .children(endpoint.is_public().then(|| {
+                    div()
+                        .flex()
+                        .flex_none()
+                        .h(dp(24.))
+                        .items_center()
+                        .px(dp(6.))
+                        .rounded(dp(6.))
+                        .border_1()
+                        .border_color(widgets::fade(theme.border, 0.7))
+                        .text_size(dp(10.))
+                        .text_color(theme.muted_foreground)
+                        .child(t("Setup required"))
+                }))
+                .child(div().flex_1())
                 .child(if is_default { badge() } else { choose(cx) })
                 .into_any_element()
         });
@@ -557,12 +577,65 @@ pub fn section(theme: &Theme, cx: &mut Context<SettingsView>) -> Option<AnyEleme
     Some(widgets::section("this-app", t("This app"), None, None, group, theme).into_any_element())
 }
 
-/// The link another device opens to pair with this computer: through the hosted app when the
-/// address is an HTTPS one it can reach (`resolveAdvertisedEndpointPairingUrl`).
+/// One of the addresses that a pairing link can lead to (`endpointCopyOptions`).
+pub struct ShareOption {
+    pub key: String,
+    pub label: &'static str,
+    pub url: String,
+    pub hint: &'static str,
+    /// Another device that scans a link to itself would only find itself.
+    pub has_code: bool,
+}
+
+pub fn share_options(view: &SettingsView, credential: &str) -> Vec<ShareOption> {
+    let Some(exposure) = &view.own_server.exposure else {
+        return Vec::new();
+    };
+    let shown = exposure.network().into_iter().chain(exposure.tailscale());
+    let shown = shown.filter(|endpoint| endpoint.available);
+    shown
+        .filter_map(|endpoint| {
+            Some(ShareOption {
+                key: endpoint.key.clone(),
+                label: endpoint.label,
+                url: endpoint_link(endpoint, credential)?,
+                hint: match endpoint.key.as_str() {
+                    _ if endpoint.opens_hosted() => t("Opens the hosted app, no install needed"),
+                    _ if endpoint.is_public() => t("Reachable from anywhere"),
+                    NETWORK => t("Devices on the same network"),
+                    _ if endpoint.is_loopback => t("Clients on this machine"),
+                    _ => t("Devices on your private network"),
+                },
+                has_code: !endpoint.is_loopback,
+            })
+        })
+        .collect()
+}
+
+/// `selectQrEndpointOption`: the picked one, else the default, else one another device can use.
+pub fn picked_option<'a>(
+    view: &SettingsView,
+    options: &'a [ShareOption],
+    picked: Option<&str>,
+) -> Option<&'a ShareOption> {
+    let default = (view.own_server.exposure.as_ref()).and_then(|exposure| exposure.pairing());
+    let find = |key: Option<&str>| options.iter().find(|option| Some(&*option.key) == key);
+    find(picked)
+        .or_else(|| find(default.map(|endpoint| &*endpoint.key)))
+        .or_else(|| options.iter().find(|option| option.has_code))
+        .or(options.first())
+}
+
+/// The link another device opens to pair with this computer.
 pub fn pairing_url(view: &SettingsView, credential: &str) -> Option<String> {
-    let endpoint = view.own_server.exposure.as_ref()?.pairing()?;
+    endpoint_link(view.own_server.exposure.as_ref()?.pairing()?, credential)
+}
+
+/// Through the hosted app when the address is an HTTPS one it can reach
+/// (`resolveAdvertisedEndpointPairingUrl`).
+fn endpoint_link(endpoint: &Endpoint, credential: &str) -> Option<String> {
     let token: String = url::form_urlencoded::byte_serialize(credential.as_bytes()).collect();
-    let mut url = if endpoint.key == TAILSCALE_HTTPS {
+    let mut url = if endpoint.opens_hosted() {
         let mut hosted = url::Url::parse("https://app.t3.codes/pair").ok()?;
         hosted.query_pairs_mut().append_pair("host", &endpoint.url);
         hosted

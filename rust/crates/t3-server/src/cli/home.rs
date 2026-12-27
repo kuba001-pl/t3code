@@ -5,7 +5,8 @@ use std::sync::Arc;
 use crate::auth::Auth;
 use crate::config::{ServeFlags, ServerConfig};
 use crate::host::managed_policy;
-use crate::persistence::Db;
+use crate::ownership::{Ownership, OwnershipError};
+use crate::persistence::{Db, DbError};
 use crate::secrets::SecretStore;
 
 use super::Failure;
@@ -38,7 +39,7 @@ impl Home {
         config
             .prepare_directories()
             .map_err(|error| Failure::error("PlatformError", error))?;
-        let db = Db::open(&config.db_path()).map_err(|error| Failure::error("SqlError", error))?;
+        let db = open_database(&config)?;
         let auth = sign_with(&config)?;
         Ok(Self {
             config,
@@ -52,6 +53,28 @@ impl Home {
         crate::server::offline_state(self.config.clone(), self.db.clone(), auth)
             .map_err(|error| Failure::error("PlatformError", error))
     }
+}
+
+/// Opens the database, and upgrades it first when no server owns it: doing that behind its owner
+/// would change the schema the server runs on (`runMigrationsAsOwner`).
+fn open_database(config: &ServerConfig) -> Result<Db, Failure> {
+    let path = config.db_path();
+    let failed = |error: DbError| Failure::error("SqlError", error);
+    let _owner = if Db::is_pending(&path).map_err(failed)? {
+        let owner = Ownership::acquire(&config.state_dir).map_err(|error| match error {
+            OwnershipError::AlreadyRunning(dir) => Failure::error(
+                "ServerOwnsDatabaseError",
+                format!(
+                    "Another T3 Code process, usually a running server, owns {dir}, and this CLI would change its database schema. Use the `t3` that matches the running server, or stop that server, then retry. The database was not changed."
+                ),
+            ),
+            error => Failure::error("ServerOwnershipError", error),
+        })?;
+        Some(owner)
+    } else {
+        None
+    };
+    Db::open(&path).map_err(failed)
 }
 
 /// The home's sessions, under its own signing key.

@@ -289,7 +289,12 @@ pub async fn describe(base: &Url, limit: Duration) -> Result<EnvironmentDescript
 
 /// The token goes out only after the address has answered as the expected environment: an address
 /// is a hint, and another machine may hold it by now.
-async fn verify(route: &Route, environment_id: &str, limit: Duration) -> Result<(), ConnectError> {
+async fn verify(
+    route: &Route,
+    environment_id: &str,
+    limit: Duration,
+    any_protocol: bool,
+) -> Result<(), ConnectError> {
     let descriptor = describe(&route.base_url, limit).await?;
     if descriptor.environment_id != environment_id {
         return Err(ConnectError::new(
@@ -300,13 +305,16 @@ async fn verify(route: &Route, environment_id: &str, limit: Duration) -> Result<
             ),
         ));
     }
+    if any_protocol {
+        return Ok(());
+    }
     protocol_error(&descriptor).map_or(Ok(()), Err)
 }
 
-async fn open(route: &Route) -> Result<Socket, ConnectError> {
+async fn open(route: &Route, any_protocol: bool) -> Result<Socket, ConnectError> {
     let base = &route.base_url;
     let invalid = |detail: &str| ConnectError::new(FailureReason::Configuration, detail);
-    let mut request = socket_url(base)?
+    let mut request = socket_url(base, any_protocol)?
         .as_str()
         .into_client_request()
         .map_err(|_| invalid("Backend URL is invalid."))?;
@@ -394,16 +402,16 @@ impl Failures {
 
 /// Opens a socket over the first saved route that answers as the expected environment.
 pub(crate) async fn connect(options: &ConnectOptions) -> Result<Opened, ConnectError> {
-    let routes = &options.routes;
+    let (routes, any_protocol) = (&options.routes, options.any_protocol);
     let mut failures = Failures::default();
     let environment_id = options.environment_id.as_deref();
     let (Some(environment_id), true) = (environment_id, routes.len() > 1) else {
         for route in routes {
             let result = async {
                 if let Some(id) = environment_id {
-                    verify(route, id, DESCRIPTOR_TIMEOUT).await?;
+                    verify(route, id, DESCRIPTOR_TIMEOUT, any_protocol).await?;
                 }
-                open(route).await
+                open(route, any_protocol).await
             };
             match result.await {
                 Ok(socket) => {
@@ -425,7 +433,7 @@ pub(crate) async fn connect(options: &ConnectOptions) -> Result<Opened, ConnectE
         .map(|(index, route)| async move {
             (
                 index,
-                verify(route, environment_id, ROUTE_CHECK_TIMEOUT).await,
+                verify(route, environment_id, ROUTE_CHECK_TIMEOUT, any_protocol).await,
             )
         })
         .collect();
@@ -444,7 +452,7 @@ pub(crate) async fn connect(options: &ConnectOptions) -> Result<Opened, ConnectE
             tried[index] = true;
             let route = &routes[index];
             let result = match checked[index].take() {
-                Some(Ok(())) => open(route).await,
+                Some(Ok(())) => open(route, any_protocol).await,
                 Some(Err(error)) => Err(error),
                 None => continue,
             };

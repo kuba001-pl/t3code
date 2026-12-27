@@ -11,6 +11,7 @@ mod orphan;
 mod shell;
 mod supervisor;
 mod windows;
+mod wire;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -20,11 +21,13 @@ use tokio::sync::{mpsc, watch};
 
 use crate::bridge;
 pub use exposure::{
-    Exposure, TAILSCALE_HTTPS, has_network_address, read as exposure, select as select_endpoint,
+    Endpoint, Exposure, NETWORK, TAILSCALE_HTTPS, has_network_address, read as exposure,
+    select as select_endpoint,
 };
 pub use home::{Home, last_started_version};
 pub use supervisor::{Access, StartFailure, Status};
 use supervisor::{Command, Launch};
+pub use wire::Wire;
 
 /// `BACKEND_QUIT_STOP_TIMEOUT`, and a moment to hear of it.
 const STOP_TIMEOUT: Duration = Duration::from_secs(8);
@@ -33,6 +36,8 @@ struct LocalServer {
     home: Home,
     status: watch::Receiver<Status>,
     commands: mpsc::UnboundedSender<Command>,
+    /// Taken by the updater, which answers the server.
+    wire: Option<Wire>,
 }
 
 impl Global for LocalServer {}
@@ -52,12 +57,14 @@ pub fn start(cx: &mut App) {
         return;
     };
     let port = std::env::var("T3CODE_PORT").ok();
+    let (wire, line) = wire::new();
     let launch = Launch {
         program: program(),
         home: home.clone(),
         config_dir,
         version: crate::VERSION.into(),
         port: port.and_then(|port| port.trim().parse().ok()),
+        line,
     };
     let (status, changes) = watch::channel(Status::Starting);
     let (commands, asked) = mpsc::unbounded_channel();
@@ -66,6 +73,7 @@ pub fn start(cx: &mut App) {
         home,
         status: changes.clone(),
         commands,
+        wire: Some(wire),
     });
     windows::follow(changes, cx);
     // The closure itself runs to its end; what it returns would only get a moment.
@@ -79,6 +87,12 @@ pub fn start(cx: &mut App) {
 /// The state of the server and its changes; `None` when this app has none.
 pub fn status(cx: &App) -> Option<watch::Receiver<Status>> {
     Some(cx.try_global::<LocalServer>()?.status.clone())
+}
+
+/// What this computer's server asks of the app, once.
+pub fn take_wire(cx: &mut App) -> Option<Wire> {
+    cx.has_global::<LocalServer>()
+        .then(|| cx.global_mut::<LocalServer>().wire.take())?
 }
 
 fn send(command: Command, cx: &App) {

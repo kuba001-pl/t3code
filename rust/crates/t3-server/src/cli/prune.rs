@@ -83,7 +83,9 @@ pub fn prune(
     for entry in std::fs::read_dir(&versions).into_iter().flatten().flatten() {
         let (path, name) = (entry.path(), entry.file_name());
         let name = name.to_string_lossy().into_owned();
-        let is_left = name.starts_with(STAGING) && age(&path).is_some_and(|age| age > GRACE);
+        let is_left = name.starts_with(STAGING)
+            && age(&path).is_some_and(|age| age > GRACE)
+            && !crate::host::release::is_staging_in_use(&name);
         // An interrupted prune had already moved it out of the way.
         if is_left || name.starts_with(PRUNED) {
             let _ = std::fs::remove_dir_all(&path);

@@ -24,14 +24,25 @@ pub(super) fn bound(item: &mut Value) {
                 }
             }
         }
-        Some("dynamic_tool") => {
-            let previews = previews_file(&item["viewedImagePath"]);
-            if let Some(output) = item.get_mut("output") {
-                strip_output(output, !previews);
-            }
-        }
+        Some("dynamic_tool") => strip_images(item),
         _ => {}
     }
+}
+
+fn strip_images(item: &mut Value) {
+    let previews = previews_file(&item["viewedImagePath"]);
+    if let Some(output) = item.get_mut("output") {
+        strip_output(output, !previews);
+    }
+}
+
+/// Does it to an item stored before, and says whether that changed it.
+pub fn strip_unserved_images(item: &mut Value) -> bool {
+    let before = item["output"].clone();
+    if item["type"] == "dynamic_tool" {
+        strip_images(item);
+    }
+    item["output"] != before
 }
 
 /// `viewedImagePreviewPath`.

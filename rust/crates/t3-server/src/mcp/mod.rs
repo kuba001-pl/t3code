@@ -1551,7 +1551,7 @@ const CLAMPED_ARGUMENTS: [(&str, &str, u32); 7] = [
 
 /// `coerceLegacyOptionsObjectToArray`: `{id: value}` options as selections, trimmed strings and
 /// booleans only.
-fn legacy_options_to_array(options: &mut Value) {
+pub(crate) fn legacy_options_to_array(options: &mut Value) {
     let Value::Object(record) = options else {
         return;
     };
