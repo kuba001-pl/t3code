@@ -97,11 +97,13 @@ pub fn parse_line(line: &str, strings: &mut Interner) -> Option<Record> {
     })
 }
 
-/// A found home stays; an installation that did not answer is asked again after a while.
-static HOMES: LazyLock<Mutex<HashMap<String, (i64, Option<String>)>>> =
-    LazyLock::new(Default::default);
+/// When an installation was asked, and the home it named.
+type Homes = HashMap<String, (i64, Option<String>)>;
 
-fn homes() -> std::sync::MutexGuard<'static, HashMap<String, (i64, Option<String>)>> {
+/// A found home stays; an installation that did not answer is asked again after a while.
+static HOMES: LazyLock<Mutex<Homes>> = LazyLock::new(Default::default);
+
+fn homes() -> std::sync::MutexGuard<'static, Homes> {
     HOMES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

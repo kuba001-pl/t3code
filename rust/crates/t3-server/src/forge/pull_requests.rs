@@ -36,6 +36,7 @@ fn hub() -> &'static Mutex<RefreshHub> {
 
 /// `emitRefresh`.
 pub fn emit_refresh(scope: Option<Value>, reason: Option<&str>) {
+    crate::orchestration::settle_lookup::pause_quiet_reads();
     let mut hub = hub().lock().expect("refresh hub");
     hub.sequence += 1;
     let mut event = json!({"revision": hub.sequence, "streamId": hub.stream_id});

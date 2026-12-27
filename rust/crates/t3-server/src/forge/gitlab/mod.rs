@@ -2,6 +2,7 @@
 //! sign-in, and every call runs in the checkout it is about.
 
 pub mod merge_requests;
+pub mod summary;
 
 use std::sync::OnceLock;
 
@@ -61,7 +62,7 @@ pub struct CliError {
     /// The host answered that there is no such thing.
     pub is_not_found: bool,
     /// `Schema.Defect` encoding of the cause.
-    pub cause: Value,
+    pub cause: Box<Value>,
 }
 
 impl CliError {
@@ -86,7 +87,7 @@ impl CliError {
             operation: "execute",
             detail: detail.to_owned(),
             is_not_found: error.tag() == "VcsProcessExitError" && kind == Some("not-found"),
-            cause: error.as_defect(),
+            cause: Box::new(error.as_defect()),
         }
     }
 
@@ -97,7 +98,7 @@ impl CliError {
             operation,
             detail: detail.to_owned(),
             is_not_found: false,
-            cause: json!({"name": "SchemaError", "message": cause}),
+            cause: Box::new(json!({"name": "SchemaError", "message": cause})),
         }
     }
 

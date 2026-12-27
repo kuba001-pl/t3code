@@ -710,6 +710,15 @@ async fn summary_read(
     reference: &Ref,
     project: &ListProject,
 ) -> Result<Value, Value> {
+    if project.kind == "gitlab" {
+        return super::gitlab::summary::summary(project, reference.number)
+            .await
+            .map_err(|error| {
+                error
+                    .provider_error("getChangeRequestSummary")
+                    .to_pull_request_error("summary")
+            });
+    }
     let project = project.clone();
     let (owner, name, number) = lookup_or_fail(&project, reference.number, "summary")?;
     let stacks = project.host.eq_ignore_ascii_case("github.com");

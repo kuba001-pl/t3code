@@ -23,12 +23,20 @@ const RECHECKS_PER_SWEEP: usize = 4;
 
 /// `makeNoPullRequestRechecks`: schedules a sweep's lookups of branches that had no pull request.
 #[derive(Default)]
-struct Rechecks {
+pub(crate) struct Rechecks {
     reads: HashMap<String, (i64, bool)>,
 }
 
 impl Rechecks {
-    fn select(&mut self, now: i64, branches: &[(String, i64)]) -> HashSet<String> {
+    pub(crate) fn record(&mut self, key: &str, now: i64, found: bool) {
+        self.reads.insert(key.to_owned(), (now, found));
+    }
+
+    pub(crate) fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.reads.retain(|key, _| keep(key));
+    }
+
+    pub(crate) fn select(&mut self, now: i64, branches: &[(String, i64)]) -> HashSet<String> {
         let mut selected = HashSet::new();
         let mut due: Vec<(&str, i64, f64)> = Vec::new();
         for (key, activity_at) in branches {
@@ -149,7 +157,7 @@ fn predates_thread(pull_request: &Value, created_at: &Value) -> bool {
 }
 
 /// `pullRequestMatchesProject`.
-fn matches_project(pull_request: &Value, identity: Option<&Value>) -> bool {
+pub(crate) fn matches_project(pull_request: &Value, identity: Option<&Value>) -> bool {
     use crate::mcp::tools::pull_requests::canonical_repository_key;
     match (
         pull_request["repositoryKey"].as_str(),

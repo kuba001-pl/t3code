@@ -55,8 +55,8 @@ pub fn provider_error(
         "reference": reference,
         "detail": failure.detail,
     });
-    if let Some(command) = failure.command {
-        error["command"] = json!(command);
+    if kind == "gitlab" {
+        error["command"] = json!("glab");
     }
     if let Some(reason) = failure.reason {
         error["reason"] = json!(reason);

@@ -18,7 +18,6 @@ impl From<CliError> for ReadFailure {
     fn from(error: CliError) -> Self {
         Self {
             cause: Some(error.defect()),
-            command: Some("glab"),
             ..Self::new(error.detail)
         }
     }

@@ -57,7 +57,7 @@ struct Entry {
     link: Value,
 }
 
-pub(super) fn link_key(link: &Value) -> String {
+pub(crate) fn link_key(link: &Value) -> String {
     format!(
         "{}/{}#{}",
         link["host"]
@@ -74,7 +74,7 @@ pub(super) fn link_key(link: &Value) -> String {
     )
 }
 
-pub(super) fn visible(thread: &Value) -> Vec<Value> {
+pub(crate) fn visible(thread: &Value) -> Vec<Value> {
     thread["pullRequests"]
         .as_array()
         .map(|links| {
