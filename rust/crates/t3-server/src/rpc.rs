@@ -1018,13 +1018,17 @@ async fn subscribe_thread(state: &SharedState, payload: Value) -> Reply {
         ));
     };
     let options = thread_stream::Options::of(&payload);
+    let engine = &state.orchestrator.engine;
+    if let Err(error) = engine.ensure_transcript(&thread_id).await {
+        return thread_read_failure(&thread_id, &error.into());
+    }
     let read_id = thread_id.clone();
-    let published = state.orchestrator.engine.subscribe();
-    let result = state
-        .read(move |connection| Ok(read_opening(connection, &read_id, options)))
-        .await
-        .map_err(ThreadReadError::from)
-        .and_then(|inner| inner);
+    let published = engine.subscribe();
+    let result = engine
+        .read_thread(&thread_id, move |connection| {
+            read_opening(connection, &read_id, options)
+        })
+        .await;
     match result {
         Ok(opening) => {
             let (values, live) = thread_stream::stream(opening, published, thread_id, options);
@@ -1066,11 +1070,12 @@ async fn get_thread_projection(state: &SharedState, payload: Value) -> Reply {
         ));
     };
     let read_id = thread_id.clone();
-    let result = state
-        .read(move |connection| Ok(read_thread_projection_slice(connection, &payload, &read_id)))
-        .await
-        .map_err(ThreadReadError::from)
-        .and_then(|inner| inner);
+    let engine = &state.orchestrator.engine;
+    let result = engine
+        .read_thread(&thread_id, move |connection| {
+            read_thread_projection_slice(connection, &payload, &read_id)
+        })
+        .await;
     match result {
         Ok(projection) => success(projection),
         Err(error) => thread_read_failure(&thread_id, &error),
@@ -1085,9 +1090,12 @@ async fn get_turn_item(state: &SharedState, payload: &Value) -> Reply {
         (Err(reply), _) | (_, Err(reply)) => return reply,
     };
     let read_id = thread_id.clone();
-    let item = state
-        .read(move |connection| {
-            crate::orchestration::thread::read_turn_item(connection, &read_id, &item_id)
+    let engine = &state.orchestrator.engine;
+    let item = engine
+        .read_thread(&thread_id, move |connection| {
+            Ok(crate::orchestration::thread::read_turn_item(
+                connection, &read_id, &item_id,
+            )?)
         })
         .await;
     match item {
@@ -1442,7 +1450,7 @@ fn launch_refusal_cause(refusal: &str, command_id: &Value) -> Option<Value> {
 
 /// `ThreadMessageIntake.launchThread`: the first message's pending uploads, claimed for the
 /// thread before it is created.
-async fn claim_launch_attachments(
+pub(crate) async fn claim_launch_attachments(
     state: &SharedState,
     launch: &mut t3_protocol::commands::ThreadLaunch,
 ) -> Result<Vec<std::path::PathBuf>, crate::host::assets::claim::ClaimError> {

@@ -12,8 +12,7 @@ use crate::server_config;
 
 const DEFAULT_PAGE: usize = 20;
 
-/// `resolveProjectSettings` for the keys MCP reads. `fallbackModelSelection` only matters once a
-/// provider reports an exhausted usage window, which this server does not track.
+/// `resolveProjectSettings` for the keys MCP reads.
 pub(crate) struct ProjectSettings {
     pub default_model_selection: Value,
     /// The project, not the environment, picked the default model.
