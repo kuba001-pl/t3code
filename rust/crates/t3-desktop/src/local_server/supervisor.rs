@@ -244,6 +244,7 @@ impl Server {
         let input = launch.line.open(bootstrap.to_string());
         let mut command = Process::new(&launch.program);
         command
+            .args(shell.is_some().then_some(super::shell::READY))
             .args(["--bootstrap-fd", "0"])
             .stdin(input.map_err(|error| error.to_string())?)
             .stdout(Stdio::piped())

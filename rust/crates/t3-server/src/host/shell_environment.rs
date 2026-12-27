@@ -4,14 +4,28 @@
 //! the same process (`exec`), before it opens anything.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
 
 use super::login_shell::{self, Answer};
 
-/// Set by whoever has already asked the login shell: this module, or the desktop app.
-pub const PREPARED: &str = "T3CODE_SHELL_ENVIRONMENT_PREPARED";
+/// The first argument when the login shell has already been asked, by this module or by the
+/// desktop app. A variable would say so to every agent and terminal of the server as well.
+pub const READY: &str = "--shell-environment-ready";
+static IS_READY: AtomicBool = AtomicBool::new(false);
+
+/// The arguments without [`READY`].
+pub fn take_ready(args: &[String]) -> &[String] {
+    match args {
+        [first, rest @ ..] if first == READY => {
+            IS_READY.store(true, Ordering::Relaxed);
+            rest
+        }
+        _ => args,
+    }
+}
 
 pub const COMMAND: &str = "__shell-environment";
 
@@ -159,7 +173,7 @@ fn own(name: &str) -> Option<String> {
 #[cfg(unix)]
 pub fn adopt() {
     use std::os::unix::process::CommandExt as _;
-    if std::env::var_os(PREPARED).is_some() {
+    if IS_READY.load(Ordering::Relaxed) {
         return;
     }
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -184,9 +198,9 @@ pub fn adopt() {
         command.env("HOME", home);
     }
     let error = command
+        .arg(READY)
         .args(args)
         .envs(changes(&shell, own, &SERVER_NAMES))
-        .env(PREPARED, "1")
         .exec();
     eprintln!("[server] Could not start again with the login shell's PATH: {error}");
 }

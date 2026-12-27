@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// `shell_environment::PREPARED` in `t3-server`: tells it not to ask the shell itself.
-const PREPARED: &str = "T3CODE_SHELL_ENVIRONMENT_PREPARED";
+/// `shell_environment::READY` in `t3-server`: its first argument when it need not ask the shell.
+pub const READY: &str = "--shell-environment-ready";
 const COMMAND: &str = "__shell-environment";
 
 /// What stays the same from one start to the next; anything else is only good for one session.
@@ -122,6 +122,6 @@ impl ShellEnvironment {
     }
 
     pub fn apply(&self, command: &mut tokio::process::Command) {
-        command.envs(&self.environment).env(PREPARED, "1");
+        command.envs(&self.environment);
     }
 }
