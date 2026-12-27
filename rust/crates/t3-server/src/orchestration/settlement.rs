@@ -3,8 +3,8 @@
 //! days without activity, or when a linked pull request it waited on merged or closed. A full
 //! sweep runs at start and every minute; events that can end a thread's work sweep that thread.
 //! A settled thread's terminals close and its project's settle script runs.
-//! Not ported: host and branch pull request lookups (a thread with no stored link snapshot never
-//! settles from a pull request).
+//! Branch pull requests become links by themselves (`forge::thread_branch_prs`), so a branch is
+//! looked up here only to keep a thread whose pull request is not linked.
 
 use std::collections::BTreeSet;
 
@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 use super::{settle_scripts, str_field};
 use crate::SharedState;
 use crate::time::{format_iso, now_ms, parse_iso};
+use crate::vcs::status_pr;
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 /// `Orchestrator.QUEUED_TURN_START_GRACE_MS`.
@@ -489,6 +490,7 @@ async fn sweep(state: &SharedState, thread_id: Option<String>) {
         }
     }
     let now = now_ms();
+    let mut deferred = Vec::new();
     for candidate in candidates {
         let delegated = is_delegated(&candidate.thread);
         if !(enabled || delegated) || !is_candidate(&candidate, now) {
@@ -505,14 +507,55 @@ async fn sweep(state: &SharedState, thread_id: Option<String>) {
         let Some(settled_at) = auto_settlement_at(&candidate, now_ms(), &resolved) else {
             continue;
         };
-        // Retention needs the branch lookup, which this server does not make.
         let no_links = candidate.thread["pullRequests"]
             .as_array()
             .is_none_or(|links| links.iter().all(|link| link["source"] == "stack-dismissed"));
         if resolved.keep_pull_requests && !candidate.thread["branch"].is_null() && no_links {
+            deferred.push((candidate.thread, settled_at));
             continue;
         }
         dispatch_settle(state, &candidate.thread, Some(settled_at)).await;
+    }
+    for some in deferred.chunks(8) {
+        let settle = some.iter().map(|(thread, settled_at)| async move {
+            if !has_open_branch_pull_request(state, thread).await {
+                dispatch_settle(state, thread, Some(*settled_at)).await;
+            }
+        });
+        futures_util::future::join_all(settle).await;
+    }
+}
+
+/// Whether an open pull request of the thread's branch keeps it. A lookup that fails keeps nothing.
+async fn has_open_branch_pull_request(state: &SharedState, thread: &Value) -> bool {
+    let project = str_field(thread, "projectId")
+        .unwrap_or_default()
+        .to_owned();
+    let rows = crate::forge::pull_requests::project_rows(state, Some(&[project])).await;
+    let (Some(branch), Some(project)) = (str_field(thread, "branch"), rows.first()) else {
+        return false;
+    };
+    // A worktree's folder can outlive its checkout.
+    let worktree = str_field(thread, "worktreePath").filter(|path| {
+        std::path::Path::new(path)
+            .join(".git")
+            .try_exists()
+            .unwrap_or(true)
+    });
+    let cwd = worktree.unwrap_or(&project.workspace_root);
+    let settings = crate::forge::settings(state);
+    let is_open = |found: &Value| found["state"] == "open";
+    let look = |refresh| status_pr::branch_pull_request(&settings, cwd, branch, refresh);
+    match look(false).await {
+        Ok(Some(found)) if is_open(&found) => true,
+        // A reused branch can have a new one.
+        Ok(Some(_)) => look(true)
+            .await
+            .ok()
+            .flatten()
+            .as_ref()
+            .is_some_and(is_open),
+        _ => false,
     }
 }
 
