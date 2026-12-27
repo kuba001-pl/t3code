@@ -6,6 +6,7 @@ mod activation;
 mod activity;
 mod add_project;
 mod add_to_machine;
+mod alert;
 mod announce;
 mod app_update;
 mod approval;
@@ -20,9 +21,11 @@ mod callouts;
 mod chat_header;
 mod chat_images;
 mod chips;
+mod citation;
 mod cli_command;
 mod clone_url;
 mod code_block;
+mod codex_directives;
 mod composer;
 mod context_menu;
 mod copy_reference;
@@ -50,6 +53,8 @@ mod guest_share;
 mod highlight;
 mod issues;
 mod keybindings;
+mod link_icon;
+mod link_menu;
 mod linked_items;
 mod list_states;
 mod local_server;
@@ -61,6 +66,7 @@ mod mentions;
 mod menu;
 mod message_footer;
 mod minimap;
+mod missing_folder;
 mod model_name;
 mod motion;
 mod notify;
@@ -75,9 +81,11 @@ mod prefs;
 mod preview;
 mod project_groups;
 mod project_icon;
+mod provider_banner;
 mod pull_requests;
 mod qr;
 mod reactions;
+mod read_aloud;
 mod reply;
 mod right_panel;
 mod saved_views;
@@ -116,6 +124,7 @@ mod toast;
 mod ui;
 mod update_everything;
 mod usage;
+mod voice;
 mod welcome;
 mod work_log;
 mod workflows;
@@ -153,6 +162,7 @@ actions!(
         SettleThread,
         /// `chat.find`.
         FindInThread,
+        CiteSelection,
         PinThread,
         CopyReference,
         UndoThreadAction,
@@ -277,6 +287,11 @@ pub fn default_bindings() -> Vec<(&'static str, &'static str, Option<&'static st
         (
             pick("cmd-shift-b", "ctrl-shift-b"),
             "threadPanel.toggle",
+            not_terminal,
+        ),
+        (
+            pick("cmd-shift-d", "ctrl-shift-d"),
+            "composer.dictation",
             not_terminal,
         ),
         (pick("cmd-j", "ctrl-j"), "terminal.toggle", None),

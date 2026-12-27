@@ -1179,7 +1179,7 @@ fn layout_measured_flow(
     // those two conventions through `TextSystem::baseline_offset`.
     let body_runs = text_runs(1, text_style, &[]);
     let body_line = shape_line(" ".into(), font_size, &body_runs, window);
-    let body_baseline = centered_baseline(&body_line, line_height);
+    let body_baseline = centered_baseline(&body_line, line_height, window.scale_factor());
     // Like a plain text line, the body line box is the line height even
     // when the font's glyphs are taller; runs may overflow it as far as
     // body glyphs do.
@@ -1257,7 +1257,7 @@ fn layout_measured_flow(
                         // own font sits lower in it: the line grows by the rest.
                         if is_code {
                             let line_height = line_height * *scale;
-                            let code_baseline = centered_baseline(&shaped_line, line_height);
+                            let code_baseline = centered_baseline(&shaped_line, line_height, window.scale_factor());
                             line_ascent = line_ascent.max(code_baseline);
                             line_descent = line_descent.max(line_height - code_baseline);
                         }
@@ -2538,6 +2538,11 @@ fn plain_line_height(text_style: &TextStyle, rem_size: Pixels) -> Pixels {
         .to_pixels(text_style.font_size, rem_size)
 }
 
+/// The line height around here as it is written, where [`Window::line_height`] rounds it.
+pub(super) fn exact_line_height(window: &Window) -> Pixels {
+    plain_line_height(&window.text_style(), window.rem_size())
+}
+
 /// Whether GPUI's own text layout would round the line height of `text_style`,
 /// so that a long paragraph drifts away from its place on a web page.
 pub(super) fn has_fractional_lines(text_style: &TextStyle, window: &Window) -> bool {
@@ -2547,12 +2552,14 @@ pub(super) fn has_fractional_lines(text_style: &TextStyle, window: &Window) -> b
 
 /// Returns where a browser puts the baseline of `shaped_line` in a box
 /// `line_height` tall: centered, even when the glyphs overflow the box, with
-/// the ascent and descent in whole pixels.
+/// the ascent, the descent and the room above them in whole device pixels.
 /// `ShapedLine::descent` is positive; do not substitute the signed
 /// `FontMetrics::descent` exposed by `TextSystem::baseline_offset` here.
-fn centered_baseline(shaped_line: &ShapedLine, line_height: Pixels) -> Pixels {
-    let (ascent, descent) = (shaped_line.ascent.round(), shaped_line.descent.round());
-    (line_height - ascent - descent) / 2. + ascent
+fn centered_baseline(shaped_line: &ShapedLine, line_height: Pixels, scale: f32) -> Pixels {
+    let whole = |length: Pixels| (length * scale).round() / scale;
+    let (ascent, descent) = (whole(shaped_line.ascent), whole(shaped_line.descent));
+    let above = (line_height - ascent - descent) / 2.;
+    (above * scale).floor() / scale + ascent
 }
 
 pub(super) fn slice_ranges<T, U>(

@@ -1364,7 +1364,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             line_height,
         );
         let scroll_height_f64 = fit_content_height_f64(
-            total_wrapped_lines as f64 * line_height_f64 + f64::from(f32::from(empty_bottom)),
+            total_wrapped_lines as f64 * line_height_f64
+                + f64::from(f32::from(empty_bottom + state.total_gaps())),
             f64::from(f32::from(bounds_size.height)),
             window.scale_factor(),
         );
@@ -1419,7 +1420,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 viewport_visible_lines(bounds_size.height, line_height),
                 line_height,
             );
-            let cursor_y_f64 = line_height_f64 * (display_row_for(cursor) as f64);
+            let row_y = |offset: usize| {
+                let line = state.text.offset_to_point(offset).row;
+                line_height_f64 * (display_row_for(offset) as f64)
+                    + f64::from(f32::from(state.gaps_through(line)))
+            };
+            let cursor_y_f64 = row_y(cursor);
             scroll_y = reveal_row_f64(
                 scroll_y,
                 cursor_y_f64,
@@ -1430,12 +1436,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             resize_reveal_owned = reveal_on_resize;
 
             if selection.reversed {
-                let start_y_f64 = line_height_f64 * (display_row_for(selected_range.start) as f64);
+                let start_y_f64 = row_y(selected_range.start);
                 if scroll_y + start_y_f64 < 0.0 {
                     scroll_y = -start_y_f64;
                 }
             } else {
-                let end_y_f64 = line_height_f64 * (display_row_for(selected_range.end) as f64);
+                let end_y_f64 = row_y(selected_range.end);
                 if scroll_y + end_y_f64 <= 0.0 {
                     scroll_y = -end_y_f64;
                 }
@@ -1623,7 +1629,15 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         bounds: &Bounds<Pixels>,
     ) -> Option<Path> {
         let corners = Self::layout_range_corners(&range, last_layout)?;
-        let points = frame_outline_points(&corners);
+        Self::outline_path(&corners, last_layout, bounds)
+    }
+
+    fn outline_path(
+        corners: &[Corners<Point<Pixels>>],
+        last_layout: &LastLayout,
+        bounds: &Bounds<Pixels>,
+    ) -> Option<Path> {
+        let points = frame_outline_points(corners);
         let origin = bounds.origin + point(last_layout.text_origin_x, px(0.));
         let mut builder = gpui::PathBuilder::fill();
         builder.move_to(origin + *points.first()?);
@@ -1824,13 +1838,29 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         paths
     }
 
+    fn layout_selection(
+        range: Range<usize>,
+        last_layout: &LastLayout,
+        bounds: &Bounds<Pixels>,
+    ) -> Option<SelectionShape> {
+        let corners = Self::layout_range_corners(&range, last_layout)?;
+        let origin = bounds.origin + point(last_layout.text_origin_x, px(0.));
+        let rows = corners
+            .iter()
+            .map(|row| Bounds::from_corners(origin + row.top_left, origin + row.bottom_right));
+        Some(SelectionShape {
+            rows: rows.collect(),
+            path: Self::outline_path(&corners, last_layout, bounds)?,
+        })
+    }
+
     fn layout_selections(
         &self,
         last_layout: &LastLayout,
         bounds: &mut Bounds<Pixels>,
         window: &mut Window,
         cx: &mut App,
-    ) -> Vec<Path> {
+    ) -> Vec<SelectionShape> {
         let state = self.state.read(cx);
         if !state.has_selection_focus(window, cx) {
             return vec![];
@@ -1885,7 +1915,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     .take_while(|s| s.range().start < range.end)
                 {
                     if start < span.range().start {
-                        paths.extend(Self::layout_match_range(
+                        paths.extend(Self::layout_selection(
                             start..span.range().start,
                             last_layout,
                             bounds,
@@ -1895,7 +1925,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 }
             }
             if start < range.end {
-                paths.extend(Self::layout_match_range(
+                paths.extend(Self::layout_selection(
                     start..range.end,
                     last_layout,
                     bounds,
@@ -1938,8 +1968,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         let viewport_top = (-scroll_top_f64).max(0.0);
         let viewport_bottom = viewport_top + f64::from(f32::from(input_height));
         let line_height_f64 = f64::from(f32::from(line_height));
+        // Gaps only push rows down, so no row above this one is in view.
+        let total_gaps = f64::from(f32::from(state.total_gaps()));
+        let gapless_top = (viewport_top - total_gaps).max(0.0);
         let first_display =
-            ((viewport_top / line_height_f64).floor() as usize).min(display_count - 1);
+            ((gapless_top / line_height_f64).floor() as usize).min(display_count - 1);
         let last_display =
             ((viewport_bottom / line_height_f64).ceil() as usize).min(display_count - 1);
 
@@ -1958,8 +1991,13 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             }
             None => first_display,
         };
+        let gaps_before = match start_line {
+            0 => px(0.),
+            line => state.gaps_through(line - 1),
+        };
         let visible_top =
-            px(((anchor_display_row as f64) * line_height_f64 + scroll_top_f64) as f32);
+            px(((anchor_display_row as f64) * line_height_f64 + scroll_top_f64) as f32)
+                + gaps_before;
 
         let visible_range = start_line..(end_line + 1 + extra_rows).min(buffer_line_count);
 
@@ -3635,6 +3673,12 @@ struct CursorRenderInfo {
     is_active: bool,
 }
 
+/// One stretch of selected text: its outline, and its rows in window coordinates.
+struct SelectionShape {
+    path: Path,
+    rows: Vec<Bounds<Pixels>>,
+}
+
 pub(super) struct PrepaintState {
     /// The lines of entire lines.
     last_layout: LastLayout,
@@ -3653,7 +3697,7 @@ pub(super) struct PrepaintState {
     /// row index (zero based), no wrap, same line as the cursor.
     current_row: Option<usize>,
     active_row: Option<usize>,
-    selection_paths: Vec<Path>,
+    selections: Vec<SelectionShape>,
     hover_highlight_path: Option<Path>,
     search_match_paths: Vec<(Path, bool)>,
     document_color_paths: Vec<(Path, Hsla)>,
@@ -3874,12 +3918,21 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             style.size.height = relative(1.).into();
             // At least `rows` tall (auto grow: the content's rows, capped at
             // `max_rows`); a taller parent still fills it.
-            let rows = state.mode.max_rows().min(state.mode.rows());
+            let most = state.mode.max_rows();
+            let rows = most.min(state.mode.rows());
+            // The gaps count for an auto-growing field up to its most rows.
+            let gaps = if state.mode.is_auto_grow() {
+                state
+                    .total_gaps()
+                    .min(line_height * most.saturating_sub(rows).min(1000) as f32)
+            } else {
+                px(0.)
+            };
             // Round up to a whole device pixel: taffy snaps lengths to the
             // nearest device pixel, which at fractional scales (e.g. 5/3)
             // would make the box shorter than its rows.
             style.min_size.height =
-                ceil_to_device_pixel(rows * line_height, window.scale_factor()).into();
+                ceil_to_device_pixel(rows * line_height + gaps, window.scale_factor()).into();
         } else {
             // For single-line inputs, the minimum height should be the line height
             style.size.height = line_height.into();
@@ -4039,6 +4092,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         } else {
             Vec::new()
         };
+        let gaps = if state.total_gaps() > px(0.) {
+            let lines = visible_buffer_lines.iter();
+            lines.map(|&line| state.line_gap(line)).collect()
+        } else {
+            Vec::new()
+        };
         // The display rows of the spacers that have a background; placed once
         // the layout knows where its rows are.
         let spacer_background_rows: Vec<(Range<usize>, Hsla)> =
@@ -4101,6 +4160,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             gutter_decorations_width: Self::gutter_decorations_width(state),
             ghost_lines: None,
             spacer_rows,
+            gaps,
             gutter_side,
             gutter_order: state.gutter_order,
             text_origin_x,
@@ -4307,7 +4367,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         // left a band of empty space the cursor could never reach.
         let scroll_height_f64 = fit_content_height_f64(
             total_wrapped_lines as f64 * f64::from(f32::from(line_height))
-                + f64::from(f32::from(empty_bottom_height.max(ghost_lines_height))),
+                + f64::from(f32::from(
+                    empty_bottom_height.max(ghost_lines_height) + state.total_gaps(),
+                )),
             f64::from(f32::from(bounds.size.height)),
             window.scale_factor(),
         );
@@ -4443,7 +4505,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         });
 
         let search_match_paths = self.layout_search_matches(&last_layout, &mut bounds, cx);
-        let selection_paths = self.layout_selections(&last_layout, &mut bounds, window, cx);
+        let selections = self.layout_selections(&last_layout, &mut bounds, window, cx);
         let hover_highlight_path = self.layout_hover_highlight(&last_layout, &mut bounds, cx);
         let document_color_paths =
             self.layout_document_colors(&document_colors, &last_layout, &bounds, cx);
@@ -4639,7 +4701,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             cursor_scroll_offset,
             current_row,
             active_row,
-            selection_paths,
+            selections,
             search_match_paths,
             hover_highlight_path,
             hover_definition_hitbox,
@@ -4668,12 +4730,20 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (focus_handle, show_cursor, disabled, editor_style, editor_paddings) = {
+        let (
+            focus_handle,
+            show_cursor,
+            disabled,
+            is_code_editor,
+            editor_style,
+            editor_paddings,
+        ) = {
             let state = self.state.read(cx);
             (
                 state.focus_handle.clone(),
                 state.show_cursor(window, cx),
                 state.disabled,
+                state.is_code_editor(),
                 state.editor_style.clone(),
                 state.editor_paddings,
             )
@@ -4833,21 +4903,29 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             }
 
             // Paint selections
+            let mut selected_rows = Vec::new();
+            let mut selected_ink = None;
             if window.is_window_active() {
-                let secondary_selection = Hsla {
-                    s: 0.1,
-                    ..editor_style.selection
-                };
+                let veil = crate::selection_veil(editor_style.selection);
+                let secondary_selection = Hsla { s: 0.1, ..veil };
                 for (path, is_active) in prepaint.search_match_paths.iter() {
                     window.paint_path(path.clone(), secondary_selection);
 
                     if *is_active {
-                        window.paint_path(path.clone(), editor_style.selection);
+                        window.paint_path(path.clone(), veil);
                     }
                 }
 
-                for path in prepaint.selection_paths.drain(..) {
-                    window.paint_path(path, editor_style.selection);
+                // Selected code keeps the colours of its syntax.
+                let selection = if is_code_editor {
+                    veil
+                } else {
+                    editor_style.selection
+                };
+                selected_ink = crate::selected_text_color(selection);
+                for shape in prepaint.selections.drain(..) {
+                    window.paint_path(shape.path, selection);
+                    selected_rows.extend(shape.rows);
                 }
 
                 // Paint hover highlight
@@ -4884,13 +4962,25 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 );
 
                 // Paint the actual line
-                line.paint(
-                    p,
-                    line_height,
-                    prepaint.last_layout.content_width,
-                    window,
-                    cx,
-                );
+                let mut paint_line = |window: &mut Window| {
+                    line.paint(
+                        p,
+                        line_height,
+                        prepaint.last_layout.content_width,
+                        window,
+                        cx,
+                    );
+                };
+                match selected_ink {
+                    Some(ink) => {
+                        let rows = selected_rows.iter().copied();
+                        let rows = rows.filter(|row: &Bounds<Pixels>| {
+                            row.bottom() > line_y && row.top() < line_y + height
+                        });
+                        window.with_selected_text(rows.collect(), ink, paint_line);
+                    }
+                    None => paint_line(window),
+                }
                 if Some(row) == prepaint.current_row {
                     cursor_row_y = Some(line_y);
                 }
@@ -10347,6 +10437,7 @@ mod tests {
                     gutter_decorations_width: px(0.),
                     ghost_lines: None,
                     spacer_rows: Vec::new(),
+                    gaps: Vec::new(),
                     gutter_side: crate::Side::Left,
                     gutter_order: crate::input::GutterColumn::DEFAULT_ORDER,
                     text_origin_x: px(60.),

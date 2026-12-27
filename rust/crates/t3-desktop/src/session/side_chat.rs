@@ -26,6 +26,8 @@ pub(super) struct Starting {
     chat: Option<ThreadId>,
     /// `/side <message>`, and the model it goes to.
     message: Option<(Outgoing, Option<ModelSelection>)>,
+    /// What its composer starts with.
+    draft: Option<String>,
 }
 
 /// `/side [prompt]`, or its alias `/btw [prompt]`, as the whole message (`parseSideChatCommand`).
@@ -114,20 +116,36 @@ impl Session {
         message: Option<(Outgoing, Option<ModelSelection>)>,
         cx: &mut Context<Self>,
     ) {
+        self.fork_side_chat(message, None, cx);
+    }
+
+    /// Forks the open thread into a side chat whose composer holds `draft`, unsent; false while
+    /// another one starts.
+    pub fn draft_side_chat(&mut self, draft: String, cx: &mut Context<Self>) -> bool {
+        self.fork_side_chat(None, Some(draft), cx)
+    }
+
+    fn fork_side_chat(
+        &mut self,
+        message: Option<(Outgoing, Option<ModelSelection>)>,
+        draft: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Selection::Thread(parent) = self.selection.clone() else {
-            return;
+            return false;
         };
         if self
             .side_chat
             .as_ref()
             .is_some_and(|starting| starting.chat.is_none())
         {
-            return;
+            return false;
         }
         self.side_chat = Some(Starting {
             parent: parent.clone(),
             chat: None,
             message,
+            draft,
         });
         let fields = json!({
             "sourcePoint": {"type": "latest_stable"},
@@ -147,6 +165,7 @@ impl Session {
                 }
             }
         });
+        true
     }
 
     /// Once the forked thread is in the shell: sends its message, then shows the tab. Closing a
@@ -164,6 +183,9 @@ impl Session {
             return;
         };
         let Some((message, model)) = &starting.message else {
+            if let Some(draft) = starting.draft {
+                crate::composer::keep_unsent(&chat, draft, cx);
+            }
             cx.emit(OpenSideChat { parent, chat });
             return;
         };

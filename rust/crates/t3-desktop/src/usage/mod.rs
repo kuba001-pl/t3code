@@ -1053,6 +1053,7 @@ impl Render for UsageView {
             .justify_center()
             .p(inset)
             .bg(crate::ui::backdrop(&theme))
+            .child(crate::ui::frost())
             .occlude()
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,

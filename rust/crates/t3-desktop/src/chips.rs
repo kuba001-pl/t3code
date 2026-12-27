@@ -16,6 +16,8 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, div, rgb,
 };
 
+use crate::citation::Citation;
+use crate::codex_directives::Template;
 use crate::i18n::t;
 use crate::prefs::dp;
 use crate::session::Session;
@@ -48,6 +50,10 @@ pub enum Chip {
         image: bool,
         id: String,
     },
+    /// A passage of a reply (`AssistantCitationChip`).
+    Citation {
+        href: String,
+    },
 }
 
 const SEPARATOR: char = '\u{1f}';
@@ -64,6 +70,7 @@ impl Chip {
             Chip::Terminal { context_id } => format!("terminal{SEPARATOR}{context_id}"),
             Chip::Attachment { image: true, id } => format!("image{SEPARATOR}{id}"),
             Chip::Attachment { image: false, id } => format!("attachment{SEPARATOR}{id}"),
+            Chip::Citation { href } => format!("citation{SEPARATOR}{href}"),
         }
     }
 
@@ -88,6 +95,7 @@ impl Chip {
                 image: false,
                 id: value,
             },
+            "citation" => Chip::Citation { href: value },
             _ => return None,
         })
     }
@@ -112,6 +120,8 @@ fn accent(kind: &str, dark: bool) -> Hsla {
         ("doc-slides", false) => 0x9b_4f_00,
         ("doc-epub", true) => 0x93_7c_ea,
         ("doc-epub", false) => 0x6b_51_bb,
+        ("citation", true) => 0x4e_8d_ee,
+        ("citation", false) => 0x23_61_be,
         ("skill", true) => 0xbf_6e_cc,
         (_, false) => 0x92_43_9f,
         _ => 0xbf_6e_cc,
@@ -153,6 +163,31 @@ pub fn file_glyph(path: &str, size: gpui_kit::Pixels, theme: &Theme) -> AnyEleme
 /// The ink of a file's chip in a text.
 pub fn file_ink(theme: &Theme) -> Hsla {
     accent("mention", theme.is_dark())
+}
+
+/// The ink of a quote's chip.
+pub fn citation_ink(theme: &Theme) -> Hsla {
+    accent("citation", theme.is_dark())
+}
+
+/// A quote's chip without its pencil.
+pub fn citation(label: &str, theme: &Theme) -> gpui_kit::Div {
+    let ink = citation_ink(theme);
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap(dp(2.8))
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .text_color(ink)
+        .child(icon("quote", dp(14.), ink))
+        .child(
+            div()
+                .min_w_0()
+                .max_w(dp(224.))
+                .truncate()
+                .child(label.to_owned()),
+        )
 }
 
 /// The icon of an attachment's chip (`FileChip`, `ImageChipButton`).
@@ -234,6 +269,7 @@ pub fn render(chip: &Chip, label: &str, session: &Session, theme: &Theme) -> Any
             let glyph = attachment_glyph(*image, label);
             return attachment_chip(glyph, label, None, theme.foreground).into_any_element();
         }
+        Chip::Citation { .. } => return citation(label, theme).into_any_element(),
     };
     div()
         .flex()
@@ -410,6 +446,10 @@ pub fn composer_chips(
         };
         found.push((whole.start()..whole.end(), chip, label.as_str().to_owned()));
     }
+    for (range, quote) in crate::citation::collect(text) {
+        let href = quote.href();
+        found.push((range, Chip::Citation { href }, quote.label()));
+    }
     for mention in MODEL_MENTION.captures_iter(text) {
         let (Some(whole), Some(instance), Some(slug)) =
             (mention.get(0), mention.get(1), mention.get(2))
@@ -479,9 +519,10 @@ pub fn without_references(text: &str) -> String {
     CONTEXT_LINK.replace_all(text, "").into_owned()
 }
 
-/// `replaceComposerContextReferences`: each reference as its label.
+/// `replaceComposerContextReferences`: each reference as its label, each quote as its words.
 pub fn with_labels(text: &str) -> String {
-    CONTEXT_LINK.replace_all(text, "$2").into_owned()
+    let text = crate::citation::plain(text);
+    CONTEXT_LINK.replace_all(&text, "$2").into_owned()
 }
 
 /// `text` without the references to one context record.
@@ -499,7 +540,8 @@ pub fn without_reference(text: &str, context_id: &str) -> String {
 
 /// `text` with its context references as their labels and its file links as their names.
 pub fn plain_text(text: &str, images: bool) -> String {
-    let prose = CONTEXT_LINK.replace_all(text, |link: &regex::Captures<'_>| {
+    let text = crate::citation::plain(text);
+    let prose = CONTEXT_LINK.replace_all(&text, |link: &regex::Captures<'_>| {
         if !images && (&link[1] == "!" || link[3].starts_with("t3-context://v1/image/")) {
             String::new()
         } else {
@@ -596,6 +638,7 @@ const CHIP_SCHEME: &str = "t3-chip:";
 /// A sent message as `ChatMarkdown` reads it (`lineBreaks`, `SkillInlineText`): every newline
 /// outside fenced code is a hard break, and known model mentions and skills become chip links.
 pub fn message_markdown(text: &str, session: &Session) -> String {
+    let text = &crate::citation::in_blocks(text);
     let rewrite = text.contains("model:") || text.contains('$');
     let mut source = text.to_owned();
     if rewrite {
@@ -692,6 +735,12 @@ impl MarkdownPlugin for ChipLinks {
             Chip::from_id(&percent_decode(id))?
         } else if let Some(rest) = link.url.strip_prefix("t3-context://v1/") {
             context_chip(rest)?
+        } else if let Some(template) = Template::parse(&link.url) {
+            let says = template.plain();
+            return Some(MarkdownNode::new(NODE, template).text(says));
+        } else if let Some(quote) = Citation::parse(&link.url) {
+            let says = quote.comment.clone().unwrap_or_default();
+            return Some(MarkdownNode::new(NODE, quote).text(says));
         } else {
             let path = link_file(&link.url)?;
             if basename(&path) != label {
@@ -713,6 +762,12 @@ impl MarkdownPlugin for ChipLinks {
     }
 
     fn render(&self, node: &MarkdownNode, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        if let Some(quote) = node.data::<Citation>() {
+            return crate::citation::embed(quote, theme(cx));
+        }
+        if let Some(template) = node.data::<Template>() {
+            return crate::codex_directives::card(template, theme(cx), cx);
+        }
         let Some(link) = node.data::<LinkChip>() else {
             return div().child(node.as_text().to_owned()).into_any_element();
         };
@@ -748,9 +803,16 @@ impl MarkdownPlugin for ChipLinks {
             .child(render(&link.chip, &label, session, theme))
             .tip(tip)
             .when_some(file, |chip, path| {
-                chip.cursor_pointer().on_click(move |_, _, cx| {
-                    crate::file_link::open(&path, None, cx);
-                })
+                let pressed = path.clone();
+                chip.cursor_pointer()
+                    .on_click(move |event, _, cx| {
+                        crate::file_link::pressed(&pressed, event, cx);
+                    })
+                    .on_mouse_down(gpui_kit::MouseButton::Right, move |event, _, cx| {
+                        cx.stop_propagation();
+                        let target = crate::link_menu::Target::File(path.clone());
+                        crate::file_link::menu(target, event.position, cx);
+                    })
             })
             .when_some(reference, |chip, reference| {
                 chip.cursor_pointer().on_click(move |_, _, cx| {

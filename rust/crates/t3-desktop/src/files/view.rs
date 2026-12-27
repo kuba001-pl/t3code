@@ -1362,7 +1362,7 @@ impl Rendered {
         }
     }
 
-    fn preferred(self, cx: &mut App) -> bool {
+    pub fn preferred(self, cx: &mut App) -> bool {
         crate::settings::store::client_value(self.setting(), cx)
             .as_bool()
             .unwrap_or(self != Self::Markdown)
@@ -1575,7 +1575,7 @@ fn row_element(
                 if kept && row.dir {
                     return;
                 }
-                this.focus_code = !row.dir && super::is_text(&row.path);
+                this.focus_code = !row.dir && super::takes_keys(&row.path, cx);
                 this.activate(&row, kept, cx);
             });
         })

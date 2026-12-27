@@ -258,7 +258,8 @@ fn auth_label(provider: &ServerProvider) -> Option<String> {
 }
 
 /// `getProviderSummary`: headline and detail.
-fn summary(provider: Option<&ServerProvider>, enabled: bool) -> (String, Option<String>) {
+/// `getProviderSummary`: the status and what explains it.
+pub fn summary(provider: Option<&ServerProvider>, enabled: bool) -> (String, Option<String>) {
     if !enabled {
         return (
             crate::i18n::meaning(0x9c87_9fc1_e772_51e8, "Disabled").into(),
@@ -797,9 +798,11 @@ fn list_row(
     div()
         .id(SharedString::from(format!("provider-{}", row.id)))
         .group(group.clone())
+        .relative()
+        // The web's rows are 72px with the line between them on top.
         .when(!first, |row| {
-            row.border_t_1()
-                .border_color(widgets::fade(theme.border, 0.5))
+            let line = div().absolute().top_0().left_0().w_full().h(px(1.));
+            row.child(line.bg(widgets::fade(theme.border, 0.5)))
         })
         .flex()
         .flex_none()
@@ -807,7 +810,9 @@ fn list_row(
         .gap_3()
         .min_h(dp(72.))
         .px_4()
-        .py_3()
+        .pt_3()
+        // A row grows by its line only when its text needs more than 72px.
+        .pb(dp(if first { 12. } else { 13. }))
         .cursor_pointer()
         .when(selected, |row| {
             row.bg(widgets::fade(theme.foreground, 0.06))
@@ -884,12 +889,14 @@ fn list_row(
                                         div().flex().h(dp(17.4)).items_center().child(dot)
                                     }),
                                 )
-                                .child(div().min_w_0().child(match inline_detail {
-                                    Some(detail) if needs_attention => {
-                                        format!("{headline} · {detail}")
-                                    }
-                                    _ => headline,
-                                })),
+                                .child(div().min_w_0().line_clamp(2).text_ellipsis().child(
+                                    match inline_detail {
+                                        Some(detail) if needs_attention => {
+                                            format!("{headline} · {detail}")
+                                        }
+                                        _ => headline,
+                                    },
+                                )),
                         ),
                 ),
         )

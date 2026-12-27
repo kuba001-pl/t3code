@@ -590,11 +590,14 @@ impl ThreadDetails {
         let denied = self.source_control_denied(cx);
         rows::row("details-init-git", theme)
             .child(icon("git-branch-plus", dp(14.), theme.muted_foreground))
-            .child(rows::label(if pending {
-                t("Initializing...")
-            } else {
-                t("Initialize Git")
-            }))
+            .child(
+                rows::label(if pending {
+                    t("Initializing...")
+                } else {
+                    t("Initialize Git")
+                })
+                .ml(dp(2.)),
+            )
             .when_else(
                 pending || denied,
                 |row| row.opacity(0.64),

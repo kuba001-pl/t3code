@@ -21,7 +21,7 @@ use crate::i18n::t;
 use crate::prefs::dp;
 use crate::project_groups;
 use crate::project_icon::project_icon;
-use crate::session::{OpenProjectSettings, RequestThreadMove, Session};
+use crate::session::{OpenProjectSettings, RequestThreadMove, Session, Whereto};
 use crate::settings::store::{held_value, set_client};
 use crate::theme::Theme;
 use crate::thread_list::Shelves;
@@ -607,7 +607,7 @@ impl Sidebar {
             self.session.update(cx, |_, cx| {
                 cx.emit(RequestThreadMove {
                     thread,
-                    project: Some(project),
+                    to: Whereto::Project(Some(project)),
                 });
             });
         }

@@ -254,6 +254,7 @@ pub struct MarkdownExtensions {
     block_renderers: HashMap<SharedString, Arc<MarkdownBlockRenderFn>>,
     inline_parsers: Vec<Arc<MarkdownInlineParserFn>>,
     inline_renderers: HashMap<SharedString, Arc<MarkdownInlineRenderFn>>,
+    link_lead: Option<Arc<MarkdownInlineParserFn>>,
     block_surfaces: HashMap<SharedString, Arc<BlockSurfaceRenderFn>>,
     revision: u64,
     parser_revision: u64,
@@ -413,6 +414,28 @@ impl MarkdownExtensions {
         }
     }
 
+    /// Puts an inline node before the words of a link, such as the icon of its site. A plugin
+    /// of the node's name renders it.
+    pub fn link_lead<F>(mut self, lead: F) -> Self
+    where
+        F: for<'a> Fn(&mdast::Node, &MarkdownParseContext<'a>) -> Option<MarkdownNode>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.link_lead = Some(Arc::new(lead));
+        self.bump_revision();
+        self
+    }
+
+    pub(crate) fn lead_link(
+        &self,
+        link: &mdast::Node,
+        cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        self.link_lead.as_ref()?(link, cx)
+    }
+
     pub(crate) fn revision(&self) -> u64 {
         self.revision
     }
@@ -431,6 +454,7 @@ impl MarkdownExtensions {
             && self.block_renderers.len() == other.block_renderers.len()
             && self.inline_parsers.len() == other.inline_parsers.len()
             && self.inline_renderers.len() == other.inline_renderers.len()
+            && self.link_lead.is_some() == other.link_lead.is_some()
             && self.block_surfaces.len() == other.block_surfaces.len()
             && self
                 .block_surfaces

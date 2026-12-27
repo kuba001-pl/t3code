@@ -3,8 +3,10 @@
 //! the attachments, and the pending question's options above it.
 
 mod attachments;
-mod banners;
+pub mod banners;
+mod citation;
 mod compact;
+mod dictation;
 mod draft_store;
 mod handoff;
 pub mod keys;
@@ -16,7 +18,7 @@ mod rich;
 pub mod server_notice;
 mod stash;
 mod suggestion;
-mod traits;
+pub mod traits;
 pub use attachments::{
     ConfirmRemoveImage, DraftRow, SavedDraft, SavedDrafts, draft_written, has_attachments,
     names_threads,
@@ -60,6 +62,11 @@ use crate::settings::widgets::ghost_button;
 use crate::subagents::bar::{BarStatus, bar, is_provider_subagent};
 use crate::theme::{Theme, mix, radius, radius_2xl};
 use crate::ui::{Badge, Tipped, account_icon, icon, provider_icon, theme};
+
+/// Makes `text` the unsent draft of `thread`.
+pub fn keep_unsent(thread: &str, text: String, cx: &mut App) {
+    attachments::store_text(thread, text, None, cx);
+}
 
 /// Whether the stash row stands above the composer.
 pub fn has_stash(cx: &App) -> bool {
@@ -154,8 +161,6 @@ pub struct Composer {
     stop_left: Option<std::time::Instant>,
     /// The record of the response the draft replies to (`replyTo`).
     reply: Option<serde_json::Value>,
-    /// Threads whose next message starts a fresh provider session (`freshSessionArms`).
-    fresh: HashSet<ThreadId>,
     /// Failed moves hidden here until the machine clears them, and an answer to one on its way.
     dismissed_handoffs: HashSet<String>,
     /// The list of machines whose servers are out of date is open.
@@ -167,6 +172,10 @@ pub struct Composer {
     stash: stash::Stash,
     suggestion: suggestion::Suggestion,
     compact: compact::Compact,
+    dictation: dictation::Dictation,
+    comments: citation::Comments,
+    /// The player of the reply that is read aloud.
+    reading: Option<Entity<crate::read_aloud::Bar>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -240,6 +249,7 @@ impl Composer {
                         this.picker_open = false;
                         this.close_stash();
                         this.close_permissions(cx);
+                        this.settle_comment(window, cx);
                         this.end_edit(true, window, cx);
                         this.switch_draft(window, cx);
                         cx.notify();
@@ -258,6 +268,18 @@ impl Composer {
                     window,
                     |this, _, event: &crate::session::checkout::ComposeTask, window, cx| {
                         this.append_task(&event.0, window, cx);
+                    },
+                ),
+                cx.subscribe_in(
+                    &session,
+                    window,
+                    |this, _, event: &crate::codex_directives::UseTemplate, window, cx| {
+                        let written = this.input.read(cx).value();
+                        if crate::codex_directives::ends_with_prompt(&written, &event.0) {
+                            this.focus(window, cx);
+                        } else {
+                            this.insert_at_end(&event.0, window, cx);
+                        }
                     },
                 ),
                 cx.subscribe_in(
@@ -309,6 +331,10 @@ impl Composer {
                     })
                 },
             ];
+        let mut subscriptions = subscriptions;
+        if let Some(voice) = crate::voice::handle(cx) {
+            subscriptions.push(cx.observe(&voice, |_, _, cx| cx.notify()));
+        }
         let child_approvals =
             cx.new(|cx| crate::approval::ChildApprovals::new(session.clone(), cx));
         let mut composer = Self {
@@ -342,7 +368,6 @@ impl Composer {
             stop_left: None,
             recalled: keys::Recalled::default(),
             reply: None,
-            fresh: HashSet::new(),
             dismissed_handoffs: HashSet::new(),
             update_details: false,
             handoff_busy: false,
@@ -351,6 +376,9 @@ impl Composer {
             stash: stash::Stash::default(),
             suggestion: suggestion::Suggestion::default(),
             compact: compact::Compact::default(),
+            dictation: dictation::Dictation::default(),
+            comments: citation::Comments::default(),
+            reading: crate::read_aloud::bar(cx),
             _subscriptions: subscriptions,
         };
         composer.switch_draft(window, cx);
@@ -885,6 +913,8 @@ impl Composer {
             let _ = input.set_tokens(content, cx);
             input.set_decorations(rich.styles, cx);
             input.set_font_families(rich::families(rich.code), cx);
+            let gaps = rich.gaps.into_iter().map(|line| (line, dp(rich::LIST_GAP)));
+            input.set_line_gaps(gaps.collect(), cx);
         });
         self.reconcile_files(&text, cx);
     }
@@ -1049,11 +1079,29 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.input.read(cx).focus_handle(cx).is_focused(window) {
+        if crate::voice::took_key() {
             return;
         }
         let keystroke = &event.keystroke;
+        if self.comment_key(keystroke, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if !self.input.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
         let modifiers = keystroke.modifiers;
+        // The text waits for what is being said: only sending is left.
+        if self.dictation_phase(cx).0.is_busy() {
+            let sends = keystroke.key == "enter" && !keystroke.modifiers.modified();
+            if sends && !self.needs_modifier(cx) {
+                self.submit_as(Intent::Foreground, window, cx);
+                cx.stop_propagation();
+            } else if self.send_key(keystroke, window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.stash_key(keystroke, window, cx) {
             cx.stop_propagation();
             return;
@@ -1289,29 +1337,8 @@ impl Composer {
         self.sync_chips(cx);
     }
 
-    /// The model the next send uses: the user's pick, else the open thread's, else the first
-    /// usable provider's default.
     pub fn effective_model(&self, cx: &App) -> Option<ModelSelection> {
-        let session = self.session.read(cx);
-        let usable = |model: &ModelSelection| {
-            session.providers.is_empty()
-                || session
-                    .runnable_providers(cx)
-                    .any(|provider| provider.instance_id == model.instance_id)
-        };
-        let picked = session.picks(cx).and_then(|picks| picks.model.as_ref());
-        if let Some(model) = picked.filter(|model| usable(model)) {
-            return Some(model.clone());
-        }
-        if let Selection::Thread(_) = session.selection
-            && let Some(detail) = &session.thread.read(cx).detail
-            && session
-                .runnable_providers(cx)
-                .any(|provider| provider.instance_id == detail.thread.model_selection.instance_id)
-        {
-            return Some(detail.thread.model_selection.clone());
-        }
-        session.automatic_model(session.current_project(cx).as_ref())
+        self.session.read(cx).next_model(cx)
     }
 
     pub fn select_model(&mut self, model: ModelSelection, cx: &mut Context<Self>) {
@@ -1370,7 +1397,9 @@ impl Composer {
         if message.fresh
             && let Selection::Thread(thread) = &event.selection
         {
-            self.fresh.insert(thread.clone());
+            let thread = thread.clone();
+            self.session
+                .update(cx, |session, _| session.fresh.insert(thread));
         }
         self.restore(&event.selection, message, contexts, window, cx);
         if self.session.read(cx).selection == event.selection {
@@ -1408,6 +1437,7 @@ impl Composer {
         if current == self.question_request {
             return;
         }
+        self.settle_comment(window, cx);
         let left = std::mem::replace(&mut self.question_request, current.clone());
         if let Some(answered) = &left {
             self.forget_answers(answered);
@@ -1607,6 +1637,9 @@ impl Composer {
 
     /// On an empty composer the alternate send goes for the next queued message.
     pub fn submit_as(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.submit_after_dictation(intent, window, cx) {
+            return;
+        }
         let other = intent == Intent::Alternate;
         let session = self.session.read(cx);
         // A new thread is being launched from this draft; one send makes one thread.
@@ -1642,7 +1675,7 @@ impl Composer {
             let Some(answers) = build_answers(&questions, &self.drafts) else {
                 return;
             };
-            if !self.answers_ready(&request_id) {
+            if !self.answers_ready(&request_id) || self.answers_elsewhere(&request_id, cx) {
                 return;
             }
             let attachments = self.answer_attachments(&request_id);
@@ -1696,6 +1729,7 @@ impl Composer {
             self.save_edit(message, window, cx);
             return;
         }
+        self.note_branch(cx);
         let sent = self
             .session
             .update(cx, |session, cx| session.send(message, model, intent, cx));
@@ -1832,6 +1866,7 @@ impl Composer {
             return;
         }
         let model = self.effective_model(cx);
+        self.note_branch(cx);
         self.session
             .update(cx, |session, cx| session.resume(model, cx));
     }
@@ -1856,10 +1891,11 @@ impl Composer {
         let session = self.session.clone();
         let composer = cx.entity().downgrade();
         let attached = self.attachment_chips(cx);
+        let quotes = self.quote_chips(cx);
         let ticked = composer.clone();
         Textarea::new(&self.input)
             .on_token_click(move |event, window, cx| {
-                if let Some(rich::Sign::Task(done)) = rich::Sign::of(event.token()) {
+                if let Some(rich::Sign::Task(done, _)) = rich::Sign::of(event.token()) {
                     let range = event.range();
                     let _ = ticked.update(cx, |this, cx| this.tick_task(range, !done, window, cx));
                 }
@@ -1878,6 +1914,11 @@ impl Composer {
                     return attachments::draft_chip(attachment, composer.clone(), cx);
                 }
                 let palette = theme(cx).clone();
+                if let crate::chips::Chip::Citation { href } = &chip
+                    && let Some(quote) = crate::citation::Citation::parse(href)
+                {
+                    return citation::chip(&quote, token.range().start, &quotes, &palette);
+                }
                 crate::chips::render(&chip, &label, session.read(cx), &palette)
             })
             .appearance(false)
@@ -2167,18 +2208,21 @@ impl Composer {
 
     fn set_fresh(&mut self, fresh: bool, cx: &mut Context<Self>) {
         if let Some(thread) = self.open_thread(cx) {
-            if fresh {
-                self.fresh.insert(thread);
-            } else {
-                self.fresh.remove(&thread);
-            }
+            self.session.update(cx, |session, cx| {
+                if fresh {
+                    session.fresh.insert(thread);
+                } else {
+                    session.fresh.remove(&thread);
+                }
+                cx.notify();
+            });
             cx.notify();
         }
     }
 
     fn is_fresh(&self, cx: &App) -> bool {
         self.open_thread(cx)
-            .is_some_and(|thread| self.fresh.contains(&thread))
+            .is_some_and(|thread| self.session.read(cx).fresh.contains(&thread))
             && self.fresh_offered(cx)
     }
 
@@ -2301,6 +2345,11 @@ impl Composer {
         }
         if let Some(row) = self.mismatch_notice(theme, cx) {
             attach(row, plain);
+        }
+        let is_draft = matches!(self.session.read(cx).selection, Selection::Draft { .. });
+        let reading = self.reading.as_ref().filter(|_| !is_draft);
+        if let Some(bar) = reading.filter(|bar| bar.read(cx).is_shown(cx)) {
+            attach(div().w_full().child(bar.clone()), plain);
         }
         notices
     }
@@ -2622,24 +2671,6 @@ fn notice_dismiss(
         .child(icon("x", dp(14.), theme.muted_foreground))
 }
 
-fn ghost_icon_button(
-    id: &'static str,
-    name: &'static str,
-    theme: &Theme,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let hover = theme.accent;
-    div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(dp(28.))
-        .rounded(radius())
-        .hover(move |style| style.bg(hover))
-        .child(icon(name, dp(16.), theme.muted_foreground))
-}
-
 /// `STOP_LANDED_CLICK_GUARD_MS`.
 const STOP_CLICK_GUARD: Duration = Duration::from_millis(500);
 
@@ -2712,8 +2743,10 @@ impl Render for Composer {
         self.sync_question(window, cx);
         self.typed_answer(cx);
         let question = self.active_question(cx);
-        let mut dictation = !self.pending_approval(cx) && self.session.read(cx).is_connected();
-        let placeholder = if let Some((request_id, questions, index)) = &question {
+        self.follow_dictation(cx);
+        self.follow_comment(cx);
+        let (speaking, _) = self.dictation_phase(cx);
+        let placeholder = if let Some((_, questions, index)) = &question {
             let active = &questions[*index];
             let has_options = !active.options.is_empty();
             let chosen = self
@@ -2726,7 +2759,6 @@ impl Render for Composer {
                 .get("allowCustomAnswer")
                 .and_then(serde_json::Value::as_bool)
                 != Some(false);
-            dictation &= typed_allowed && !self.session.read(cx).responding.contains(request_id);
             match (has_options, chosen, typed_allowed) {
                 (false, _, _) => t(QUESTION_PLACEHOLDER),
                 (true, false, _) | (true, true, false) => t(CHOOSE_PLACEHOLDER),
@@ -2748,7 +2780,6 @@ impl Render for Composer {
         if session.selection == Selection::None {
             return div().into_any_element();
         }
-        let notice = session.notice.clone();
         let running = self.is_running(cx);
         let stopping = session.is_interrupting(cx);
         let locked = session.grants.deny("orchestration:operate");
@@ -2756,8 +2787,10 @@ impl Render for Composer {
         let saving = self.editing.as_ref().is_some_and(|editing| editing.saving);
         let can_send =
             session.can_send() && !session.thread.read(cx).busy && blocked.is_none() && !saving;
-        let has_text =
-            !self.input.read(cx).value().trim().is_empty() || !self.attached(cx).is_empty();
+        let can_send = can_send && speaking != crate::voice::Phase::Preparing;
+        let has_text = speaking.is_busy()
+            || !self.input.read(cx).value().trim().is_empty()
+            || !self.attached(cx).is_empty();
         let selection = self.effective_model(cx);
         let catalog = selection
             .as_ref()
@@ -2821,7 +2854,10 @@ impl Render for Composer {
             let ready = !responding
                 && can_send
                 && self.answers_ready(request_id)
-                && if last {
+                && !(last && self.answers_elsewhere(request_id, cx))
+                && if speaking.is_busy() {
+                    true
+                } else if last {
                     build_answers(questions, &self.drafts).is_some()
                 } else {
                     build_answers(&questions[index..=index], &self.drafts).is_some()
@@ -2903,6 +2939,9 @@ impl Render for Composer {
                 })
                 .map(|button| match blocked {
                     Some(blocked) => button.tip(blocked),
+                    None if speaking == crate::voice::Phase::Preparing => {
+                        button.tip(t("Preparing voice input"))
+                    }
                     None if !can_send => button,
                     None => button.tip(follow_up),
                 })
@@ -3058,6 +3097,10 @@ impl Render for Composer {
             .children(unavailable.then(|| model_picker::unavailable_badge(&theme)))
             .when(!self.picker_open, |trigger| trigger.tip(tip.join(" · ")));
 
+        let level_row = self.dictation_row(cx);
+        let covered = level_row.is_some();
+        let above = if question.is_some() { 8. } else { 0. };
+        let (mic, voice_notice) = self.dictation_controls(above, &theme, cx);
         let suggestion = (self.input.read(cx).value().is_empty())
             .then(|| self.offered_suggestion(cx))
             .flatten();
@@ -3074,30 +3117,33 @@ impl Render for Composer {
                     .text_sm()
                     .children(self.attachment_strip(&theme, cx))
                     .child(
-                        div()
-                            .relative()
-                            // Its lines are 22.75px on the web, whose baseline is a pixel higher.
-                            .top(px(-1.))
-                            .when(self.input.read(cx).value().is_empty(), |editor| {
-                                editor.child(
-                                    div()
-                                        .absolute()
-                                        .top_0()
-                                        .left(dp(4.))
-                                        .right(dp(4.))
-                                        .line_height(body_line())
-                                        .text_color(theme.muted_foreground)
-                                        .child(match &suggestion {
-                                            Some(text) => self.suggestion_hint(text, &theme, cx),
-                                            None => self.placeholder.into_any_element(),
-                                        }),
-                                )
-                            })
-                            .child(self.editor(cx)),
+                        div().relative().children(level_row).child(
+                            div()
+                                .when(covered, |editor| editor.opacity(0.))
+                                .when(self.input.read(cx).value().is_empty(), |editor| {
+                                    editor.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left(dp(4.))
+                                            .right(dp(4.))
+                                            .line_height(body_line())
+                                            .text_color(theme.muted_foreground)
+                                            .child(match &suggestion {
+                                                Some(text) => {
+                                                    self.suggestion_hint(text, &theme, cx)
+                                                }
+                                                None => self.placeholder.into_any_element(),
+                                            }),
+                                    )
+                                })
+                                .child(self.editor(cx)),
+                        ),
                     ),
             )
             .child(
                 div()
+                    .relative()
                     .flex()
                     .items_center()
                     .px_2()
@@ -3185,13 +3231,13 @@ impl Render for Composer {
                         let toggle = self.compact_toggle(tokens, named, &theme, cx)?;
                         Some(div().flex_none().mr(dp(8.)).child(toggle))
                     }))
-                    .child(
-                        ghost_icon_button("voice", "mic", &theme)
-                            .when(!dictation, |button| button.opacity(0.64)),
-                    )
-                    .child(div().w(dp(if question.is_some() { 6. } else { 8. })))
+                    .children(mic.map(|mic| {
+                        let gap = if question.is_some() { 6. } else { 8. };
+                        div().flex_none().mr(dp(gap)).child(mic)
+                    }))
                     .child(primary)
-                    .children(stop.map(|stop| div().ml(dp(6.)).child(stop))),
+                    .children(stop.map(|stop| div().ml(dp(6.)).child(stop)))
+                    .children(voice_notice),
             );
         let card = match self.provider_subagent(cx) {
             Some(thread) => {
@@ -3212,7 +3258,14 @@ impl Render for Composer {
                     }))
                     .into_any_element()
                 });
-                let glyph = provider_icon(&thread.provider_instance_id, session, dp(16.), &theme);
+                let badge = Badge {
+                    reach: 2.,
+                    height: 12.,
+                    edge: theme.card,
+                };
+                let instance = &thread.provider_instance_id;
+                let glyph =
+                    account_icon(instance, session, dp(16.), 1., badge, &theme).into_any_element();
                 card_surface(&theme).child(bar(
                     glyph,
                     model_name.clone().into(),
@@ -3230,7 +3283,7 @@ impl Render for Composer {
 
         let this = cx.entity();
         let badge = self.stash_badge(&theme, cx);
-        div()
+        dictation::answers_shortcut(div(), cx)
             .on_key_up(cx.listener(|this, _, _, _| this.key_released()))
             // Ctrl turns the send button into the other action while it is held.
             .when(running && has_text, |composer| {
@@ -3270,29 +3323,20 @@ impl Render for Composer {
                     .w_full()
                     .max_w(chat_width())
                     .relative()
+                    .children(self.dictation_pill(&theme, cx))
                     .child(dock(badge, |dock| {
                         dock.when(!is_draft, |column| {
                             column
                                 .child(self.child_approvals.clone())
                                 .children(self.notices(false, &theme, cx))
                         })
-                        .children(notice.map(|notice| {
-                            div()
-                                .mb_2()
-                                .px_3()
-                                .py_2()
-                                .rounded(radius())
-                                .bg(theme.destructive.opacity(0.12))
-                                .text_xs()
-                                .text_color(theme.error_foreground)
-                                .child(notice)
-                        }))
                         .children(question.as_ref().map(
                             |(request, questions, index)| {
                                 self.question_banner(request, questions, *index, &theme, cx)
                             },
                         ))
                     }))
+                    .children(self.comment_editor(&theme, cx))
                     .child(
                         div()
                             .relative()

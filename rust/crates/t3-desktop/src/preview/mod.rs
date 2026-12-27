@@ -15,7 +15,7 @@ mod picture;
 mod player;
 mod sheets;
 mod sqlite;
-mod stretch;
+pub mod stretch;
 mod text_layer;
 mod workbook;
 mod worker;

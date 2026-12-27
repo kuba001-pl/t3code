@@ -1120,6 +1120,9 @@ fn parse_paragraph(
                 ..Default::default()
             });
 
+            if let Some(lead) = cx.markdown_extensions.lead_link(node, &parse_cx) {
+                paragraph.push(InlineNode::custom(lead));
+            }
             text = merge_children_with_mark(
                 source,
                 paragraph,

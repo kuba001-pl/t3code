@@ -1458,6 +1458,7 @@ impl ThemeAdd {
             .justify_center()
             .p_4()
             .bg(crate::ui::backdrop(theme))
+            .child(crate::ui::frost())
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
@@ -1536,6 +1537,7 @@ impl Render for ThemeAdd {
             .justify_center()
             .p_4()
             .bg(crate::ui::backdrop(&theme))
+            .child(crate::ui::frost())
             .occlude()
             .track_focus(&self.focus)
             .on_mouse_down(

@@ -725,7 +725,7 @@ impl Render for ChildApprovals {
                 continue;
             };
             let name = shell.title.clone();
-            let notice = session.notice.clone();
+            let notice = session.thread_failure().cloned();
             let approvals: Vec<Approval> = {
                 let thread = session.thread.read(cx);
                 let requests = thread.detail.iter().flat_map(|detail| {

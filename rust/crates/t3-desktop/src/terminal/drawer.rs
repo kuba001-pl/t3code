@@ -1044,12 +1044,12 @@ impl TerminalDrawer {
         self.session.update(cx, |session, cx| {
             session.rpc("terminal.open", input, cx, move |session, result, cx| {
                 if let Err(error) = result {
-                    session.notice = Some(error.into());
+                    session.fail(&thread, error, cx);
                     return;
                 }
-                session.rpc("terminal.write", write, cx, |session, result, _| {
+                session.rpc("terminal.write", write, cx, move |session, result, cx| {
                     if let Err(error) = result {
-                        session.notice = Some(error.into());
+                        session.fail(&thread, error, cx);
                     }
                 });
             });

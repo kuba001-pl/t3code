@@ -12,16 +12,16 @@ use t3_client::store::ShellState;
 use t3_client::t3_protocol::common::ThreadId;
 
 use super::logic::{self, Row, Stop, Timing, Workflow, is_terminal};
-use super::{Card, Intent, OpenSubagent, Subagents, dot_ink};
+use super::{Account, Card, Intent, OpenSubagent, Subagents, dot_ink};
 use crate::i18n::t;
 use crate::prefs::dp;
 use crate::session::Session;
 use crate::theme::Theme;
 use crate::thread_details::rows;
-use crate::ui::{Tipped, driver_icon, icon};
+use crate::ui::{Tipped, icon};
 
 /// `ThreadRelationshipIcon`: a 16px mark with the status on its corner.
-pub fn mark(glyph: AnyElement, status: &str, theme: &Theme) -> Div {
+pub fn mark(glyph: AnyElement, above: bool, status: &str, theme: &Theme) -> Div {
     div()
         .relative()
         .flex()
@@ -32,7 +32,13 @@ pub fn mark(glyph: AnyElement, status: &str, theme: &Theme) -> Div {
             div()
                 .absolute()
                 .right(dp(-4.))
-                .bottom(dp(-4.))
+                .map(|dot| {
+                    if above {
+                        dot.top(dp(-4.))
+                    } else {
+                        dot.bottom(dp(-4.))
+                    }
+                })
                 .size(dp(8.))
                 .rounded_full()
                 .border_2()
@@ -90,7 +96,7 @@ enum Target {
 
 struct Line {
     key: String,
-    driver: Option<String>,
+    account: Account,
     title: String,
     status: &'static str,
     trailing: String,
@@ -139,14 +145,11 @@ impl Subagents {
     }
 
     fn line(&self, line: Line, end: f32, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        let glyph = match &line.driver {
-            Some(driver) => driver_icon(driver, dp(16.), theme),
-            None => icon("bot", dp(16.), theme.muted_foreground).into_any_element(),
-        };
+        let glyph = line.account.mark(dp(16.), theme);
         let key = line.key.clone();
         let row = rows::row(SharedString::from(format!("lineage-{key}")), theme)
             .when(end > 0., |row| row.pr(px(end)))
-            .child(mark(glyph, line.status, theme))
+            .child(mark(glyph, line.account.crowded, line.status, theme))
             .child(title(line.title.clone(), theme))
             .child(trailing(line.trailing, line.status == "failed", theme))
             .on_hover({
@@ -270,7 +273,7 @@ impl Subagents {
         };
         let line = Line {
             key: row.key.clone(),
-            driver: who.driver.clone(),
+            account: who.account.clone(),
             title: who.title.clone(),
             status: row.status,
             trailing: match remote {
@@ -322,7 +325,7 @@ impl Subagents {
         div()
             .child(head)
             .when(open, |item| {
-                item.child(self.phases(row, workflow, who.driver.as_deref(), theme, cx))
+                item.child(self.phases(row, workflow, &who.account, theme, cx))
             })
             .into_any_element()
     }
@@ -331,7 +334,7 @@ impl Subagents {
         &self,
         row: &Row,
         workflow: &Workflow,
-        driver: Option<&str>,
+        account: &Account,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -393,13 +396,13 @@ impl Subagents {
                 let model = member.model.as_deref().unwrap_or_default();
                 let line = Line {
                     key: format!("{}-{}-{index}", row.key, phase.index),
-                    driver: driver.map(str::to_owned),
+                    account: account.clone(),
                     title: member.title.clone(),
                     status: member.status,
                     trailing: elapsed.clone().unwrap_or_default(),
                     card: Card::Agent {
-                        driver: driver.map(str::to_owned),
-                        model: self.provider(&instance, model, cx).1,
+                        account: account.clone(),
+                        model: self.model_name(&instance, model, cx),
                         status: member.status,
                         elapsed,
                         place: Vec::new(),

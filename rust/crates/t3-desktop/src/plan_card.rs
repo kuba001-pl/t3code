@@ -296,8 +296,17 @@ pub fn render(
     } else {
         plan::displayed(plan)
     };
-    let (state, message) =
-        crate::find::message_text(&id, &shown, entry, before, painting, window, cx);
+    let (state, message) = crate::find::message_text(
+        &id,
+        &shown,
+        entry,
+        before,
+        painting,
+        None,
+        |_, _| None,
+        window,
+        cx,
+    );
     let text = Within::new(
         message,
         crate::thread_view::dress(gpui_kit::base::TextView::new(&state), &shown, theme)

@@ -22,7 +22,7 @@ pub enum HttpRequestError {
 
 /// Appends to the base path the same way the socket URL does, so `https://host/base` serves both
 /// `/base/api/...` and `/base/ws`.
-fn endpoint(base: &Url, path: &str) -> Result<Url, url::ParseError> {
+pub(crate) fn endpoint(base: &Url, path: &str) -> Result<Url, url::ParseError> {
     let mut url = base.clone();
     let joined = format!(
         "{}/{}",
@@ -51,6 +51,21 @@ pub fn client() -> reqwest::Client {
             .build()
             .expect("an HTTP client that trusts nobody")
     })
+}
+
+/// [`client`] for requests that must not end up at another host.
+pub(crate) fn direct_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let build = || {
+        let direct = || reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        direct().build().unwrap_or_else(|_| {
+            direct()
+                .tls_certs_only([])
+                .build()
+                .expect("an HTTP client that trusts nobody")
+        })
+    };
+    CLIENT.get_or_init(build).clone()
 }
 
 /// Exchanges a pairing credential (the `token=` fragment of a pairing link) for a bearer token.

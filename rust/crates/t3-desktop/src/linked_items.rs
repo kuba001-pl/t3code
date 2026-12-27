@@ -661,7 +661,7 @@ impl LinkedItems {
                     signals: Vec::new(),
                     status,
                     meta: author
-                        .map(|author| author_label(author, theme))
+                        .map(|author| crate::issues::actor(author, theme).into_any_element())
                         .into_iter()
                         .chain([
                             host_mark(text(link, "tracker"), dp(12.), muted).into_any_element(),

@@ -8,14 +8,13 @@ use gpui_kit::{
 };
 use serde_json::Value;
 use t3_client::t3_protocol::common::ThreadId;
-use t3_client::t3_protocol::config::ServerProvider;
 use t3_client::t3_protocol::thread::TurnItem;
 
 use super::logic::{card_detail, display_title, is_active, is_terminal, normalize, status_label};
-use super::{Intent, avatar, portrait};
+use super::{Account, Intent, avatar, portrait};
 use crate::i18n::t;
 use crate::prefs::dp;
-use crate::session::Session;
+use crate::session::{Machine, Session};
 use crate::theme::{INFO, Theme};
 use crate::time::{now_ms, parse_iso_ms};
 use crate::ui::{icon, middle_truncate};
@@ -27,7 +26,7 @@ pub struct Card {
     title: String,
     /// The linked environment it runs in.
     on: Option<String>,
-    driver: Option<String>,
+    account: Account,
     status: &'static str,
     detail: Option<String>,
     span: (Option<i64>, Option<i64>),
@@ -59,7 +58,7 @@ fn elapsed(ms: i64) -> String {
 
 impl Card {
     /// `agent` is the thread's record of the subagent, which is ahead of the item that shows it.
-    pub fn new(item: &TurnItem, agent: Option<&Value>, providers: &[ServerProvider]) -> Self {
+    pub fn new(item: &TurnItem, agent: Option<&Value>, machine: &Machine) -> Self {
         let own = fields(item);
         let of = |name: &str| {
             let filled = |value: &Value| {
@@ -85,11 +84,8 @@ impl Card {
             progress.or(result)
         };
         let instance = of("providerInstanceId");
-        let driver = providers
-            .iter()
-            .find(|provider| Some(&provider.instance_id) == instance.as_ref())
-            .map(|provider| provider.driver.clone())
-            .or_else(|| of("driver"));
+        let mut account = Account::of(machine, instance.as_deref().unwrap_or_default());
+        account.driver = account.driver.or_else(|| of("driver"));
         let at = |name: &str, own: Option<&String>| {
             let recorded = agent.and_then(|agent| agent[name].as_str());
             parse_iso_ms(recorded.or(own.map(String::as_str))?)
@@ -108,7 +104,7 @@ impl Card {
             id: format!("subagent-{}", base.id).into(),
             title: display_title(base.title.as_deref().unwrap_or(t("Subagent"))),
             on: remote.and_then(|remote| remote["label"].as_str().map(str::to_owned)),
-            driver,
+            account,
             status,
             detail: said.as_deref().and_then(card_detail),
             span: (start, end),
@@ -161,7 +157,7 @@ impl Card {
             .rounded(dp(6.))
             .px_2()
             .py(dp(6.))
-            .child(avatar(self.driver.as_deref(), self.status, theme))
+            .child(avatar(&self.account, self.status, theme))
             .child(
                 div()
                     .flex_1()
@@ -288,7 +284,7 @@ impl Cards {
         let span = (start, ends.and_then(|ends| ends.into_iter().max()));
         let over = |picture: Div, at: usize| picture.when(at > 0, |picture| picture.ml(dp(-6.)));
         let pictures = self.cards.iter().take(SHOWN).enumerate();
-        let pictures = pictures.map(|(at, card)| over(portrait(card.driver.as_deref(), theme), at));
+        let pictures = pictures.map(|(at, card)| over(portrait(&card.account, theme), at));
         let more = (count > SHOWN).then(|| {
             over(
                 div()

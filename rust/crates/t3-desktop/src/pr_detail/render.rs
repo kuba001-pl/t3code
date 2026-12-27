@@ -4,6 +4,7 @@
 
 use std::rc::Rc;
 
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::Textarea;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -21,7 +22,7 @@ use crate::menu;
 use crate::prefs::dp;
 use crate::prefs::{mono_font, ui_font};
 use crate::session::checkout::Why;
-use crate::settings::widgets::{fade, field_bg, shadow_xs};
+use crate::settings::widgets::{fade, field_bg, focus_ring, shadow_xs};
 use crate::theme::{TOPBAR_HEIGHT, Theme, radius};
 use crate::ui::{Tipped, icon, popup, theme};
 
@@ -29,7 +30,7 @@ use crate::ui::{Tipped, icon, popup, theme};
 const CONDENSE_AT: f32 = 108. + 32.;
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Outline,
     Primary,
     Ghost,
@@ -39,7 +40,7 @@ pub(super) enum Kind {
 
 /// `Button size="xs"`: 24px, `px-[7px]` inside a 1px border, 12px medium text, 14px icons
 /// pulled in by `-mx-0.5`.
-pub(super) fn xs_button(
+pub(crate) fn xs_button(
     id: impl Into<ElementId>,
     icon_name: Option<&'static str>,
     label: Option<SharedString>,
@@ -2330,7 +2331,13 @@ impl PrDetail {
     }
 
     /// `PullRequestComposer`: the round button, and its popover over the panel's corner.
-    fn composer(&self, detail: &Value, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn composer(
+        &self,
+        detail: &Value,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let can_comment = detail["viewerPermissions"]["comment"] == true;
         let verdicts: Vec<&'static str> = ["comment", "approve", "request-changes"]
             .into_iter()
@@ -2391,7 +2398,21 @@ impl PrDetail {
         }
         let review = self.composer_mode == ComposerMode::Review;
         let field = if review { &self.review } else { &self.comment };
+        let focused = gpui_kit::Focusable::focus_handle(field.read(cx), cx).is_focused(window);
+        // The review's comments on lines are not written here, so only its words count.
+        let hint = match self.verdict {
+            _ if !review => t("Leave a comment"),
+            "approve" => t("Summarize your review (optional)"),
+            "request-changes" if detail["provider"] == "forgejo" => {
+                t("Summarize your review (required to request changes)")
+            }
+            _ => t("Summarize your review or add line comments"),
+        };
         let empty = field.read(cx).value().trim().is_empty();
+        let voice = self.voice();
+        let (sends, speaks) = (voice.sends(cx), voice.phase(cx).is_busy());
+        let speech = voice.controls(self.sending, theme, cx);
+        let hints = field.read(cx).value().is_empty() && !voice.covers(cx);
         let tabs = (can_comment && !verdicts.is_empty()).then(|| {
             let toggle = |id: &'static str, label: &'static str, mode: ComposerMode| {
                 let active = self.composer_mode == mode;
@@ -2453,13 +2474,19 @@ impl PrDetail {
         let footer = if review {
             let verdict_open = self.menu == Some(Menu::Verdict);
             let (glyph, label) = verdict_presentation(self.verdict);
-            let submittable = self.verdict == "approve" || !empty;
+            let submittable = if speaks {
+                sends
+            } else {
+                self.verdict == "approve" || !empty
+            };
             div()
                 .mt_2()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_end()
                 .gap_2()
+                .children(speech)
                 .when(verdicts.len() > 1, |row| {
                     row.child(
                         div()
@@ -2545,13 +2572,15 @@ impl PrDetail {
                     }),
                 )
         } else {
-            let disabled = empty || sending;
+            let disabled = !sends || sending;
             div()
                 .mt_2()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_end()
                 .gap_2()
+                .children(speech)
                 .children(follow_up.map(|close| {
                     let armed = self.armed == Some("close-with-comment");
                     let label = if close {
@@ -2655,40 +2684,36 @@ impl PrDetail {
                                     .child(icon("x", dp(14.), theme.muted_foreground)),
                             ),
                     )
-                    .child(
-                        div()
+                    .child({
+                        let framed = div()
                             .rounded(radius())
                             .border_1()
-                            .border_color(theme.ring)
+                            .border_color(theme.input)
                             .bg(field_bg(theme))
+                            .shadow(shadow_xs(theme))
                             .text_sm()
                             .line_height(dp(20.))
                             .relative()
-                            .when(field.read(cx).value().is_empty(), |parent| {
-                                parent.child(crate::ui::textarea_hint(
-                                    if *field == self.comment {
-                                        t("Leave a comment")
-                                    } else {
-                                        "Leave a review summary"
-                                    },
-                                    10.,
-                                    4.,
-                                    theme,
-                                ))
+                            .when(focused, |field| focus_ring(field, theme))
+                            .when(hints, |parent| {
+                                parent.child(crate::ui::textarea_hint(hint, 11., 5., theme))
                             })
-                            // The field pads its own text; this sets it to the web's 10px by 4px.
-                            .child(crate::ui::resizable("pr-comment-resize", (66., 254.), {
+                            // With the field's own 8 by 2px, the web's 11 by 5px.
+                            .child(crate::ui::resizable("pr-comment-resize", (70., 254.), {
                                 let field = field.clone();
                                 move |height| {
                                     Textarea::new(&field)
                                         .appearance(false)
-                                        .px(dp(10.))
-                                        .py(dp(4.))
+                                        .small()
+                                        .px(dp(3.))
+                                        .py(dp(3.))
                                         .when_some(height, Textarea::h)
                                         .into_any_element()
                                 }
-                            })),
-                    )
+                            }));
+                        let framed = voice.cover(framed, 11., theme, cx);
+                        voice.answers_shortcut(framed, self.sending)
+                    })
                     .child(footer),
             );
         div()
@@ -2739,6 +2764,7 @@ impl Render for PrDetail {
         let theme = theme(cx).clone();
         let now = crate::time::now();
         self.update_condensed();
+        self.follow_dictation(cx);
         let detail = self.detail.clone();
         let header = div()
             .flex()
@@ -2811,7 +2837,7 @@ impl Render for PrDetail {
         };
         let composer = detail
             .as_ref()
-            .map(|detail| self.composer(detail, &theme, cx));
+            .map(|detail| self.composer(detail, &theme, window, cx));
         div()
             .relative()
             .flex()

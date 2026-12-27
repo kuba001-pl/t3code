@@ -751,6 +751,9 @@ fn paint_line(
                             layout.font_size,
                         )?;
                     } else {
+                        let color = window
+                            .selected_text_color(glyph_origin, line_height)
+                            .unwrap_or(color);
                         window.paint_glyph(
                             glyph_origin + baseline_offset + vertical_offset,
                             run.font_id,

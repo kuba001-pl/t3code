@@ -1108,6 +1108,7 @@ pub fn dialog(preview: &Entity<FilePreview>, window: &Window, theme: &Theme) -> 
         .justify_center()
         .p_4()
         .bg(crate::ui::backdrop(theme))
+        .child(crate::ui::frost())
         .occlude()
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             let _ = close.update(cx, |_, cx| cx.emit(PreviewEvent::Close));

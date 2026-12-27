@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use regex::Regex;
 
-use super::lists;
+use super::lists::{self, Place};
 use crate::prefs::dp;
 use crate::theme::Theme;
 use crate::ui::icon;
@@ -29,11 +29,13 @@ struct Marks {
 type Piece = (Range<usize>, Option<Marks>);
 
 /// A mark drawn as something else.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Sign {
     Nothing,
-    Bullet(usize),
-    Task(bool),
+    Bullet(Place),
+    /// The number of an item, against the end of its gutter.
+    Number(Place),
+    Task(bool, Place),
     Quote,
     /// Code between single backticks, on its own background.
     Code,
@@ -48,7 +50,12 @@ pub(super) struct Rich {
     /// In the code font.
     pub code: Vec<Range<usize>>,
     pub signs: Vec<(Range<usize>, Sign)>,
+    /// The lines a list begins or ends above of.
+    pub gaps: Vec<usize>,
 }
+
+/// The margin of a list in the prompt (`0.65rem`).
+pub(super) const LIST_GAP: f32 = 10.4;
 
 const PREFIX: &str = "markdown:";
 
@@ -56,8 +63,12 @@ impl Sign {
     pub fn token(self, source: &str) -> InlineToken {
         let id = match self {
             Self::Nothing => "nothing".to_owned(),
-            Self::Bullet(depth) => format!("bullet:{depth}"),
-            Self::Task(done) => format!("task:{done}"),
+            Self::Bullet(place) => format!("bullet:{}", written(place)),
+            Self::Number(place) => format!("number:{}", written(place)),
+            Self::Task(done, place) => {
+                let kind = if done { "done" } else { "open" };
+                format!("{kind}:{}", written(place))
+            }
             Self::Quote => "quote".to_owned(),
             Self::Code => "code".to_owned(),
         };
@@ -67,8 +78,9 @@ impl Sign {
     pub fn of(token: &InlineToken) -> Option<Self> {
         let id = token.id().strip_prefix(PREFIX)?;
         Some(match id.split_once(':') {
-            Some(("bullet", depth)) => Self::Bullet(depth.parse().ok()?),
-            Some(("task", done)) => Self::Task(done == "true"),
+            Some(("bullet", place)) => Self::Bullet(place_of(place)?),
+            Some(("number", place)) => Self::Number(place_of(place)?),
+            Some((kind @ ("done" | "open"), place)) => Self::Task(kind == "done", place_of(place)?),
             _ if id == "quote" => Self::Quote,
             _ if id == "code" => Self::Code,
             _ => Self::Nothing,
@@ -78,10 +90,10 @@ impl Sign {
     pub fn render(self, source: &str, theme: &Theme) -> AnyElement {
         match self {
             Self::Nothing => div().into_any_element(),
-            // `ul`: a gutter of 1.25rem with the marker outside the text.
-            Self::Bullet(depth) => {
+            // The marker stands outside the text, in the gutter.
+            Self::Bullet(place) => {
                 let dot = div().size(dp(5.));
-                let dot = match depth {
+                let dot = match place.depth {
                     0 => dot.rounded_full().bg(theme.foreground),
                     1 => dot.rounded_full().border_1().border_color(theme.foreground),
                     _ => dot.bg(theme.foreground),
@@ -90,12 +102,20 @@ impl Sign {
                     .flex()
                     .items_center()
                     .h_full()
-                    .w(dp(20.))
-                    .pl(dp(7.))
+                    .w(dp(place.left + place.gutter))
+                    .pl(dp(place.left + 7.))
                     .child(dot)
                     .into_any_element()
             }
-            Self::Task(done) => {
+            Self::Number(place) => div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .h_full()
+                .w(dp(place.left + place.gutter))
+                .child(format!("{}\u{a0}", source.trim()))
+                .into_any_element(),
+            Self::Task(done, place) => {
                 let mark = div()
                     .flex()
                     .items_center()
@@ -112,7 +132,8 @@ impl Sign {
                     .flex()
                     .items_center()
                     .h_full()
-                    .w(dp(23.2))
+                    .w(dp(place.left + 23.2))
+                    .pl(dp(place.left))
                     .child(mark)
                     .into_any_element()
             }
@@ -149,6 +170,19 @@ impl Sign {
                 .into_any_element(),
         }
     }
+}
+
+fn written(place: Place) -> String {
+    format!("{}:{}:{}", place.depth, place.left, place.gutter)
+}
+
+fn place_of(written: &str) -> Option<Place> {
+    let mut parts = written.split(':');
+    Some(Place {
+        depth: parts.next()?.parse().ok()?,
+        left: parts.next()?.parse().ok()?,
+        gutter: parts.next()?.parse().ok()?,
+    })
 }
 
 static TAG: LazyLock<Option<Regex>> = LazyLock::new(|| {
@@ -395,12 +429,20 @@ pub(super) fn format(
         background_color: Some(theme.muted_foreground.opacity(0.12)),
         ..HighlightStyle::default()
     };
+    let places = lists::places(text);
+    // The list of the line above. A blank line is a paragraph of its own, as on the web.
+    let mut above: Option<Option<usize>> = None;
     // The length of the fence that closes the block.
     let mut fence: Option<(char, usize)> = None;
     let mut start = 0;
-    for content in text.split('\n') {
+    for (row, content) in text.split('\n').enumerate() {
         let line = start..start + content.len();
         start = line.end + 1;
+        let list = places.get(&line.start).map(|(_, list)| *list);
+        if above.is_some_and(|above| above != list) {
+            rich.gaps.push(row);
+        }
+        above = Some(list);
         let trimmed = content.trim_start_matches(' ');
         let ticks = |sign: char| trimmed.len() - trimmed.trim_start_matches(sign).len();
         if let Some((sign, length)) = fence {
@@ -446,17 +488,19 @@ pub(super) fn format(
         } else if let Some(rest) = content.strip_prefix("> ") {
             body = line.end - rest.len();
             sign(line.start..body, Sign::Quote);
-        } else if let Some(item) = lists::marker(content) {
-            let indent = content.len() - content.trim_start().len();
-            let marker = line.start + indent;
+        } else if let Some((item, place)) =
+            lists::marker(content).zip(places.get(&line.start).map(|(place, _)| *place))
+        {
+            let trimmed = content.trim_start();
             body = line.start + item.end;
-            let numbered = content[indent..].starts_with(|c: char| c.is_ascii_digit());
-            if item.task && !numbered {
-                let done = !content[indent..].contains("[ ]");
-                sign(marker..body, Sign::Task(done));
-            } else if !numbered && content[indent + 1..].starts_with(' ') {
-                sign(marker..body, Sign::Bullet(indent / 2));
-            }
+            let kind = if trimmed.starts_with(|c: char| c.is_ascii_digit()) {
+                Sign::Number(place)
+            } else if item.task {
+                Sign::Task(!content[..item.end].contains("[ ]"), place)
+            } else {
+                Sign::Bullet(place)
+            };
+            sign(line.start..body, kind);
         }
         let pieces = inline(text, body..line.end, chips);
         let styled = |piece: &Piece| piece.1 != Some(Marks::default());
@@ -556,6 +600,14 @@ mod tests {
     }
 
     #[test]
+    fn lists_keep_room_around_them() {
+        let theme = Theme::dark();
+        let text = "intro\n- a\n- b\n  - c\n- d\n1. e\n2. f\n\nend\nmore\n\n- g";
+        let rich = format(text, &(0..0), &[], &theme);
+        assert_eq!(rich.gaps, [1, 3, 4, 5, 7, 11]);
+    }
+
+    #[test]
     fn inline_marks_read_as_on_the_web() {
         for (text, expected) in [
             ("a **b** c", "a B(b) c"),
@@ -578,7 +630,14 @@ mod tests {
         let signs = |text: &str, caret: usize| format(text, &(caret..caret), &[], &theme).signs;
         assert_eq!(signs("a **b** c", 0).len(), 2);
         assert!(signs("a **b** c", 7).is_empty());
-        assert_eq!(signs("- [x] a", 7), [(0..6, Sign::Task(true))]);
+        let edge = Place {
+            depth: 0,
+            left: 0.,
+            gutter: 0.,
+        };
+        assert_eq!(signs("- [x] a", 7), [(0..6, Sign::Task(true, edge))]);
+        let kept = Sign::of(&Sign::Task(true, edge).token("- [x] "));
+        assert_eq!(kept, Some(Sign::Task(true, edge)));
         assert_eq!(signs("a `b` c", 0), [(2..5, Sign::Code)]);
         assert!(signs("a `b` c", 3).is_empty());
         assert_eq!(

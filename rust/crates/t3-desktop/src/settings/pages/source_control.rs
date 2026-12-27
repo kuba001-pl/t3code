@@ -714,7 +714,7 @@ fn saved(
 }
 
 /// A switch for a model of its own, with the picker beside it while it is on.
-fn own_model(
+pub(super) fn own_model(
     view: &SettingsView,
     id: &'static str,
     key: &'static str,
@@ -723,6 +723,7 @@ fn own_model(
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
     let guide = key == "reviewGuideModelSelection";
+    let cleanup = key == "speechPostProcessingModelSelection";
     let on = !view.value(key, cx).is_null();
     let start = {
         let text = view.value("textGenerationModelSelection", cx);
@@ -736,7 +737,7 @@ fn own_model(
         super::threads::usable_model(session, held, !guide)
     };
     let usable = !start.is_null();
-    let picker = (on && usable).then(|| view.model_picker(id, key, false, theme, cx));
+    let picker = (on && usable).then(|| view.model_control(id, key, false, theme, cx));
     let toggle = widgets::switch(
         SharedString::from(format!("{id}-switch")),
         on,
@@ -752,7 +753,7 @@ fn own_model(
     Row::new(title(id))
         .description(description)
         .reset(match view.reset_for(id, key, theme, cx) {
-            saved if view.in_project() => saved,
+            saved if cleanup || view.in_project() => saved,
             saved => crate::settings::lock::only_locked(saved.locked),
         })
         .control(

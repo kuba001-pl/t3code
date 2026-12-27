@@ -1581,7 +1581,7 @@ fn combo_popup(
 }
 
 /// `ToggleGroup` (segmented): the schedule types.
-fn segmented(
+pub(super) fn segmented(
     options: Vec<(&'static str, &'static str, bool)>,
     current: &str,
     theme: &Theme,
@@ -2425,6 +2425,7 @@ fn model_picker(
             .and_then(|shell| serde_json::to_value(&shell.model_selection).ok())
             .unwrap_or(Value::Null)
     };
+    let active = shown.clone();
     let entries = model_entries(view, cx);
     let current = entries.iter().position(|entry| {
         entry.selection["instanceId"] == shown["instanceId"]
@@ -2463,7 +2464,7 @@ fn model_picker(
                     dp(16.),
                     theme,
                 );
-                let selection = entry.selection.clone();
+                let (shown, selection) = (shown.clone(), entry.selection.clone());
                 widgets::menu_item(
                     SharedString::from(format!("sched-model-{index}")),
                     Some(mark),
@@ -2475,7 +2476,8 @@ fn model_picker(
                 .when(selected, |row| row.bg(theme.accent))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.open_menu = None;
-                    put(this, MODEL, selection.clone());
+                    let picked = super::model_options::pick(&shown, selection.clone());
+                    put(this, MODEL, picked);
                     cx.notify();
                 }))
                 .into_any_element()
@@ -2494,6 +2496,15 @@ fn model_picker(
         )
         .with_priority(2)
     });
+    // A run that goes on in a thread has the options of that thread.
+    let options = (thread.is_empty() && !disabled)
+        .then(|| {
+            view.model_options("sched-model", &active, theme, cx, |this, selection, cx| {
+                put(this, MODEL, selection);
+                cx.notify();
+            })
+        })
+        .flatten();
     field(
         t("Model"),
         None,
@@ -2502,7 +2513,8 @@ fn model_picker(
             .flex_wrap()
             .items_center()
             .gap(dp(6.))
-            .child(div().relative().child(trigger).children(popup)),
+            .child(div().relative().child(trigger).children(popup))
+            .children(options),
         theme,
     )
 }

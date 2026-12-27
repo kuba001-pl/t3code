@@ -83,8 +83,8 @@ use self::a11y::A11y;
 #[cfg(not(target_family = "wasm"))]
 use self::a11y::ROOT_NODE_ID;
 use crate::util::{
-    atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
-    round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
+    atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_up,
+    round_half_up_f64, round_stroke_to_device_pixel, round_to_device_pixel,
 };
 pub use prompts::*;
 
@@ -1475,6 +1475,7 @@ pub struct Window {
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
+    selected_text: Option<(Vec<Bounds<Pixels>>, Hsla)>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
@@ -2681,6 +2682,7 @@ impl Window {
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
+            selected_text: None,
             element_opacity: 1.0,
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -3843,7 +3845,7 @@ impl Window {
     #[inline]
     pub fn pixel_snap_f64(&self, value: f64) -> f64 {
         let scale_factor = f64::from(self.scale_factor());
-        round_half_toward_zero_f64(value * scale_factor) / scale_factor
+        round_half_up_f64(value * scale_factor) / scale_factor
     }
 
     /// Snaps a bounds' origin and size to the nearest device pixel.
@@ -4893,6 +4895,39 @@ impl Window {
         id
     }
 
+    /// Runs `paint` with the glyphs inside `areas` in `color`, as a browser paints selected
+    /// text. The areas are in window coordinates.
+    pub fn with_selected_text<R>(
+        &mut self,
+        areas: Vec<Bounds<Pixels>>,
+        color: Hsla,
+        paint: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let selected = (!areas.is_empty()).then_some((areas, color));
+        let outer = std::mem::replace(&mut self.selected_text, selected);
+        let result = paint(self);
+        self.selected_text = outer;
+        result
+    }
+
+    /// The colour of a glyph that starts at `origin` in a row this high, when it is selected.
+    pub(crate) fn selected_text_color(
+        &self,
+        origin: Point<Pixels>,
+        height: Pixels,
+    ) -> Option<Hsla> {
+        let (areas, color) = self.selected_text.as_ref()?;
+        // Areas start at the edge of a glyph and of a row, give or take rounding, and end where
+        // the view is clipped.
+        let slack = px(0.25);
+        let x = origin.x + slack;
+        let (top, bottom) = (origin.y + slack, origin.y + height - slack);
+        let covers = |area: &Bounds<Pixels>| {
+            area.left() <= x && x < area.right() && area.top() < bottom && area.bottom() > top
+        };
+        areas.iter().any(covers).then_some(*color)
+    }
+
     /// Invoke the given function with the given content mask after intersecting it
     /// with the current mask. This method should only be called during element drawing.
     // This function is called in a highly recursive manner in editor
@@ -5323,6 +5358,33 @@ impl Window {
         }
     }
 
+    /// Blur all that is painted so far, over the whole window, as CSS's
+    /// `backdrop-filter: blur()` does behind a full-size element.
+    ///
+    /// Only the wgpu renderer blurs; the others draw nothing for it.
+    pub fn paint_backdrop_blur(&mut self, deviation: Pixels) {
+        self.invalidator.debug_assert_paint();
+        // An element that fades in blurs less at first.
+        let deviation = deviation * self.element_opacity();
+        if deviation <= Pixels::ZERO {
+            return;
+        }
+        let bounds = self.cover_bounds(Bounds::new(Point::default(), self.viewport_size));
+        self.next_frame.scene.insert_primitive(Shadow {
+            order: 0,
+            // A shadow with a negative blur stands for it in the scene.
+            blur_radius: -deviation.scale(self.scale_factor()),
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
+            color: crate::transparent_black(),
+            shape_bounds: bounds,
+            shape_corner_radii: Corners::default(),
+            inset: false.into(),
+            pad: 0,
+        });
+    }
+
     /// Paint the inset shadows from `shadows` into the scene at the current z-index. Should
     /// be called after the element's background so the shadow layers on top of the fill.
     /// Drop shadows are skipped; paint those with [`Self::paint_drop_shadows`] before the background.
@@ -5613,9 +5675,9 @@ impl Window {
         let glyph_origin = origin.scale(scale_factor);
 
         let quantized_origin = Point::new(
-            round_half_toward_zero(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
+            round_half_up(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
                 / SUBPIXEL_VARIANTS_X as f32,
-            round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
+            round_half_up(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
                 / SUBPIXEL_VARIANTS_Y as f32,
         );
         let subpixel_variant = Point::new(
@@ -5716,7 +5778,7 @@ impl Window {
 
         let scale_factor = self.scale_factor();
         let glyph_origin = origin.scale(scale_factor);
-        let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
+        let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_up(c.0)));
         let params = RenderGlyphParams {
             font_id,
             glyph_id,
@@ -5823,7 +5885,7 @@ impl Window {
                 .map(|value| ScaledPixels(value.0 as f32 / SMOOTH_SVG_SCALE_FACTOR)),
         };
         let final_bounds = svg_bounds
-            .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
+            .map_origin(|value| ScaledPixels(round_half_up(value.0)))
             .map_size(|size| size.ceil());
 
         let sprite = MonochromeSprite {

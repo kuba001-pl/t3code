@@ -474,6 +474,8 @@ pub struct InputBaseState<M: InputModeKind> {
     /// often they were set. See [`Self::set_font_families`].
     pub(super) font_families: Vec<(Range<usize>, SharedString)>,
     pub(super) font_families_revision: u64,
+    /// Room above some buffer lines, by line. See [`Self::set_line_gaps`].
+    line_gaps: Vec<(usize, Pixels)>,
     pub(super) token_presentation: super::InlineTokenPresentation,
     pub(super) token_layout_cache: Option<Box<super::token_presentation::TokenLayoutCache>>,
     /// Real per-frame bounds of the placed token elements, keyed by token
@@ -1074,6 +1076,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             font_spans_key: None,
             font_families: Vec::new(),
             font_families_revision: 0,
+            line_gaps: Vec::new(),
             token_presentation: Default::default(),
             token_bounds: Default::default(),
             hovered_token: None,
@@ -1810,6 +1813,36 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.font_families = families;
             self.font_families_revision = self.font_families_revision.wrapping_add(1);
             cx.notify();
+        }
+    }
+
+    /// Keeps room above some lines, given by line in ascending order: the margins of blocks,
+    /// such as lists. Unlike spacer rows, the room need not be whole rows high.
+    pub fn set_line_gaps(&mut self, gaps: Vec<(usize, Pixels)>, cx: &mut Context<Self>) {
+        if self.line_gaps != gaps {
+            self.line_gaps = gaps;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn line_gap(&self, line: usize) -> Pixels {
+        let at = self.line_gaps.binary_search_by_key(&line, |(line, _)| *line);
+        at.map_or(px(0.), |at| self.line_gaps[at].1)
+    }
+
+    /// The room above `line` and every line before it.
+    pub(super) fn gaps_through(&self, line: usize) -> Pixels {
+        let through = self.line_gaps.partition_point(|(at, _)| *at <= line);
+        self.line_gaps[..through]
+            .iter()
+            .fold(px(0.), |sum, (_, gap)| sum + *gap)
+    }
+
+    /// All the room, as far as the text has the lines for it.
+    pub(super) fn total_gaps(&self) -> Pixels {
+        match self.text.lines_len() {
+            0 => px(0.),
+            lines => self.gaps_through(lines - 1),
         }
     }
 
@@ -3382,7 +3415,8 @@ impl<M: InputModeKind> InputBaseState<M> {
             .display_map
             .offset_to_display_row(offset, self.line_end_affinity_at(offset));
         let line_height_f64 = f64::from(f32::from(line_height));
-        let row_offset_y_f64 = line_height_f64 * (display_row as f64);
+        let row_offset_y_f64 =
+            line_height_f64 * (display_row as f64) + f64::from(f32::from(self.gaps_through(row)));
 
         // For Right alignment use 0 margin: the cursor indicator is clamped inside bounds
         // in layout_cursors, so shifting the text here would cause a first-click visual jump.

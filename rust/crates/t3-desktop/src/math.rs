@@ -61,7 +61,7 @@ pub fn extend(extensions: MarkdownExtensions) -> MarkdownExtensions {
                     .text(text),
             )
         })
-        .block_renderer(BLOCK, |node, window, _| {
+        .block_renderer(BLOCK, |node, window, cx| {
             let style = window.text_style();
             let size = style.font_size.to_pixels(window.rem_size());
             let ink = style.color;
@@ -69,7 +69,9 @@ pub fn extend(extensions: MarkdownExtensions) -> MarkdownExtensions {
                 .data::<Formula>()
                 .and_then(|formula| draw(formula, size, ink))
             {
-                Some((formula, _)) => scrolled(formula),
+                Some((formula, _)) => {
+                    scrolled(tinted(formula, crate::find::tint(node.source_range(), cx)))
+                }
                 None => div().child(node.as_text().to_owned()).into_any_element(),
             }
         })
@@ -119,11 +121,20 @@ impl MarkdownPlugin for Formulas {
         node: &MarkdownNode,
         context: &InlineRenderContext,
         _: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> Option<InlineElement> {
         let ink = context.text_style().color;
         let (formula, baseline) = draw(node.data()?, context.font_size(), ink)?;
+        let formula = tinted(formula, crate::find::tint(node.source_range(), cx));
         Some(InlineElement::new(formula).with_baseline(baseline))
+    }
+}
+
+/// Read aloud tints a formula whole.
+fn tinted(formula: AnyElement, tint: Option<Hsla>) -> AnyElement {
+    match tint {
+        Some(tint) => div().bg(tint).child(formula).into_any_element(),
+        None => formula,
     }
 }
 

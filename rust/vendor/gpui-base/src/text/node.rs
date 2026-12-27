@@ -63,6 +63,19 @@ fn check_svg(color: &str) -> Arc<Image> {
     Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()))
 }
 
+/// How far above its own place a list's number stands to share the baseline of the item's text,
+/// which [`super::inline_flow`] sets as a browser does.
+fn number_lift(body: Pixels, line: Pixels, window: &Window) -> Pixels {
+    let (ascent, descent) = (body * 0.96875, body * 0.2412);
+    let whole = |length: Pixels| window.pixel_snap(length);
+    if (whole(line) - line).abs() <= px(0.01) {
+        return px(0.);
+    }
+    let drawn = (line - ascent - descent) / 2. + ascent;
+    let above = (line - whole(ascent) - whole(descent)) / 2.;
+    drawn - above.floor() - whole(ascent)
+}
+
 /// A bullet as Chromium draws it: an ellipse or square sized by the font, a fixed way before
 /// the text. `body` is the font size and `line` the line height.
 fn bullet(depth: usize, color: Hsla, body: Pixels, line: Pixels) -> Div {
@@ -70,11 +83,11 @@ fn bullet(depth: usize, color: Hsla, body: Pixels, line: Pixels) -> Div {
     let across = (ascent * 2. / 3.).floor();
     let size = ((across + px(1.)) / 2.).floor();
     let above = ((ascent - across) * 1.5).floor();
-    let text = (line - ascent - (body * 0.2412).round()) / 2.;
+    let text = ((line - ascent - (body * 0.2412).round()) / 2.).floor();
     let mark = div()
         .absolute()
-        .right(across + px(8.) - size)
-        .top((text + above).round() + px(1.))
+        .right(across + px(7.) - size)
+        .top(text + above)
         .size(size);
     match depth {
         0 | 1 => mark.rounded_full().bg(color),
@@ -444,7 +457,7 @@ impl Element for CustomBlockElement {
         self.content.paint(window, cx);
         if selection == Some(BlockSelection::Full) {
             let color = view.as_ref().unwrap().read(cx).text_view_style.selection();
-            window.paint_quad(gpui::fill(bounds, color));
+            window.paint_quad(gpui::fill(bounds, crate::selection_veil(color)));
         }
     }
 }
@@ -1928,7 +1941,7 @@ impl Paragraph {
                     let link = node_cx.link(&link_mark, cx);
                     if link.is_some() {
                         highlight.style.color = Some(node_cx.style.link());
-                        highlight.style.underline = Some(link_underline(&node_cx.style));
+                        highlight.style.underline = link_underline(&node_cx.style);
                     }
                     links.push((inner_range.clone(), link_mark));
                     replaced.push(link);
@@ -3336,7 +3349,7 @@ impl Paragraph {
                         && let Some(link) = node_cx.link(link_mark, cx)
                     {
                         highlight.style.color = Some(node_cx.style.link());
-                        highlight.style.underline = Some(link_underline(&node_cx.style));
+                        highlight.style.underline = link_underline(&node_cx.style);
                         links.push((inner_range.clone(), link));
                     }
 
@@ -3488,7 +3501,7 @@ impl Paragraph {
                     if let Some(link) = mark.link.as_ref().and_then(|link| node_cx.link(link, cx)) {
                         object_link = Some(link);
                         object_style.color = Some(node_cx.style.link());
-                        object_style.underline = Some(link_underline(&node_cx.style));
+                        object_style.underline = link_underline(&node_cx.style);
                     }
                 }
                 let rendered_node = node.clone();
@@ -3609,7 +3622,7 @@ impl Paragraph {
                     let link = node_cx.link(link_mark, cx);
                     if let Some(link) = &link {
                         highlight.style.color = Some(node_cx.style.link());
-                        highlight.style.underline = Some(link_underline(&node_cx.style));
+                        highlight.style.underline = link_underline(&node_cx.style);
                         links.push((inner_range.clone(), link.clone()));
                     }
                     written.push((link_mark.clone(), link));
@@ -3648,12 +3661,12 @@ fn block_element_id(kind: &'static str, span: Option<Span>, ix: usize) -> Elemen
 
 /// A link's underline: a hairline in a translucent link color, so a run of
 /// links reads as text first and as links second.
-fn link_underline(style: &TextViewStyle) -> gpui::UnderlineStyle {
-    gpui::UnderlineStyle {
+fn link_underline(style: &TextViewStyle) -> Option<gpui::UnderlineStyle> {
+    (!style.dotted_links()).then(|| gpui::UnderlineStyle {
         thickness: px(1.),
         color: Some(style.link().opacity(0.4)),
         ..Default::default()
-    }
+    })
 }
 
 /// The font size the blocks inherit, which heading sizes and the spacing of
@@ -4111,6 +4124,7 @@ impl BlockNode {
         line_height: Pixels,
         indent: Pixels,
         body: Pixels,
+        window: &Window,
     ) -> Div {
         h_flex()
             .w_full()
@@ -4137,6 +4151,7 @@ impl BlockNode {
                         div()
                             .absolute()
                             .right(px(0.))
+                            .top(-number_lift(body, line_height, window))
                             .pr((body * 0.28).round())
                             .whitespace_nowrap()
                             .text_color(color)
@@ -4295,9 +4310,10 @@ impl BlockNode {
                                         *checked,
                                         task_toggle.clone(),
                                         &node_cx.style,
-                                        window.line_height(),
+                                        super::inline_flow::exact_line_height(window),
                                         indent,
                                         body,
+                                        window,
                                     ));
                                 }
                                 BlockNode::List { .. } => {
@@ -4342,9 +4358,10 @@ impl BlockNode {
                                             *checked,
                                             task_toggle.clone(),
                                             &node_cx.style,
-                                            window.line_height(),
+                                            super::inline_flow::exact_line_height(window),
                                             indent,
                                             body,
+                                            window,
                                         ));
                                     } else {
                                         // Indent continuation blocks to align with a

@@ -226,6 +226,7 @@ impl Frame {
             .justify_center()
             .p_4()
             .bg(crate::ui::backdrop(theme))
+            .child(crate::ui::frost())
             .occlude()
             .when(!self.keep_open, |root| {
                 root.on_mouse_down(gpui_kit::MouseButton::Left, move |_, window, cx| {
@@ -503,6 +504,7 @@ pub fn render(
         .justify_center()
         .p_4()
         .bg(backdrop)
+        .child(crate::ui::frost())
         .occlude()
         .on_mouse_down(gpui_kit::MouseButton::Left, move |_, window, cx| {
             cancel_backdrop(window, cx);

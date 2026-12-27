@@ -325,6 +325,28 @@ pub(super) fn text_runs(
     runs
 }
 
+/// The web app's line under a hovered link: `radial-gradient(circle, currentcolor 0.75px,
+/// transparent 1px)` in tiles of 4 by 2 pixels along the bottom of the text's box.
+fn paint_dots(layout: &TextLayout, range: Range<usize>, color: Hsla, window: &mut Window) {
+    const STEP: Pixels = px(4.);
+    const DOT: Pixels = px(1.75);
+    let Some(line) = layout.line_layouts().into_iter().next() else {
+        return;
+    };
+    let below = (layout.line_height() - line.ascent() - line.descent()) / 2.;
+    let align = window.text_style().text_align;
+    let clip = window.content_mask().bounds;
+    selection_paint::visit(layout, align, range, clip, &mut None, |row| {
+        let y = row.bottom() - below - px(1.) - DOT / 2.;
+        let mut x = row.left() + STEP / 2. - DOT / 2.;
+        while x + DOT <= row.right() {
+            let dot = Bounds::new(point(x, y), size(DOT, DOT));
+            window.paint_quad(gpui::fill(dot, color).corner_radii(DOT / 2.));
+            x += STEP;
+        }
+    });
+}
+
 /// `highlights` with the link at `range` recolored to `color`, keeping each
 /// part's own alpha so a streamed fade still fades the hovered link.
 fn hovered_link_highlights(
@@ -814,6 +836,9 @@ impl InlineSelectionProjection {
     }
 }
 
+/// How thick the line under an underlined range is.
+const UNDERLINE: Pixels = px(2.);
+
 impl Inline {
     /// Editor seam (design D3): report this leaf's layout and take the
     /// editor's backgrounds. Inert unless the state carries an editor key
@@ -838,6 +863,7 @@ impl Inline {
                                 let paint = RangePaint {
                                     background: color,
                                     ink: None,
+                                    underline: false,
                                 };
                                 (lo - start..hi - start, paint)
                             })
@@ -854,6 +880,7 @@ impl Inline {
                 let paint = RangePaint {
                     background: color,
                     ink: None,
+                    underline: false,
                 };
                 (range, paint)
             }));
@@ -1304,7 +1331,7 @@ impl Inline {
         ))
     }
 
-    /// Paint each range highlight behind the text of its range.
+    /// Paint each range highlight behind or under the text of its range.
     fn paint_range_highlights(&self, text_layout: &TextLayout, window: &mut Window) {
         let glyphs = glyph_boxes(
             text_layout,
@@ -1313,12 +1340,23 @@ impl Inline {
         );
         let origin = text_layout.bounds().origin;
         let line_height = text_layout.line_height();
+        let style = self.text_style.clone();
+        let style = style.unwrap_or_else(|| window.text_style());
+        let font_size = style.font_size.to_pixels(window.rem_size());
         for (range, paint) in &self.range_backgrounds {
             for (row, left, right) in range_boxes(&glyphs, range.clone()) {
+                let row_top = origin.y + line_height * row as f32;
+                let (top, bottom) = if paint.underline {
+                    // Just under the baseline of text in the middle of its row.
+                    let top = row_top + line_height / 2. + font_size * 0.42;
+                    (top, top + UNDERLINE)
+                } else {
+                    (row_top, row_top + line_height)
+                };
                 window.paint_quad(gpui::fill(
                     Bounds::from_corners(
-                        point(origin.x + left, origin.y + line_height * row as f32),
-                        point(origin.x + right, origin.y + line_height * (row + 1) as f32),
+                        point(origin.x + left, top),
+                        point(origin.x + right, bottom),
                     ),
                     paint.background,
                 ));
@@ -1515,12 +1553,14 @@ impl Element for Inline {
         // The hovered link's color is laid out, so a change shows next frame.
         // Mouse moves record it as they happen; this catches the link under a
         // pointer that did not move, such as after a scroll.
+        let mut dotted_links = false;
         let link_hover = if self.links.is_empty() {
             None
         } else {
             GlobalState::global(cx).text_view_state().and_then(|view| {
                 let style = &view.read(cx).text_view_style;
-                (style.link_hover() != style.link()).then(|| style.link_hover())
+                dotted_links = style.dotted_links();
+                (dotted_links || style.link_hover() != style.link()).then(|| style.link_hover())
             })
         };
         // `state` is already locked for this paint; locking `self.state`
@@ -1557,6 +1597,8 @@ impl Element for Inline {
             }
         }
 
+        let mut selected = Vec::new();
+        let mut selected_ink = None;
         if let Some(selection) = state.selection {
             let color = GlobalState::global(cx)
                 .text_view_state()
@@ -1568,8 +1610,12 @@ impl Element for Inline {
                 selection.start.min(selection.end)..selection.start.max(selection.end),
                 window.content_mask().bounds,
                 &mut state.selection_rows,
-                |rect| window.paint_quad(gpui::fill(rect, color)),
+                |rect| {
+                    window.paint_quad(gpui::fill(rect, color));
+                    selected.push(rect);
+                },
             );
+            selected_ink = crate::selected_text_color(color);
             if let Some((start, end)) = Self::selection_edges(&selection, &text_layout)
                 && let Some(text_view_state) = GlobalState::global(cx).text_view_state()
             {
@@ -1582,7 +1628,15 @@ impl Element for Inline {
             state.selection_rows = None;
         }
 
-        _ = text_layout.paint_foreground(window, cx);
+        _ = match selected_ink {
+            Some(ink) => window.with_selected_text(selected, ink, |window| {
+                text_layout.paint_foreground(window, cx)
+            }),
+            None => text_layout.paint_foreground(window, cx),
+        };
+        if let Some((range, color)) = hovered_link.clone().zip(link_hover).filter(|_| dotted_links) {
+            paint_dots(&text_layout, range, color, window);
+        }
 
         // A view that is not selectable records its text only for hit
         // testing, and none of the selection geometry around it.

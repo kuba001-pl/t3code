@@ -691,6 +691,9 @@ fn run(
         }
         "palette" => workspace.toggle_palette(window, cx),
         "welcome" => {
+            workspace
+                .welcome
+                .update(cx, crate::welcome::WelcomeView::open);
             workspace.welcome_open = true;
             cx.notify();
         }

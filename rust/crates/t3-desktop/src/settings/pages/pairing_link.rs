@@ -165,6 +165,24 @@ pub fn checkbox(checked: bool, disabled: bool, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
+/// `Checkbox indeterminate`: the empty box with a dash in the text's colour.
+pub fn mixed_checkbox(disabled: bool, theme: &Theme) -> AnyElement {
+    div()
+        .relative()
+        .child(checkbox(false, disabled, theme))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(disabled, |mark| mark.opacity(0.64))
+                .child(icon("checkbox-minus", dp(12.), theme.foreground)),
+        )
+        .into_any_element()
+}
+
 fn xs_text(text: impl Into<SharedString>, color: gpui_kit::Hsla) -> gpui_kit::Div {
     div()
         .text_xs()

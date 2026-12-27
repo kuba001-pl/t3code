@@ -12,7 +12,6 @@ use t3_client::t3_protocol::common::{Actor, CreationSource, ThreadId};
 use t3_client::t3_protocol::serde_util::Extra;
 use t3_client::t3_protocol::thread::{ConversationMessage, ItemStatus, TurnItem, TurnItemBody};
 
-use crate::find::Within;
 use crate::i18n::t;
 use crate::prefs::dp;
 use crate::session::tasks::OpenAutomation;
@@ -310,7 +309,7 @@ fn fold_key(item: &TurnItem) -> String {
 /// `FoldedMessageHeader` with the prompt under it once opened. The last is the footer's link.
 pub fn folded(
     item: &TurnItem,
-    markdown: Option<Within>,
+    markdown: Option<AnyElement>,
     model: &Entity<ThreadModel>,
     session: &Entity<Session>,
     theme: &Theme,
@@ -369,7 +368,7 @@ pub fn closed(model: &ThreadModel, item: &TurnItem) -> Option<String> {
 pub fn body(
     item: &TurnItem,
     text: &str,
-    markdown: Within,
+    markdown: AnyElement,
     surface: Hsla,
     model: &Entity<ThreadModel>,
     theme: &Theme,

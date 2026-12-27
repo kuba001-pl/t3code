@@ -1,6 +1,6 @@
 //! Sound files, decoded a piece at a time as they play.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::sync::Arc;
 
 use opus_decoder::OpusDecoder;
@@ -9,7 +9,7 @@ use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDe
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSourceStream, ReadOnlySource};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet;
 use symphonia::core::units::{Time, TimeBase};
@@ -285,7 +285,7 @@ pub(crate) fn open(name: &str, bytes: Vec<u8>) -> crate::Opened {
     Ok((Box::new(sound), reply, Vec::new()))
 }
 
-/// A whole sound of the app's own.
+/// A stretch of sound, or a whole one of the app's own.
 pub struct Clip {
     pub rate: u32,
     pub channels: u16,
@@ -301,6 +301,71 @@ pub fn clip(bytes: &'static [u8]) -> Option<Clip> {
         channels: sound.channels as u16,
         samples: sound.rest,
     })
+}
+
+/// Sound that is decoded while it still arrives.
+pub struct Live {
+    reader: Box<dyn FormatReader>,
+    decoder: Decoder,
+    track: u32,
+    decoded: Vec<i16>,
+}
+
+impl Live {
+    /// Reads until the sound's first frame is known, and waits for it where `source` does.
+    pub fn open(source: impl Read + Send + Sync + 'static, extension: &str) -> Option<Self> {
+        let mut hint = Hint::new();
+        hint.with_extension(extension);
+        let source = Box::new(ReadOnlySource::new(source));
+        let reader = symphonia::default::get_probe()
+            .probe(
+                &hint,
+                MediaSourceStream::new(source, Default::default()),
+                FormatOptions::default(),
+                MetadataOptions::default(),
+            )
+            .ok()?;
+        let track = reader.default_track(TrackType::Audio)?;
+        let decoder = Decoder::new(track.codec_params.as_ref()?.audio()?)?;
+        Some(Self {
+            track: track.id,
+            reader,
+            decoder,
+            decoded: Vec::new(),
+        })
+    }
+
+    /// The next few milliseconds, with at most two channels; `None` at the end.
+    pub fn next_clip(&mut self) -> Option<Clip> {
+        for _ in 0..BAD_PACKETS {
+            let packet = match self.reader.next_packet() {
+                Ok(Some(packet)) => packet,
+                Err(Error::ResetRequired) => {
+                    self.decoder.reset();
+                    continue;
+                }
+                Ok(None) | Err(_) => return None,
+            };
+            if packet.track_id != self.track {
+                continue;
+            }
+            let Some((rate, from)) = self.decoder.decode(&packet, &mut self.decoded) else {
+                continue;
+            };
+            if rate == 0 || from == 0 {
+                continue;
+            }
+            let channels = from.min(2);
+            let mut samples = Vec::with_capacity(self.decoded.len());
+            mix(&self.decoded, from, channels, &mut samples);
+            return Some(Clip {
+                rate,
+                channels: channels as u16,
+                samples,
+            });
+        }
+        None
+    }
 }
 
 #[cfg(test)]

@@ -20,7 +20,7 @@ use crate::dialog::{self, Dismissed};
 use crate::i18n::{meaning, t};
 use crate::pictures::{self, Source};
 use crate::prefs::dp;
-use crate::session::{Machine, Selection, Session};
+use crate::session::{CallFailure, Machine, Selection, Session};
 use crate::settings::widgets::{field, focus_ring};
 use crate::theme::Theme;
 use crate::time;
@@ -374,11 +374,24 @@ impl Step {
     }
 }
 
+type Done = Box<dyn Fn(&mut App)>;
+
+/// Whose sign-in it is.
+enum Target {
+    /// The agent's own, for the thread that asked.
+    Agent {
+        thread: Option<ThreadId>,
+        provider_thread: String,
+    },
+    /// The one a machine's MCP gateway holds for every agent.
+    Gateway { machine: ServerKey, done: Done },
+}
+
 /// `useMcpSignInDialog`.
 pub struct SignInDialog {
     session: Entity<Session>,
-    notice: Notice,
-    thread: Option<ThreadId>,
+    server: String,
+    target: Target,
     step: Step,
     address: Entity<InputState>,
     copied: bool,
@@ -396,6 +409,38 @@ impl SignInDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let target = Target::Agent {
+            thread: open_thread(session.read(cx)),
+            provider_thread: notice.provider_thread.clone(),
+        };
+        Self::open(session, notice.server.clone(), target, window, cx)
+    }
+
+    /// The sign-in of the Tools settings; `done` hears that the server took it.
+    pub fn of_gateway(
+        session: Entity<Session>,
+        (machine, server): (ServerKey, String),
+        done: impl Fn(&mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let done = Box::new(done);
+        Self::open(
+            session,
+            server,
+            Target::Gateway { machine, done },
+            window,
+            cx,
+        )
+    }
+
+    fn open(
+        session: Entity<Session>,
+        server: String,
+        target: Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let address = cx
             .new(|cx| InputState::new(window, cx).validate(|text, _| text.chars().count() <= MOST));
         let events = cx.subscribe(&address, |this, _, event: &InputEvent, cx| match event {
@@ -404,11 +449,10 @@ impl SignInDialog {
             _ => {}
         });
         let stops = std::array::from_fn(|_| cx.focus_handle());
-        let thread = open_thread(session.read(cx));
         let mut dialog = Self {
             session,
-            notice: notice.clone(),
-            thread,
+            server,
+            target,
             step: Step::Starting,
             address,
             copied: false,
@@ -421,33 +465,54 @@ impl SignInDialog {
     }
 
     fn input(&self) -> Value {
-        json!({
-            "threadId": self.thread,
-            "providerThreadId": self.notice.provider_thread,
-            "server": self.notice.server,
-        })
+        match &self.target {
+            Target::Agent {
+                thread,
+                provider_thread,
+            } => json!({
+                "threadId": thread,
+                "providerThreadId": provider_thread,
+                "server": self.server,
+            }),
+            Target::Gateway { .. } => json!({"server": self.server}),
+        }
     }
 
     fn call(&mut self, method: &'static str, input: Value, cx: &mut Context<Self>) {
-        let session = self.session.clone();
-        crate::session::request(&session, method, input, cx, |this, result, cx| {
-            match result {
-                Ok(answer) => match answer["authorizationUrl"].as_str() {
-                    Some(url) => this.step = Step::Ready(url.to_owned()),
-                    None => this.done(&answer, cx),
-                },
-                Err(error) => {
-                    let url = this.step.url().map(str::to_owned);
-                    this.step = Step::Failed(url, error);
-                }
+        let session = self.session.read(cx);
+        let machine = match &self.target {
+            Target::Agent { .. } => session.current,
+            Target::Gateway { machine, .. } => *machine,
+        };
+        let answer = session.call_on(machine, method, input);
+        cx.spawn(async move |this, cx| {
+            let result = answer.await;
+            let _ = this.update(cx, |this, cx| this.answered(result, cx));
+        })
+        .detach();
+    }
+
+    fn answered(&mut self, result: Result<Value, CallFailure>, cx: &mut Context<Self>) {
+        match result {
+            Ok(answer) => match answer["authorizationUrl"].as_str() {
+                Some(url) => self.step = Step::Ready(url.to_owned()),
+                None => self.done(&answer, cx),
+            },
+            Err(failure) => {
+                let url = self.step.url().map(str::to_owned);
+                self.step = Step::Failed(url, failure.message);
             }
-            cx.notify();
-        });
+        }
+        cx.notify();
     }
 
     fn begin(&mut self, cx: &mut Context<Self>) {
         self.step = Step::Starting;
-        self.call("provider.mcpSignIn.start", self.input(), cx);
+        let method = match self.target {
+            Target::Agent { .. } => "provider.mcpSignIn.start",
+            Target::Gateway { .. } => "mcpGateway.signIn.start",
+        };
+        self.call(method, self.input(), cx);
         cx.notify();
     }
 
@@ -462,25 +527,35 @@ impl SignInDialog {
         self.step = Step::Finishing(url);
         let mut input = self.input();
         input["callbackUrl"] = json!(typed);
-        self.call("provider.mcpSignIn.complete", input, cx);
+        let method = match self.target {
+            Target::Agent { .. } => "provider.mcpSignIn.complete",
+            Target::Gateway { .. } => "mcpGateway.signIn.complete",
+        };
+        self.call(method, input, cx);
         cx.notify();
     }
 
     fn done(&self, answer: &Value, cx: &mut Context<Self>) {
         let at = answer["signedInAt"].as_str().and_then(time::parse_iso_ms);
-        let (server, thread) = (self.notice.server.clone(), self.thread.clone());
-        let named = server.clone();
+        let server = self.server.clone();
+        let (machine, thread) = match &self.target {
+            Target::Agent { thread, .. } => (None, thread.clone()),
+            Target::Gateway { machine, .. } => (Some(*machine), None),
+        };
         self.session.update(cx, |session, cx| {
+            let machine = machine.unwrap_or(session.key);
             if let (Some(at), Some(thread)) = (at, thread) {
-                let key = (session.key, thread, server);
-                let held = session.sign_ins.signed_in.entry(key).or_insert(at);
+                let held = session.sign_ins.signed_in.entry((machine, thread, server));
+                let held = held.or_insert(at);
                 *held = at.max(*held);
             }
-            let gateway = session.key;
-            session.sign_ins.gateways.remove(&gateway);
+            session.sign_ins.gateways.remove(&machine);
             session.thread.clone().update(cx, |_, cx| cx.notify());
         });
-        let title = tr!("Signed in to {server}", server = named);
+        if let Target::Gateway { done, .. } = &self.target {
+            done(cx);
+        }
+        let title = tr!("Signed in to {server}", server = self.server.clone());
         toast::show(Toast::new(Kind::Success, title), cx);
         cx.emit(Dismissed);
     }
@@ -611,7 +686,7 @@ impl Render for SignInDialog {
         dialog::Frame {
             id: "mcp-sign-in-dialog",
             width: 512.,
-            title: tr!("Sign in to {server}", server = self.notice.server.clone()).into(),
+            title: tr!("Sign in to {server}", server = self.server.clone()).into(),
             description: Some(
                 t("Approve access in your browser. It then opens a page that may not load: copy that page's address and paste it here.")
                     .into(),

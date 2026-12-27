@@ -1,24 +1,21 @@
-//! Projects (`ProjectsSettings` with no project chosen), Scheduled tasks
-//! (`ScheduledTasksSettings`) and Tools (`ToolsSettingsPanel`).
+//! Projects (`ProjectsSettings` with no project chosen) and Scheduled tasks
+//! (`ScheduledTasksSettings`).
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::i18n::t;
 use crate::prefs::dp;
 use crate::settings::SettingsEvent;
 use crate::settings::widgets::{self, Row};
-use crate::settings::{Load, SettingsView, page_section};
+use crate::settings::{SettingsView, page_section};
 use crate::theme::Theme;
 use crate::thread_details::scripts::{DEFAULTS, command_of, glyph};
 use crate::ui::icon;
-
-/// `formatEnvironmentQueryError` for a failed request.
-const REQUEST_FAILED: &str = "The environment request failed.";
 
 pub fn projects(
     view: &mut SettingsView,
@@ -93,7 +90,10 @@ pub fn projects(
                         false,
                         theme,
                     )
-                    .opacity(0.64),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let server = this.session.read(cx).key;
+                        cx.emit(SettingsEvent::ImportProjects(server));
+                    })),
                 )
                 .render(theme),
         ],
@@ -374,185 +374,4 @@ pub(super) fn action_rows(
             .render(theme),
     );
     rows
-}
-
-pub fn tools(
-    view: &mut SettingsView,
-    theme: &Theme,
-    _window: &mut Window,
-    cx: &mut Context<SettingsView>,
-) -> Vec<AnyElement> {
-    let gateway = match view.loaded("mcp-gateway") {
-        Some(Load::Failed(_)) => Row::new(t("Couldn't check your MCP servers"))
-            .description(t(REQUEST_FAILED))
-            .control(
-                widgets::outline_button("mcp-retry", None, t("Try again"), false, theme).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.reload("mcp-gateway", "mcpGateway.servers", json!({}), cx);
-                    }),
-                ),
-            )
-            .render(theme),
-        Some(Load::Ready(value)) => {
-            let servers = value["servers"].as_array().cloned().unwrap_or_default();
-            if servers.is_empty() {
-                div().into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .children(servers.iter().map(|server| {
-                        Row::new(server["name"].as_str().unwrap_or_default().to_owned())
-                            .render(theme)
-                    }))
-                    .into_any_element()
-            }
-        }
-        _ => div().h(dp(66.)).into_any_element(),
-    };
-    let add = widgets::outline_button(
-        "mcp-add-server",
-        Some("plus"),
-        t("Add server"),
-        false,
-        theme,
-    )
-    .opacity(0.64)
-    .into_any_element();
-    let found: Vec<AnyElement> = match view.loaded("agent-mcp") {
-        Some(Load::Ready(value)) => {
-            let servers = value["servers"].as_array().cloned().unwrap_or_default();
-            let mut rows = vec![
-                div()
-                    .flex()
-                    .items_center()
-                    .h(dp(33.))
-                    .px_4()
-                    .text_xs()
-                    .text_color(widgets::fade(theme.muted_foreground, 0.75))
-                    .child(div().w(dp(200.)).child(t("Server")))
-                    .child(div().w(dp(352.)).child(t("Address or command")))
-                    .child(div().child(crate::i18n::meaning(0xe9f4_c03a_60bb_16e0, "From")))
-                    .into_any_element(),
-            ];
-            rows.extend(servers.iter().map(|server| {
-                let transport = &server["transport"];
-                let http = transport["type"] == "http";
-                let summary = if http {
-                    transport["url"].as_str().unwrap_or_default().to_owned()
-                } else {
-                    let mut parts =
-                        vec![transport["command"].as_str().unwrap_or_default().to_owned()];
-                    if let Some(args) = transport["args"].as_array() {
-                        parts.extend(args.iter().filter_map(Value::as_str).map(str::to_owned));
-                    }
-                    parts.join(" ")
-                };
-                let agents: Vec<String> = server["sources"]
-                    .as_array()
-                    .map(|sources| {
-                        let mut agents: Vec<String> = sources
-                            .iter()
-                            .filter_map(|source| source["agent"].as_str().map(str::to_owned))
-                            .collect();
-                        agents.dedup();
-                        agents
-                    })
-                    .unwrap_or_default();
-                div()
-                    .flex()
-                    .items_center()
-                    .h(dp(43.))
-                    .px_4()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .w(dp(200.))
-                            .child(icon(
-                                if http { "globe" } else { "terminal" },
-                                dp(16.),
-                                theme.foreground,
-                            ))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.foreground)
-                                    .child(server["name"].as_str().unwrap_or_default().to_owned()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(dp(336.))
-                            .mr_4()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_xs()
-                            .font_family(crate::prefs::mono_font())
-                            .text_color(theme.muted_foreground)
-                            .child(summary),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(agents.join(", ")),
-                    )
-                    .child(
-                        widgets::outline_button(
-                            SharedString::from(format!(
-                                "mcp-add-{}",
-                                server["name"].as_str().unwrap_or_default()
-                            )),
-                            None,
-                            t("Add"),
-                            false,
-                            theme,
-                        )
-                        .opacity(0.64),
-                    )
-                    .into_any_element()
-            }));
-            rows
-        }
-        Some(Load::Failed(error)) => vec![
-            Row::new(t("Found in your agents"))
-                .description(error.clone())
-                .render(theme),
-        ],
-        _ => vec![div().h(dp(66.)).into_any_element()],
-    };
-    let source = view.select(
-        "agent-mcp-source",
-        &Value::from("all"),
-        super::choices(&[("all", t("All agents"))]),
-        160.,
-        theme,
-        cx,
-        |_, _, _| {},
-    );
-    vec![
-        widgets::section(
-            "mcp-servers",
-            t("MCP servers"),
-            Some(add),
-            None,
-            widgets::group(vec![gateway], theme),
-            theme,
-        )
-        .into_any_element(),
-        widgets::section(
-            "agent-mcp-servers",
-            t("Found in your agents"),
-            Some(source),
-            Some(t("Servers from your agents' own configs. Adding one copies it to T3 Code without changing their files.").into()),
-            widgets::group(found, theme),
-            theme,
-        )
-        .into_any_element(),
-    ]
 }
