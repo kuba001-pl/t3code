@@ -192,6 +192,7 @@ pub use scrollbar::{
 };
 pub use select::Select;
 pub use selectable_text::SelectableText;
+pub(crate) use selectable_text::{selected_text_color, selection_veil};
 pub use sheet::Sheet;
 pub use slider::{Slider, SliderIndicator, SliderThumb, SliderTrack};
 pub use state_style::StateStyle;

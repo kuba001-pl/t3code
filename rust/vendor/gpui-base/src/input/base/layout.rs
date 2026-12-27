@@ -116,6 +116,9 @@ pub(super) struct LastLayout {
     /// How many spacer rows stand above and below each laid-out row, in
     /// `visible_buffer_lines` order; empty when the editor has no spacers.
     pub(super) spacer_rows: Vec<(usize, usize)>,
+    /// The room above each laid-out row (`set_line_gaps`), in `visible_buffer_lines` order; empty
+    /// when no line has any.
+    pub(super) gaps: Vec<Pixels>,
     pub(super) gutter_side: Side,
     pub(super) gutter_order: [GutterColumn; 4],
     /// The x of the text, relative to the input bounds.
@@ -141,13 +144,19 @@ impl LastLayout {
         self.lines.get(pos)
     }
 
-    /// The heights of the spacer rows above and below the `ix`th laid-out row.
+    /// The heights of the spacer rows and gaps above and below the `ix`th laid-out row.
     pub(super) fn spacers(&self, ix: usize) -> (Pixels, Pixels) {
-        self.spacer_rows
+        let (above, below) = self
+            .spacer_rows
             .get(ix)
             .map_or((px(0.), px(0.)), |&(above, below)| {
                 (self.line_height * above, self.line_height * below)
-            })
+            });
+        (above + self.gap(ix), below)
+    }
+
+    fn gap(&self, ix: usize) -> Pixels {
+        self.gaps.get(ix).copied().unwrap_or(px(0.))
     }
 
     /// The top and height of each laid-out row, in `visible_buffer_lines` order.
@@ -205,6 +214,21 @@ impl LastLayout {
 
     pub(super) fn display_row_y(&self, display_row: usize) -> Pixels {
         let delta = display_row as f64 - self.anchor_display_row as f64;
-        self.visible_top + px((f64::from(f32::from(self.line_height)) * delta) as f32)
+        let y = self.visible_top + px((f64::from(f32::from(self.line_height)) * delta) as f32);
+        if self.gaps.is_empty() {
+            return y;
+        }
+        // The gaps of the laid-out rows down to the one with this display row.
+        let mut first = self.anchor_display_row;
+        let mut gaps = px(0.);
+        for (ix, line) in self.lines.iter().enumerate() {
+            if display_row < first {
+                break;
+            }
+            gaps += self.gap(ix);
+            let (above, below) = self.spacer_rows.get(ix).copied().unwrap_or_default();
+            first += above + line.wrapped_lines.len() + below;
+        }
+        y + gaps
     }
 }

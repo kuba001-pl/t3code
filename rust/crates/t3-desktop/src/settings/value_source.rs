@@ -6,7 +6,7 @@ use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, deferred, div, px,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use t3_client::t3_protocol::shell::ServerKey;
 
 use super::{SettingsView, store, widgets};
@@ -91,11 +91,72 @@ fn shown(key: &str, value: &Value) -> String {
     }
 }
 
+/// `PROJECT_FILE_BACKED_SETTINGS`: what a repository's `t3.json` may say, and what holds when
+/// nobody says anything.
+const FILE_BACKED: [(&str, &str); 2] = [
+    ("defaultThreadEnvMode", "local"),
+    ("worktreeSubmodules", "recursive"),
+];
+
+pub(super) fn built_in(key: &str) -> Option<&'static str> {
+    let mut backed = FILE_BACKED.iter();
+    backed
+        .find(|(backed, _)| *backed == key)
+        .map(|(_, built_in)| *built_in)
+}
+
 impl SettingsView {
+    /// Reads the `t3.json` of each checkout the page is about, once.
+    pub(super) fn read_project_files(&mut self, cx: &mut Context<Self>) {
+        for (server, id) in self.project_scope(cx) {
+            let at = (server, id);
+            if self.project_files.contains_key(&at) {
+                continue;
+            }
+            self.project_files.insert(at.clone(), Value::Null);
+            let host = self.host.read(cx);
+            let Some(root) = host.project_root(&at.1) else {
+                continue;
+            };
+            let input = json!({"cwd": root, "relativePath": "t3.json"});
+            let read = host.call_on(server, "projects.readFile", input);
+            cx.spawn(async move |this, cx| {
+                let file = read
+                    .await
+                    .ok()
+                    .filter(|file| file["truncated"] != true)
+                    .and_then(|file| serde_json::from_str(file["contents"].as_str()?).ok());
+                if let Some(file) = file {
+                    let _ = this.update(cx, |this, cx| {
+                        this.project_files.insert(at, file);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// What the checkout's `t3.json` says about a setting that neither the project nor its
+    /// machine set.
+    fn of_file(&self, machine: ServerKey, key: &str, cx: &gpui_kit::App) -> Option<Value> {
+        built_in(key)?;
+        if !self.host.read(cx).machine(machine).server_settings[key].is_null() {
+            return None;
+        }
+        let mut scope = self.project_scope(cx).into_iter();
+        let checkout = scope.find(|(server, _)| *server == machine)?;
+        let value = &self.project_files.get(&checkout)?[key];
+        value.is_string().then(|| value.clone())
+    }
+
     /// A machine's own value for a setting, or the default while it has none.
     pub(super) fn value_on(&self, machine: ServerKey, key: &str, cx: &gpui_kit::App) -> Value {
         if let Some(own) = self.projects_own(machine, key, cx) {
             return own;
+        }
+        if let Some(of_file) = self.of_file(machine, key, cx) {
+            return of_file;
         }
         match &self.host.read(cx).machine(machine).server_settings[key] {
             Value::Null => store::default_of(key),
@@ -154,6 +215,8 @@ impl SettingsView {
             t("Mixed across selected environments")
         } else if own {
             t("Overridden for this project")
+        } else if (targets.iter()).any(|target| self.of_file(*target, key, cx).is_some()) {
+            t("Inherited from the repository's t3.json")
         } else if project {
             let host = self.host.read(cx);
             match targets.as_slice() {
@@ -274,6 +337,8 @@ impl SettingsView {
                     value => value.clone(),
                 };
                 let set = machine != default;
+                let of_file = self.of_file(members[0], key, cx).filter(|_| own.is_none());
+                let backed = built_in(key).filter(|_| project);
                 let layers = || {
                     let project = project.then(|| {
                         let text = match &own {
@@ -283,6 +348,13 @@ impl SettingsView {
                         layer(t("Project"), text, own.is_some(), own.is_some(), theme)
                     });
                     let set_here = set && own.is_none();
+                    let file = backed.map(|_| {
+                        let text = match &of_file {
+                            Some(value) => shown(key, value),
+                            None => t("Inherits").to_owned(),
+                        };
+                        layer("t3.json", text, of_file.is_some(), of_file.is_some(), theme)
+                    });
                     let machine_text = if set {
                         shown(key, &machine)
                     } else {
@@ -291,13 +363,15 @@ impl SettingsView {
                     div()
                         .children(project)
                         .child(layer(t("Environment"), machine_text, set_here, set, theme))
+                        .children(file)
                         .child(layer(
                             crate::i18n::meaning(0x3c99_f657_0374_198e, "Default"),
                             match key {
                                 "defaultThreadEnvMode" => t("Current checkout").to_owned(),
+                                "worktreeSubmodules" => t("Recursive").to_owned(),
                                 _ => shown(key, &default),
                             },
-                            !set && own.is_none(),
+                            !set && own.is_none() && of_file.is_none(),
                             true,
                             theme,
                         ))
@@ -364,6 +438,8 @@ impl SettingsView {
                                     .text_color(muted)
                                     .child(if own.is_some() {
                                         t("Project")
+                                    } else if of_file.is_some() {
+                                        "t3.json"
                                     } else if set {
                                         t("Environment")
                                     } else {

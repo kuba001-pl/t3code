@@ -561,7 +561,8 @@ pub fn autolink(text: &str, url: &str) -> Option<String> {
             match target {
                 Some((label, href)) => {
                     out.push_str(&prose[at..whole.start()]);
-                    out.push_str(&format!("[{label}]({href})"));
+                    let mark = crate::link_icon::AUTOLINK;
+                    out.push_str(&format!("[{label}]({href} \"{mark}\")"));
                     at = whole.end();
                 }
                 None => {
@@ -662,7 +663,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             linked,
-            "Closes [#12](https://github.com/acme/widgets/issues/12), see [other/lib#3](https://github.com/other/lib/issues/3) and [@octo](https://github.com/octo).\nNot `#4`, a.b#5 or me@example.com.\n```\n#6\n```\nFix [deadbee](https://github.com/acme/widgets/commit/deadbeef12)"
+            "Closes [#12](https://github.com/acme/widgets/issues/12 \"autolink\"), see [other/lib#3](https://github.com/other/lib/issues/3 \"autolink\") and [@octo](https://github.com/octo \"autolink\").\nNot `#4`, a.b#5 or me@example.com.\n```\n#6\n```\nFix [deadbee](https://github.com/acme/widgets/commit/deadbeef12 \"autolink\")"
         );
         assert_eq!(autolink("1234567 and plain words", url), None);
     }

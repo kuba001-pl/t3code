@@ -11,13 +11,13 @@ use gpui_kit::{
 };
 use t3_client::store::ThreadDetail;
 use t3_client::t3_protocol::common::{ModelSelection, RunStatus, ThreadId};
-use t3_client::t3_protocol::config::ServerProvider;
 use t3_client::t3_protocol::thread::{RuntimeRequestStatus, TurnItemBody};
 
 use super::Composer;
 use crate::i18n::t;
 use crate::prefs::dp;
 use crate::session::Session;
+use crate::session::handover::hands_over;
 use crate::theme::{Theme, radius};
 use crate::thread_details::gauges;
 use crate::ui::{Tipped, icon};
@@ -32,34 +32,6 @@ pub(super) struct Compact {
     keep: HashSet<ThreadId>,
     /// Draws the button once the cache is gone, for the moment it was started for.
     wait: Option<(i64, Task<()>)>,
-}
-
-/// `resolvePendingHandoff`: the next message goes to another provider conversation.
-fn hands_over(detail: &ThreadDetail, to: &ServerProvider, providers: &[ServerProvider]) -> bool {
-    let started = detail.runs.iter().rev().find(|run| {
-        let handed = run
-            .extra
-            .get("contextHandoffId")
-            .is_some_and(|id| !id.is_null());
-        run.status != RunStatus::RolledBack
-            && (run.started_at.is_some() || run.status == RunStatus::Starting && handed)
-    });
-    let Some(from) = started.map(|run| &run.model_selection.instance_id) else {
-        return false;
-    };
-    if *from == to.instance_id {
-        return false;
-    }
-    let group = |provider: &ServerProvider| {
-        let continuation = provider.extra.get("continuation")?;
-        Some(continuation["groupKey"].as_str()?.to_owned())
-    };
-    let source = providers
-        .iter()
-        .find(|provider| provider.instance_id == *from);
-    source.is_none_or(|source| {
-        source.driver != to.driver || group(source).is_none() || group(source) != group(to)
-    })
 }
 
 /// `resolveIdleCompaction`.
@@ -124,8 +96,9 @@ fn due(session: &Session, model: &ModelSelection, cx: &App) -> Option<(f64, i64)
                 && run.extra.get("queueHeld").is_some_and(|held| *held == true)
         })
         || mode(session, &provider.instance_id) == "off"
-        || hands_over(detail, provider, &session.providers)
-        || is_dismissed(detail);
+        || hands_over(detail, &provider.instance_id, &session.providers).is_some()
+        || is_dismissed(detail)
+        || session.missing_folder().is_some();
     if blocked {
         return None;
     }

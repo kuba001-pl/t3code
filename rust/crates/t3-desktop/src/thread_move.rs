@@ -17,8 +17,8 @@ use crate::composer::radio;
 use crate::dialog::{self, Dismissed};
 use crate::i18n::t;
 use crate::prefs::dp;
-use crate::session::Session;
 use crate::session::machine::Machine;
+use crate::session::{Session, Whereto};
 use crate::settings::widgets::{fade, field, focus_ring, menu_item, select_trigger};
 use crate::theme::{Theme, radius};
 use crate::toast::{Kind, Toast};
@@ -111,6 +111,8 @@ enum Target {
 pub struct MoveDialog {
     session: Entity<Session>,
     thread: ThreadId,
+    /// `mode="scratch"`: asks only whether the thread goes on without a project.
+    scratch: bool,
     search: Entity<InputState>,
     picked: Option<Target>,
     pending: bool,
@@ -126,12 +128,21 @@ impl MoveDialog {
     pub fn new(
         session: Entity<Session>,
         thread: ThreadId,
-        project: Option<ProjectId>,
+        to: Whereto,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let (scratch, picked) = match to {
+            Whereto::Project(project) => (false, project.map(Target::Project)),
+            _ => (true, Some(Target::Scratch)),
+        };
+        let stops = [cx.focus_handle(), cx.focus_handle()];
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search projects")));
-        search.update(cx, |search, cx| search.focus(window, cx));
+        if scratch {
+            window.focus(&stops[0], cx);
+        } else {
+            search.update(cx, |search, cx| search.focus(window, cx));
+        }
         let events = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -140,11 +151,12 @@ impl MoveDialog {
         Self {
             session,
             thread,
+            scratch,
             search,
-            picked: project.map(Target::Project),
+            picked,
             pending: false,
             error: None,
-            stops: [cx.focus_handle(), cx.focus_handle()],
+            stops,
             _events: events,
         }
     }
@@ -239,7 +251,7 @@ impl Render for MoveDialog {
         let target = self
             .picked
             .clone()
-            .filter(|picked| targets.iter().any(|(target, ..)| target == picked));
+            .filter(|picked| self.scratch || targets.iter().any(|(target, ..)| target == picked));
         let search_focus = gpui_kit::Focusable::focus_handle(self.search.read(cx), cx);
         let search = field(&theme, None)
             .h(dp(32.))
@@ -270,6 +282,7 @@ impl Render for MoveDialog {
                     }
                 }),
             );
+        let scratch = self.scratch;
         let empty = targets.is_empty();
         let cards = targets
             .into_iter()
@@ -318,7 +331,7 @@ impl Render for MoveDialog {
             .flex_col()
             .gap_4()
             .text_color(theme.foreground)
-            .children(source.map(|source| {
+            .children(source.filter(|_| !scratch).map(|source| {
                 div()
                     .flex()
                     .flex_col()
@@ -339,10 +352,10 @@ impl Render for MoveDialog {
                             .child(source),
                     )
             }))
-            .when(!empty, |body| {
+            .when(!empty && !scratch, |body| {
                 body.child(div().flex().flex_col().gap_3().children(cards))
             })
-            .when(empty, |body| {
+            .when(empty && !scratch, |body| {
                 body.child(notice(t("No matching projects."), &theme))
             })
             .children(
@@ -363,6 +376,8 @@ impl Render for MoveDialog {
                     false,
                     if self.pending {
                         t("Saving…")
+                    } else if scratch {
+                        t("Continue")
                     } else {
                         t("Move thread")
                     },
@@ -376,20 +391,31 @@ impl Render for MoveDialog {
                     }
                 })),
             );
-        let mut stops = vec![search_focus, cancel.clone()];
+        let mut stops = vec![cancel.clone()];
+        if !scratch {
+            stops.insert(0, search_focus);
+        }
         if !disabled {
             stops.push(submit.clone());
         }
+        let (title, about) = if scratch {
+            (
+                t("Continue without project"),
+                t("This thread will continue in an empty folder. Its conversation stays here."),
+            )
+        } else {
+            (
+                t("Move thread to project"),
+                t("The conversation stays with the thread. Files stay in their current folder."),
+            )
+        };
         let close = cx.weak_entity();
         dialog::Frame {
             id: "thread-move-dialog",
             width: 512.,
-            title: t("Move thread to project").into(),
-            description: Some(
-                t("The conversation stays with the thread. Files stay in their current folder.")
-                    .into(),
-            ),
-            header: Some(search.into_any_element()),
+            title: title.into(),
+            description: Some(about.into()),
+            header: (!scratch).then(|| search.into_any_element()),
             max_height: Some((f32::from(window.viewport_size().height) * 0.8).min(576.)),
             stops,
             ..Default::default()

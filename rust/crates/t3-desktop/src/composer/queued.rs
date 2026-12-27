@@ -258,6 +258,7 @@ impl Composer {
         }
         message.context = Some(json!({ "version": 1, "records": records }));
         let (thread, run) = (editing.thread.clone(), editing.run.clone());
+        let failing = thread.clone();
         let composer = cx.entity().downgrade();
         let window = window.window_handle();
         let held: Vec<String> = uploaded(&message.attachments).collect();
@@ -265,7 +266,7 @@ impl Composer {
             session.edit_queued(&thread, &run, &message, cx, move |session, error, cx| {
                 let saved = error.is_none();
                 if let Some(error) = error {
-                    session.notice = Some(error);
+                    session.fail(&failing, error, cx);
                 }
                 cx.defer(move |cx| {
                     let _ = window.update(cx, |_, window, cx| {

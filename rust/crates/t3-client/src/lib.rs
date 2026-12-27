@@ -11,6 +11,7 @@ mod connection;
 pub mod http;
 pub mod status;
 pub mod store;
+pub mod voice;
 
 use std::collections::VecDeque;
 use std::marker::PhantomData;

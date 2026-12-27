@@ -1355,7 +1355,6 @@ impl Composer {
                 ))
             })
             .when(!setups.is_empty(), |list| {
-                let ink = theme.foreground;
                 list.child(
                     div()
                         .id("model-setup")
@@ -1378,28 +1377,27 @@ impl Composer {
                                         .text_ellipsis()
                                         .child(status_message(provider)),
                                 )
-                                .child(
-                                    div()
-                                        .id(("model-setup", index))
-                                        .mt_1()
-                                        .text_color(ink)
-                                        .underline()
-                                        .cursor_pointer()
-                                        .child(if several {
-                                            tr!(
-                                                "Set up {provider}",
-                                                provider = provider_name(provider)
-                                            )
-                                        } else {
-                                            t("Open provider setup").to_owned()
-                                        })
-                                        .on_click(cx.listener(|this, _, window, cx| {
+                                .child(div().mt_1().flex().child({
+                                    let label = if several {
+                                        tr!("Set up {provider}", provider = provider_name(provider))
+                                    } else {
+                                        t("Open provider setup").to_owned()
+                                    };
+                                    crate::ui::link(
+                                        format!("model-setup-{index}"),
+                                        &label,
+                                        false,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
                                             this.set_picker_open(false, window, cx);
                                             this.session.update(cx, |_, cx| {
                                                 cx.emit(OpenSettings("/settings/providers"));
                                             });
-                                        })),
-                                )
+                                        },
+                                    ))
+                                }))
                         })),
                 )
             })
@@ -1930,9 +1928,25 @@ fn small_badge(label: &'static str, theme: &Theme) -> gpui_kit::Div {
         .child(label)
 }
 
-/// Whether a selection names a model the picker lists, for the composer's trigger.
+/// `RUNTIME_MODEL_CATALOG_DRIVERS`: these find their models as they run, so a chosen one can be
+/// missing for a while.
+const FINDS_MODELS: [&str; 4] = ["antigravity", "cursor", "pi", "acpRegistry"];
+
+/// Whether the chosen model is not on offer (`appendUnavailableDynamicModelSelection`).
 pub(super) fn is_unavailable(session: &Session, selection: &ModelSelection) -> bool {
-    Composer::catalog(session, selection).is_some_and(|(_, model)| flag(model, "isUnavailable"))
+    if let Some((_, model)) = Composer::catalog(session, selection) {
+        return flag(model, "isUnavailable");
+    }
+    let mut providers = session.providers.iter();
+    let provider = providers.find(|provider| provider.instance_id == selection.instance_id);
+    provider.is_some_and(|provider| {
+        let driver = provider.driver.as_str();
+        let names_default = matches!(
+            (driver, selection.model.as_str()),
+            ("antigravity", "antigravity-default") | ("acpRegistry", "default")
+        );
+        FINDS_MODELS.contains(&driver) && !selection.model.trim().is_empty() && !names_default
+    })
 }
 
 pub(super) fn unavailable_badge(theme: &Theme) -> gpui_kit::Div {

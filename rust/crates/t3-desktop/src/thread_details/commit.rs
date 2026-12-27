@@ -22,7 +22,7 @@ use crate::diff::view::compact_count;
 use crate::i18n::t;
 use crate::prefs::dp;
 use crate::session::Session;
-use crate::settings::pages::pairing_link::checkbox;
+use crate::settings::pages::pairing_link::{checkbox, mixed_checkbox};
 use crate::settings::widgets;
 use crate::theme::{Theme, radius};
 use crate::ui::{Tipped, icon, theme};
@@ -380,7 +380,7 @@ impl Render for CommitDialog {
                                 .child(if all || none {
                                     checkbox(all, false, &theme)
                                 } else {
-                                    mixed_checkbox(&theme)
+                                    mixed_checkbox(false, &theme)
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.set_excluded(paths.clone(), all, cx);
@@ -619,17 +619,4 @@ pub fn textarea_box(focused: bool, theme: &Theme) -> gpui_kit::Div {
     } else {
         field
     }
-}
-
-/// `Checkbox indeterminate`.
-fn mixed_checkbox(theme: &Theme) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(dp(16.))
-        .rounded(dp(4.))
-        .bg(theme.primary)
-        .child(icon("minus", dp(12.), theme.primary_foreground))
-        .into_any_element()
 }

@@ -6,6 +6,7 @@ pub mod appearance;
 mod balancing;
 mod chat;
 pub mod color_picker;
+mod combobox;
 pub mod connections;
 mod desktop_only;
 mod device_host_editor;
@@ -25,6 +26,8 @@ mod keybinding_when;
 pub mod keybindings;
 pub mod links;
 mod maintenance;
+mod mcp_server;
+mod model_options;
 mod more;
 pub mod own_server;
 pub mod pairing_link;
@@ -43,7 +46,8 @@ mod source_control_hosts;
 mod storage;
 mod theme_collection;
 mod threads;
-mod voice;
+pub(crate) mod tools;
+pub mod voice;
 pub mod wizard;
 mod worktrees;
 
@@ -242,7 +246,7 @@ pub fn render(
         Page::SourceControl => source_control::render(view, theme, window, cx),
         Page::Projects => agents::projects(view, theme, window, cx),
         Page::ScheduledTasks => scheduled_tasks::page(view, theme, window, cx),
-        Page::Tools => agents::tools(view, theme, window, cx),
+        Page::Tools => tools::render(view, theme, window, cx),
         Page::Connections => environments::render(view, theme, window, cx),
         Page::Access => connections::access(view, theme, window, cx),
         Page::Diagnostics => diagnostics::render(view, theme, window, cx),
@@ -280,7 +284,20 @@ pub struct Choice {
     /// A second line under the label in the list.
     pub description: Option<SharedString>,
     pub disabled: bool,
+    /// The heading of the group this option begins.
+    pub heading: Option<SharedString>,
+    /// A 16px mark before the label, in the list and the trigger.
+    pub mark: Option<Mark>,
+    /// Muted words after the label in the trigger.
+    pub suffix: Option<SharedString>,
+    /// Listed, but dimmed and not to be picked.
+    pub inert: bool,
+    /// Only the trigger shows it.
+    pub hidden: bool,
 }
+
+/// Draws a mark, a plain one in the given ink.
+pub type Mark = std::rc::Rc<dyn Fn(gpui_kit::Hsla, &Theme) -> AnyElement>;
 
 /// The width of a select that grows with its label from the 160 px every row's one has
 /// (`[&_[data-slot=select-trigger]]:min-w-40`).
@@ -314,7 +331,16 @@ impl Choice {
             icon: None,
             description: None,
             disabled: false,
+            heading: None,
+            mark: None,
+            suffix: None,
+            inert: false,
+            hidden: false,
         }
+    }
+
+    fn is_listed(&self) -> bool {
+        !self.disabled && !self.hidden
     }
 }
 
@@ -816,7 +842,10 @@ impl SettingsView {
         let current = if self.mixed(key, cx) {
             Value::from(t("Mixed"))
         } else {
-            self.value(key, cx)
+            match self.value(key, cx) {
+                Value::Null => super::value_source::built_in(key).map_or(Value::Null, Value::from),
+                value => value,
+            }
         };
         let control = self.select(
             id,
@@ -881,8 +910,15 @@ impl SettingsView {
             .map(|choice| choice.swatches.clone())
             .unwrap_or_default();
         let picked_icon = picked.and_then(|choice| choice.icon);
+        let mark = picked.and_then(|choice| choice.mark.clone());
+        let suffix = picked.and_then(|choice| choice.suffix.clone());
         let lead = if !swatches.is_empty() {
             Some(swatch_row(&swatches).into_any_element())
+        } else if let Some(mark) = mark {
+            let mark = mark(theme.icon_muted, theme);
+            // `gap-2` between it and the label, which the trigger itself sets 6px apart.
+            let mark = div().mr(dp(2.)).opacity(0.8).child(mark);
+            Some(mark.into_any_element())
         } else {
             picked_icon.map(|name| {
                 crate::ui::icon(name, dp(14.), theme.muted_foreground).into_any_element()
@@ -892,50 +928,79 @@ impl SettingsView {
         let placeholder = current == "" || picked.is_some_and(|choice| choice.disabled);
         let fits = width == FIT;
         let width = if fits { 160. } else { width };
-        let trigger = widgets::select_trigger(menu_id.clone(), lead, label, width, theme)
-            .when(fits, |trigger| trigger.w_auto().min_w(dp(width)))
-            .map(|trigger| match size {
-                SelectSize::Tiny => trigger
-                    .h(dp(24.))
-                    .pl(dp(7.))
-                    .pr(dp(5.))
-                    .rounded(dp(6.))
-                    .text_xs()
-                    .line_height(dp(16.)),
-                SelectSize::Small => trigger,
-                SelectSize::Default => trigger.h(dp(32.)).pl(dp(11.)).pr(dp(7.)),
-            })
-            .when(placeholder, |trigger| {
-                trigger.text_color(theme.muted_foreground)
-            })
-            .on_click(cx.listener({
-                let menu_id = menu_id.clone();
-                move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
-            }))
-            .capture_key_down(cx.listener({
-                let menu_id = menu_id.clone();
-                move |this, event: &KeyDownEvent, _, cx| {
-                    let key = event.keystroke.key.as_str();
-                    // Before the trigger's own Enter and Space, which would open the list again.
-                    if this.open_menu.as_ref() == Some(&menu_id) {
-                        this.select_key(&event.keystroke, cx);
-                    } else if matches!(key, "down" | "up") && !event.keystroke.modifiers.modified()
-                    {
-                        this.toggle_menu(menu_id.clone(), cx);
-                        cx.stop_propagation();
+        // `useTypeahead` of a closed trigger: letters pick at once.
+        let at = options.iter().position(|choice| &choice.value == current);
+        let listed = options.iter().enumerate();
+        let listed = listed.filter(|(_, choice)| !open && choice.is_listed() && !choice.inert);
+        let (names, values): (Vec<(usize, String)>, Vec<Value>) = listed
+            .map(|(index, choice)| ((index, choice.label.to_string()), choice.value.clone()))
+            .unzip();
+        let typed_pick = on_pick.clone();
+        let trigger =
+            widgets::select_trigger_with(menu_id.clone(), lead, label, suffix, width, theme)
+                .when(fits, |trigger| {
+                    trigger.w_auto().min_w(dp(width)).max_w(dp(288.))
+                })
+                .map(|trigger| match size {
+                    SelectSize::Tiny => trigger
+                        .h(dp(24.))
+                        .gap(dp(4.))
+                        .pl(dp(7.))
+                        .pr(dp(5.))
+                        .rounded(dp(6.))
+                        .text_xs()
+                        .line_height(dp(16.)),
+                    SelectSize::Small => trigger,
+                    SelectSize::Default => trigger.h(dp(32.)).gap(dp(8.)).pl(dp(11.)).pr(dp(7.)),
+                })
+                .when(placeholder, |trigger| {
+                    trigger.text_color(theme.muted_foreground)
+                })
+                .on_click(cx.listener({
+                    let menu_id = menu_id.clone();
+                    move |this, _, _, cx| this.toggle_menu(menu_id.clone(), cx)
+                }))
+                .capture_key_down(cx.listener({
+                    let menu_id = menu_id.clone();
+                    move |this, event: &KeyDownEvent, _, cx| {
+                        let key = event.keystroke.key.as_str();
+                        // Before the trigger's own Enter and Space, which would open the list again.
+                        if this.open_menu.as_ref() == Some(&menu_id) {
+                            this.select_key(&event.keystroke, cx);
+                        } else if matches!(key, "down" | "up")
+                            && !event.keystroke.modifiers.modified()
+                        {
+                            this.toggle_menu(menu_id.clone(), cx);
+                            cx.stop_propagation();
+                        } else if let Some(typed) = this.typed_so_far(&event.keystroke) {
+                            cx.stop_propagation();
+                            let row = widgets::select_typed(&names, at, &typed);
+                            let row = names.iter().position(|(index, _)| Some(*index) == row);
+                            if let Some(value) = row.map(|row| &values[row])
+                                && at != row.map(|row| names[row].0)
+                            {
+                                typed_pick(this, value.clone(), cx);
+                            }
+                        }
                     }
-                }
-            }));
+                }));
         let popup = open.then(|| {
+            // Where the highlighted row lies among those that are listed.
+            let chosen_row = |at: Option<usize>| {
+                let at = at?;
+                let above = options[..at].iter().filter(|choice| choice.is_listed());
+                Some(above.count())
+            };
             let highlighted = self
                 .menu_at
                 .get()
                 .or_else(|| options.iter().position(|choice| &choice.value == current));
             self.menu_at.set(highlighted);
+            let chosen_row = chosen_row(highlighted);
             *self.menu_rows.borrow_mut() = options
                 .iter()
                 .enumerate()
-                .filter(|(_, choice)| !choice.disabled)
+                .filter(|(_, choice)| choice.is_listed() && !choice.inert)
                 .map(|(index, choice)| {
                     let (on_pick, value) = (on_pick.clone(), choice.value.clone());
                     let pick: super::Action =
@@ -946,13 +1011,19 @@ impl SettingsView {
             let rows: Vec<AnyElement> = options
                 .into_iter()
                 .enumerate()
-                .filter(|(_, choice)| !choice.disabled)
+                .filter(|(_, choice)| choice.is_listed())
                 .map(|(index, choice)| {
                     let selected = &choice.value == current;
                     let on_pick = on_pick.clone();
                     let value = choice.value.clone();
                     let lead = (!choice.swatches.is_empty())
                         .then(|| swatch_row(&choice.swatches).into_any_element());
+                    let lead = lead.or_else(|| {
+                        let mark = choice.mark.as_ref()?;
+                        Some(mark(theme.muted_foreground, theme))
+                    });
+                    let heading = choice.heading.clone();
+                    let inert = choice.inert;
                     let row = if let Some(description) = choice.description.clone() {
                         let hover = theme.accent;
                         div()
@@ -1006,25 +1077,35 @@ impl SettingsView {
                         let highlighted = highlighted == Some(index);
                         widgets::select_row_fill(row, highlighted, selected, theme)
                     });
-                    row.on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                        if *over && this.menu_at.replace(Some(index)) != Some(index) {
+                    let row = if inert {
+                        row.opacity(0.64).cursor_default().into_any_element()
+                    } else {
+                        row.on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                            if *over && this.menu_at.replace(Some(index)) != Some(index) {
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_menu = None;
+                            on_pick(this, value.clone(), cx);
                             cx.notify();
-                        }
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_menu = None;
-                        on_pick(this, value.clone(), cx);
-                        cx.notify();
-                    }))
-                    .into_any_element()
+                        }))
+                        .into_any_element()
+                    };
+                    match heading {
+                        Some(heading) => div()
+                            .child(crate::menu::group_label(heading, theme))
+                            .child(row)
+                            .into_any_element(),
+                        None => row,
+                    }
                 })
                 .collect();
             let list = crate::ui::popup(theme)
                 .id(SharedString::from(format!("{id}-popup")))
                 .min_w(dp(width))
-                .p_1()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.pressed_outside(cx)))
-                .children(rows);
+                .child(self.select_list(&menu_id, rows, chosen_row));
             // Above the trigger where there is no room below it.
             let trigger = gpui_kit::size(dp(width), dp(size.height()));
             let trigger = gpui_kit::Bounds::new(gpui_kit::Point::default(), trigger);
@@ -1054,8 +1135,47 @@ impl SettingsView {
             .relative()
             .flex_none()
             .child(trigger)
+            .child(self.select_place(&menu_id))
             .children(popup)
             .into_any_element()
+    }
+
+    /// Notes where a select stands, for the room its list has.
+    fn select_place(&self, id: &SharedString) -> impl IntoElement + use<> {
+        let (places, id) = (self.select_places.clone(), id.clone());
+        gpui_kit::canvas(
+            move |bounds, _, _| {
+                places.borrow_mut().insert(id, bounds);
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    /// The rows of an open select, scrolled where the window has no room for all of them
+    /// (`max-h-(--available-height)`).
+    fn select_list(
+        &self,
+        id: &SharedString,
+        rows: Vec<AnyElement>,
+        highlighted: Option<usize>,
+    ) -> impl IntoElement + use<> {
+        let place = self.select_places.borrow().get(id).copied();
+        let below = place.map_or(px(0.), |place| self.window_height.get() - place.bottom());
+        let above = place.map_or(px(0.), |place| place.top());
+        let room = below.max(above) - dp(9.) - px(2.);
+        if self.menu_reveal.take()
+            && let Some(row) = highlighted
+        {
+            self.select_scroll.scroll_to_item(row);
+        }
+        let list = div()
+            .id(SharedString::from(format!("{id}-list")))
+            .p_1()
+            .when(room > px(60.), |list| list.max_h(room))
+            .children(rows);
+        widgets::nested_scroll(list, &self.select_scroll)
     }
 }
 

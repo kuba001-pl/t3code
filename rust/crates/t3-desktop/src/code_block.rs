@@ -59,6 +59,7 @@ type Sets = LazyLock<[MarkdownExtensions; 2]>;
 /// sent messages.
 fn build(math: bool, links: bool) -> MarkdownExtensions {
     let base = crate::chat_images::extend(crate::callouts::extend(MarkdownExtensions::default()));
+    let base = crate::codex_directives::extend(base);
     let base = if math {
         crate::math::extend(base)
     } else {
@@ -86,6 +87,8 @@ fn build(math: bool, links: bool) -> MarkdownExtensions {
     })
     .block_renderer(NODE, render)
     .plugin(crate::file_link::FileLinks { links })
+    .plugin(crate::link_icon::LinkIcons)
+    .link_lead(crate::link_icon::lead)
 }
 
 /// `syntheticFileNameForLanguageId`, for the header icon.

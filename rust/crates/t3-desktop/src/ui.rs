@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
-    SharedString, Stateful, Styled, Svg, div, px, svg,
+    AnimationExt as _, App, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, Pixels, SharedString, Stateful, Styled, Svg, Window, canvas, div, px, svg,
 };
 use t3_client::status::ThreadIndicator;
 
@@ -183,6 +183,21 @@ pub fn icon_button(
     }
 }
 
+/// `Spinner`: turns once a second, unless the system asks for less motion.
+pub fn spinner(id: impl Into<ElementId>, size: f32, color: Hsla, cx: &App) -> gpui_kit::AnyElement {
+    let glyph = icon("loader-circle", dp(size), color).flex_none();
+    if cx.reduce_motion() {
+        return glyph.into_any_element();
+    }
+    let turn = gpui_kit::Animation::new(std::time::Duration::from_secs(1)).repeat();
+    glyph
+        .with_animation(id, turn, |glyph, delta| {
+            let angle = gpui_kit::percentage(delta);
+            glyph.with_transformation(gpui_kit::Transformation::rotate(angle))
+        })
+        .into_any_element()
+}
+
 /// `ProjectPinButton` in a row of the group `row`: a pinned row always shows its pin, another
 /// only while it is highlighted (`active`) or hovered.
 pub fn pin_button(
@@ -357,9 +372,69 @@ fn instance_name(provider: &t3_client::t3_protocol::config::ServerProvider) -> S
 
 /// The account's name, where several could be meant.
 pub fn account_name(machine: &crate::session::Machine, instance_id: &str) -> Option<String> {
-    let mut all = machine.providers.iter();
-    let provider = all.find(|provider| provider.instance_id == instance_id)?;
-    is_badged(machine, instance_id).then(|| instance_name(provider))
+    Sign::of(machine, instance_id).map(|sign| sign.name)
+}
+
+/// What tells an account from another one of its provider.
+#[derive(Clone)]
+pub struct Sign {
+    pub name: String,
+    pub accent: Option<Hsla>,
+}
+
+impl Sign {
+    pub fn of(machine: &crate::session::Machine, instance_id: &str) -> Option<Self> {
+        let mut all = machine.providers.iter();
+        let provider = all.find(|provider| provider.instance_id == instance_id)?;
+        is_badged(machine, instance_id).then(|| Self {
+            name: instance_name(provider),
+            accent: accent_of(provider),
+        })
+    }
+
+    /// `hasInstanceBadge`: some account of the machine has one, so a list makes room for it.
+    pub fn any(machine: &crate::session::Machine) -> bool {
+        (machine.providers.iter()).any(|provider| is_badged(machine, &provider.instance_id))
+    }
+
+    fn draw(&self, badge: Badge, theme: &Theme) -> Div {
+        use crate::settings::pages::providers::{accent_foreground, initials};
+        let text = dp(if badge.height > 12. { 8. } else { 7. });
+        div()
+            .absolute()
+            .right(dp(-badge.reach))
+            .bottom(dp(-badge.reach))
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(dp(badge.height))
+            .min_w(dp(badge.height))
+            .px(dp(2.))
+            .rounded_full()
+            .border_1()
+            .border_color(badge.edge)
+            .bg(self.accent.unwrap_or(theme.card))
+            .text_size(text)
+            .line_height(text)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color((self.accent).map_or(theme.muted_foreground, accent_foreground))
+            .child(initials(&self.name))
+    }
+}
+
+/// A provider's mark with its account's sign on it.
+pub fn signed(
+    mark: impl IntoElement,
+    sign: Option<&Sign>,
+    opacity: f32,
+    badge: Badge,
+    theme: &Theme,
+) -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .child(div().opacity(opacity).child(mark))
+        .children(sign.map(|sign| sign.draw(badge, theme)))
 }
 
 /// An account's provider mark at `opacity`, with its initials where several could be meant.
@@ -371,40 +446,64 @@ pub fn account_icon(
     badge: Badge,
     theme: &Theme,
 ) -> Div {
-    use crate::settings::pages::providers::{accent_foreground, initials};
-    let provider = (machine.providers.iter())
-        .find(|provider| provider.instance_id == instance_id)
-        .filter(|_| is_badged(machine, instance_id));
-    div()
-        .relative()
-        .flex_none()
-        .child(
-            div()
-                .opacity(opacity)
-                .child(provider_icon(instance_id, machine, size, theme)),
-        )
-        .children(provider.map(|provider| {
-            let accent = accent_of(provider);
+    let mark = provider_icon(instance_id, machine, size, theme);
+    let sign = Sign::of(machine, instance_id);
+    signed(mark, sign.as_ref(), opacity, badge, theme)
+}
+
+/// `SidebarProviderStack`: what is left of the marks of `past` providers behind `current`.
+pub fn provider_stack(
+    past: Vec<String>,
+    current: Div,
+    machine: &crate::session::Machine,
+    theme: &Theme,
+) -> Div {
+    const SIZE: f32 = 12.;
+    // The mask cuts a circle around the next mark out of this one: how much of the left is seen
+    // in rows of the mark.
+    const ROWS: [(f32, f32, f32); 5] = [
+        (0., 1.5, 5.5),
+        (1.5, 2., 4.4),
+        (3.5, 5., 3.6),
+        (8.5, 2., 4.4),
+        (10.5, 1.5, 5.5),
+    ];
+    let known = |id: &String| machine.providers.iter().any(|one| one.instance_id == *id);
+    let past = past.into_iter().filter(known).map(|id| {
+        let provider = machine.providers.iter().find(|one| one.instance_id == id);
+        let driver = provider.map_or("", |provider| provider.driver.as_str());
+        let rows = ROWS.map(|(top, height, width)| {
+            let mark = driver_icon_gray(driver, dp(SIZE), theme);
             div()
                 .absolute()
-                .right(dp(-badge.reach))
-                .bottom(dp(-badge.reach))
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(dp(badge.height))
-                .min_w(dp(badge.height))
-                .px(dp(2.))
-                .rounded_full()
-                .border_1()
-                .border_color(badge.edge)
-                .bg(accent.unwrap_or(theme.card))
-                .text_size(dp(if badge.height > 12. { 8. } else { 7. }))
-                .line_height(dp(if badge.height > 12. { 8. } else { 7. }))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(accent.map_or(theme.muted_foreground, accent_foreground))
-                .child(initials(&instance_name(provider)))
-        }))
+                .top(dp(top))
+                .left_0()
+                .w(dp(width))
+                .h(dp(height))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .top(dp(-top))
+                        .left_0()
+                        .size(dp(SIZE))
+                        .child(mark),
+                )
+        });
+        div()
+            .relative()
+            .flex_none()
+            .size(dp(SIZE))
+            .mr(dp(-6.))
+            .opacity(0.35)
+            .children(rows)
+    });
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .children(past.collect::<Vec<_>>())
+        .child(current)
 }
 
 /// `ProviderInstanceIcon` by driver: the bundled marks, then the provider packages' own icons
@@ -428,8 +527,7 @@ pub fn driver_icon_gray(driver: &str, size: Pixels, theme: &Theme) -> gpui_kit::
     driver_icon_with(driver, size, theme, None, true)
 }
 
-/// `providerTextColor`: a provider's name in its own colour. The package icons' colours are in
-/// their images, so those names stay as the text around them.
+/// `providerTextColor`: a provider's name in the colour of its mark.
 pub fn driver_ink(driver: &str, theme: &Theme) -> Option<Hsla> {
     let hex = |hex| Some(gpui_kit::rgb(hex).into());
     match driver {
@@ -438,6 +536,19 @@ pub fn driver_ink(driver: &str, theme: &Theme) -> Option<Hsla> {
         }
         "claudeAgent" => hex(0xd9_77_57),
         "antigravity" => hex(0x5b_87_bf),
+        "acpRegistry" => hex(if theme.is_dark() { 0xff_ff_ff } else { 0 }),
+        "cursor" | "fx" | "pi" => hex(if theme.is_dark() {
+            0xf5_f5_f5
+        } else {
+            0x0f_0f_0f
+        }),
+        "opencode" => hex(if theme.is_dark() {
+            0xf1_ec_ec
+        } else {
+            0x21_1e_1e
+        }),
+        "kiro" => hex(0x90_46_ff),
+        "muse" => hex(0x00_81_fb),
         _ => None,
     }
 }
@@ -467,7 +578,7 @@ fn driver_icon_with(
     let tone = |color: Hsla| if gray { grayscale(color) } else { color };
     match driver {
         // `fill-current`: without its own `ink` it takes the colour of the text it stands in.
-        "codex" | "openai" => gpui_kit::canvas(
+        "codex" | "openai" => canvas(
             |_, _, _| (),
             move |bounds, (), window, cx| {
                 let ink = ink.unwrap_or_else(|| window.text_style().color);
@@ -550,11 +661,7 @@ pub fn pressed() {
 }
 
 impl gpui_kit::Render for Tip {
-    fn render(
-        &mut self,
-        _: &mut gpui_kit::Window,
-        cx: &mut gpui_kit::Context<Self>,
-    ) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut gpui_kit::Context<Self>) -> impl IntoElement {
         // `side="top"`, centred, and below the control where there is no room above it.
         let (at, corner, offset) = match self.content.as_ref().and_then(|content| content.left) {
             Some(gap) => (
@@ -730,7 +837,7 @@ fn with_tip<E: gpui_kit::StatefulInteractiveElement + ParentElement>(
 ) -> E {
     let control = Rc::new(std::cell::Cell::new(gpui_kit::Bounds::default()));
     let seen = control.clone();
-    let probe = gpui_kit::canvas(move |bounds, _, _| seen.set(bounds), |_, (), _, _| {});
+    let probe = canvas(move |bounds, _, _| seen.set(bounds), |_, (), _, _| {});
     element
         .child(probe.absolute().inset_0())
         .tooltip(move |_, cx| {
@@ -807,7 +914,7 @@ pub fn reveal(
     owed: Rc<std::cell::Cell<bool>>,
 ) -> impl IntoElement {
     let scroll = scroll.clone();
-    gpui_kit::canvas(
+    canvas(
         move |place, window, cx| {
             let view = scroll.bounds();
             if view.size.height <= px(0.) || !owed.replace(false) {
@@ -849,7 +956,7 @@ pub fn edge_fades(
     size: f32,
     background: Hsla,
 ) -> impl IntoElement {
-    gpui_kit::canvas(
+    canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
             let (scrolled, max) = edges();
@@ -904,7 +1011,7 @@ pub fn scrollbar(
         .opacity(0.)
         .group_hover(group, |style| style.opacity(1.))
         .child(
-            gpui_kit::canvas(
+            canvas(
                 |_, _, _| (),
                 move |bounds, (), window, _| {
                     let viewport = handle.bounds().size.height;
@@ -933,13 +1040,28 @@ pub fn scrollbar(
             .size_full(),
         )
 }
-/// `dialog-backdrop`: `background` at 64% (dark) or 60% (light) over a 4px blur. GPUI can't blur,
-/// and the blur darkens the dark page further (bright text spreads into the black around it), so
-/// dark dims to 69%, which matches the web's measured backdrop luminance; light measures equal.
+/// Whether the renderer blurs what is behind a dialog ([`frost`]).
+const FROSTS: bool = cfg!(any(target_os = "linux", target_os = "freebsd"));
+
+/// `dialog-backdrop`: `background` at 64% (dark) or 60% (light) over a 4px blur. The blur darkens
+/// the dark page further (bright text spreads into the black around it), so without one dark dims
+/// to 69%, which matches the web's measured backdrop luminance; light measures equal.
 pub fn backdrop(theme: &Theme) -> Hsla {
+    let dark = if FROSTS { 0.64 } else { 0.69 };
     theme
         .background
-        .opacity(if theme.is_dark() { 0.69 } else { 0.6 })
+        .opacity(if theme.is_dark() { dark } else { 0.6 })
+}
+
+/// The blur of `dialog-backdrop`, the first child of an element with its tint: one tint over
+/// everything looks the same under the blur as over it.
+pub fn frost() -> impl IntoElement {
+    let paint = |_, (), window: &mut Window, _: &mut App| {
+        if FROSTS {
+            window.paint_backdrop_blur(dp(4.));
+        }
+    };
+    canvas(|_, _, _| {}, paint).absolute()
 }
 
 /// `splitForMiddleTruncate`: the head that gives way and the tail kept whole (the last path
@@ -987,7 +1109,7 @@ pub fn split_for_middle_truncate(value: &str) -> Option<(String, String)> {
 }
 
 /// The width of one line of Inter at `size`.
-pub fn text_width(text: &str, size: Pixels, window: &gpui_kit::Window) -> Pixels {
+pub fn text_width(text: &str, size: Pixels, window: &Window) -> Pixels {
     font_width(
         text,
         crate::prefs::font(crate::prefs::ui_font()),
@@ -997,7 +1119,7 @@ pub fn text_width(text: &str, size: Pixels, window: &gpui_kit::Window) -> Pixels
 }
 
 /// The width of one line of the code font at `size`.
-pub fn mono_width(text: &str, size: Pixels, window: &gpui_kit::Window) -> Pixels {
+pub fn mono_width(text: &str, size: Pixels, window: &Window) -> Pixels {
     font_width(
         text,
         crate::prefs::font(crate::prefs::mono_font()),
@@ -1006,12 +1128,7 @@ pub fn mono_width(text: &str, size: Pixels, window: &gpui_kit::Window) -> Pixels
     )
 }
 
-pub fn font_width(
-    text: &str,
-    font: gpui_kit::Font,
-    size: Pixels,
-    window: &gpui_kit::Window,
-) -> Pixels {
+pub fn font_width(text: &str, font: gpui_kit::Font, size: Pixels, window: &Window) -> Pixels {
     if text.is_empty() {
         return px(0.);
     }
@@ -1031,12 +1148,7 @@ pub fn font_width(
 
 /// `MiddleTruncate` fitted to `max` (Inter at `size`): the head cut after its last whole
 /// character that fits, then "…" flush against the whole tail. Text that fits comes back whole.
-pub fn fit_middle(
-    value: &str,
-    max: Pixels,
-    size: Pixels,
-    window: &gpui_kit::Window,
-) -> SharedString {
+pub fn fit_middle(value: &str, max: Pixels, size: Pixels, window: &Window) -> SharedString {
     let measure = |text: &str| f32::from(text_width(text, size, window));
     let max = f32::from(max);
     if measure(value) <= max {
@@ -1159,7 +1271,7 @@ pub struct Resizable {
 }
 
 impl gpui_kit::RenderOnce for Resizable {
-    fn render(self, window: &mut gpui_kit::Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
             id,
             limits: (min, max),
@@ -1176,7 +1288,7 @@ impl gpui_kit::RenderOnce for Resizable {
             .relative()
             .child(field(height.map(px)))
             .child(
-                gpui_kit::canvas(
+                canvas(
                     move |bounds, _, _| measured.set(bounds.size.height.into()),
                     move |_, (), window, _| {
                         if !dragging {
@@ -1225,12 +1337,14 @@ impl gpui_kit::RenderOnce for Resizable {
                         });
                     })
                     .child(
-                        gpui_kit::canvas(
+                        canvas(
                             |_, _, _| {},
                             |bounds, (), window, _| {
-                                // Two diagonals, each with a light edge, as Chromium draws them.
-                                let at =
-                                    |x: f32, y: f32| bounds.origin + gpui_kit::point(px(x), px(y));
+                                // Two diagonals, each with a light edge, a pixel from the corner,
+                                // as Chromium draws them.
+                                let at = |x: f32, y: f32| {
+                                    bounds.origin + gpui_kit::point(px(x - 1.), px(y - 1.))
+                                };
                                 for (color, shift) in
                                     [(gpui_kit::black(), 0.), (gpui_kit::white(), 1.)]
                                 {
@@ -1256,7 +1370,7 @@ pub fn empty_media(glyph: &str, theme: &Theme) -> Div {
     const SIZE: f32 = 36.;
     const CORNER: f32 = 6.;
     let (fill, line) = (theme.card, theme.border);
-    let copies = gpui_kit::canvas(
+    let copies = canvas(
         |_, _, _| {},
         move |bounds, (), window, _| {
             // `scale-84 ∓rotate-10 ∓translate-x-0.5` about the bottom corner, one pixel up.

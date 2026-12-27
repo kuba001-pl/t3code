@@ -25,11 +25,12 @@ use crate::context_menu::{self, Item, KeyOutcome, MenuState};
 use crate::i18n::t;
 use crate::prefs::dp;
 use crate::prefs::mono_font;
-use crate::session::{Session, request};
+use crate::session::{Machine, Session, request};
 use crate::settings::widgets::ghost_button;
 use crate::theme::Theme;
 use crate::ui::{
-    Tipped, driver_icon, icon, middle_truncate, theme, thread_card, thread_card_line, tip_box,
+    Badge, Sign, Tipped, driver_icon, icon, middle_truncate, signed, theme, thread_card,
+    thread_card_line, tip_box,
 };
 
 const CARD_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
@@ -85,12 +86,54 @@ fn dot_ink(status: &str, theme: &Theme) -> Hsla {
     }
 }
 
-fn avatar(driver: Option<&str>, status: &str, theme: &Theme) -> gpui_kit::Div {
-    portrait(driver, theme).child(
-        div()
-            .absolute()
-            .right(dp(-3.))
-            .bottom(dp(-3.))
+/// What a subagent runs on.
+#[derive(Clone, Default)]
+struct Account {
+    driver: Option<String>,
+    sign: Option<Sign>,
+    /// Some account of the machine has a sign: the status goes above it on every mark.
+    crowded: bool,
+}
+
+impl Account {
+    fn of(machine: &Machine, instance: &str) -> Self {
+        let mut all = machine.providers.iter();
+        Self {
+            driver: all
+                .find(|provider| provider.instance_id == instance)
+                .map(|provider| provider.driver.clone()),
+            sign: Sign::of(machine, instance),
+            crowded: Sign::any(machine),
+        }
+    }
+
+    fn mark(&self, size: gpui_kit::Pixels, theme: &Theme) -> AnyElement {
+        let Some(driver) = &self.driver else {
+            return icon("bot", size, theme.muted_foreground).into_any_element();
+        };
+        let badge = Badge {
+            reach: 3.,
+            height: 12.,
+            edge: theme.card,
+        };
+        let glyph = driver_icon(driver, size, theme);
+        signed(glyph, self.sign.as_ref(), 1., badge, theme).into_any_element()
+    }
+
+    /// The status sits on the corner the signs leave free.
+    fn place(&self, dot: gpui_kit::Div, reach: f32) -> gpui_kit::Div {
+        if self.crowded {
+            dot.top(dp(-reach))
+        } else {
+            dot.bottom(dp(-reach))
+        }
+    }
+}
+
+fn avatar(account: &Account, status: &str, theme: &Theme) -> gpui_kit::Div {
+    portrait(account, theme).child(
+        account
+            .place(div().absolute().right(dp(-3.)), 3.)
             .size(dp(12.))
             .rounded_full()
             .border_2()
@@ -100,7 +143,7 @@ fn avatar(driver: Option<&str>, status: &str, theme: &Theme) -> gpui_kit::Div {
 }
 
 /// The avatar without its status.
-fn portrait(driver: Option<&str>, theme: &Theme) -> gpui_kit::Div {
+fn portrait(account: &Account, theme: &Theme) -> gpui_kit::Div {
     div()
         .relative()
         .flex()
@@ -112,10 +155,7 @@ fn portrait(driver: Option<&str>, theme: &Theme) -> gpui_kit::Div {
         .border_1()
         .border_color(theme.border.opacity(0.7))
         .bg(theme.muted)
-        .child(match driver {
-            Some(driver) => driver_icon(driver, dp(14.), theme),
-            None => icon("bot", dp(14.), theme.muted_foreground).into_any_element(),
-        })
+        .child(account.mark(dp(14.), theme))
 }
 
 pub struct Subagents {
@@ -260,20 +300,17 @@ impl Subagents {
         };
         let shell = self.shell(Some(thread), cx);
         let instance = shell.map(|shell| shell.provider_instance_id.clone());
-        let driver = instance.and_then(|instance| self.provider(&instance, "", cx).0);
+        let account = instance
+            .map(|instance| Account::of(self.session.read(cx), &instance))
+            .unwrap_or_default();
         let glyph = div()
             .relative()
             .flex_none()
             .size(dp(16.))
-            .child(match &driver {
-                Some(driver) => driver_icon(driver, dp(16.), theme),
-                None => icon("bot", dp(16.), theme.muted_foreground).into_any_element(),
-            })
+            .child(account.mark(dp(16.), theme))
             .child(
-                div()
-                    .absolute()
-                    .right(dp(-4.))
-                    .bottom(dp(-4.))
+                account
+                    .place(div().absolute().right(dp(-4.)), 4.)
                     .size(dp(8.))
                     .rounded_full()
                     .border_2()
@@ -475,21 +512,20 @@ impl Subagents {
         place
     }
 
-    /// The driver of a provider instance, and a model's short name there.
-    fn provider(&self, instance: &str, model: &str, cx: &App) -> (Option<String>, String) {
+    /// A model's short name on a provider instance.
+    fn model_name(&self, instance: &str, model: &str, cx: &App) -> String {
         let providers = &self.session.read(cx).providers;
         let provider = providers
             .iter()
             .find(|p| p.instance_id.as_ref() as &str == instance);
         let known = provider.and_then(|p| p.models.iter().find(|m| m.slug == model));
-        let label = known.map_or_else(
+        known.map_or_else(
             || model.to_owned(),
             |known| {
                 let driver = provider.map(|p| p.driver.as_str()).unwrap_or_default();
                 crate::model_name::trigger_name(&known.name, known.short_name.as_deref(), driver)
             },
-        );
-        (provider.map(|p| p.driver.clone()), label)
+        )
     }
 
     fn rest(&mut self, key: &str, hovered: bool, cx: &mut Context<Self>) {
@@ -728,11 +764,14 @@ impl Subagents {
         let model = agent
             .and_then(|agent| filled(text(agent, "model")))
             .or_else(|| filled(text(&selection, "model")));
-        let (driver, model) = self.provider(instance, model.as_deref().unwrap_or_default(), cx);
-        let driver = driver.or_else(|| Some(agent?["driver"].as_str()?.to_owned()));
+        let model = self.model_name(instance, model.as_deref().unwrap_or_default(), cx);
+        let mut account = Account::of(self.session.read(cx), instance);
+        if account.driver.is_none() {
+            account.driver = agent.and_then(|agent| Some(agent["driver"].as_str()?.to_owned()));
+        }
         Identity {
             title,
-            driver,
+            account,
             model,
             shell,
         }
@@ -744,7 +783,7 @@ impl Subagents {
             return Card::Status(label.unwrap_or_else(|| logic::status_label(row.status)));
         };
         Card::Agent {
-            driver: who.driver.clone(),
+            account: who.account.clone(),
             model: who.model.clone(),
             status: row.status,
             elapsed: row.timing.label(crate::time::now_ms()),
@@ -764,7 +803,7 @@ impl Subagents {
         let card = self.card_of(row, &who, cx);
         let Identity {
             title,
-            driver,
+            account,
             model,
             shell,
         } = who;
@@ -859,7 +898,7 @@ impl Subagents {
             key: row.key.clone(),
             depth,
             rail: false,
-            avatar: avatar(driver.as_deref(), row.status, theme),
+            avatar: avatar(&account, row.status, theme),
             card,
             title,
             badges,
@@ -905,26 +944,10 @@ impl Subagents {
                 let open = self.phases.get(&at).copied().unwrap_or(phase.running);
                 out.push(self.phase(phase, at, open, depth + 1, theme, cx));
                 if open {
-                    self.members(
-                        &phase.members,
-                        row,
-                        driver.as_deref(),
-                        depth,
-                        theme,
-                        &mut out,
-                        cx,
-                    );
+                    self.members(&phase.members, row, &account, depth, theme, &mut out, cx);
                 }
             }
-            self.members(
-                &workflow.loose,
-                row,
-                driver.as_deref(),
-                depth,
-                theme,
-                &mut out,
-                cx,
-            );
+            self.members(&workflow.loose, row, &account, depth, theme, &mut out, cx);
         }
         out
     }
@@ -996,7 +1019,7 @@ impl Subagents {
         &self,
         members: &[Member],
         row: &Row,
-        driver: Option<&str>,
+        account: &Account,
         depth: usize,
         theme: &Theme,
         out: &mut Vec<AnyElement>,
@@ -1020,7 +1043,7 @@ impl Subagents {
                 key: format!("{}-{}-{index}", row.key, member.title),
                 depth: depth + 1,
                 rail: true,
-                avatar: avatar(driver, member.status, theme),
+                avatar: avatar(account, member.status, theme),
                 title: member.title.clone(),
                 badges: self
                     .open_dot(member.thread.as_ref(), theme)
@@ -1048,10 +1071,12 @@ impl Subagents {
                     .collect(),
                 updated: None,
                 card: Card::Agent {
-                    driver: driver.map(str::to_owned),
-                    model: self
-                        .provider(instance, member.model.as_deref().unwrap_or_default(), cx)
-                        .1,
+                    account: account.clone(),
+                    model: self.model_name(
+                        instance,
+                        member.model.as_deref().unwrap_or_default(),
+                        cx,
+                    ),
                     status: member.status,
                     elapsed: elapsed.clone(),
                     place: Vec::new(),
@@ -1159,7 +1184,7 @@ pub struct Header {
 /// What a row says about its subagent, wherever it shows.
 struct Identity {
     title: String,
-    driver: Option<String>,
+    account: Account,
     model: String,
     shell: Option<ThreadShell>,
 }
@@ -1195,7 +1220,7 @@ struct Parts {
 enum Card {
     Status(&'static str),
     Agent {
-        driver: Option<String>,
+        account: Account,
         model: String,
         status: &'static str,
         elapsed: Option<String>,
@@ -1208,7 +1233,7 @@ enum Card {
 impl Card {
     fn render(self, title: String, theme: &Theme) -> gpui_kit::Div {
         let muted = theme.muted_foreground;
-        let (driver, model, status, elapsed, place, preview) = match self {
+        let (account, model, status, elapsed, place, preview) = match self {
             Self::Status(label) => {
                 let label = div()
                     .font_weight(FontWeight::NORMAL)
@@ -1219,24 +1244,48 @@ impl Card {
                     .child(label);
             }
             Self::Agent {
-                driver,
+                account,
                 model,
                 status,
                 elapsed,
                 place,
                 preview,
-            } => (driver, model, status, elapsed, place, preview),
+            } => (account, model, status, elapsed, place, preview),
         };
-        let mark = match &driver {
+        let mark = match &account.driver {
+            // The card spells the account out: its mark only takes the account's colour.
             Some(driver) => div()
-                .opacity(0.6)
-                .child(driver_icon(driver, dp(12.), theme)),
+                .relative()
+                .child(
+                    div()
+                        .opacity(0.6)
+                        .child(driver_icon(driver, dp(12.), theme)),
+                )
+                .children(
+                    (account.sign.as_ref())
+                        .and_then(|sign| sign.accent)
+                        .map(|accent| {
+                            div()
+                                .absolute()
+                                .right_0()
+                                .bottom_0()
+                                .size(dp(8.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme.card)
+                                .bg(accent)
+                        }),
+                ),
             None => div().child(icon("bot", dp(12.), muted)),
         };
         let model = if model.is_empty() {
             t("Not reported").to_owned()
         } else {
             model
+        };
+        let model = match &account.sign {
+            Some(sign) => format!("{model} · {}", sign.name),
+            None => model,
         };
         let (glyph, ink) = match status {
             "completed" => ("check", dot_ink(status, theme)),

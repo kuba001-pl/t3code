@@ -717,6 +717,7 @@ impl ThreadDetails {
         let (workspace, workspace_label) = toolbar.workspace();
         // A started thread keeps the mark of the worktree made for it (`resolveEffectiveEnvMode`).
         let workspace = match workspace {
+            "folder-git" | "folder-git-2" if !toolbar.offers_workspaces(cx) => "folder",
             "folder-git" if !draft => "folder-git-2",
             other => other,
         };

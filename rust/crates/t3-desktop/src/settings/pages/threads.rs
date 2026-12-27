@@ -104,16 +104,16 @@ pub fn render(
             } else {
                 t("Default model for new threads. Projects can override it.")
             })
-            .status_when(provider_note(view.session.read(cx), &saved_model))
+            .status_when(view.default_model_note(&saved_model, cx))
             .reset(view.reset_for("default-model", "defaultModelSelection", theme, cx))
-            .control(view.model_picker("default-model", "defaultModelSelection", false, theme, cx))
+            .control(view.model_control("default-model", "defaultModelSelection", false, theme, cx))
             .render(theme),
         Row::new(title("fallback-model"))
             .description(t(
                 "Used for new threads when the default model's provider is out of usage.",
             ))
             .reset(view.reset_for("fallback-model", "fallbackModelSelection", theme, cx))
-            .control(view.model_picker("fallback-model", "fallbackModelSelection", true, theme, cx))
+            .control(view.model_control("fallback-model", "fallbackModelSelection", true, theme, cx))
             .render(theme),
         view.select_row(
             "default-permissions",
@@ -331,7 +331,7 @@ pub fn render(
                 theme,
                 cx,
             ))
-            .control(view.model_picker(
+            .control(view.model_control(
                 "text-generation-model",
                 "textGenerationModelSelection",
                 false,
@@ -747,6 +747,90 @@ fn snooze_presets(
 }
 
 impl SettingsView {
+    /// Whether the machines in scope start new threads with different models, and whether they all
+    /// pick theirs (`defaultModelSelectionsAreMixed`, `automaticModel`).
+    fn mixed_model(&self, cx: &gpui_kit::App) -> Option<bool> {
+        let host = self.host.read(cx);
+        let projects = self.project_scope(cx);
+        let models: Vec<(Value, Value)> = (self.targets(cx).into_iter())
+            .map(|target| {
+                let stored = self.value_on(target, "defaultModelSelection", cx);
+                let effective = if stored.is_null() {
+                    let project = projects.iter().find(|(server, _)| *server == target);
+                    let project = project.map(|(_, project)| project);
+                    json!(host.machine(target).automatic_model(project))
+                } else {
+                    stored.clone()
+                };
+                (stored, effective)
+            })
+            .collect();
+        (models.iter().any(|model| *model != models[0]))
+            .then(|| models.iter().all(|(stored, _)| stored.is_null()))
+    }
+
+    /// The words under the Model row: the machines differ, or the saved model cannot run.
+    pub(super) fn default_model_note(&self, saved: &Value, cx: &gpui_kit::App) -> Option<String> {
+        match self.mixed_model(cx) {
+            Some(true) => Some(
+                t("Automatic defaults differ. Select one environment or choose a shared model to edit effort.")
+                    .to_owned(),
+            ),
+            Some(false) => Some(
+                t("Defaults differ. Select one environment or choose a shared model to edit effort.")
+                    .to_owned(),
+            ),
+            None => provider_note(self.session.read(cx), saved),
+        }
+    }
+
+    /// [`Self::model_picker`] with the options of its model beside it.
+    pub(super) fn model_control(
+        &self,
+        id: &str,
+        key: &'static str,
+        none: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let picker = self.model_picker(id, key, none, theme, cx);
+        let saved = self.value(key, cx);
+        let differs = if key == "defaultModelSelection" {
+            self.mixed_model(cx).is_some() || provider_note(self.session.read(cx), &saved).is_some()
+        } else {
+            self.mixed(key, cx)
+        };
+        let shown = if saved.is_null() && !none {
+            self.automatic_selection(cx)
+        } else {
+            saved
+        };
+        let options = (!differs && !shown.is_null())
+            .then(|| {
+                self.model_options(id, &shown, theme, cx, move |this, next, cx| {
+                    this.update(vec![(key, next)], cx);
+                })
+            })
+            .flatten();
+        div()
+            .flex()
+            .flex_wrap()
+            .min_w_0()
+            .items_center()
+            .justify_end()
+            .gap(dp(6.))
+            .child(picker)
+            .children(options)
+            .into_any_element()
+    }
+
+    /// What a new thread starts with while no model is saved.
+    fn automatic_selection(&self, cx: &gpui_kit::App) -> Value {
+        let project = self.project_scope(cx).into_iter().next();
+        let session = self.session.read(cx);
+        json!(session.automatic_model(project.map(|(_, project)| project).as_ref()))
+    }
+
     /// The model trigger and its list (`ProviderModelPicker` in settings): the provider's mark
     /// and the model's name; `none` offers "None" first.
     pub fn model_picker(
@@ -764,7 +848,9 @@ impl SettingsView {
         // Text generators write titles and source control text, but never review guides.
         let generates = matches!(
             key,
-            "textGenerationModelSelection" | "sourceControlWriterModelSelection"
+            "textGenerationModelSelection"
+                | "sourceControlWriterModelSelection"
+                | "speechPostProcessingModelSelection"
         );
         if generates {
             for (instance, label, model) in &generators {
@@ -793,8 +879,7 @@ impl SettingsView {
             entry["instanceId"] == selection["instanceId"] && entry["model"] == selection["model"]
         };
         let shown = if selection.is_null() && !none {
-            let project = self.project_scope(cx).into_iter().next();
-            json!(session.automatic_model(project.map(|(_, project)| project).as_ref()))
+            self.automatic_selection(cx)
         } else {
             selection.clone()
         };
@@ -803,7 +888,17 @@ impl SettingsView {
             .position(|(value, _, _)| matches(value, &shown));
         let menu_id = SharedString::from(format!("{id}-model"));
         let open = self.open_menu.as_ref() == Some(&menu_id);
+        let mixed = if key == "defaultModelSelection" {
+            (self.mixed_model(cx)).map(|automatic| match automatic {
+                true => t("Automatic (mixed)"),
+                false => t("Mixed"),
+            })
+        } else {
+            self.mixed(key, cx).then(|| t("Mixed"))
+        };
+        let differs = mixed.is_some();
         let label = match current {
+            _ if mixed.is_some() => mixed.unwrap_or_default().to_owned(),
             Some(at) => entries[at].1.clone(),
             None if shown.is_null() => {
                 crate::i18n::meaning(0x3677_31ba_52fe_87d8, "None").to_owned()
@@ -869,7 +964,13 @@ impl SettingsView {
                     .when(selected, |row| row.bg(theme.accent))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_menu = None;
-                        this.update(vec![(key, value.clone())], cx);
+                        let kept = if differs {
+                            Value::Null
+                        } else {
+                            this.value(key, cx)
+                        };
+                        let next = super::model_options::pick(&kept, value.clone());
+                        this.update(vec![(key, next)], cx);
                     }))
                     .into_any_element(),
                 );

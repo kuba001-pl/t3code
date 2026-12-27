@@ -278,6 +278,8 @@ pub struct DiffPanel {
     folds: HashMap<String, HashMap<String, bool>>,
     loaded: Option<Loaded>,
     generation: u64,
+    /// The file to scroll to once the chosen turn's diff is here.
+    awaited: Option<String>,
     turns: Vec<Turn>,
     checkpoints_seen: usize,
     pub menu: Option<Menu>,
@@ -365,6 +367,7 @@ impl DiffPanel {
             folds: HashMap::new(),
             loaded: None,
             generation: 0,
+            awaited: None,
             turns: Vec::new(),
             checkpoints_seen: 0,
             menu: None,
@@ -978,6 +981,9 @@ impl DiffPanel {
             self.request_files(&wanted, cx);
         }
         self.rebuild(cx);
+        if let Some(path) = self.awaited.take() {
+            self.reveal(&path, cx);
+        }
     }
 
     /// `useReviewFilePatches`' per-file reads: `review.getDiffPreview` with `file`.
@@ -1148,7 +1154,22 @@ impl DiffPanel {
         self.select(self.default_choice(), cx);
     }
 
+    /// `selectTurn` with a file.
+    pub fn select_file(&mut self, run: &str, path: &str, cx: &mut Context<Self>) {
+        self.select(Choice::Turn(run.to_owned()), cx);
+        let key = self.load_key(cx);
+        let ready = (self.loaded.as_ref()).is_some_and(|loaded| {
+            loaded.status == Status::Ready && Some(&loaded.key) == key.as_ref()
+        });
+        if ready {
+            self.reveal(path, cx);
+        } else {
+            self.awaited = Some(path.to_owned());
+        }
+    }
+
     pub fn select(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        self.awaited = None;
         match &choice {
             Choice::Branch => self.default_scope = DefaultScope::Branch,
             Choice::Unstaged => self.default_scope = DefaultScope::Unstaged,

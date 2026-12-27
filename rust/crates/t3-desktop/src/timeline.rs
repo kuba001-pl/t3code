@@ -875,6 +875,10 @@ impl Turn<'_> {
                         let end = end_of(from..self.kinds.len())?;
                         Some((start, end.max(stopped_at.unwrap_or(end))))
                     });
+                    let stopped = stopped
+                        || self
+                            .run
+                            .is_some_and(|run| latest && run.status == RunStatus::Interrupted);
                     let label = match (stopped, times.map(took)) {
                         (true, Some(took)) => tr!("You stopped after {duration}", duration = took),
                         (true, None) => t("You stopped this response").into(),

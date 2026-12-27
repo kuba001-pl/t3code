@@ -1,4 +1,5 @@
 // Modified for gpui-pre (snapshot of zed@344bcda): adapt device queues and sRGB detection to wgpu 30.0.1.
+use crate::backdrop::{Backdrop, blur_of};
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
@@ -226,12 +227,8 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
-    /// Read by the headless renderer to create its render target.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        any(test, feature = "bench-support", feature = "test-support")
-    ))]
     target_format: wgpu::TextureFormat,
+    backdrop: Option<Backdrop>,
     max_texture_size: u32,
 }
 
@@ -1301,11 +1298,8 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
-            #[cfg(all(
-                not(target_family = "wasm"),
-                any(test, feature = "bench-support", feature = "test-support")
-            ))]
             target_format,
+            backdrop: None,
             max_texture_size,
         }
     }
@@ -1327,6 +1321,7 @@ impl WgpuRendererCore {
             self.dual_source_blending,
             self.uses_texture_instance_data,
         );
+        self.target_format = surface_format;
     }
 
     fn resources_mut(&mut self) -> &mut WgpuResources {
@@ -1414,6 +1409,22 @@ impl WgpuRendererCore {
         );
         self.prepare_texture_bind_groups(scene);
         self.ensure_depth_texture(size);
+        let stages = Self::stages(scene);
+        let blur = scene.shadows.iter().filter_map(blur_of).reduce(f32::max);
+        if let Some(blur) = blur.filter(|_| stages.len() > 1) {
+            let format = self.target_format;
+            let backdrop = self
+                .backdrop
+                .take()
+                .filter(|backdrop| backdrop.format() == format);
+            let resources = self.resources();
+            let mut backdrop =
+                backdrop.unwrap_or_else(|| Backdrop::new(&resources.device, format));
+            backdrop.prepare(&resources.device, &resources.queue, size, blur);
+            self.backdrop = Some(backdrop);
+        } else {
+            self.backdrop = None;
+        }
         let depth_view = &self
             .depth_texture
             .as_ref()
@@ -1431,17 +1442,35 @@ impl WgpuRendererCore {
                     label: Some("main_encoder"),
                 });
 
-        {
+        let mut quad_cursor: u32 = 0;
+        let mut path_tile_cursor = 0;
+        for (index, stage) in stages.iter().enumerate() {
+            let is_last = index + 1 == stages.len();
+            let backdrop = self.backdrop.as_ref();
+            if index > 0
+                && let Some(backdrop) = backdrop
+            {
+                backdrop.blur(&mut encoder, is_last.then_some(frame_view));
+            }
+            let target_view = backdrop
+                .filter(|_| !is_last)
+                .and_then(Backdrop::target)
+                .unwrap_or(frame_view);
+            let mut queries = queries.as_deref_mut().filter(|_| is_last);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
                 timestamp_writes: queries
                     .as_deref_mut()
                     .and_then(|queries| queries.timestamp_writes()),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame_view,
+                    view: target_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
+                        load: if index == 0 {
+                            wgpu::LoadOp::Clear(clear_color)
+                        } else {
+                            wgpu::LoadOp::Load
+                        },
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
@@ -1461,18 +1490,18 @@ impl WgpuRendererCore {
             }
             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
 
+            // The front one comes first: the shader counts the quads from the last.
+            let behind = scene.quads.len() as u32 - quad_cursor;
             self.draw_instances(
                 &instance_bindings.quads,
                 &self.resources().pipelines.opaque_quads,
-                instance_range(0..scene.quads.len()),
+                behind - Self::quads_of(stage)..behind,
                 &mut pass,
             );
 
             let viewport_width = size.width.0 as f32;
             let viewport_height = size.height.0 as f32;
-            let mut quad_cursor: u32 = 0;
-            let mut path_tile_cursor = 0;
-            for batch in scene.batches() {
+            for batch in stage.iter().cloned() {
                 // Quad shaders assign each quad its own depth.
                 // In every other batch type, the depth is fixed to the position of the quad cursor.
                 let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
@@ -1574,6 +1603,41 @@ impl WgpuRendererCore {
             .queue
             .submit(std::iter::once(encoder.finish()));
         Ok(submission)
+    }
+
+    /// The batches between the marks that blur what is behind, which are left out.
+    fn stages(scene: &Scene) -> Vec<Vec<PrimitiveBatch>> {
+        let mut stages = vec![Vec::new()];
+        for batch in scene.batches() {
+            let PrimitiveBatch::Shadows(range) = batch else {
+                stages.last_mut().expect("a stage").push(batch);
+                continue;
+            };
+            let mut start = range.start;
+            for index in range.clone() {
+                if blur_of(&scene.shadows[index]).is_some() {
+                    if start < index {
+                        let before = PrimitiveBatch::Shadows(start..index);
+                        stages.last_mut().expect("a stage").push(before);
+                    }
+                    stages.push(Vec::new());
+                    start = index + 1;
+                }
+            }
+            if start < range.end {
+                let rest = PrimitiveBatch::Shadows(start..range.end);
+                stages.last_mut().expect("a stage").push(rest);
+            }
+        }
+        stages
+    }
+
+    fn quads_of(stage: &[PrimitiveBatch]) -> u32 {
+        let quads = stage.iter().map(|batch| match batch {
+            PrimitiveBatch::Quads(range) => range.len() as u32,
+            _ => 0,
+        });
+        quads.sum()
     }
 
     fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {

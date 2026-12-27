@@ -17,6 +17,7 @@ pub struct TextViewStyle {
     link: Hsla,
     /// The color of the link under the pointer, or [`Self::link`] when `None`.
     link_hover: Option<Hsla>,
+    dotted_links: bool,
     selection: Hsla,
     code_background: Hsla,
     border: Hsla,
@@ -54,6 +55,7 @@ impl PartialEq for TextViewStyle {
             && self.muted_foreground == other.muted_foreground
             && self.link == other.link
             && self.link_hover == other.link_hover
+            && self.dotted_links == other.dotted_links
             && self.selection == other.selection
             && self.code_background == other.code_background
             && self.border == other.border
@@ -102,6 +104,7 @@ impl TextViewStyle {
             muted_foreground: colors.muted_foreground,
             link: colors.primary,
             link_hover: None,
+            dotted_links: false,
             selection: colors.selection,
             code_background: colors.accent,
             border: colors.border,
@@ -149,6 +152,12 @@ impl TextViewStyle {
     /// keeps the [link color](Self::with_link) and only the cursor changes.
     pub fn with_link_hover(mut self, color: Hsla) -> Self {
         self.link_hover = Some(color);
+        self
+    }
+
+    /// Links have no underline, and a dotted one under the pointer.
+    pub fn with_dotted_links(mut self) -> Self {
+        self.dotted_links = true;
         self
     }
 
@@ -344,6 +353,10 @@ impl TextViewStyle {
     /// The link text color.
     pub fn link(&self) -> Hsla {
         self.link
+    }
+
+    pub(super) fn dotted_links(&self) -> bool {
+        self.dotted_links
     }
 
     /// The color of the link under the pointer: the hover color when one is

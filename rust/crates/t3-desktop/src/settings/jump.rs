@@ -46,6 +46,18 @@ fn fold_of(id: &str) -> Option<&'static str> {
         "thread-title-instructions" | "response-streaming" => "text-generation",
         "storage-worktrees" | "storage-worktree-keep-when" => "storage-worktrees",
         "worktree-submodules" => "worktree-creation",
+        "voice-microphone"
+        | "microphone-test"
+        | "dictation-shortcut-mode"
+        | "speech-silence-filtering"
+        | "remove-filler-words"
+        | "speech-streaming"
+        | "speech-hardware"
+        | "speech-models"
+        | "transcription-test"
+        | "speech-project-dictionary"
+        | "speech-post-processing-model"
+        | "speech-correction-word" => "voice-advanced",
         _ => return None,
     })
 }
@@ -62,6 +74,19 @@ pub fn aim(id: &str, title: SharedString) {
         page: None,
         found: None,
     }));
+}
+
+/// Leads a jump that is still under way to another row: a setting that stands under another
+/// name on its page, or one that depends on something the page asks for first.
+pub fn redirect(from: &str, to: SharedString) {
+    TARGET.with_borrow_mut(|target| {
+        if let Some(target) = target
+            && target.found.is_none()
+            && target.title == from
+        {
+            target.title = to;
+        }
+    });
 }
 
 /// The page being drawn is the one to scroll.

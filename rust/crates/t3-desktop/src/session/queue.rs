@@ -5,7 +5,9 @@ use gpui_kit::{App, Context, SharedString};
 use serde_json::{Value, json};
 use t3_client::store::ThreadDetail;
 use t3_client::t3_protocol::commands::{DeliveryIntent, DispatchMode, MessageDispatch};
-use t3_client::t3_protocol::common::{ModelSelection, RunStatus, ThreadId, new_id};
+use t3_client::t3_protocol::common::{
+    InteractionMode, ModelSelection, RunStatus, RuntimeMode, ThreadId, new_id,
+};
 use t3_client::t3_protocol::thread::{
     ConversationMessage, ItemStatus, Run, RuntimeRequestStatus, TurnItemBody,
 };
@@ -465,6 +467,8 @@ pub fn run_stop(detail: &ThreadDetail) -> Option<RunStop> {
     })
 }
 
+type Settled = Box<dyn FnOnce(&mut Session, Option<String>, &mut Context<Session>)>;
+
 impl Session {
     /// `resolveComposerDispatchMode`: what Enter does with a message now, or with `other` the
     /// opposite of it.
@@ -523,7 +527,7 @@ impl Session {
     /// Whether the open thread has something to resume, and whether that is on its way already.
     pub fn resume_state(&self, cx: &App) -> Option<bool> {
         let detail = self.thread.read(cx).detail.as_ref()?;
-        resumable(detail)?;
+        resumable(detail).filter(|_| self.missing_folder().is_none())?;
         Some(self.resuming.contains(&detail.thread.id))
     }
 
@@ -539,7 +543,7 @@ impl Session {
         if !self.can_send() || !self.resuming.insert(thread.clone()) {
             return;
         }
-        self.notice = None;
+        self.forgive(&thread, cx);
         cx.notify();
         let Some(run) = resume.run else {
             return self.release_queue(&thread, cx);
@@ -573,25 +577,59 @@ impl Session {
                 },
             );
         };
-        if self
-            .thread_runtime_mode(cx)
-            .is_none_or(|current| current == mode)
-        {
-            return start(self, cx);
-        }
-        let now = crate::time::iso_from_ms(crate::time::now_ms());
-        let fields = json!({"runtimeMode": mode, "createdAt": now});
         let id = thread.clone();
-        self.thread_command(
-            "thread.runtime-mode.set",
-            &thread,
-            fields,
-            cx,
-            move |this, error, cx| match error {
-                None => start(this, cx),
-                error => this.resumed(&id, error, cx),
-            },
-        );
+        self.settle_next_turn(&thread, mode, cx, move |this, error, cx| match error {
+            None => start(this, cx),
+            error => this.resumed(&id, error, cx),
+        });
+    }
+
+    /// `persistThreadSettingsForNextTurn`: the open thread takes the branch its checkout is on now
+    /// and the mode picked for the turn, one after the other. Then `done`, with what went wrong.
+    pub(super) fn settle_next_turn(
+        &mut self,
+        thread: &ThreadId,
+        mode: RuntimeMode,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, Option<String>, &mut Context<Self>) + 'static,
+    ) {
+        let now = crate::time::iso_from_ms(crate::time::now_ms());
+        let mut changes = Vec::new();
+        if let Some(detail) = &self.thread.read(cx).detail
+            && detail.thread.id == *thread
+        {
+            let branch = self.moved_branch.as_ref().filter(|(of, _)| of == thread);
+            if let Some((_, branch)) = branch {
+                let fields = json!({"branch": branch, "worktreePath": null});
+                changes.push(("thread.metadata.update", fields));
+            }
+            if detail.thread.runtime_mode != mode {
+                let fields = json!({"runtimeMode": mode, "createdAt": now});
+                changes.push(("thread.runtime-mode.set", fields));
+            }
+            if detail.thread.interaction_mode != InteractionMode::Default {
+                let fields = json!({"interactionMode": "default", "createdAt": now});
+                changes.push(("thread.interaction-mode.set", fields));
+            }
+        }
+        self.settle_changes(thread.clone(), changes.into_iter(), cx, Box::new(done));
+    }
+
+    fn settle_changes(
+        &mut self,
+        thread: ThreadId,
+        mut changes: std::vec::IntoIter<(&'static str, Value)>,
+        cx: &mut Context<Self>,
+        done: Settled,
+    ) {
+        let Some((kind, fields)) = changes.next() else {
+            return done(self, None, cx);
+        };
+        let id = thread.clone();
+        self.thread_command(kind, &id, fields, cx, move |this, error, cx| match error {
+            None => this.settle_changes(thread, changes, cx, done),
+            error => done(this, error, cx),
+        });
     }
 
     fn release_queue(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
@@ -610,7 +648,7 @@ impl Session {
     fn resumed(&mut self, thread: &ThreadId, error: Option<String>, cx: &mut Context<Self>) {
         self.resuming.remove(thread);
         if let Some(error) = error {
-            self.notice = Some(error.into());
+            self.fail(thread, error, cx);
         }
         cx.notify();
     }
@@ -691,9 +729,10 @@ impl Session {
                 .collect()
         };
         for (kind, fields) in commands {
-            self.thread_command(kind, &thread, fields, cx, |this, error, _| {
+            let failing = thread.clone();
+            self.thread_command(kind, &thread, fields, cx, move |this, error, cx| {
                 if let Some(error) = error {
-                    this.notice = Some(error.into());
+                    this.fail(&failing, error, cx);
                 }
             });
         }

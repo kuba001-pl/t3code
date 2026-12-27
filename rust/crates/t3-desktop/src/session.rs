@@ -41,7 +41,9 @@ pub mod checkout;
 pub mod clones;
 pub mod diagnosis;
 pub mod fallback;
+pub mod folder_check;
 pub mod grants;
+pub mod handover;
 mod hosted;
 pub mod machine;
 mod outdated_server;
@@ -226,8 +228,9 @@ pub struct Session {
     /// Where a new thread runs (the draft's branch toolbar): the checkout on its branch, or a
     /// new worktree from a base ref.
     pub draft_workspace: WorkspaceStrategy,
-    /// The last failed action, shown until the next one.
-    pub notice: Option<SharedString>,
+    /// What went wrong last on a thread or draft (`localServerErrorsByThreadKey`).
+    failed: HashMap<ThreadId, SharedString>,
+    folder_check: folder_check::FolderCheck,
     /// Approvals and questions answered (or being answered) this connection; their buttons are
     /// disabled so one click sends one response (`respondingRequestIds`).
     pub responding: HashSet<String>,
@@ -237,6 +240,10 @@ pub struct Session {
     pub rewinding: Option<rewind::Rewinding>,
     /// The composer's text links a triage playbook.
     pub triage_draft: bool,
+    /// Threads whose next message starts a fresh provider session (`freshSessionArms`).
+    pub fresh: HashSet<ThreadId>,
+    /// The branch the checkout of a thread is on, where the thread last ran on another.
+    pub moved_branch: Option<(ThreadId, String)>,
     /// The run Stop is stopping, so repeat presses send nothing until it ends or times out.
     interrupting: Option<(RunId, Task<()>)>,
     /// The thread whose "opened" visit waits for its shell row, and the last visit sent.
@@ -278,6 +285,11 @@ pub enum Page {
 
 impl EventEmitter<crate::file_link::OpenFileLink> for Session {}
 impl EventEmitter<OpenSettings> for Session {}
+
+/// Opens the provider settings on one agent.
+pub struct OpenProvider(pub String);
+
+impl EventEmitter<OpenProvider> for Session {}
 impl EventEmitter<OpenProjectSettings> for Session {}
 
 /// The sidebar footer's Usage button (`/usage`).
@@ -335,8 +347,24 @@ impl EventEmitter<crate::subagents::OpenSubagent> for Session {}
 /// Opens "Move thread to project" (`openThreadWorkspaceDialog`).
 pub struct RequestThreadMove {
     pub thread: ThreadId,
-    /// The project picked already.
-    pub project: Option<ProjectId>,
+    pub to: Whereto,
+}
+
+/// Where a thread's work moves (`ThreadWorkspaceDestination`).
+#[derive(Clone, PartialEq, Eq)]
+pub enum Whereto {
+    /// One of the projects, or the one picked already.
+    Project(Option<ProjectId>),
+    /// An empty folder without a project.
+    Scratch,
+    Folder(Folder),
+}
+
+/// Whose folder a picked one replaces.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Folder {
+    Project,
+    Thread,
 }
 
 /// Opens find in the thread that opens.
@@ -398,6 +426,7 @@ impl Session {
         session.load_machines(cx);
         cx.subscribe_self::<SelectionChanged>(|this, _, cx| this.tell_clones(cx))
             .detach();
+        cx.observe_self(Self::follow_folder).detach();
         session
     }
 
@@ -449,11 +478,14 @@ impl Session {
             page: Page::Chat,
             thread,
             draft_workspace: WorkspaceStrategy::Root { branch: None },
-            notice: None,
+            failed: HashMap::new(),
+            folder_check: folder_check::FolderCheck::default(),
             responding: HashSet::new(),
             resuming: HashSet::new(),
             rewinding: None,
             triage_draft: false,
+            fresh: HashSet::new(),
+            moved_branch: None,
             interrupting: None,
             open_visit: None,
             picked_for: None,
@@ -550,6 +582,38 @@ impl Session {
         self.is_connected() && !self.grants.deny("orchestration:operate")
     }
 
+    /// `setThreadError`: what went wrong with something done on a thread or draft, for its banner.
+    pub fn fail(&mut self, thread: &str, error: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.failed.insert(thread.to_owned(), error.into());
+        cx.notify();
+    }
+
+    /// The same for the open thread or draft; `None` takes the last one back.
+    pub fn report(&mut self, error: Option<SharedString>, cx: &mut Context<Self>) {
+        let (Selection::Thread(id) | Selection::Draft { id, .. }) = &self.selection else {
+            return;
+        };
+        let id = id.clone();
+        match error {
+            Some(error) => self.fail(&id, error, cx),
+            None => self.forgive(&id, cx),
+        }
+    }
+
+    pub fn forgive(&mut self, thread: &str, cx: &mut Context<Self>) {
+        if self.failed.remove(thread).is_some() {
+            cx.notify();
+        }
+    }
+
+    /// What went wrong last on the open thread or draft.
+    pub fn thread_failure(&self) -> Option<&SharedString> {
+        let (Selection::Thread(id) | Selection::Draft { id, .. }) = &self.selection else {
+            return None;
+        };
+        self.failed.get(id)
+    }
+
     /// Opens a page; the chat comes back on the next thread or draft picked.
     pub fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.page != page {
@@ -607,7 +671,6 @@ impl Session {
         }
         self.selection = Selection::Thread(id.clone());
         self.follow_selection();
-        self.notice = None;
         self.open_visit = Some(id.clone());
         self.open_thread(id, cx);
         self.visit_open_thread(cx);
@@ -813,7 +876,6 @@ impl Session {
         self.follow_selection();
         self.draft_group = home.group;
         self.draft_created = home.created_at;
-        self.notice = None;
         self.thread.update(cx, ThreadModel::close);
         cx.emit(SelectionChanged);
         cx.notify();
@@ -1016,7 +1078,7 @@ impl Session {
             );
             return false;
         }
-        self.notice = None;
+        self.report(None, cx);
         let selection = self.selection.clone();
         match selection.clone() {
             Selection::Thread(thread_id) => {
@@ -1092,32 +1154,19 @@ impl Session {
                         }
                     });
                 };
-                if self
-                    .thread_runtime_mode(cx)
-                    .is_none_or(|current| current == mode)
-                {
-                    send(self, cx);
-                    return true;
-                }
-                // The turn has to start in the picked mode, so the message waits for it.
-                let fields = json!({"runtimeMode": mode, "createdAt": crate::time::iso_from_ms(crate::time::now_ms())});
-                self.thread_command(
-                    "thread.runtime-mode.set",
-                    &thread_id,
-                    fields,
-                    cx,
-                    move |this, error, cx| match error {
-                        None => send(this, cx),
-                        Some(error) => {
-                            this.notice = Some(error.into());
-                            cx.emit(DraftRestored {
-                                selection: failed,
-                                message: unsent,
-                                focus: false,
-                            });
+                self.settle_next_turn(&thread_id, mode, cx, move |this, error, cx| match error {
+                    None => send(this, cx),
+                    Some(error) => {
+                        if let Selection::Thread(id) = &failed {
+                            this.fail(id, error, cx);
                         }
-                    },
-                );
+                        cx.emit(DraftRestored {
+                            selection: failed,
+                            message: unsent,
+                            focus: false,
+                        });
+                    }
+                });
                 true
             }
             Selection::Draft {
@@ -1125,8 +1174,7 @@ impl Session {
                 ..
             } => {
                 let Some(model) = model else {
-                    self.notice = Some("Pick a model first.".into());
-                    cx.notify();
+                    self.report(Some("Pick a model first.".into()), cx);
                     return false;
                 };
                 if self.thread.read(cx).busy {
@@ -1235,9 +1283,12 @@ impl Session {
                     }
                     Some(Err(error)) => {
                         let reason = error.to_string();
-                        if this.selection == draft {
-                            this.notice = Some(reason.into());
-                        } else if let Some((id, home)) = home {
+                        if let Selection::Draft { id, .. } = &draft {
+                            this.fail(id, reason.clone(), cx);
+                        }
+                        if this.selection != draft
+                            && let Some((id, home)) = home
+                        {
                             let title = if background {
                                 t("Background task failed")
                             } else {
@@ -1407,7 +1458,8 @@ impl Session {
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
     ) {
-        let machine = self.machine_of_thread(command.thread_id());
+        let thread = command.thread_id().to_owned();
+        let machine = self.machine_of_thread(&thread);
         let Some((client, epoch)) = machine.commands() else {
             done(self, false, cx);
             return;
@@ -1421,8 +1473,7 @@ impl Session {
             let _ = this.update(cx, |this, cx| {
                 let sent = result.is_ok();
                 if let Err(error) = result {
-                    this.notice = Some(error.to_string().into());
-                    cx.notify();
+                    this.fail(&thread, error.to_string(), cx);
                 }
                 done(this, sent, cx);
             });

@@ -16,7 +16,7 @@ use gpui_kit::{
     StatefulInteractiveElement, StyleRefinement, Styled, StyledText, Window, div, list, px,
 };
 use serde_json::Value;
-use t3_client::t3_protocol::common::ThreadId;
+use t3_client::t3_protocol::common::{ModelSelection, ThreadId};
 use t3_client::t3_protocol::shell::ProjectShell;
 use t3_client::t3_protocol::thread::{TurnItem, TurnItemBody};
 
@@ -28,7 +28,10 @@ use crate::i18n::t;
 use crate::prefs::chat_width;
 use crate::prefs::mono_font;
 use crate::prefs::{code_size, dp};
+use crate::provider_banner::Trouble;
 use crate::sent_message::Sender;
+use crate::session::folder_check::MissingFolder;
+use crate::session::handover::Handover;
 use crate::session::rewind::Target;
 use crate::session::{Selection, Session, ThreadModel};
 use crate::theme::{TOPBAR_HEIGHT, Theme, radius, radius_2xl, radius_xl};
@@ -76,7 +79,11 @@ pub struct ThreadView {
     triage_copied: Rc<Cell<bool>>,
     minimap: Entity<crate::minimap::Minimap>,
     pub find: Entity<ThreadFind>,
+    /// Keeps the reply that is read aloud in view.
+    follower: Entity<crate::read_aloud::Follower>,
+    pub quotes: Entity<crate::citation::Quotes>,
     pub failures: crate::error_banner::State,
+    pub troubles: crate::provider_banner::State,
     view: gpui_kit::WeakEntity<Self>,
 }
 
@@ -93,13 +100,16 @@ struct SessionView {
     project: Option<ProjectShell>,
     shell_title: Option<String>,
     failure: Option<Failure>,
+    trouble: Option<Trouble>,
+    missing: Option<MissingFolder>,
+    handover: Option<Handover>,
     responding: HashSet<String>,
     rewinding: bool,
     triage: bool,
 }
 
 impl SessionView {
-    fn of(session: &Session) -> Self {
+    fn of(session: &Session, cx: &App) -> Self {
         let (project_id, shell_title) = match &session.selection {
             Selection::Thread(id) => {
                 let shell = session.shell.threads.get(id);
@@ -114,12 +124,11 @@ impl SessionView {
             } => (Some(project_id.clone()), None),
             Selection::None => (None, None),
         };
-        let failure = match &session.selection {
-            Selection::Thread(id) => session.shell.threads.get(id).and_then(Failure::of),
-            _ => None,
-        };
         Self {
-            failure,
+            failure: Failure::of(session),
+            trouble: Trouble::of(session, cx),
+            missing: session.missing_folder(),
+            handover: session.handover(cx),
             selection: session.selection.clone(),
             project: project_id.and_then(|id| {
                 session
@@ -150,17 +159,28 @@ impl ThreadView {
         })
         .detach();
         cx.observe(&session, |this, session, cx| {
-            let seen = SessionView::of(session.read(cx));
+            let seen = SessionView::of(session.read(cx), cx);
             if seen != this.seen {
+                if seen.missing != this.seen.missing || seen.handover != this.seen.handover {
+                    // Both stand under the last row.
+                    this.model.update(cx, |model, _| model.resized_end());
+                }
                 this.seen = seen;
                 cx.notify();
             }
         })
         .detach();
-        let seen = SessionView::of(session.read(cx));
+        let seen = SessionView::of(session.read(cx), cx);
         let minimap = cx.new(|cx| crate::minimap::Minimap::new(model.clone(), cx));
         let find = cx.new(|cx| ThreadFind::new(session.clone(), model.clone(), cx));
         cx.observe(&find, |_, _, cx| cx.notify()).detach();
+        let follower = cx.new(|cx| crate::read_aloud::Follower::new(model.clone(), cx));
+        cx.observe(&follower, |_, _, cx| cx.notify()).detach();
+        let quotes = cx.new(|cx| {
+            let (session, model) = (session.clone(), model.clone());
+            crate::citation::Quotes::new(session, model, composer.clone(), cx)
+        });
+        cx.observe(&quotes, |_, _, cx| cx.notify()).detach();
         Self {
             session,
             model,
@@ -172,7 +192,10 @@ impl ThreadView {
             triage_copied: Rc::default(),
             minimap,
             find,
+            follower,
+            quotes,
             failures: crate::error_banner::State::default(),
+            troubles: crate::provider_banner::State::default(),
             view: cx.entity().downgrade(),
             terminal_open: false,
             terminal_available: false,
@@ -182,6 +205,29 @@ impl ThreadView {
             tasks_at: Default::default(),
             seen,
         }
+    }
+
+    pub fn session(&self) -> Entity<Session> {
+        self.session.clone()
+    }
+
+    /// `ChatBannerLane`: what is wrong with the agent, then what went wrong here.
+    fn banners(&self, theme: &Theme, cx: &Context<Self>) -> Option<gpui_kit::Div> {
+        let trouble =
+            (self.seen.trouble.as_ref()).and_then(|trouble| self.troubles.draw(trouble, theme, cx));
+        let failure =
+            (self.seen.failure.as_ref()).and_then(|failure| self.failures.draw(failure, theme, cx));
+        let cards: Vec<_> = trouble.into_iter().chain(failure).collect();
+        (!cards.is_empty()).then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .left(px(self.insets.start))
+                .right(px(self.insets.end))
+                .flex()
+                .flex_col()
+                .children(cards.into_iter().map(crate::provider_banner::in_lane))
+        })
     }
 
     /// Prompts of scheduled tasks go by the tasks' names.
@@ -794,11 +840,22 @@ impl ThreadView {
         cx.notify();
     }
 
-    fn timeline(&self, model: &ThreadModel, cx: &App) -> AnyElement {
+    fn timeline(&self, model: &ThreadModel, window: &Window, cx: &App) -> AnyElement {
         let model_entity = self.model.clone();
         let session = self.session.clone();
-        let tail = (self.insets.bottom - self.composer_height.get()).max(0.);
+        // A missing folder is an error too, though its notice stands at the end.
+        let seen = &self.seen;
+        let has_banner = seen.missing.is_some()
+            || (seen.trouble.as_ref()).is_some_and(|trouble| self.troubles.shows(trouble))
+            || (seen.failure.as_ref()).is_some_and(|failure| self.failures.shows(failure));
+        let room = Room {
+            // `topFadeEnabled`
+            above: if has_banner { 16. } else { 24. },
+            below: (self.insets.bottom - self.composer_height.get()).max(0.),
+        };
         let painting = self.find.read(cx).painting();
+        let follower = self.follower.clone();
+        let quotes = self.quotes.clone();
         div()
             .relative()
             .flex()
@@ -812,15 +869,24 @@ impl ThreadView {
                         &model_entity,
                         &session,
                         painting.as_ref(),
-                        tail,
+                        (&follower, &quotes),
+                        room,
                         window,
                         cx,
                     )
                 })
                 .size_full(),
             )
+            .child(crate::read_aloud::scroll_watch(&self.follower))
+            .child(crate::citation::Quotes::pointer_watch(&self.quotes))
             .child(crate::ui::top_fade(theme(cx).background))
             .children(crate::minimap::scroll_to_end(&self.model, theme(cx), cx))
+            .children(crate::citation::Quotes::toolbar(
+                &self.quotes,
+                theme(cx),
+                window,
+                cx,
+            ))
             .into_any_element()
     }
 }
@@ -940,6 +1006,9 @@ impl Render for ThreadView {
             // A chat beside the thread finds in itself while the keyboard is in it.
             .on_action(cx.listener(|this, _: &crate::FindInThread, window, cx| {
                 this.open_find(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::CiteSelection, window, cx| {
+                this.quotes.update(cx, |quotes, cx| quotes.cite(window, cx));
             }));
         let top_bar = (self.header.as_ref()).map(|crumbs| self.top_bar(crumbs, cx));
         match (&session.selection, &model.detail) {
@@ -957,10 +1026,13 @@ impl Render for ThreadView {
                     ..
                 },
                 _,
-            ) => root.children(top_bar).child(self.drop_target(
-                self.draft(project(project_id), session.scratch_root(), window, cx),
-                &theme,
-            )),
+            ) => root.children(top_bar).child(
+                self.drop_target(
+                    self.draft(project(project_id), session.scratch_root(), window, cx),
+                    &theme,
+                )
+                .children(self.banners(&theme, cx)),
+            ),
             (Selection::Thread(_), Some(detail)) => {
                 let body = if model.rows().is_empty() {
                     match origin_divider(&detail.thread, &self.session, &theme, cx) {
@@ -970,20 +1042,14 @@ impl Render for ThreadView {
                         None => self.no_messages(cx),
                     }
                 } else {
-                    self.timeline(model, cx)
+                    crate::read_aloud::Follower::watch(&self.follower, window, cx);
+                    crate::citation::Quotes::watch(&self.quotes, window, cx);
+                    self.timeline(self.model.read(cx), window, cx)
                 };
-                let failure = self.seen.failure.as_ref();
-                let banner = failure.and_then(|failure| self.failures.draw(failure, &theme, cx));
-                let banner = banner.map(|banner| {
-                    let lane = div().absolute().top_0();
-                    lane.left(px(self.insets.start))
-                        .right(px(self.insets.end))
-                        .child(banner)
-                });
                 root.children(top_bar)
                     .child(
                         self.drop_target(self.canvas(body, cx), &theme)
-                            .children(banner)
+                            .children(self.banners(&theme, cx))
                             .when(self.find.read(cx).is_open(), |canvas| {
                                 canvas.child(
                                     div()
@@ -1041,13 +1107,21 @@ pub fn content_lane(child: impl IntoElement) -> gpui_kit::Div {
         .child(div().w_full().max_w(chat_width()).child(child))
 }
 
+/// The room before the first row, and after the last one for a device floating over it.
+#[derive(Clone, Copy)]
+struct Room {
+    above: f32,
+    below: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_row(
     ix: usize,
     model: &Entity<ThreadModel>,
     session: &Entity<Session>,
     painting: Option<&Rc<Painting>>,
-    // Room under the last row for a device floating over it.
-    tail: f32,
+    marking: Marking<'_>,
+    room: Room,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -1055,7 +1129,7 @@ fn render_row(
     let model_entity = model.clone();
     let text = message_text(ix, model.read(cx), session.read(cx)).map(|text| {
         let id = text.id.clone();
-        text.view(id, painting, &theme, window, cx)
+        text.view(id, painting, marking, &theme, window, cx)
     });
     let place = Place {
         row: ix,
@@ -1116,10 +1190,12 @@ fn render_row(
                     session,
                     theme: &theme,
                 };
-                (end.now(cx), end.queue(cx))
+                let missing = crate::missing_folder::draw(session, &theme, cx);
+                (end.now(cx), (end.queue(cx), missing))
             })
     };
-    let (now, queued) = now.unzip();
+    let (now, last) = now.unzip();
+    let (queued, missing) = last.unwrap_or_default();
     let now = now
         .map(|now| now.draw(&theme, window, cx))
         .unwrap_or_default();
@@ -1289,19 +1365,24 @@ fn render_row(
     } else {
         (None, None)
     };
+    let next = session.read(cx);
+    let handover = (next.handover(cx).filter(|_| last))
+        .map(|change| content_lane(pending_handoff(&change, next, &theme)));
     let after = After {
+        handover,
         now,
         status,
         waiting,
-        queued: queued.flatten(),
+        queued,
+        missing,
     };
-    let end = if last { px(24. + tail) } else { px(0.) };
+    let end = if last { px(24. + room.below) } else { px(0.) };
     let origin = (ix == 0)
         .then(|| origin_divider(&detail.thread, session, &theme, cx))
         .flatten();
     let lane = match origin {
         Some(origin) => content_lane(div().pt_2().child(origin).child(content)),
-        None => content_lane(content).when(ix == 0, |lane| lane.pt(dp(24.))),
+        None => content_lane(content).when(ix == 0, |lane| lane.pt(dp(room.above))),
     };
     let setup = setup.map(|card| content_lane(card).pb_2());
     div()
@@ -1316,19 +1397,24 @@ fn render_row(
 /// answer, then the queued ones.
 #[derive(Default)]
 struct After {
+    handover: Option<gpui_kit::Div>,
     now: Vec<AnyElement>,
     status: Option<gpui_kit::Div>,
     waiting: Option<AnyElement>,
     queued: Option<AnyElement>,
+    /// The thread's folder is gone.
+    missing: Option<AnyElement>,
 }
 
 impl After {
     fn draw(self) -> gpui_kit::Div {
         div()
+            .children(self.handover)
             .children(self.now)
             .children(self.status)
             .children(self.waiting)
             .children(self.queued)
+            .children(self.missing)
     }
 }
 
@@ -1478,6 +1564,84 @@ fn system_divider(label: impl IntoElement, theme: &Theme) -> gpui_kit::Div {
         .child(rule())
 }
 
+/// `HandoffEndpoint`: a provider's mark and the model.
+fn handoff_endpoint(
+    session: &Session,
+    instance: &str,
+    model: Option<&str>,
+    theme: &Theme,
+) -> gpui_kit::Div {
+    let providers = &session.providers;
+    let provider = providers
+        .iter()
+        .find(|provider| provider.instance_id == instance);
+    let driver = provider.map_or(instance, |provider| provider.driver.as_str());
+    let known = provider
+        .zip(model)
+        .and_then(|(provider, model)| provider.models.iter().find(|m| m.slug == model));
+    let label = match (known, model) {
+        (Some(known), _) => {
+            crate::model_name::trigger_name(&known.name, known.short_name.as_deref(), driver)
+        }
+        (None, Some(model)) => model.to_owned(),
+        (None, None) => provider
+            .and_then(|provider| provider.display_name.clone())
+            .unwrap_or_else(|| instance.to_owned()),
+    };
+    let sign = crate::ui::Sign::of(session, instance);
+    let opacity = if sign.is_some() { 0.6 } else { 1. };
+    let badge = crate::ui::Badge {
+        reach: 3.,
+        height: 12.,
+        edge: theme.background,
+    };
+    let glyph = crate::ui::driver_icon(driver, dp(14.), theme);
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap(dp(6.))
+        .child(crate::ui::signed(
+            glyph,
+            sign.as_ref(),
+            opacity,
+            badge,
+            theme,
+        ))
+        .child(
+            div()
+                .truncate()
+                .font_weight(FontWeight::MEDIUM)
+                .when_some(crate::ui::driver_ink(driver, theme), Styled::text_color)
+                .child(label),
+        )
+}
+
+fn handoff_detail(from: Vec<gpui_kit::Div>, to: gpui_kit::Div, theme: &Theme) -> gpui_kit::Div {
+    let arrow = (!from.is_empty()).then(|| icon("arrow-right", dp(12.), theme.muted_foreground));
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap(dp(6.))
+        .opacity(0.7)
+        .children(from)
+        .children(arrow)
+        .child(to)
+}
+
+/// The hand-off the next message makes (`HandoffRow pending`).
+fn pending_handoff(change: &Handover, session: &Session, theme: &Theme) -> gpui_kit::Div {
+    let endpoint = |model: &ModelSelection| {
+        handoff_endpoint(session, &model.instance_id, Some(&model.model), theme)
+    };
+    let detail = handoff_detail(vec![endpoint(&change.from)], endpoint(&change.to), theme);
+    let label = t("Context handoff pending").into();
+    let id = "pending-handoff".into();
+    let pill = divider_pill(id, Some("arrow-right-left"), label, None, theme).child(detail);
+    system_divider(pill, theme)
+}
+
 /// Where the thread's context came from another session or thread: `HandoffRow` and the fork row.
 fn event_divider(
     item: &TurnItem,
@@ -1524,38 +1688,9 @@ fn event_divider(
     if item.body.type_name() != "handoff" {
         return None;
     }
-    let providers = &session.read(cx).providers;
-    let endpoint = |instance: &str, model: Option<&str>| {
-        let provider = providers
-            .iter()
-            .find(|provider| provider.instance_id == instance);
-        let driver = provider.map_or(instance, |provider| provider.driver.as_str());
-        let known = provider
-            .zip(model)
-            .and_then(|(provider, model)| provider.models.iter().find(|m| m.slug == model));
-        let label = match (known, model) {
-            (Some(known), _) => {
-                crate::model_name::trigger_name(&known.name, known.short_name.as_deref(), driver)
-            }
-            (None, Some(model)) => model.to_owned(),
-            (None, None) => provider
-                .and_then(|provider| provider.display_name.clone())
-                .unwrap_or_else(|| instance.to_owned()),
-        };
-        div()
-            .flex()
-            .min_w_0()
-            .items_center()
-            .gap(dp(6.))
-            .child(crate::ui::driver_icon(driver, dp(12.), theme))
-            .child(
-                div()
-                    .truncate()
-                    .font_weight(FontWeight::MEDIUM)
-                    .when_some(crate::ui::driver_ink(driver, theme), Styled::text_color)
-                    .child(label),
-            )
-    };
+    let session = session.read(cx);
+    let endpoint =
+        |instance: &str, model: Option<&str>| handoff_endpoint(session, instance, model, theme);
     let from: Vec<_> = match fields.get("fromModelSelections").and_then(Value::as_array) {
         Some(sources) if !sources.is_empty() => sources
             .iter()
@@ -1578,16 +1713,7 @@ fn event_divider(
         fields.get("toProviderInstanceId")?.as_str()?,
         fields.get("toModel").and_then(Value::as_str),
     );
-    let arrow = (!from.is_empty()).then(|| icon("arrow-right", dp(12.), theme.muted_foreground));
-    let detail = div()
-        .flex()
-        .min_w_0()
-        .items_center()
-        .gap(dp(6.))
-        .opacity(0.7)
-        .children(from)
-        .children(arrow)
-        .child(to);
+    let detail = handoff_detail(from, to, theme);
     let label = t("Context handoff").into();
     let pill = divider_pill(id, Some("arrow-right-left"), label, None, theme).child(detail);
     let failed = item.base.status == t3_client::t3_protocol::thread::ItemStatus::Failed;
@@ -1910,11 +2036,28 @@ fn created_thread(item: &TurnItem, session: &Entity<Session>, theme: &Theme) -> 
         .into_any_element()
 }
 
+/// What marks passages of a reply: reading it aloud, and quoting it.
+type Marking<'a> = (
+    &'a Entity<crate::read_aloud::Follower>,
+    &'a Entity<crate::citation::Quotes>,
+);
+
+/// Whose reply a text is.
+struct Origin {
+    thread: String,
+    item: String,
+    message: String,
+    is_read: bool,
+}
+
 struct MessageText {
+    origin: Option<Origin>,
     id: SharedString,
     entry: String,
     markdown: SharedString,
     sent: bool,
+    /// What read aloud calls a finished reply.
+    reply: Option<SharedString>,
 }
 
 /// The stored text names the guest for the agent; people see the guest's own words.
@@ -1948,20 +2091,38 @@ fn message_text(ix: usize, model: &ThreadModel, session: &Session) -> Option<Mes
                 MessageText {
                     id: format!("user-{}", item.base.id).into(),
                     entry,
-                    markdown: crate::math::prepare(&crate::chips::message_markdown(text, session))
-                        .into_owned()
-                        .into(),
+                    markdown: crate::codex_directives::prepare(&crate::chips::message_markdown(
+                        text, session,
+                    ))
+                    .into_owned()
+                    .into(),
                     sent: true,
+                    reply: None,
+                    origin: None,
                 }
             })
         }
-        TurnItemBody::AssistantMessage { text, .. } => Some(MessageText {
+        TurnItemBody::AssistantMessage {
+            text, message_id, ..
+        } => Some(MessageText {
+            origin: Some(Origin {
+                thread: item.base.thread_id.clone(),
+                item: item.base.id.clone(),
+                message: message_id.clone(),
+                is_read: item.base.status != t3_client::t3_protocol::thread::ItemStatus::Running
+                    && !text.trim().is_empty(),
+            }),
             id: item.base.id.clone().into(),
             entry,
-            markdown: crate::math::prepare(&crate::callouts::insights(text))
+            markdown: crate::codex_directives::prepare(&crate::callouts::insights(text))
                 .into_owned()
                 .into(),
             sent: false,
+            reply: Some(crate::read_aloud::reply_id(
+                session.current,
+                &item.base.thread_id,
+                &item.base.id,
+            )),
         }),
         _ => None,
     }
@@ -1972,12 +2133,32 @@ impl MessageText {
         self,
         id: SharedString,
         painting: Option<&Rc<Painting>>,
+        (follower, quotes): Marking<'_>,
         theme: &Theme,
         window: &mut Window,
         cx: &mut App,
-    ) -> Within {
-        let (state, message) =
-            crate::find::message_text(&id, &self.markdown, &self.entry, 0, painting, window, cx);
+    ) -> AnyElement {
+        let reply = self.reply.clone();
+        let marks = reply
+            .as_ref()
+            .and_then(|reply| follower.read(cx).marks(reply, cx));
+        let (state, message) = crate::find::message_text(
+            &id,
+            &self.markdown,
+            &self.entry,
+            0,
+            painting,
+            marks.as_ref(),
+            |state, cx| {
+                let (reply, origin) = reply.as_ref().zip(self.origin.as_ref())?;
+                let from = (&*origin.thread, &*origin.item, &*origin.message);
+                quotes.update(cx, |quotes, cx| {
+                    quotes.draw(reply, state, from, origin.is_read, theme, cx)
+                })
+            },
+            window,
+            cx,
+        );
         let view = dress(gpui_kit::base::TextView::new(&state), &self.markdown, theme);
         // `.user-message-markdown ol`
         let view = view.when(self.sent, |view| {
@@ -1997,13 +2178,19 @@ impl MessageText {
             view.markdown_extensions(crate::code_block::extensions())
                 .table_actions(crate::table_copy::actions)
         };
-        Within::new(message, view)
+        let drawn = Within::new(message, view).into_any_element();
+        match reply {
+            Some(reply) if marks.is_some() => {
+                crate::read_aloud::on_page(follower, reply, &state, drawn, cx)
+            }
+            _ => drawn,
+        }
     }
 }
 
 fn user_message(
     item: &TurnItem,
-    markdown: Option<Within>,
+    markdown: Option<AnyElement>,
     // The turn "Edit from here" goes back to, and how the prompt joins its neighbours.
     (rewind, place): (Option<u64>, crate::sent_message::Place),
     model: &Entity<ThreadModel>,
@@ -2202,7 +2389,7 @@ pub fn chat_markdown(
     text: impl Into<SharedString>,
     theme: &Theme,
 ) -> gpui_kit::base::TextView {
-    let text = crate::math::prepare(&text.into()).into_owned();
+    let text = crate::codex_directives::prepare(&text.into()).into_owned();
     let text = SharedString::from(text);
     dress(
         gpui_kit::base::TextView::markdown(id, text.clone()),
@@ -2243,10 +2430,9 @@ pub fn chat_markdown_style(theme: &Theme) -> gpui_kit::base::TextViewStyle {
     table.border_color = Some(table_rule(theme));
     table.border_widths.left = Some(px(0.).into());
     table.border_widths.right = Some(px(0.).into());
-    // Header cells pad 8.8px vertically, body cells 7.2px; the collapsed rule under the header
-    // takes half its width from each side, so the header row is 0.5px shorter.
+    // Header cells pad 8.8px vertically, body cells 7.2px.
     let table_head = StyleRefinement::default()
-        .py(px(2.35))
+        .py(dp(1.6))
         .bg(gpui_kit::transparent_black())
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(reading_ink(theme));
@@ -2272,7 +2458,8 @@ pub fn chat_markdown_style(theme: &Theme) -> gpui_kit::base::TextViewStyle {
         .with_muted_foreground(theme.muted_foreground)
         .with_link(theme.info_foreground)
         .with_link_hover(theme.info_foreground)
-        .with_selection(crate::theme::selection())
+        .with_dotted_links()
+        .with_selection(crate::theme::selection(theme.is_dark()))
         .with_code_background(theme.code_background)
         .with_border(table_rule(theme))
         .with_inline_code(gpui_kit::HighlightStyle {
@@ -2333,7 +2520,7 @@ pub fn inline_code_style(theme: &Theme) -> StyleRefinement {
 
 fn assistant_message(
     item: &TurnItem,
-    markdown: Option<Within>,
+    markdown: Option<AnyElement>,
     terminal: bool,
     session: &Entity<Session>,
     theme: &Theme,

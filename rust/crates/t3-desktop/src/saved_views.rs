@@ -572,6 +572,7 @@ pub fn dialog<T: SavedViewsHost>(
                     .justify_center()
                     .p_4()
                     .bg(crate::ui::backdrop(theme))
+                    .child(crate::ui::frost())
                     .occlude()
                     .on_mouse_down(
                         gpui_kit::MouseButton::Left,

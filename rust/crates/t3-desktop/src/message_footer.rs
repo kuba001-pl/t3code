@@ -209,7 +209,7 @@ pub fn assistant(
                 id: id("copy"),
                 glyph: "copy",
                 label: t("Copy message"),
-                text: text.clone(),
+                text: crate::codex_directives::for_copy(text).into_owned(),
             })
         })
         .children(fork.map(|run| {
@@ -238,6 +238,16 @@ pub fn assistant(
                         }),
                 )
             },
+        )
+        .children(
+            (item.base.status != ItemStatus::Running && !text.trim().is_empty())
+                .then(|| {
+                    let machine = session.read(cx).current;
+                    let id =
+                        crate::read_aloud::reply_id(machine, &item.base.thread_id, &item.base.id);
+                    crate::read_aloud::button(id, text, theme, cx)
+                })
+                .flatten(),
         )
         .child(sent_at(&item.base.updated_at, theme))
 }

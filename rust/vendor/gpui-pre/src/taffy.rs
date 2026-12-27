@@ -2,7 +2,7 @@ use crate::{
     AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, PathHash, Pixels,
     Point, Size, Style, Window, size,
     util::{
-        ceil_to_device_pixel, round_half_toward_zero, round_stroke_to_device_pixel,
+        ceil_to_device_pixel, round_half_up, round_stroke_to_device_pixel,
         round_to_device_pixel,
     },
 };
@@ -584,11 +584,12 @@ impl TaffyLayoutEngine {
     //
     // Pixel snapping is done in two phases:
     //
-    //  1. Pre-layout metric snapping. Before Taffy computes layout, all
-    //     authored absolute lengths are rounded in `to_taffy`. This
-    //     includes borders, padding, gaps, and explicit sizes.
-    //     Custom-measured leaf nodes have their measured sizes rounded up
-    //     to integer device-pixel lengths.
+    //  1. Pre-layout metric snapping. Before Taffy computes layout, border
+    //     widths are rounded in `to_taffy`. Padding, gaps and explicit sizes
+    //     stay as they are written, as in a browser, so that they add up to
+    //     the same place on a page (upstream rounds them too). The widths of
+    //     custom-measured leaf nodes are rounded up to integer device-pixel
+    //     lengths; their heights are not rounded.
     //
     //  2. Post-layout edge snapping. After Taffy resolves the tree, layout
     //     relationships such as flex shares, grid tracks, percentages, and
@@ -663,8 +664,8 @@ impl TaffyLayoutEngine {
 
         let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
         let snapped_bounds = Bounds::from_corners(
-            absolute_outer_origin.map(round_half_toward_zero),
-            absolute_far.map(round_half_toward_zero),
+            absolute_outer_origin.map(round_half_up),
+            absolute_far.map(round_half_up),
         );
 
         let bounds = (snapped_bounds / scale_factor).map(Pixels);
@@ -738,7 +739,10 @@ impl From<LayoutId> for NodeId {
 }
 
 fn snap_measured_size_to_device_pixels(size: Size<Pixels>, scale_factor: f32) -> Size<f32> {
-    size.map(|d| ceil_to_device_pixel(d.0.max(0.0), scale_factor))
+    Size {
+        width: ceil_to_device_pixel(size.width.0.max(0.0), scale_factor),
+        height: size.height.0.max(0.0) * scale_factor,
+    }
 }
 
 fn border_widths_to_taffy(
@@ -912,7 +916,7 @@ impl LayoutStyle {
 
 impl ToTaffy<f32> for AbsoluteLength {
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> f32 {
-        round_to_device_pixel(self.to_pixels(rem_size).0, scale_factor)
+        self.to_pixels(rem_size).0 * scale_factor
     }
 }
 

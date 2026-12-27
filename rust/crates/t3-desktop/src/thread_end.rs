@@ -453,7 +453,9 @@ impl End<'_> {
         } else {
             count
         };
-        let rows = (0..shown).map(|index| self.queued(&queue, index, shown, cx));
+        // Nothing goes out while the thread's folder is missing.
+        let here = self.session.read(cx).missing_folder().is_none();
+        let rows = (0..shown).map(|index| self.queued(&queue, index, (shown, here), cx));
         let theme = self.theme;
         let toggle = folds.then(|| {
             let (label, glyph) = if state.show_all {
@@ -493,7 +495,13 @@ impl End<'_> {
         )
     }
 
-    fn queued(&self, queue: &Queue, index: usize, shown: usize, cx: &App) -> AnyElement {
+    fn queued(
+        &self,
+        queue: &Queue,
+        index: usize,
+        (shown, here): (usize, bool),
+        cx: &App,
+    ) -> AnyElement {
         let theme = self.theme;
         let queued = &queue.runs[index];
         let run = &queued.run.id;
@@ -602,7 +610,8 @@ impl End<'_> {
                 controls = controls
                     .children((queue.runs.len() > 1).then(|| self.moves(queue, index, last, busy)))
                     .children(
-                        (queue.can_send(queued)).then(|| self.send_now(queue, index, busy, cx)),
+                        (queue.can_send(queued) && here)
+                            .then(|| self.send_now(queue, index, busy, cx)),
                     )
                     .child(self.edit(queue, queued, index, busy, cx))
                     .child(self.remove(run, busy));

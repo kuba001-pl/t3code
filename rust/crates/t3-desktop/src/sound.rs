@@ -25,6 +25,10 @@ struct Queue {
     volume: f32,
     /// Everything has been pushed.
     complete: bool,
+    paused: bool,
+    /// The squares of the samples played since someone last asked how loud they were.
+    energy: f64,
+    heard: usize,
 }
 
 struct Shared {
@@ -45,7 +49,7 @@ impl Shared {
     /// Fills the device's buffer, resampling when it runs at another rate.
     fn render<T: SizedSample + FromSample<f32>>(&self, out: &mut [T], channels: usize, rate: u32) {
         let mut queue = self.queue();
-        if channels == 0 {
+        if channels == 0 || queue.paused {
             return;
         }
         let step = f64::from(self.rate) / f64::from(rate);
@@ -64,6 +68,7 @@ impl Shared {
                 let next = next.map_or(first, |next| f32::from(*next));
                 (first + (next - first) * between) * volume
             };
+            let first = f64::from(queue.samples[0]) / 32768.;
             if channels == 1 {
                 frame[0] = T::from_sample((sample(0) + sample(1)) / 2.);
             } else {
@@ -71,6 +76,8 @@ impl Shared {
                     *out = T::from_sample(sample(side));
                 }
             }
+            queue.energy += first * first;
+            queue.heard += 1;
             queue.between += step;
             let whole = (queue.between as usize).min(held);
             queue.between = queue.between.fract();
@@ -104,8 +111,7 @@ impl Output {
             played: AtomicU64::new(0),
             failed: AtomicBool::new(false),
         });
-        let null = std::env::var_os("T3_AUDIO_DEVICE").is_some_and(|name| name == "null");
-        let device = if null || cfg!(test) {
+        let device = if is_null() {
             play_into_nothing(&shared)?;
             None
         } else if let Some(stream) = stream(&shared) {
@@ -139,6 +145,18 @@ impl Output {
         self.shared.played.store(0, Ordering::Relaxed);
     }
 
+    /// Holds the sound where it is; the device plays silence.
+    pub fn set_paused(&self, paused: bool) {
+        self.shared.queue().paused = paused;
+    }
+
+    /// The mean square of what played since the last look, of samples from -1 to 1.
+    pub fn loudness(&self) -> f64 {
+        let mut queue = self.shared.queue();
+        let heard = std::mem::take(&mut queue.heard).max(1);
+        std::mem::take(&mut queue.energy) / heard as f64
+    }
+
     pub fn set_volume(&self, volume: f32) {
         self.shared.queue().volume = volume;
     }
@@ -165,9 +183,25 @@ impl Output {
     }
 }
 
+/// Whether sounds go nowhere and the microphone is a file, as in every test run.
+pub fn is_null() -> bool {
+    cfg!(test) || std::env::var_os("T3_AUDIO_DEVICE").is_some_and(|name| name == "null")
+}
+
+/// PulseAudio, which cpal prefers, buffers seconds of sound ahead; ALSA's plugin for it does not.
+#[cfg(target_os = "linux")]
+fn output_host() -> cpal::Host {
+    cpal::host_from_id(cpal::HostId::Alsa).unwrap_or_else(|_| cpal::default_host())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn output_host() -> cpal::Host {
+    cpal::default_host()
+}
+
 /// The default device, at the sound's own rate where it takes that.
 fn stream(shared: &Arc<Shared>) -> Option<cpal::Stream> {
-    let device = cpal::default_host().default_output_device()?;
+    let device = output_host().default_output_device()?;
     let wanted = |format| {
         let mut configs = device.supported_output_configs().ok()?;
         configs.find_map(|config| {

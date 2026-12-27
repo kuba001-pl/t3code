@@ -28,7 +28,7 @@ use crate::subagents::lineage::{mark, section_status, title, trailing};
 use crate::subagents::logic::{self, normalize};
 use crate::subagents::{Intent, OpenSubagent, Subagents};
 use crate::theme::Theme;
-use crate::ui::{Tipped, icon};
+use crate::ui::{Sign, Tipped, icon};
 
 /// `THREAD_LINEAGE_INITIAL_COUNT` and `THREAD_LINEAGE_PAGE_COUNT`.
 const FIRST: usize = 6;
@@ -585,6 +585,7 @@ impl ThreadDetails {
         };
         let status = normalize(&relation.status);
         let glyph = icon(glyph, dp(16.), ink).into_any_element();
+        let above = Sign::any(self.session.read(cx));
         let group: SharedString = format!("{}-{}", id.0, id.1).into();
         let arrow = div()
             .flex_none()
@@ -603,7 +604,7 @@ impl ThreadDetails {
             cx.emit(Request::OpenThread(thread.clone(), intent));
         });
         let body = |row: gpui_kit::Stateful<gpui_kit::Div>| {
-            row.child(mark(glyph, status, theme))
+            row.child(mark(glyph, above, status, theme))
                 .child(title(name.to_owned(), theme))
                 .child(arrow)
                 .tip_left(16., name.to_owned(), vec![hint.to_owned()])
@@ -693,7 +694,12 @@ impl ThreadDetails {
         let glyph = icon("corner-left-up", dp(16.), theme.muted_foreground);
         let server = machine.map(|machine| machine.key);
         let row = rows::row("lineage-delegated", theme)
-            .child(mark(glyph.into_any_element(), "idle", theme))
+            .child(mark(
+                glyph.into_any_element(),
+                Sign::any(session),
+                "idle",
+                theme,
+            ))
             .child(title(name.clone(), theme))
             .children(label.map(|label| {
                 trailing(tr!("on {}", _ = label), false, theme)

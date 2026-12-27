@@ -71,9 +71,10 @@ pub struct Theme {
     pub shadow: bool,
 }
 
-/// The text selection fill.
-pub fn selection() -> Hsla {
-    alpha(0x34_6b_f1, 0.3)
+/// What Chromium fills selected text with where the page and the desktop say nothing; the text
+/// itself turns white.
+pub fn selection(is_dark: bool) -> Hsla {
+    hex(if is_dark { 0x02_36_a0 } else { 0x33_67_d1 })
 }
 
 /// `THREAD_SIDEBAR_MIN_WIDTH` (13rem).
@@ -359,7 +360,7 @@ impl Theme {
             theme.caret = tokens.foreground;
             theme.link = tokens.info_foreground;
             theme.link_hover = tokens.info_foreground;
-            theme.selection = selection();
+            theme.selection = selection(tokens.is_dark());
             theme.scrollbar = gpui_kit::transparent_black();
             // `ChatMarkdown` tables: no fill, hairline row rules.
             theme.table = gpui_kit::transparent_black();
