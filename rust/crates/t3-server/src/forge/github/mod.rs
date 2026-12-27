@@ -8,6 +8,7 @@
 pub mod aliased;
 pub mod app;
 pub mod documents;
+pub mod events;
 pub mod listing;
 pub mod media;
 pub mod pulls;
