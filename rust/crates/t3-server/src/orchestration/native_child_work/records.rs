@@ -28,18 +28,18 @@ const MAX_CHILDREN: usize = 16;
 const MAX_MESSAGE_FILES: usize = 8_192;
 const MAX_DETACHED_CHILDREN: usize = 1_024;
 
-pub(super) struct Child {
+pub(crate) struct Child {
     pub conversation_id: String,
     pub log_uri: Option<String>,
 }
 
-pub(super) struct Record {
+pub(crate) struct Record {
     tool_call_id: Option<String>,
     pub launches: Vec<Launch>,
     pub children: Vec<Child>,
 }
 
-pub(super) fn is_native_id(id: &str) -> bool {
+pub(crate) fn is_native_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id
             .bytes()
@@ -48,7 +48,7 @@ pub(super) fn is_native_id(id: &str) -> bool {
 
 /// `antigravityManagedPath`: the literal path below the profile, if no part of it is a link. A link
 /// could point at another child's transcript.
-pub(super) fn managed_path(profile: &Path, segments: &[&str], file: bool) -> Option<PathBuf> {
+pub(crate) fn managed_path(profile: &Path, segments: &[&str], file: bool) -> Option<PathBuf> {
     let mut current = profile.to_owned();
     for (index, segment) in segments.iter().enumerate() {
         current.push(segment);
@@ -79,6 +79,75 @@ pub(super) fn find(profile: &Path, request: &Request) -> rusqlite::Result<Option
     };
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     in_session(&connection, request)
+}
+
+/// `resolveAntigravityInvokeRecord`: [`find`], or the child the call itself named.
+pub(crate) fn resolve(
+    profile: &Path,
+    request: &Request,
+    child: Option<&str>,
+) -> rusqlite::Result<Option<Record>> {
+    let Some(child) = child.filter(|id| is_native_id(id)) else {
+        return find(profile, request);
+    };
+    Ok(Some(detached(profile, request).unwrap_or_else(|| Record {
+        tool_call_id: Some(request.native_task_id.clone()),
+        launches: vec![Launch {
+            role: request.launch.title.clone().unwrap_or_default(),
+            prompt: request.launch.prompt.clone(),
+        }],
+        children: vec![Child {
+            conversation_id: child.to_owned(),
+            log_uri: None,
+        }],
+    })))
+}
+
+/// The children agy 1.5 recorded beside the session; `None` when they cannot be listed.
+pub(crate) fn detached_ids(profile: &Path, root: &str) -> Option<Vec<String>> {
+    let directory = managed_path(
+        profile,
+        &[
+            "antigravity-acp",
+            "brain",
+            root,
+            ".system_generated",
+            "subagents",
+        ],
+        false,
+    )?;
+    let mut ids: Vec<String> = std::fs::read_dir(&directory)
+        .ok()?
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name().into_string().ok()?;
+            let id = name.strip_suffix(".json")?;
+            is_native_id(id).then(|| id.to_owned())
+        })
+        .collect();
+    ids.sort();
+    (ids.len() <= MAX_DETACHED_CHILDREN).then_some(ids)
+}
+
+/// `readDetachedSubagent`: a detached child's own record.
+pub(crate) fn descriptor(profile: &Path, root: &str, child: &str) -> Option<Value> {
+    let name = format!("{child}.json");
+    let path = managed_path(
+        profile,
+        &[
+            "antigravity-acp",
+            "brain",
+            root,
+            ".system_generated",
+            "subagents",
+            &name,
+        ],
+        true,
+    )?;
+    json_file(&path).filter(|record| {
+        record
+            .get("conversationId")
+            .is_none_or(|own| *own == *child)
+    })
 }
 
 /// A protobuf message's length-delimited fields; varints and fixed values are skipped.
@@ -117,7 +186,7 @@ fn fields(bytes: &[u8]) -> Option<Vec<(u64, &[u8])>> {
     (offset == bytes.len()).then_some(found)
 }
 
-fn all(bytes: &[u8], field: u64) -> Option<Vec<&[u8]>> {
+pub(crate) fn all(bytes: &[u8], field: u64) -> Option<Vec<&[u8]>> {
     Some(
         fields(bytes)?
             .into_iter()
@@ -187,6 +256,12 @@ fn planned_calls(payload: &[u8]) -> Option<Vec<String>> {
         }
     }
     Some(ids)
+}
+
+/// `antigravityPlannerStepHasToolCalls`.
+pub(crate) fn planner_has_calls(payload: &[u8]) -> Option<bool> {
+    let planner = first(payload, STEP_PLANNER_RESPONSE)??;
+    Some(!all(planner, PLANNER_TOOL_CALLS)?.is_empty())
 }
 
 fn planned_calls_at(connection: &Connection, step: i64) -> rusqlite::Result<Option<Vec<String>>> {
@@ -342,13 +417,18 @@ fn could_be(sibling: &Batch, launch: &Batch) -> bool {
 }
 
 /// One entry of a conversation's inbox.
-struct Message {
-    sender: String,
-    content: Option<String>,
+pub(crate) struct Message {
+    pub sender: String,
+    pub content: Option<String>,
     tool: Value,
+    /// The conversation a notice of the runtime is about.
+    pub about: Option<String>,
+    pub priority: Option<String>,
+    /// Epoch milliseconds.
+    pub at: Option<i64>,
 }
 
-fn json_file(path: &Path) -> Option<Value> {
+pub(crate) fn json_file(path: &Path) -> Option<Value> {
     let entry = std::fs::symlink_metadata(path).ok()?;
     if !entry.is_file() || entry.len() > MAX_STEP_BYTES {
         return None;
@@ -357,7 +437,7 @@ fn json_file(path: &Path) -> Option<Value> {
 }
 
 /// The whole inbox, or none when any of it cannot be read.
-fn inbox(profile: &Path, conversation_id: &str) -> Option<Vec<Message>> {
+pub(crate) fn inbox(profile: &Path, conversation_id: &str) -> Option<Vec<Message>> {
     let Some(directory) = managed_path(
         profile,
         &[
@@ -391,13 +471,20 @@ fn inbox(profile: &Path, conversation_id: &str) -> Option<Vec<Message>> {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             tool: message["sourceMetadata"]["tool"].clone(),
+            about: message["sourceMetadata"]["conversationId"]
+                .as_str()
+                .map(str::to_owned),
+            priority: message["priority"].as_str().map(str::to_owned),
+            at: message["timestamp"]
+                .as_str()
+                .and_then(crate::time::parse_iso),
         });
     }
     Some(messages)
 }
 
 /// The tool call this message says launched its reader.
-fn launch_call<'a>(message: &'a Message, root_session_id: &str) -> Option<&'a Value> {
+pub(crate) fn launch_call<'a>(message: &'a Message, root_session_id: &str) -> Option<&'a Value> {
     let call = message.tool.get("toolCall")?;
     let from_root = message.sender == root_session_id
         && message
@@ -421,31 +508,8 @@ fn swarm_label(role: Option<&str>) -> Option<String> {
 /// child's inbox carries the call that launched it.
 fn detached(profile: &Path, request: &Request) -> Option<Record> {
     let root = request.root_session_id.as_str();
-    let directory = managed_path(
-        profile,
-        &[
-            "antigravity-acp",
-            "brain",
-            root,
-            ".system_generated",
-            "subagents",
-        ],
-        false,
-    )?;
-    let mut ids: Vec<String> = std::fs::read_dir(&directory)
-        .ok()?
-        .filter_map(|entry| {
-            let name = entry.ok()?.file_name().into_string().ok()?;
-            let id = name.strip_suffix(".json")?;
-            is_native_id(id).then(|| id.to_owned())
-        })
-        .collect();
-    if ids.len() > MAX_DETACHED_CHILDREN {
-        return None;
-    }
-    ids.sort();
     let mut found: Vec<(bool, Launch, String)> = Vec::new();
-    for id in ids {
+    for id in detached_ids(profile, root)? {
         // An unreadable sibling inbox could also claim this call.
         let messages = inbox(profile, &id)?;
         let Some((message, call)) = messages.iter().find_map(|message| {
@@ -454,8 +518,7 @@ fn detached(profile: &Path, request: &Request) -> Option<Record> {
         }) else {
             continue;
         };
-        let descriptor = json_file(&directory.join(format!("{id}.json")))
-            .filter(|child| child.get("conversationId").is_none_or(|own| *own == *id))?;
+        let descriptor = descriptor(profile, root, &id)?;
         let role = descriptor["subagentDescriptor"]["role"].as_str();
         let is_swarm = call["name"] == "swarm";
         let label = swarm_label(role);

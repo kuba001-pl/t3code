@@ -41,6 +41,7 @@ pub fn native(
     let runs_goals = match instance_driver(settings, instance).as_str() {
         "codex" | "claudeAgent" => true,
         "opencode" => crate::provider::opencode1_server::runs_goals(instance),
+        "antigravity" => crate::provider::antigravity::runs_goals(instance),
         _ => false,
     };
     runs_goals.then_some(command)
@@ -53,10 +54,16 @@ pub fn ensure_supported(
     text: &str,
     attachments: usize,
 ) -> Result<(), Refusal> {
-    match (
-        parse(text, attachments),
-        instance_driver(settings, instance).as_str(),
-    ) {
+    let driver = instance_driver(settings, instance);
+    match (parse(text, attachments), driver.as_str()) {
+        (Some(command), "antigravity")
+            if !matches!(command, GoalCommand::Set(_))
+                && crate::provider::antigravity::runs_goals(instance) =>
+        {
+            Err(Refusal(
+                "Antigravity accepts /goal followed by an objective. Interrupt the running turn, then ask Antigravity to stop the current goal.".into(),
+            ))
+        }
         (Some(GoalCommand::Pause | GoalCommand::Resume), "claudeAgent") => Err(Refusal(
             "Claude goals cannot be paused or resumed. Send /goal clear to remove the goal.".into(),
         )),

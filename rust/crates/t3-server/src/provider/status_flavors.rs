@@ -11,7 +11,8 @@ use tokio::process::Command;
 
 use super::acp::{AcpClient, Spawn};
 use super::acp_flavor::{self, Flavor};
-use super::status::{PROBE_ENV, parse_version};
+use super::status::{PROBE_ENV, parse_version, probe_limit};
+use crate::agent_scope::Agent;
 use crate::orchestration::str_field;
 
 /// `VERSION_PROBE_TIMEOUT_MS`.
@@ -103,13 +104,21 @@ fn with_message(mut probe: Value, message: &str) -> Value {
 
 /// The version check every flavor starts with; `Err` is the finished snapshot fields.
 async fn check_version(
+    provider: &str,
     binary: &str,
     env: &[(String, String)],
     missing: &str,
     failed: &str,
     broken: &str,
 ) -> Result<Option<String>, Value> {
-    match run(binary, &["--version"], env, VERSION_TIMEOUT).await {
+    match run(
+        binary,
+        &["--version"],
+        env,
+        probe_limit(env, provider, VERSION_TIMEOUT),
+    )
+    .await
+    {
         Err(RunError::Missing) => Err(with_message(
             probe(false, None, "error", json!({"status": "unknown"})),
             missing,
@@ -312,11 +321,15 @@ async fn probe_kiro_agents(
         cwd,
         env: env.to_vec(),
         env_remove: Vec::new(),
+        clean_env: false,
+        watch: None,
         jsonrpc_member: true,
         log_label: "kiro probe",
+        agent: Some(Agent::named("acp")),
     })
+    .await
     .ok()?;
-    let result = tokio::time::timeout(AUTH_TIMEOUT, async {
+    let result = tokio::time::timeout(probe_limit(env, "KIRO", AUTH_TIMEOUT), async {
         client
             .request(
                 "initialize",
@@ -382,6 +395,7 @@ pub async fn probe_kiro(instance: &Value, cwd: &Path) -> Value {
         fields
     };
     let version = match check_version(
+        "KIRO",
         &binary,
         &env,
         "Kiro CLI (`kiro-cli`) is not installed or not on PATH.",
@@ -393,7 +407,8 @@ pub async fn probe_kiro(instance: &Value, cwd: &Path) -> Value {
         Ok(version) => version,
         Err(fields) => return finish(fields, kiro_models(None, None)),
     };
-    let whoami = run(&binary, &["whoami", "--format", "json"], &env, AUTH_TIMEOUT)
+    let limit = probe_limit(&env, "KIRO", AUTH_TIMEOUT);
+    let whoami = run(&binary, &["whoami", "--format", "json"], &env, limit)
         .await
         .ok();
     let auth = kiro_auth(whoami.as_ref(), &env);
@@ -413,7 +428,7 @@ pub async fn probe_kiro(instance: &Value, cwd: &Path) -> Value {
                 &binary,
                 &["chat", "--list-models", "--format", "json"],
                 &env,
-                AUTH_TIMEOUT,
+                limit,
             )
             .await
             .ok();
@@ -524,9 +539,8 @@ async fn probe_fx_backend(
     let mut env = env.to_vec();
     env.push(("FX_PROVIDER".to_owned(), id.to_owned()));
     env.push(("FX_MODEL".to_owned(), "default".to_owned()));
-    let output = run(binary, &["status", "--json"], &env, AUTH_TIMEOUT)
-        .await
-        .ok();
+    let limit = probe_limit(&env, "FX", AUTH_TIMEOUT);
+    let output = run(binary, &["status", "--json"], &env, limit).await.ok();
     if let Some(output) = &output
         && output.code != 0
     {
@@ -544,7 +558,7 @@ async fn probe_fx_backend(
     let models = if signed_in == Some(false) {
         None
     } else {
-        run(binary, &["models", "--json"], &env, AUTH_TIMEOUT)
+        run(binary, &["models", "--json"], &env, limit)
             .await
             .ok()
             .filter(|output| output.code == 0)
@@ -649,6 +663,7 @@ pub async fn probe_fx(instance: &Value, _cwd: &Path) -> Value {
     let binary = binary(instance, "fx");
     let env = probe_env(instance);
     let version = match check_version(
+        "FX",
         &binary,
         &env,
         "fx is not installed or not on PATH.",
@@ -665,9 +680,14 @@ pub async fn probe_fx(instance: &Value, _cwd: &Path) -> Value {
         }
     };
     let status = fx_status(
-        run(&binary, &["status", "--json"], &env, AUTH_TIMEOUT)
-            .await
-            .ok(),
+        run(
+            &binary,
+            &["status", "--json"],
+            &env,
+            probe_limit(&env, "FX", AUTH_TIMEOUT),
+        )
+        .await
+        .ok(),
     );
     let mut candidates: Vec<(String, String, Option<String>)> = FX_BACKENDS
         .iter()

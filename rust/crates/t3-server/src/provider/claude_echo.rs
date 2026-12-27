@@ -189,18 +189,18 @@ impl PromptGate {
 #[derive(Default)]
 pub(crate) struct WakeReplay {
     pub(crate) frames: std::collections::VecDeque<Value>,
-    /// No result is coming for these frames, so the run ends with them.
-    pub(crate) ends: bool,
+    /// No result is coming for these frames, so the run ends with them and this status.
+    pub(crate) ends: Option<&'static str>,
 }
 
 /// Results replay last, so frames after one still belong to the run; an empty turn's result does
 /// not settle the turn that started after it.
 pub(crate) fn drain_wake(
-    stash: &mut std::collections::VecDeque<Value>,
+    drained: Vec<Value>,
     absorbed: bool,
+    is_cut_off: bool,
     opaque: impl Fn(&str) -> bool,
 ) -> WakeReplay {
-    let drained: Vec<Value> = std::mem::take(stash).into();
     let is_result = |frame: &Value| frame["type"] == "result";
     let last = drained.iter().rposition(is_result);
     let empty_before_next = last.is_some_and(|at| {
@@ -225,7 +225,13 @@ pub(crate) fn drain_wake(
             && frame["subtype"] == "task_notification"
             && frame["task_id"].as_str().is_some_and(&opaque)
     });
-    let ends = settles.is_none() && (drained.is_empty() || absorbed || (notified && !started));
+    let ends = if settles.is_some() {
+        None
+    } else if drained.is_empty() || absorbed || (notified && !started) {
+        Some("completed")
+    } else {
+        (is_cut_off && started).then_some("interrupted")
+    };
     let mut frames: std::collections::VecDeque<Value> = drained
         .into_iter()
         .filter(|frame| !is_result(frame))

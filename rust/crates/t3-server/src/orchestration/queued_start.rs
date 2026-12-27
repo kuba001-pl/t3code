@@ -660,6 +660,10 @@ pub fn decide_start_next_queued(
         _ => Vec::new(),
     };
     let needs_full = delivery_thread["nativeThreadRef"].is_null();
+    let imported = handoff_turn::legacy_import_items(connection, &thread, boundary).map_err(sql)?;
+    let has_completed = runs
+        .iter()
+        .any(|run| str_field(run, "status") == Some("completed"));
     let handoff = match (covered.first(), covered.last(), latest_source) {
         (Some(first), Some(last), Some(latest)) => {
             let run_ids: Vec<String> = covered
@@ -671,6 +675,9 @@ pub fn decide_start_next_queued(
             } else {
                 Vec::new()
             };
+            if needs_full && has_completed {
+                items.extend(imported.iter().cloned());
+            }
             items.extend(
                 handoff_turn::switch_history(connection, thread_id, Some(&run_ids)).map_err(sql)?,
             );
@@ -711,6 +718,20 @@ pub fn decide_start_next_queued(
         }
         _ => None,
     };
+    let legacy = (needs_full && !has_completed && !imported.is_empty()).then(|| {
+        handoff::prepare_legacy_import(
+            thread_id,
+            &run_id,
+            &queued_thread_id,
+            &instance_id,
+            &imported,
+            &now,
+        )
+    });
+    let active_handoff = handoff
+        .as_ref()
+        .map(|(prepared, _, _)| prepared)
+        .or(legacy.as_ref());
     // The thread may have moved between worktree and checkout while this message waited.
     let stored_scope = root_node
         .as_ref()
@@ -776,10 +797,14 @@ pub fn decide_start_next_queued(
         .as_array()
         .cloned()
         .unwrap_or_default();
-    if let Some((prepared, _, _)) = &handoff
-        && !handoff_ids.contains(&prepared["id"])
+    for prepared in handoff
+        .iter()
+        .map(|(prepared, _, _)| prepared)
+        .chain(&legacy)
     {
-        handoff_ids.push(prepared["id"].clone());
+        if !handoff_ids.contains(&prepared["id"]) {
+            handoff_ids.push(prepared["id"].clone());
+        }
     }
     provider_thread["handoffIds"] = json!(handoff_ids);
     provider_thread["updatedAt"] = json!(now);
@@ -796,9 +821,7 @@ pub fn decide_start_next_queued(
     run["status"] = json!("starting");
     run["queuePosition"] = Value::Null;
     run["startedAt"] = Value::Null;
-    run["contextHandoffId"] = handoff
-        .as_ref()
-        .map_or(Value::Null, |(prepared, _, _)| prepared["id"].clone());
+    run["contextHandoffId"] = active_handoff.map_or(Value::Null, |prepared| prepared["id"].clone());
     // Resuming can clear the hold before the stopped run ends; its Stop still makes this explicit.
     let stopped = match super::commands::latest_executed_run(runs) {
         Some(ended) => super::commands::run_stopped(
@@ -862,7 +885,7 @@ pub fn decide_start_next_queued(
     item["startedAt"] = json!(now);
     item["completedAt"] = json!(now);
     item["updatedAt"] = json!(now);
-    if handoff.is_none()
+    if active_handoff.is_none()
         && let Some(switch) = model_switch_since(connection, thread_id, runs, &model_selection)?
     {
         item["modelSwitch"] = switch;
@@ -938,6 +961,15 @@ pub fn decide_start_next_queued(
                 .run(Some(&run_id))
                 .instance(Some(&instance_id)),
         );
+    }
+    if let Some(legacy) = &legacy {
+        events.push(
+            Event::new(thread_id, "context-handoff.updated", &now, legacy.clone())
+                .run(Some(&run_id))
+                .instance(Some(&instance_id)),
+        );
+    }
+    if let Some(prepared) = active_handoff {
         let mut from_instances: Vec<Value> = Vec::new();
         let mut from_selections: Vec<(String, Value)> = Vec::new();
         for source in &covered {
@@ -975,7 +1007,7 @@ pub fn decide_start_next_queued(
                 "parentItemId": null,
                 "ordinal": ordinal * 100 - 1,
                 "status": "completed",
-                "title": "Provider handoff",
+                "title": if handoff.is_some() { "Provider handoff" } else { "Imported context" },
                 "startedAt": now,
                 "completedAt": now,
                 "updatedAt": now,

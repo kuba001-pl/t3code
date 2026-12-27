@@ -76,7 +76,7 @@ fn scans(provider: &Value) -> bool {
     provider["availability"] != "unavailable"
         && matches!(
             provider["driver"].as_str(),
-            Some("claudeAgent" | "codex" | "cursor" | "fx" | "opencode" | "pi")
+            Some("antigravity" | "claudeAgent" | "codex" | "cursor" | "fx" | "opencode" | "pi")
         )
 }
 
@@ -99,6 +99,26 @@ impl Workspaces {
         let mut held = lock(&self.held);
         for snapshot in held.get_mut(instance_id).into_iter().flatten() {
             snapshot["modelsPending"] = json!(true);
+        }
+    }
+
+    /// The folders an instance's own sessions saw. Those scanned for a client stay beside them while
+    /// the instance can be used.
+    pub fn report(&self, instance_id: &str, provider: &Value) {
+        let Some(seen) = provider["workspaceSnapshots"].as_array() else {
+            return;
+        };
+        let is_unusable = provider["enabled"] != true
+            || provider["auth"]["status"] == "unauthenticated"
+            || (provider["installed"] != true && provider["status"] == "error");
+        let mut held = lock(&self.held);
+        let snapshots = held.entry(instance_id.to_owned()).or_default();
+        snapshots
+            .retain(|held| !is_unusable && !seen.iter().any(|seen| seen["cwd"] == held["cwd"]));
+        snapshots.extend(seen.iter().cloned());
+        if !is_unusable {
+            let excess = snapshots.len().saturating_sub(MAX_PER_PROVIDER);
+            snapshots.drain(..excess);
         }
     }
 
@@ -228,6 +248,13 @@ async fn scan(
             let probe = move || super::fx_skills::discover(home.as_deref(), &cwd);
             let skills = tokio::task::spawn_blocking(probe).await.ok()?;
             Some(Found::skills(skills))
+        }
+        "antigravity" => {
+            let (skills, slash_commands) = status.antigravity(instance_id)?.scan(cwd).await?;
+            Some(Found {
+                slash_commands,
+                ..Found::skills(skills)
+            })
         }
         "opencode" => status_opencode::scan(instance_id, &instance, cwd).await,
         "pi" => {
@@ -487,13 +514,13 @@ impl OnDemand {
 }
 
 /// `server.refreshProviders`: what the client asked to have checked again, and the providers
-/// it wants back.
-pub async fn refresh_providers(state: &SharedState, payload: &Value) -> Vec<Value> {
+/// it wants back. Fails with a `ProviderSetupError` when a model list cannot be read again.
+pub async fn refresh_providers(state: &SharedState, payload: &Value) -> Result<Vec<Value>, Value> {
     let registry = &state.orchestrator.providers;
     let status = &registry.status;
     if payload["modelCatalogOnly"] == true {
         status.refresh_model_catalog().await;
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let instance_id = payload["instanceId"].as_str();
     let folder = payload["cwd"]
@@ -506,8 +533,11 @@ pub async fn refresh_providers(state: &SharedState, payload: &Value) -> Vec<Valu
         }
     };
     if payload["limitsOnly"] == true {
-        tokio::join!(sources, status.refresh_limits(instance_id));
-        return Vec::new();
+        tokio::join!(
+            sources,
+            status.refresh_limits(instance_id, payload["fresh"] == true)
+        );
+        return Ok(Vec::new());
     }
     if payload["refreshModels"] == true {
         status.forget_models(instance_id).await;
@@ -526,19 +556,38 @@ pub async fn refresh_providers(state: &SharedState, payload: &Value) -> Vec<Valu
         }
         super::auth::refresh(registry, instance_id).await
     };
+    if payload["refreshModels"] == true {
+        for id in instance_ids(&providers) {
+            let Some(instance) = status.antigravity(&id) else {
+                continue;
+            };
+            let is_usable = providers.iter().any(|provider| {
+                provider["instanceId"] == id.as_str()
+                    && provider["enabled"] == true
+                    && provider["installed"] == true
+            });
+            if is_usable && instance_id.is_none_or(|only| only == id) {
+                instance.refresh_models().await.map_err(|detail| {
+                    json!({"_tag": "ProviderSetupError", "instanceId": id,
+                        "operation": "refresh-models", "detail": detail})
+                })?;
+                providers = super::auth::refresh(registry, Some(&id)).await;
+            }
+        }
+    }
     if payload["omitProviders"] == true && folder.is_none() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     status.attach_workspaces(&mut providers);
     let on_demand = OnDemand::of(payload);
     if !on_demand.snapshots {
-        return providers;
+        return Ok(providers);
     }
     if payload["usageLimitsCommand"] == true {
         let sources = state.host.usage_sources.subscribe();
         crate::host::usage_sources::with_commands(&mut providers, &sources.borrow());
     }
-    match folder {
+    Ok(match folder {
         Some((instance_id, cwd)) => {
             let names_too = payload["machineCatalog"] == true;
             on_demand.reply(providers, instance_id, cwd, names_too)
@@ -552,5 +601,10 @@ pub async fn refresh_providers(state: &SharedState, payload: &Value) -> Vec<Valu
             snapshots_only.trim(&mut providers);
             providers
         }
-    }
+    })
+}
+
+fn instance_ids(providers: &[Value]) -> Vec<String> {
+    let ids = providers.iter().filter_map(|p| p["instanceId"].as_str());
+    ids.map(str::to_owned).collect()
 }

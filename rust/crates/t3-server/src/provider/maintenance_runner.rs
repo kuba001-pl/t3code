@@ -23,6 +23,9 @@ const PROGRESS_MAX_LENGTH: usize = 200;
 const PARTIAL_LINE_MAX_LENGTH: usize = 4_096;
 const OPENCODE_SERVER_RESTART_MESSAGE: &str =
     "OpenCode CLI updated. Restart the configured local OpenCode server to use the new version.";
+const UNVERIFIED: &str =
+    "Could not verify the latest provider version. Check the network connection and try again.";
+const INCOMPATIBLE: &str = "The latest provider version is incompatible with this T3 Code release. Review provider settings.";
 const CHANGED: &str = "Provider installation changed. Refresh and try again.";
 
 /// An instance's `updateState` and the version a targeted update asked for.
@@ -87,22 +90,24 @@ fn update_state(
 }
 
 fn lock_key(capabilities: &Capabilities) -> Option<&str> {
-    capabilities
-        .update
-        .as_ref()
+    let command = capabilities.update.as_ref();
+    let managed = capabilities.managed.as_ref();
+    command
         .map(|update| update.lock_key.as_str())
+        .or(managed.map(|_| "antigravity-managed"))
 }
 
 /// `installationTargetKey`.
 fn target_key(provider: &str, capabilities: &Capabilities) -> Option<String> {
-    let update = capabilities.update.as_ref()?;
     let mut parts = vec![
         "installation".to_owned(),
         provider.to_owned(),
-        update.lock_key.clone(),
-        update.executable.clone(),
+        lock_key(capabilities)?.to_owned(),
     ];
-    parts.extend(update.args.iter().cloned());
+    if let Some(update) = &capabilities.update {
+        parts.push(update.executable.clone());
+        parts.extend(update.args.iter().cloned());
+    }
     Some(parts.join("\0"))
 }
 
@@ -285,6 +290,9 @@ async fn capabilities_for(
     else {
         return maintenance::manual(driver, None, None);
     };
+    if let Some(instance) = providers.status.antigravity(instance_id) {
+        return instance.maintenance().await;
+    }
     let npm_cache = providers.engine().config.caches_dir().join("npm");
     let opencode_v2 =
         (driver == "opencode").then(|| opencode_generation_v2(providers, instance_id));
@@ -384,36 +392,6 @@ fn needs_opencode_restart(snapshots: &[Value]) -> bool {
             && provider["version"].is_string()
             && provider["installedVersion"] != provider["version"]
     })
-}
-
-/// `installationGate.update`: waits until no run of these instances is starting or running.
-async fn drain(providers: &Providers, instance_ids: &[String]) {
-    let engine = providers.engine().clone();
-    let mut commits = engine.subscribe();
-    loop {
-        let ids = instance_ids.to_vec();
-        let busy = engine
-            .read(move |connection| {
-                let mut statement = connection.prepare(
-                    "SELECT COUNT(*) FROM orchestration_v2_projection_runs
-                     WHERE status IN ('starting', 'running')
-                       AND json_extract(payload_json, '$.providerInstanceId') = ?1",
-                )?;
-                let mut total = 0i64;
-                for id in &ids {
-                    total += statement.query_row([id], |row| row.get::<_, i64>(0))?;
-                }
-                Ok(total)
-            })
-            .await
-            .unwrap_or(0);
-        if busy == 0 {
-            return;
-        }
-        if commits.recv().await.is_err() {
-            return;
-        }
-    }
 }
 
 /// Runs the update command with its output tail as progress (`runProviderMaintenanceCommand`).
@@ -670,14 +648,20 @@ async fn run_update(
         *lock(&recipients) = next;
         running("Checking for the latest version");
     }
-    let candidate = match target_version {
-        Some(version) => Some(version.to_owned()),
-        None => {
-            maintenance::invalidate(&fresh);
-            maintenance::latest_version(&fresh, false).await
-        }
+    let find_candidate = async || {
+        let candidate = match target_version {
+            Some(version) => Some(version.to_owned()),
+            None => {
+                maintenance::invalidate(&fresh);
+                maintenance::latest_version(&fresh, false).await
+            }
+        };
+        let is_unverified =
+            target_version.is_none() && fresh.verifies_latest && candidate.is_none();
+        let compatibility = super::status::compatibility_advisory(provider, candidate.as_deref());
+        (candidate, is_unverified, compatibility)
     };
-    let compatibility = super::status::compatibility_advisory(provider, candidate.as_deref());
+    let (candidate, is_unverified, compatibility) = find_candidate().await;
     let command = match target_version {
         Some(version) => maintenance::targeted_update(&fresh, version),
         None => maintenance::latest_update(&fresh, candidate.as_deref()),
@@ -696,16 +680,19 @@ async fn run_update(
                     != Some(version)
                 || compat_status != "supported"
         }
-        None => compat_status == "broken" || compat_status == "unsupported",
+        None => is_unverified || compat_status == "broken" || compat_status == "unsupported",
     };
-    let Some(command) = command.filter(|_| !rejected) else {
+    let managed = fresh.managed.as_ref().filter(|_| target_version.is_none());
+    if rejected || (command.is_none() && managed.is_none()) {
         let message = if target_version.is_some() {
             "This version is no longer recommended or this installer cannot install a specific version. Refresh provider settings."
+        } else if is_unverified {
+            UNVERIFIED
         } else {
-            "The latest provider version is incompatible with this T3 Code release. Review provider settings."
+            INCOMPATIBLE
         };
         return finish("failed", message, None);
-    };
+    }
 
     if target_version.is_none() {
         let prior = snapshot_of(providers, instance_id);
@@ -730,23 +717,50 @@ async fn run_update(
         }
     }
 
-    running("Waiting for running provider work to finish.");
-    let sharing = siblings(providers, instance_id, provider, false, |capabilities| {
-        capabilities
-            .update
-            .as_ref()
-            .is_some_and(|update| update.lock_key == lock_key)
-    })
-    .await;
-    drain(providers, &sharing).await;
-    let current = capabilities_for(providers, instance_id, provider, true).await;
-    if self::lock_key(&current) != Some(lock_key)
-        || target_key(provider, &current) != target_key(provider, &fresh)
-    {
-        return finish("failed", CHANGED, None);
-    }
-    running(&format!("Running {}", describe(&command)));
-    let result = run_command(&command, |line| running(&line)).await;
+    let result = if let Some(command) = &command {
+        running("Waiting for running provider work to finish.");
+        let sharing = siblings(providers, instance_id, provider, false, |capabilities| {
+            capabilities
+                .update
+                .as_ref()
+                .is_some_and(|update| update.lock_key == lock_key)
+        })
+        .await;
+        let _held = providers.installations.update(&sharing).await;
+        let current = capabilities_for(providers, instance_id, provider, true).await;
+        if self::lock_key(&current) != Some(lock_key)
+            || target_key(provider, &current) != target_key(provider, &fresh)
+        {
+            return finish("failed", CHANGED, None);
+        }
+        if target_version.is_none() && fresh.verifies_latest {
+            running("Checking for the latest version");
+            let (_, is_unverified, compatibility) = find_candidate().await;
+            if is_unverified {
+                return finish("failed", UNVERIFIED, None);
+            }
+            if compatibility.is_some_and(|found| {
+                matches!(found["status"].as_str(), Some("broken" | "unsupported"))
+            }) {
+                return finish("failed", INCOMPATIBLE, None);
+            }
+        }
+        running(&format!("Running {}", describe(command)));
+        run_command(command, |line| running(&line)).await
+    } else if let Some(managed) = managed {
+        // A managed install lands beside the runtime that open sessions hold, so nothing waits.
+        running("Installing the latest version");
+        let installed = managed.finish(|message| running(message)).await;
+        installed
+            .map_err(|error| error.detail)
+            .map(|()| CommandResult {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: Some(0),
+            })
+    } else {
+        return finish("failed", INCOMPATIBLE, None);
+    };
     let result = match result {
         Ok(result) => result,
         Err(message) => return finish("failed", &message, None),
@@ -754,7 +768,7 @@ async fn run_update(
     if result.exit_code != Some(0) {
         eprintln!(
             "provider update command failed: {provider} {} exited {:?}",
-            describe(&command),
+            command.as_ref().map(describe).unwrap_or_default(),
             result.exit_code
         );
         return finish("failed", &failure_message(&result), command_output(&result));

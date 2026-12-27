@@ -9,12 +9,14 @@ use tokio::process::Command;
 
 use super::muse_adapter::LATEST_DATE_MS;
 use super::muse_rpc;
-use super::status::{PROBE_ENV, UsageReport, parse_version};
+use super::status::{PROBE_ENV, UsageReport, parse_version, probe_limit};
 
 /// `DEFAULT_TIMEOUT_MS`.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(4);
 /// `resolveMuseStartupTimeoutMs` plus the catalog's own 4 seconds.
-const CATALOG_TIMEOUT: Duration = Duration::from_secs(12);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
+/// What reading the catalog may take on top of the start.
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(4);
 const REASONING_EFFORTS: &[(&str, &str)] = &[
     ("none", "None"),
     ("minimal", "Minimal"),
@@ -213,7 +215,7 @@ async fn probe_muse_fields(instance: &Value, cwd: &Path) -> Value {
     let mut env = muse_rpc::environment(instance);
     env.push((PROBE_ENV.0.to_owned(), PROBE_ENV.1.to_owned()));
     let version_run = tokio::time::timeout(
-        VERSION_TIMEOUT,
+        probe_limit(&env, "MUSE", VERSION_TIMEOUT),
         Command::new(&binary)
             .arg("--version")
             .current_dir(cwd)
@@ -261,10 +263,11 @@ async fn probe_muse_fields(instance: &Value, cwd: &Path) -> Value {
         };
         return fields(true, version.as_deref(), "error", Some(message));
     }
-    let catalog = tokio::time::timeout(CATALOG_TIMEOUT, async {
-        let host = muse_rpc::MuseHost::start(&binary, &muse_rpc::read_only_args(), cwd, &env, true)
-            .await
-            .ok()?;
+    let startup = probe_limit(&env, "MUSE", STARTUP_TIMEOUT);
+    let catalog = tokio::time::timeout(startup + CATALOG_TIMEOUT, async {
+        let args = muse_rpc::read_only_args();
+        let host = muse_rpc::MuseHost::start(&binary, &args, cwd, &env, true, None);
+        let host = tokio::time::timeout(startup, host).await.ok()?.ok()?;
         let listed = host.client.request("model/list", json!({})).await.ok();
         host.close().await;
         catalog_models(&listed?)

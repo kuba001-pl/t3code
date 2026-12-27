@@ -923,8 +923,9 @@ pub async fn stop_workflow(
     }
 }
 
-/// `ThreadManagementService.forceStopThread`. The settlement is committed before the kill, so the
-/// killed turn finds its run already settled and only writes its terminal update.
+/// `ThreadManagementService.forceStopThread`: the thread's own agent is killed, its run settled and
+/// its session released. The turn that ran in it tells nothing more, except where the agent's end
+/// is noticed at once ([`Providers::reports_kill`]).
 pub async fn force_stop(
     orchestrator: &Orchestrator,
     thread_id: &str,
@@ -1002,8 +1003,27 @@ pub async fn force_stop(
             session_ids.push(session.to_owned());
         }
     }
+    let mut is_shared = false;
+    let mut reports_kill = false;
+    for session in &session_ids {
+        is_shared |= !other_working_threads(orchestrator, thread_id, session)
+            .await
+            .is_empty();
+        reports_kill |= providers.reports_kill(session).await;
+    }
+    let cut = |reported: bool| {
+        if let Some(run) = &records.target
+            && is_active_run(run)
+            && !is_shared
+            && !reported
+        {
+            engine.cut_run(str_field(run, "id").unwrap_or_default());
+        }
+    };
+    cut(reports_kill);
     // Shared scopes are never tracked per thread, so this only kills the thread's own agent.
     let killed = providers.kill_thread(thread_id, &session_ids).await;
+    cut(killed && reports_kill);
     drop(guard);
     if let Some(run) = &records.target {
         let target_run_id = str_field(run, "id").unwrap_or_default().to_owned();
@@ -1072,7 +1092,7 @@ pub async fn force_stop(
     let mut shared = false;
     let mut shared_with: Vec<String> = Vec::new();
     for session in &session_ids {
-        if !providers.is_live(session).await {
+        if !providers.holds_session(session).await {
             continue;
         }
         let others = other_working_threads(orchestrator, thread_id, session).await;
@@ -1088,9 +1108,16 @@ pub async fn force_stop(
         }
         // `releaseUnlessBusy` keeps a session a newer run of this thread took over.
         if later_run_active(orchestrator, thread_id, session, through).await {
+            if let Some(turn) = &records.provider_turn {
+                let ids = (str_field(turn, "providerThreadId"), str_field(turn, "id"));
+                let (thread, turn) = (ids.0.unwrap_or_default(), ids.1.unwrap_or_default());
+                if let Err(error) = providers.interrupt(session, thread, turn).await {
+                    eprintln!("force stop: the ended turn still runs: {error}");
+                }
+            }
             continue;
         }
-        providers.detach(thread_id, session, false).await;
+        providers.release(session).await;
     }
     let outcome = if killed {
         "killed"

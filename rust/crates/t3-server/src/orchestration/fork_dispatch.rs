@@ -164,7 +164,9 @@ pub fn driver_capabilities(driver: &str, instance_id: &str) -> Option<Value> {
         "codex" => Some(crate::provider::codex::capabilities()),
         "claudeAgent" => Some(crate::provider::claude::capabilities()),
         "opencode" => Some(crate::provider::opencode1_server::capabilities(instance_id)),
-        "fx" | "kiro" | "acpRegistry" => Some(crate::provider::acp_flavor::declared(driver)),
+        "fx" | "kiro" | "acpRegistry" | "antigravity" => {
+            Some(crate::provider::acp_flavor::declared(driver))
+        }
         "pi" => Some(crate::provider::pi::capabilities()),
         _ => None,
     }
@@ -527,7 +529,7 @@ pub fn decide_fork_dispatch(
         // Only these adapters fork a native conversation at turn start in this server.
         && matches!(
             driver.as_str(),
-            "codex" | "claudeAgent" | "opencode" | "fx" | "kiro" | "acpRegistry" | "pi"
+            "codex" | "claudeAgent" | "opencode" | "fx" | "kiro" | "acpRegistry" | "pi" | "antigravity"
         );
     let execution = if !has_source {
         None

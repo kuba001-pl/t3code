@@ -312,6 +312,28 @@ impl Roster {
         self.tombstones.remove(task_id);
     }
 
+    /// Notifications held for a wake outlive the CLI that sent them.
+    pub fn inherit_replayed(&mut self, previous: &mut Self) {
+        self.tombstones = std::mem::take(&mut previous.tombstones);
+    }
+
+    /// A wake nobody will show takes its finished tasks along, and what another turn than the
+    /// running one still held for its next round (`retireOfferedWake`).
+    pub fn retire(&mut self, tasks: &HashSet<String>, running_turn: Option<&str>) {
+        for id in tasks {
+            self.clear(id);
+            self.wake_eligible.remove(id);
+            self.tombstones.remove(id);
+        }
+        if self
+            .held
+            .as_ref()
+            .is_some_and(|(turn, _)| Some(turn.as_str()) != running_turn)
+        {
+            self.release_held();
+        }
+    }
+
     /// A turn ended (`finalizeTurn`'s roster step): a notice its last round never carried makes
     /// the task wake-eligible again; a turn that did not complete takes the roster with it.
     pub fn end_turn(&mut self, turn_id: &str, keeps_tasks: bool) {

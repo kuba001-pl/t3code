@@ -30,6 +30,8 @@ pub struct ToolState {
     pub status: Option<&'static str>,
     pub command: Option<String>,
     pub detail: Option<String>,
+    /// Antigravity's command as sent, for its approval card, until the call ends.
+    pub approval_command: Option<String>,
     pub data: Map<String, Value>,
     /// Every path the call was seen changing; `None` when some could not be read.
     pub changed_paths: ChangedPaths,
@@ -437,6 +439,7 @@ pub fn parse(call: &Value, fallback_status: Option<&'static str>) -> Option<Tool
         status: normalized_status(&call["status"]).or(fallback_status),
         command,
         detail: shown_detail,
+        approval_command: None,
         data,
         changed_paths: changed_paths(call),
     })
@@ -494,6 +497,12 @@ pub fn merge(previous: Option<&ToolState>, next: ToolState) -> ToolState {
         detail: next
             .detail
             .or_else(|| previous.and_then(|p| p.detail.clone())),
+        approval_command: match next.data.get("rawInput") {
+            Some(input) if !input.as_object().is_some_and(Map::is_empty) => next.approval_command,
+            _ => next
+                .approval_command
+                .or_else(|| previous.and_then(|p| p.approval_command.clone())),
+        },
         data,
         changed_paths: match previous {
             Some(previous) => merge_paths(previous.changed_paths.clone(), next.changed_paths),
@@ -1414,7 +1423,7 @@ pub(super) fn t3_tool_id(name: &str) -> Option<&'static str> {
     crate::orchestration::mcp_tools::resolve_t3_tool_among(Some(name), &TOOLS)
 }
 
-fn is_t3_tool(name: &str) -> bool {
+pub(super) fn is_t3_tool(name: &str) -> bool {
     T3_TOOLS.split(' ').any(|tool| tool == name)
 }
 

@@ -17,6 +17,15 @@ use crate::orchestration::title_prompt::{self, OUTPUT_SCHEMA};
 use crate::server_config::read_settings;
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(180);
+/// `INVESTIGATION_TIMEOUT_MS`.
+const INVESTIGATION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// `--tools` takes bare names; patterns go in the allow list.
+const CLAUDE_INVESTIGATION_TOOLS: &str = "Read,Grep,Glob,Bash";
+/// In dontAsk mode every call outside this list, Bash included, is refused.
+const CLAUDE_INVESTIGATION_ALLOWED: &str =
+    "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*)";
+/// Denies override allows: a trailing `--output` or `-o` could otherwise write anywhere.
+const CLAUDE_INVESTIGATION_DENIED: &str = "Bash(git * --output*),Bash(git * -o *)";
 const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(120);
 /// `TEXT_GENERATION_FALLBACK_DRIVERS`, in fallback order.
@@ -55,9 +64,19 @@ pub struct TextRequest {
     pub project_id: String,
     /// The message's attachments; its images are shown to a model that takes them.
     pub attachments: Vec<Value>,
+    /// The agent reads `cwd`, a checkout of the content under review, with read-only tools; paths
+    /// the user configured resolve in this project folder instead (`investigate.projectCwd`).
+    pub investigates_for: Option<PathBuf>,
 }
 
 impl TextRequest {
+    fn timeout(&self) -> Duration {
+        match self.investigates_for {
+            Some(_) => INVESTIGATION_TIMEOUT,
+            None => CLI_TIMEOUT,
+        }
+    }
+
     pub(super) fn images(&self) -> impl Iterator<Item = &Value> {
         self.attachments
             .iter()
@@ -152,6 +171,7 @@ impl Providers {
                 selection: request.selection,
                 project_id: request.project_id,
                 attachments: request.attachments,
+                investigates_for: None,
             })
             .await?;
         title_prompt::decode_reply(&reply)
@@ -172,13 +192,16 @@ impl Providers {
         let instance = str_field(&request.selection, "instanceId")
             .unwrap_or_default()
             .to_owned();
+        let investigates = request.investigates_for.is_some();
         // A model API needs no provider snapshot, so it does not wait for the first probe.
-        if let Some(generator) = read_settings(&config.settings_path())
+        let settings = read_settings(&config.settings_path());
+        let generator = settings
             .get("textGenerators")
-            .and_then(|generators| generators.get(&instance))
-        {
+            .and_then(|generators| generators.get(&instance));
+        if let Some(generator) = generator.filter(|_| !investigates) {
             return generate_with_api(generator, &request).await;
         }
+        let is_generator = generator.is_some();
         // The selection is checked against the provider snapshots, which the first probe round
         // writes shortly after startup.
         let mut rounds = self.status.subscribe();
@@ -192,7 +215,17 @@ impl Providers {
             .find(|provider| str_field(provider, "instanceId") == Some(instance.as_str()));
         let model = str_field(&request.selection, "model").unwrap_or_default();
         let selected_disabled = selected.is_some_and(|p| p["enabled"] == json!(false));
-        let unusable = selected_disabled
+        let reads_checkouts = |provider: &Value| {
+            matches!(str_field(provider, "driver"), Some("codex" | "claudeAgent"))
+        };
+        // A review guide reaches a model API or an agent that cannot read a checkout only to fall
+        // back from it.
+        let cannot_investigate =
+            investigates && (is_generator || selected.is_some_and(|p| !reads_checkouts(p)));
+        let now = crate::time::now_ms();
+        let unusable = cannot_investigate
+            || selected_disabled
+            || selected.is_some_and(|p| exhausted_window(p, now, model))
             || selected.is_some_and(|p| {
                 p["enabled"] == json!(true)
                     && (p["supportsTextGeneration"] == json!(false)
@@ -216,6 +249,8 @@ impl Providers {
                             && p["availability"] != "unavailable"
                             && p["supportsTextGeneration"] != json!(false)
                             && model_supports_text(p, model)
+                            && (!investigates || reads_checkouts(p))
+                            && !exhausted_window(p, now, model)
                     })
             };
             let mut candidates: Vec<(String, String)> = FALLBACK_DRIVERS
@@ -233,6 +268,9 @@ impl Providers {
                     candidates.push((id.clone(), driver.to_owned()));
                 }
             }
+            let default = settings
+                .get("defaultModelSelection")
+                .unwrap_or(&Value::Null);
             let pick = |same_instance: bool| {
                 candidates.iter().find_map(|(id, driver)| {
                     let configured = settings
@@ -244,14 +282,27 @@ impl Providers {
                     {
                         return None;
                     }
-                    let candidate_model = default_text_model(driver);
-                    let differs = if same_instance {
-                        candidate_model != model
-                    } else {
-                        *id != instance
+                    let differs = |candidate: &str| {
+                        if same_instance {
+                            candidate != model
+                        } else {
+                            *id != instance
+                        }
                     };
-                    (differs && usable(id, candidate_model))
-                        .then(|| json!({"instanceId": id, "model": candidate_model}))
+                    // A custom model that is the threads' default comes first on its instance.
+                    let default_model = str_field(default, "model").unwrap_or_default();
+                    let is_custom = str_field(default, "instanceId") == Some(id)
+                        && configured.is_some_and(|instance| {
+                            super::status_cursor::custom_model_entries(&instance["config"])
+                                .iter()
+                                .any(|entry| entry.slug == default_model)
+                        });
+                    if is_custom && differs(default_model) && usable(id, default_model) {
+                        return Some(default.clone());
+                    }
+                    let driver_model = default_text_model(driver);
+                    (differs(driver_model) && usable(id, driver_model))
+                        .then(|| json!({"instanceId": id, "model": driver_model}))
                 })
             };
             if let Some(fallback) = pick(false).or_else(|| pick(true)) {
@@ -261,11 +312,15 @@ impl Providers {
         let chosen = str_field(&selection, "instanceId")
             .unwrap_or_default()
             .to_owned();
+        if cannot_investigate && chosen == instance {
+            return Err(GenError::from("Review guides need a coding agent that can read the checkout. None is ready. Pick Codex or Claude as the review guide model in Settings → Source control & issues.".to_owned()));
+        }
         if selected_disabled && chosen == instance {
             return Err(GenError::from("No text generation provider is available. Enable a provider that can generate text in Settings → Providers.".to_owned()));
         }
         let driver = crate::orchestration::commands::instance_driver(&settings, &chosen);
         let entry = super::instance_entry(&self.engine.config, &chosen);
+        let _installed = self.installations.hold(&chosen).await;
         match driver.as_str() {
             "codex" => {
                 let snapshot = super::status::cached_snapshot(&config.caches_dir(), &chosen);
@@ -322,6 +377,14 @@ impl Providers {
                 )
                 .await?;
                 decode_reply(&request, "OpenCode", &text)
+            }
+            "antigravity" => {
+                let instance = self
+                    .status
+                    .antigravity(&chosen)
+                    .ok_or_else(|| "Antigravity text generation failed.".to_owned())?;
+                let text = instance.generate_text(&selection, &request.prompt).await?;
+                decode_reply(&request, "Antigravity", &text)
             }
             "cursor" => super::agent_text::cursor(self, &chosen, &entry, &selection, &request)
                 .await
@@ -647,7 +710,7 @@ async fn run_codex(
         &env,
         &unset,
         &request.prompt,
-        CLI_TIMEOUT,
+        request.timeout(),
     )
     .await
     .map_err(|error| spawn_error("codex", &error, "Failed to spawn Codex CLI process"))?
@@ -725,8 +788,14 @@ async fn run_claude(
     let listed = scope.model_slug(picked);
     let model = scope.api_model(listed.as_deref().unwrap_or(picked), options);
     let effort = scope.effort(picked, options);
-    let own_settings = base.launch_args.settings(Path::new(&request.cwd))?;
-    let mut settings = own_settings.unwrap_or_default();
+    let project = request.investigates_for.as_deref();
+    let own_settings = base
+        .launch_args
+        .settings(project.unwrap_or_else(|| Path::new(&request.cwd)))?;
+    let mut settings = match project {
+        Some(_) => investigation_settings(claude_user_settings(&base.env), own_settings),
+        None => own_settings.unwrap_or_default(),
+    };
     settings.insert("disableAllHooks".into(), json!(true));
     if listed.is_some() {
         let picks = scope.selection_settings(picked, options);
@@ -736,7 +805,20 @@ async fn run_claude(
                 .filter(|(name, value)| name != "fastMode" || *value == true),
         );
     }
-    let settings = Value::Object(settings).to_string();
+    let mut settings = Value::Object(settings).to_string();
+    // The user's settings can hold credentials; a file keeps them out of the process list.
+    let mut _settings_file = None;
+    if project.is_some() {
+        let failed = |_| "Failed to write Claude CLI settings".to_owned();
+        let file = tempfile::Builder::new()
+            .prefix("t3code-claude-settings-")
+            .suffix(".json")
+            .tempfile()
+            .map_err(failed)?;
+        std::fs::write(file.path(), &settings).map_err(failed)?;
+        settings = file.path().display().to_string();
+        _settings_file = Some(file);
+    }
     let images = if lock(&TEXT_ONLY).contains(&model) {
         Vec::new()
     } else {
@@ -764,7 +846,24 @@ async fn run_claude(
             args.extend(["--effort".to_owned(), effort.clone()]);
         }
         args.extend(["--settings".to_owned(), settings.clone()]);
-        args.extend(["--tools", "", "--disable-slash-commands"].map(str::to_owned));
+        args.extend(
+            match project {
+                Some(_) => vec![
+                    "--tools",
+                    CLAUDE_INVESTIGATION_TOOLS,
+                    "--allowedTools",
+                    CLAUDE_INVESTIGATION_ALLOWED,
+                    "--disallowedTools",
+                    CLAUDE_INVESTIGATION_DENIED,
+                    "--setting-sources",
+                    "",
+                ],
+                None => vec!["--tools", ""],
+            }
+            .into_iter()
+            .map(str::to_owned),
+        );
+        args.push("--disable-slash-commands".to_owned());
         if persistence {
             args.push(NO_SESSION_PERSISTENCE.to_owned());
         }
@@ -791,7 +890,7 @@ async fn run_claude(
                 &base.env,
                 super::claude::HOST_SESSION_VARIABLES,
                 &stdin,
-                CLI_TIMEOUT,
+                request.timeout(),
             )
             .await
             .map_err(|error| spawn_error("claude", &error, "Failed to spawn Claude CLI process"))?
@@ -829,7 +928,7 @@ async fn run_claude(
         }
         Ok(without)
     };
-    let (stdout, stderr, code) = tokio::time::timeout(CLI_TIMEOUT, work)
+    let (stdout, stderr, code) = tokio::time::timeout(request.timeout(), work)
         .await
         .unwrap_or_else(|_| Err(timed_out()))?;
     if code != 0 {
@@ -861,6 +960,118 @@ async fn run_claude(
         .map(|envelope| envelope["structured_output"].clone())
         .filter(request.accepts)
         .ok_or_else(|| "Claude returned invalid structured output.".to_owned())
+}
+
+/// `readClaudeUserSettings`.
+fn claude_user_settings(env: &[(String, String)]) -> Option<Map<String, Value>> {
+    let path = super::claude_fork::config_dir(env)?.join("settings.json");
+    match serde_json::from_str(&std::fs::read_to_string(path).ok()?) {
+        Ok(Value::Object(settings)) => Some(settings),
+        _ => None,
+    }
+}
+
+/// `investigationSettings`: both sources merged as Claude Code would, keeping of `permissions`
+/// only the deny rules. Allow rules, extra folders and a default mode would approve calls beyond
+/// the investigation's own list.
+fn investigation_settings(
+    user: Option<Map<String, Value>>,
+    launch_args: Option<Map<String, Value>>,
+) -> Map<String, Value> {
+    let mut deny: Vec<Value> = Vec::new();
+    let rules = [&user, &launch_args].into_iter().flatten();
+    let rules = rules.filter_map(|source| source.get("permissions")?["deny"].as_array());
+    for rule in rules.flatten() {
+        if !deny.contains(rule) {
+            deny.push(rule.clone());
+        }
+    }
+    let mut settings = user.unwrap_or_default();
+    merge_settings(&mut settings, launch_args.unwrap_or_default());
+    settings.shift_remove("permissions");
+    if !deny.is_empty() {
+        settings.insert("permissions".into(), json!({"deny": deny}));
+    }
+    settings
+}
+
+/// `deepMerge`.
+fn merge_settings(current: &mut Map<String, Value>, patch: Map<String, Value>) {
+    for (key, value) in patch {
+        match (current.get_mut(&key), value) {
+            (Some(Value::Object(existing)), Value::Object(value)) => {
+                merge_settings(existing, value);
+            }
+            (_, value) => {
+                current.insert(key, value);
+            }
+        }
+    }
+}
+
+/// `exhaustedUsageWindow` for a model: the account has nothing left that this model may use.
+fn exhausted_window(provider: &Value, now: i64, model: &str) -> bool {
+    let windows = provider["usageLimits"]["windows"].as_array();
+    let windows = windows.map(Vec::as_slice).unwrap_or_default();
+    let lists = |list: &Value, id: &str| {
+        (list.as_array()).is_none_or(|ids| ids.iter().any(|listed| listed == id))
+    };
+    let family = model.split('/').next().unwrap_or_default();
+    let resets_later = |window: &Value| {
+        let resets_at = str_field(window, "resetsAt").and_then(crate::time::parse_iso);
+        resets_at.is_none_or(|at| at > now)
+    };
+    let mut ids = windows
+        .iter()
+        .filter(|window| {
+            window["usedPercent"].as_f64().unwrap_or(0.0) >= 100.0
+                && lists(&window["modelIds"], model)
+                && lists(&window["providerIds"], family)
+                && resets_later(window)
+        })
+        .map(|window| str_field(window, "id").unwrap_or_default());
+    match str_field(provider, "driver") {
+        Some("cursor") => {
+            let ids: Vec<&str> = ids.collect();
+            let is_auto = ["auto", "default", "grok", "composer"]
+                .iter()
+                .any(|prefix| model.starts_with(prefix));
+            ids.contains(&"apiPercentUsed") && (!is_auto || ids.contains(&"autoPercentUsed"))
+        }
+        Some("antigravity") => {
+            // Gemini and Claude/GPT ("3p-") models are metered in separate buckets. A saved
+            // default is an alias of the model the instance advertises.
+            let models = provider["models"].as_array().into_iter().flatten();
+            let slug = models
+                .filter(|entry| {
+                    let mut aliases = entry["aliases"].as_array().into_iter().flatten();
+                    aliases.any(|alias| alias == model)
+                })
+                .find_map(|entry| str_field(entry, "slug"))
+                .unwrap_or(model);
+            let is_known = ["gemini-", "claude-", "gpt-"]
+                .iter()
+                .any(|family| slug.starts_with(family));
+            ids.any(|id| {
+                let is_gemini = id.starts_with("gemini-");
+                !(is_gemini || id.starts_with("3p-"))
+                    || !is_known
+                    || is_gemini == slug.starts_with("gemini-")
+            })
+        }
+        // Seat-based plans spend credits only past their plan windows, so the credit cap blocks
+        // only plans without them.
+        Some("codex") => {
+            let has_plan = windows
+                .iter()
+                .any(|window| window["id"] == "primary" || window["id"] == "secondary");
+            ids.any(|id| id != "individual" || !has_plan)
+        }
+        Some("opencode") => {
+            ids.any(|id| !id.starts_with("go_") || model.starts_with("opencode-go/"))
+        }
+        _ => ids.next().is_some(),
+    }
 }
 
 /// The message's images as content blocks (`readImageBlocks`).

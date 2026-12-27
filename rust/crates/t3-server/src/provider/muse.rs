@@ -22,6 +22,7 @@ use super::{
     canonical_session, checkpoint_effects, failed, failed_start_terminal, finalize, lock,
     run_settled, session_events,
 };
+use crate::agent_scope::Agent;
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::sink::Event;
 use crate::orchestration::{ids, str_field};
@@ -148,6 +149,8 @@ pub struct MuseSession {
     mcp: Mutex<Option<McpLease>>,
     gone: AtomicBool,
     closing: AtomicBool,
+    /// A force stop kills the host; the turn's end waits until it settled the run.
+    killed: AtomicBool,
 }
 
 #[derive(Default)]
@@ -156,6 +159,17 @@ pub struct Sessions {
 }
 
 impl Sessions {
+    /// The sessions with a running child or a held turn (`hasPendingBackgroundWork`).
+    pub async fn busy_ids(&self) -> Vec<String> {
+        self.by_session
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, session)| session.busy.load(Ordering::SeqCst))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     async fn get(&self, provider_session_id: &str) -> Option<Arc<MuseSession>> {
         self.by_session
             .lock()
@@ -255,6 +269,17 @@ impl Sessions {
             .map(|(_, session)| session)
             .collect();
         futures_util::future::join_all(sessions.iter().map(|session| session.close())).await;
+    }
+
+    /// A force stop kills these sessions' hosts next (`true`), or found nothing to kill.
+    pub async fn expect_kill(&self, provider_session_ids: &[String], expected: bool) {
+        let sessions = self.by_session.lock().await;
+        for session in provider_session_ids
+            .iter()
+            .filter_map(|id| sessions.get(id))
+        {
+            session.killed.store(expected, Ordering::SeqCst);
+        }
     }
 
     pub async fn detach(&self, provider_session_id: &str) -> bool {
@@ -462,6 +487,10 @@ async fn launch_host(
         &PathBuf::from(cwd),
         &env,
         false,
+        Some(Agent {
+            thread_id: Some(&start.thread_id),
+            ..Agent::named("muse")
+        }),
     )
     .await
 }
@@ -482,6 +511,7 @@ async fn open_session(
     let instance_id = start.instance_id().to_owned();
     // Native realpath also corrects filesystem case, which Muse validates.
     let cwd = canonical(&start.cwd);
+    let _installed = providers.installations.hold(&instance_id).await;
     let host = launch_host(providers, start, &cwd).await.map_err(|error| {
         let error = failed(format!("Muse SDK start failed: {error}"));
         super::open_failure(DRIVER, provider_session_id, error)
@@ -521,6 +551,7 @@ async fn open_session(
         mcp: Mutex::new(None),
         gone: AtomicBool::new(false),
         closing: AtomicBool::new(false),
+        killed: AtomicBool::new(false),
     });
     providers
         .muse
@@ -775,11 +806,6 @@ pub(crate) async fn start_turn(
         schedule_idle_stop(providers.clone(), session, provider_session_id, generation);
         return Ok(());
     }
-    providers
-        .engine()
-        .write(handoffs.marked(&start, run_id, "inline"), Vec::new())
-        .await
-        .map_err(|error| failed(error.to_string()))?;
     let catalog = catalog(providers, &instance_id);
     let continuation = start.provider_continuation;
     let compact = !continuation && start.text.trim().to_lowercase() == "/compact";
@@ -824,7 +850,7 @@ pub(crate) async fn start_turn(
     let held = previous
         .as_mut()
         .filter(|_| !compact)
-        .and_then(|turn| turn.shared.wake.take());
+        .and_then(|turn| turn.shared.take_wake());
     let native_id = held
         .as_ref()
         .filter(|_| continuation)
@@ -955,9 +981,10 @@ pub(crate) async fn start_turn(
                 let workspace_roots: Vec<String> = std::iter::once(session.workspace_root.clone())
                     .chain(extra_roots)
                     .collect();
+                let shown = handoffs.prompt(&start.text);
                 let mut params = json!({
                     "input": input,
-                    "displayText": if start.text.is_empty() { "Image attachment" } else { start.text.as_str() },
+                    "displayText": if shown.is_empty() { "Image attachment" } else { shown.as_str() },
                     // Resumed sessions retain old roots; pin edits to the current checkouts.
                     "workspaceRoots": workspace_roots,
                     "ifBusy": "queue",
@@ -996,6 +1023,9 @@ pub(crate) async fn start_turn(
             }
         }
     };
+    if admitted.is_ok() {
+        opening.extend(handoffs.marked(&start, run_id, "inline"));
+    }
     providers
         .engine()
         .write(opening, Vec::new())
@@ -1167,7 +1197,7 @@ fn schedule_idle_stop(
 ) {
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(super::IDLE_TIMEOUT).await;
+            tokio::time::sleep(super::idle::NO_RESUME_TIMEOUT).await;
             if session.turns.load(Ordering::SeqCst) != generation || lock(&session.active).is_some()
             {
                 return;
@@ -1211,7 +1241,7 @@ async fn run_turn(
     held: Vec<(String, Value)>,
 ) {
     let engine = providers.engine().clone();
-    let writer = Writer::new(engine.clone(), started.streaming);
+    let writer = Writer::new(engine.clone(), &started);
     let mut inbound = session.inbound.lock().await;
     let stopped = super::settled_by_command(&engine, &started.run_id);
     tokio::pin!(stopped);
@@ -1295,6 +1325,13 @@ async fn run_turn(
     let failure_rows = std::mem::take(&mut turn.failure_rows);
     let is_broken = broken.is_some();
     let mut terminal = Vec::new();
+    // A force stop kills the host and settles the run at once; what is left follows it.
+    if session.killed.load(Ordering::SeqCst) && !stop_seen {
+        stop_seen = tokio::time::timeout(super::KILL_SETTLE_TIMEOUT, &mut stopped)
+            .await
+            .is_ok();
+    }
+    let settled = stop_seen || run_settled(&engine, &started.run_id).await;
     if let Some(rows) = broken {
         fail_host(
             &providers,
@@ -1303,7 +1340,7 @@ async fn run_turn(
             &mut turn,
             finished.status,
             finished.detail.as_deref(),
-            Some((&writer, rows)),
+            Some((&writer, rows, settled)),
         )
         .await;
     } else {
@@ -1311,7 +1348,7 @@ async fn run_turn(
     }
     terminal.extend(failure_rows);
     started.provider_thread = turn.shared.thread.clone();
-    if stop_seen || run_settled(&engine, &started.run_id).await {
+    if settled || run_settled(&engine, &started.run_id).await {
         writer.finish(terminal, Vec::new()).await;
     } else {
         terminal = finalize(&engine, &started, finished.status, terminal).await;
@@ -1339,16 +1376,27 @@ async fn fail_host(
     turn: &mut MuseTurn,
     status: &str,
     detail: Option<&str>,
-    rows: Option<(&Writer, Vec<Event>)>,
+    rows: Option<(&Writer, Vec<Event>, bool)>,
 ) {
     let engine = providers.engine();
+    // A force stop, or the server's own end, released the session, and told so.
+    if engine.is_cut(&turn.ctx.run_id) || engine.stopping.load(Ordering::SeqCst) {
+        return;
+    }
     let stopped = status == "interrupted";
     let threads = vec![session.thread_id.clone()];
     let released_at = now_iso();
     let released =
         super::released_work(engine, threads.clone(), provider_session_id, !stopped).await;
     record(providers, vec![session.status_event("error", detail)]).await;
-    if let Some((writer, rows)) = rows {
+    let mut last: Option<(&Writer, Vec<Event>)> = None;
+    if let Some((writer, mut rows, settled)) = rows {
+        // A run a command settled keeps the idle thread that command left; its turn ends last.
+        if settled {
+            rows.retain(|event| event.kind != "provider-thread.updated");
+            let ends = |event: &Event| event.kind == "provider-turn.updated";
+            last = Some((writer, rows.extract_if(.., |event| ends(event)).collect()));
+        }
         writer.emit(rows);
         writer.flush().await;
     }
@@ -1366,6 +1414,9 @@ async fn fail_host(
     } else {
         let closed = vec![session.status_event("error", Some(super::failure::DEFAULT_MESSAGE))];
         super::record_exit(engine, closed, threads, provider_session_id, DRIVER).await;
+    }
+    if let Some((writer, rows)) = last {
+        writer.emit(rows);
     }
     super::end_released(engine, released, released_at).await;
 }
@@ -1400,8 +1451,8 @@ async fn listen_idle(providers: &Arc<Providers>, session: &Arc<MuseSession>, mut
     let mut inbound = session.inbound.lock().await;
     *lock(&session.idle_commands) = Some(commands_tx);
     let failure = loop {
-        if let Some(command) = turn.shared.offer.take() {
-            providers.continuations.offer(command);
+        if let Some(offer) = turn.shared.offer.take() {
+            providers.continuations.offer(offer);
         }
         session.busy.store(turn.shared.busy(), Ordering::SeqCst);
         tokio::select! {
@@ -1449,7 +1500,7 @@ async fn listen_idle(providers: &Arc<Providers>, session: &Arc<MuseSession>, mut
         return;
     }
     // `failHost` without a turn: the next one starts another host for this session.
-    turn.shared.wake = None;
+    turn.shared.take_wake();
     let mut events = vec![session.status_event("error", Some(&failure))];
     // A run whose work has all ended stopped hearing its provider.
     if turn.shared.busy() {
@@ -1749,14 +1800,14 @@ fn handle(
         return Ok(());
     }
     let turn_id = str_field(params, "turnId");
-    let held = |turn: &MuseTurn| turn.shared.wake.as_ref().map(|wake| wake.native_id.clone());
+    let held = |turn: &MuseTurn| turn.shared.wake().map(|wake| wake.native_id.clone());
     if method == "turn/started"
         && let Some(turn_id) = turn_id
         && (turn.ended || turn_id != turn.native_id)
         && held(turn).as_deref() != Some(turn_id)
     {
         if turn.ended {
-            if turn.shared.wake.is_none() {
+            if turn.shared.wake().is_none() {
                 turn.hold_wake(turn_id);
             }
         } else if !turn.compact {
@@ -1766,7 +1817,7 @@ fn handle(
     // Muse compacts the latest run, which can be the held wake; its compaction item ends this turn.
     let compaction =
         !turn.ended && turn.compact && item.is_some_and(|item| item["kind"] == "compaction");
-    if !compaction && let Some(wake) = turn.shared.wake.as_mut() {
+    if !compaction && let Some(wake) = turn.shared.wake_mut() {
         let event_turn = turn_id.or_else(|| item.and_then(|item| str_field(item, "turnId")));
         if event_turn == Some(wake.native_id.as_str()) {
             wake.events.push((method.to_owned(), params.clone()));

@@ -66,6 +66,10 @@ pub fn start(state: &SharedState) {
 async fn reconcile(providers: &Arc<Providers>, retired: Vec<String>, built: Vec<String>) {
     for instance_id in retired.iter().chain(&built) {
         super::auth::rebuild(providers, instance_id);
+        // Its card is built from the settings as they are now, or gone with the instance.
+        if providers.status.antigravity(instance_id).is_none() {
+            providers.status.antigravity.remove(instance_id);
+        }
         providers.status.workspaces.forget(instance_id);
         providers.status.codex_helpers.forget(instance_id);
         super::opencode_catalog::forget(instance_id);

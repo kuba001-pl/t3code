@@ -56,7 +56,7 @@ fn map_field(object: &mut Value, field: &str, map: impl Fn(&Value) -> Value) {
 }
 
 /// `normalizeSessionUpdate`.
-fn update(update: &mut Value) {
+pub(super) fn update(update: &mut Value) {
     match update["sessionUpdate"].as_str().unwrap_or_default() {
         "user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk" => {
             update["content"] = known_content(&update["content"]);
@@ -88,7 +88,10 @@ fn update(update: &mut Value) {
         | "compaction_update"
         | "compaction_summary_chunk" => {}
         "notice" if is_notice(update) => {}
-        other => *update = json!({"sessionUpdate": UNKNOWN, "originalSessionUpdate": other}),
+        other => {
+            *update = json!({"sessionUpdate": UNKNOWN, "originalSessionUpdate": other,
+                "raw": update.clone()});
+        }
     }
 }
 

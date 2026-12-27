@@ -1,6 +1,6 @@
-//! Whether work on this machine is stalling, by cause (`HostResources.pressure`): sampled every
-//! five seconds while someone listens, from Linux PSI, CPU idle time and free disk space. Agents
-//! run in the server's own cgroup here, so no agent is ever named as the heaviest.
+//! Whether work on this machine is stalling, by cause (`HostResources.pressure`), and the agents
+//! that use most: sampled every five seconds while someone listens, from Linux PSI, CPU idle time,
+//! free disk space and the scopes agents run in.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
@@ -9,8 +9,11 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
-use super::host_resources::{Cpu, disk_space, read, read_cpu, read_cpu_limit, server_cgroup};
+use super::host_resources::{
+    CGROUP_ROOT, Cpu, disk_space, read, read_cpu, read_cpu_limit, server_cgroup,
+};
 use crate::SharedState;
+use crate::agent_scope::{self, ControlGroups};
 
 const INTERVAL: Duration = Duration::from_secs(5);
 /// Sampling stops while nobody listens; after a longer gap a problem may have come back anew.
@@ -20,8 +23,9 @@ const MAX_UNREAD_SAMPLES: u32 = 6;
 /// A level is left only well below where it was entered, so it does not flicker.
 const EXIT_RATIO: f64 = 0.4;
 const SATURATED_CPU_IDLE: f64 = 0.1;
+const SHORT_MEMORY_SHARE: f64 = 0.1;
+const HEAVIEST_AGENT_COUNT: usize = 3;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 enum Level {
@@ -55,11 +59,21 @@ struct Levels {
 struct Sample {
     memory_some: Option<f64>,
     memory_full: Option<f64>,
+    agents_memory_full: Option<f64>,
+    memory_available_share: Option<f64>,
     cpu_some: Option<f64>,
     io_full: Option<f64>,
     load_per_cpu: Option<f64>,
     cpu_idle: Option<f64>,
     disk: Option<(u64, u64)>,
+}
+
+impl Sample {
+    fn reads_memory(&self) -> bool {
+        self.memory_some.is_some()
+            || self.memory_full.is_some()
+            || self.agents_memory_full.is_some()
+    }
 }
 
 fn grade(previous: Level, value: Option<f64>, elevated: f64, severe: f64) -> Level {
@@ -124,15 +138,24 @@ fn disk_level(previous: Level, (free, total): (u64, u64)) -> Level {
     }
 }
 
-/// `nextPressureLevels`: an unreadable kind keeps its level.
+/// `nextPressureLevels`: an unreadable kind keeps its level. The agents slice is throttled first,
+/// so it gets looser thresholds. Host PSI also rises for a cgroup outside T3 stalled at its own
+/// limit, so beside the slice it counts only while memory is short.
 fn next_levels(previous: Levels, sample: &Sample) -> Levels {
-    let memory = if sample.memory_some.is_some() || sample.memory_full.is_some() {
-        grade(previous.memory, sample.memory_some, 10.0, f64::INFINITY).max(grade(
-            previous.memory,
-            sample.memory_full,
-            2.0,
-            10.0,
-        ))
+    let memory = if sample.reads_memory() {
+        let agents = grade(previous.memory, sample.agents_memory_full, 5.0, 20.0);
+        // No hysteresis: the level also follows the agents slice, so it cannot hold this open.
+        let host_counts = sample.agents_memory_full.is_none()
+            || sample
+                .memory_available_share
+                .is_none_or(|share| share < SHORT_MEMORY_SHARE);
+        if host_counts {
+            grade(previous.memory, sample.memory_some, 10.0, f64::INFINITY)
+                .max(grade(previous.memory, sample.memory_full, 2.0, 10.0))
+                .max(agents)
+        } else {
+            agents
+        }
     } else {
         previous.memory
     };
@@ -178,6 +201,91 @@ fn round_coarsely(bytes: u64) -> u64 {
     }
     let step = 1u64 << bytes.ilog2().saturating_sub(3).max(20);
     bytes.div_ceil(step) * step
+}
+
+/// Half a core below two cores, whole cores above; a busy agent never reads as 0 cores.
+fn round_cores(cores: f64) -> f64 {
+    if cores <= 0.0 {
+        0.0
+    } else if cores < 2.0 {
+        ((cores * 2.0).round() / 2.0).max(0.5)
+    } else {
+        cores.round()
+    }
+}
+
+/// What one agent's scope uses.
+struct Usage<'a> {
+    thread_id: Option<&'a str>,
+    agent: &'a str,
+    memory: u64,
+    cores: Option<f64>,
+}
+
+/// Ranked by exact size: rounding first would tie close agents and could drop the largest.
+fn heaviest_agents(mut agents: Vec<Usage<'_>>, by_cpu: bool) -> Value {
+    let size = |agent: &Usage<'_>| {
+        if by_cpu {
+            agent.cores.unwrap_or(0.0)
+        } else {
+            agent.memory as f64
+        }
+    };
+    agents.retain(|agent| size(agent) > 0.0);
+    agents.sort_by(|left, right| size(right).total_cmp(&size(left)));
+    agents.truncate(HEAVIEST_AGENT_COUNT);
+    let agents = agents.iter().map(|agent| {
+        json!({
+            "threadId": agent.thread_id,
+            "agent": agent.agent,
+            "memoryBytes": round_coarsely(agent.memory),
+            "cpuCores": agent.cores.map(|cores| super::usage_sources::readings::js_number(round_cores(cores))),
+        })
+    });
+    agents.collect()
+}
+
+/// `usage_usec` of each agent's scope, by its path.
+struct AgentCpu {
+    at: Instant,
+    usage: HashMap<String, f64>,
+}
+
+impl AgentCpu {
+    fn read(agents: Option<&ControlGroups>) -> Self {
+        let scopes = agents.map_or(&[][..], |agents| &agents.scopes);
+        let usage = scopes.iter().filter_map(|scope| {
+            let stat = read(format!("{CGROUP_ROOT}{}/cpu.stat", scope.path));
+            let usage = stat
+                .lines()
+                .find_map(|line| line.strip_prefix("usage_usec "))?;
+            Some((scope.path.clone(), usage.parse().ok()?))
+        });
+        Self {
+            usage: usage.collect(),
+            at: Instant::now(),
+        }
+    }
+
+    fn cores_since(&self, before: Option<&Self>, path: &str) -> Option<f64> {
+        let before = before?;
+        let elapsed = self.at.duration_since(before.at);
+        if elapsed > CPU_SAMPLE_MAX_AGE || elapsed.is_zero() {
+            return None;
+        }
+        let used = self.usage.get(path)? - before.usage.get(path)?;
+        Some(used.max(0.0) / elapsed.as_micros() as f64)
+    }
+}
+
+/// `MemAvailable` over `MemTotal`.
+fn memory_available_share() -> Option<f64> {
+    let meminfo = read("/proc/meminfo");
+    let kib = |key: &str| -> Option<f64> {
+        let line = meminfo.lines().find_map(|line| line.strip_prefix(key))?;
+        line.strip_suffix(" kB")?.trim().parse().ok()
+    };
+    Some(kib("MemAvailable:")? / kib("MemTotal:").filter(|total| *total > 0.0)?)
 }
 
 type Limit = (Option<f64>, Option<f64>);
@@ -246,22 +354,27 @@ struct Sampler {
     /// Samples in a row that could not read a kind: memory, cpu, io, disk.
     unread: [u32; 4],
     cpu: Option<CpuReading>,
+    agent_cpu: Option<AgentCpu>,
 }
 
 impl Sampler {
     /// `samplePressure`. Blocks, up to 200 ms while there is no CPU reading to compare with.
-    fn sample(&mut self, dirs: &[String]) -> Value {
+    fn sample(&mut self, dirs: &[String], agents: Option<&ControlGroups>) -> Value {
         let own = server_cgroup();
-        let cgroup_file = |name: &str| {
-            own.as_ref()
-                .map(|cgroup| read(format!("{cgroup}/{name}")))
+        let slice = agents.map(|agents| format!("{CGROUP_ROOT}{}", agents.slice));
+        let group_file = |group: Option<&String>, name: &str| {
+            group
+                .map(|group| read(format!("{group}/{name}")))
                 .filter(|text| !text.is_empty())
         };
-        // The server's cgroup holds the agents too; host PSI also counts other cgroups stalled at
-        // their own limits, and threads idling on io_uring as stalled with the disk idle.
-        let memory_psi =
-            cgroup_file("memory.pressure").unwrap_or_else(|| read("/proc/pressure/memory"));
-        let io_psi = cgroup_file("io.pressure")
+        // Without the agents slice, agents run in the server's cgroup, and host PSI also counts
+        // other cgroups stalled at their own limits, so that cgroup's PSI counts.
+        let holds_agents = own.as_ref().filter(|_| slice.is_none());
+        let memory_psi = group_file(holds_agents, "memory.pressure")
+            .unwrap_or_else(|| read("/proc/pressure/memory"));
+        let agents_psi = group_file(slice.as_ref(), "memory.pressure").unwrap_or_default();
+        // Host I/O PSI counts threads idling on io_uring as stalled with the disk idle.
+        let io_psi = group_file(slice.as_ref().or(holds_agents), "io.pressure")
             .or_else(|| {
                 Some(read(format!("{CGROUP_ROOT}/io.pressure"))).filter(|text| !text.is_empty())
             })
@@ -288,13 +401,35 @@ impl Sampler {
         let sample = Sample {
             memory_some: psi_average(&memory_psi, "some", "avg10"),
             memory_full: psi_average(&memory_psi, "full", "avg10"),
+            agents_memory_full: psi_average(&agents_psi, "full", "avg10"),
+            memory_available_share: slice.as_ref().and_then(|_| memory_available_share()),
             cpu_some,
             io_full: psi_average(&io_psi, "full", "avg60"),
             load_per_cpu,
             cpu_idle,
             disk: self.worst_disk(dirs),
         };
-        self.grade(&sample)
+        let mut pressure = self.grade(&sample);
+        // A difference of two readings, so it is read every sample while the scopes exist.
+        let cpu = AgentCpu::read(agents);
+        let before = self.agent_cpu.replace(cpu);
+        if (self.levels.memory, self.levels.cpu) != (Level::None, Level::None)
+            && let (Some(agents), Some(cpu)) = (agents, &self.agent_cpu)
+        {
+            let usage = agents.scopes.iter().map(|scope| Usage {
+                thread_id: scope.thread_id.as_deref(),
+                agent: &scope.agent,
+                memory: read(format!("{CGROUP_ROOT}{}/memory.current", scope.path))
+                    .trim()
+                    .parse()
+                    .unwrap_or(0),
+                cores: cpu.cores_since(before.as_ref(), &scope.path),
+            });
+            // The more pressured resource names the culprits.
+            let by_cpu = self.levels.cpu > self.levels.memory;
+            pressure["heaviestAgents"] = heaviest_agents(usage.collect(), by_cpu);
+        }
+        pressure
     }
 
     /// The volume under the most pressure, so a severe small one is not hidden by a larger one.
@@ -311,7 +446,7 @@ impl Sampler {
 
     fn grade(&mut self, sample: &Sample) -> Value {
         let unreadable = [
-            sample.memory_some.is_none() && sample.memory_full.is_none(),
+            !sample.reads_memory(),
             sample.cpu_some.is_none()
                 && (sample.load_per_cpu.is_none() || sample.cpu_idle.is_none()),
             sample.io_full.is_none(),
@@ -433,12 +568,13 @@ pub fn subscribe(state: &SharedState) -> Pressure {
         let task = tokio::spawn(async move {
             loop {
                 let dirs = dirs.clone();
+                let agents = agent_scope::control_groups().await;
                 let sampled = tokio::task::spawn_blocking(move || {
                     SAMPLER
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .get_or_insert_default()
-                        .sample(&dirs)
+                        .sample(&dirs, agents.as_ref())
                 })
                 .await;
                 if let Ok(sampled) = sampled {

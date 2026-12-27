@@ -20,6 +20,7 @@ use super::acp_permission::{self, Disposition};
 use super::acp_subagents::{self, Subagents};
 use super::acp_tools::{self, Pace, ToolState};
 use super::acp_updates::{COMPACTION_PREFIX, PlanContent, SessionWork};
+use super::antigravity;
 use super::failure::Failure;
 use crate::orchestration::ids;
 use crate::orchestration::sink::Event;
@@ -78,6 +79,8 @@ struct Segment {
     text: String,
     emitted: bool,
     dirty: bool,
+    /// The reply is an answer of its own, whatever the agent says after it.
+    is_final: bool,
 }
 
 #[derive(Default)]
@@ -111,13 +114,14 @@ pub struct PendingRequest {
 #[derive(Clone)]
 pub enum PendingKind {
     /// `execute`: the approval is for running a command.
-    Approval {
-        options: Vec<Value>,
-        execute: bool,
-    },
+    Approval { options: Vec<Value>, execute: bool },
     Question {
         form: Form,
+        /// Antigravity's own shape of the form.
+        asked: Option<antigravity::AskForm>,
     },
+    /// A question Antigravity asks as a permission request.
+    Choice { params: Value },
 }
 
 /// A model request the agent tries again.
@@ -137,6 +141,8 @@ pub struct AcpTurn {
     tools: HashMap<String, Tool>,
     /// The tools' ids in the order the agent started them.
     tool_order: Vec<String>,
+    /// Commands the agent goes on with after the turn (`unawaitedToolCallIds`).
+    pub(super) released: HashSet<String>,
     /// The reply's closed segments since the last tool call (`closingAssistantSegments`).
     closing: Vec<Segment>,
     /// The nodes as last written: an unchanged node is not written again (`isNodeStored`).
@@ -169,6 +175,7 @@ impl AcpTurn {
             closed_named: HashMap::new(),
             tools: HashMap::new(),
             tool_order: Vec::new(),
+            released: HashSet::new(),
             closing: Vec::new(),
             nodes: HashMap::new(),
             items: HashSet::new(),
@@ -310,6 +317,7 @@ impl AcpTurn {
                     text: String::new(),
                     emitted: false,
                     dirty: false,
+                    is_final: false,
                 }
             }
         };
@@ -388,12 +396,55 @@ impl AcpTurn {
 
     /// Tools an interrupted turn leaves open (`terminalizeOpenRunOwnedItems`).
     pub fn interrupt_open_tools(&mut self) -> Vec<Event> {
-        self.end_open_tools("interrupted", |_| true)
+        let open: Vec<String> = self
+            .tool_order
+            .iter()
+            .filter(|id| {
+                let state = self.tools.get(*id).and_then(|tool| tool.state.as_ref());
+                state.is_some_and(|tool| !tool.ended())
+            })
+            .cloned()
+            .collect();
+        let mut events = Vec::new();
+        for id in open {
+            let subagent = self.tools[&id]
+                .state
+                .as_ref()
+                .and_then(|tool| acp_subagents::update_of(self.ctx.flavor, tool));
+            // A launch says once more what its subagent does; the subagent itself ends apart.
+            events.extend(match subagent {
+                Some(update) => self.launch_subagent(update, true),
+                None => self.write_tool(&id, "interrupted"),
+            });
+        }
+        events
+    }
+
+    fn launch_subagent(
+        &mut self,
+        update: acp_subagents::SubagentUpdate,
+        stopped: bool,
+    ) -> Vec<Event> {
+        let mut events = Vec::new();
+        if self.starts_subagent(&update) {
+            events.extend(self.close_text_for_new_tool());
+        }
+        events.extend(self.emit_subagent(update, stopped));
+        events
     }
 
     /// `terminalizeOpenForegroundTools(context)`: a reply that ended leaves no tool running.
     pub fn complete_open_tools(&mut self) -> Vec<Event> {
-        self.end_open_tools("completed", |_| true)
+        let released = std::mem::take(&mut self.released);
+        let events = self.end_open_tools("completed", |tool| !released.contains(&tool.id));
+        self.released = released;
+        events
+    }
+
+    /// `endReleasedTools`: the agent took its commands with it.
+    pub(super) fn end_released_tools(&mut self, status: &'static str) -> Vec<Event> {
+        let released = std::mem::take(&mut self.released);
+        self.end_open_tools(status, |tool| released.contains(&tool.id))
     }
 
     /// `terminalizeOpenForegroundTools(context, "failed")`: the agent died under its tools.
@@ -507,18 +558,22 @@ impl AcpTurn {
 
     /// `reportProviderRetry`.
     pub fn on_retry(&mut self, message: &str, class: &str) -> Vec<Event> {
+        let failure = Failure {
+            class: Some(class),
+            message: Some(message),
+            retryable: Some(true),
+            ..Failure::default()
+        };
+        self.on_failed_attempt(failure.build())
+    }
+
+    pub(super) fn on_failed_attempt(&mut self, failure: Value) -> Vec<Event> {
         if self.interrupted {
             return Vec::new();
         }
         let previous = self.retry.take();
         let retry = Retry {
-            failure: Failure {
-                class: Some(class),
-                message: Some(message),
-                retryable: Some(true),
-                ..Failure::default()
-            }
-            .build(),
+            failure,
             attempt: previous.as_ref().map_or(0, |retry| retry.attempt) + 1,
             started_at: previous.map_or_else(now_iso, |retry| retry.started_at),
         };
@@ -591,7 +646,8 @@ impl AcpTurn {
         let mut events = Vec::new();
         for segment in earlier {
             let own_length = length(&segment.text);
-            if own_length == 0
+            if segment.is_final
+                || own_length == 0
                 || (own_length < 180
                     && last_length > own_length * 2
                     && looks_like_interim_narration(&segment.text))
@@ -599,6 +655,48 @@ impl AcpTurn {
                 continue;
             }
             self.current.insert(TextKind::Assistant, segment.clone());
+            events.extend(self.write_text(TextKind::Assistant, true, true));
+            self.current.remove(&TextKind::Assistant);
+        }
+        events
+    }
+
+    /// `lastAssistantReply`: the reply so far, unless it is blank or was called final.
+    pub(super) fn last_reply(&self) -> Option<String> {
+        self.current
+            .get(&TextKind::Assistant)
+            .or_else(|| self.closing.last())
+            .filter(|segment| !segment.text.trim().is_empty())
+            .map(|segment| segment.native_item_id.clone())
+    }
+
+    pub(super) fn is_final(&self, reply: &str) -> bool {
+        let mut segments = self.closing.iter().chain(self.current.values());
+        segments.any(|segment| segment.is_final && segment.native_item_id == reply)
+    }
+
+    /// `finalizePreSteerReply`: `reply` answers what was asked before the steer.
+    pub(super) fn finish_reply(&mut self, reply: &str) -> Vec<Event> {
+        if let Some(open) = self
+            .current
+            .get_mut(&TextKind::Assistant)
+            .filter(|open| open.native_item_id == reply)
+        {
+            open.is_final = true;
+        }
+        let mut events = self.close_all_text();
+        let closed = self
+            .closing
+            .iter_mut()
+            .find(|closed| closed.native_item_id == reply && !closed.is_final);
+        if let Some(closed) = closed {
+            closed.is_final = true;
+            let segment = closed.clone();
+            if let Some(id) = segment.source_message_id.clone() {
+                self.closed_named
+                    .insert((TextKind::Assistant, id), segment.clone());
+            }
+            self.current.insert(TextKind::Assistant, segment);
             events.extend(self.write_text(TextKind::Assistant, true, true));
             self.current.remove(&TextKind::Assistant);
         }
@@ -626,6 +724,7 @@ impl AcpTurn {
             return Vec::new();
         };
         let emits_node = kind != TextKind::User && (completed || !segment.emitted);
+        let final_answer = final_answer || segment.is_final;
         segment.emitted = true;
         segment.dirty = false;
         let text = segment.text.clone();
@@ -787,6 +886,11 @@ impl AcpTurn {
         self.tools.get(id)?.state.as_ref()
     }
 
+    /// The turn's calls, in the order the agent started them.
+    pub(super) fn tools(&self) -> impl Iterator<Item = &ToolState> {
+        self.tool_order.iter().filter_map(|id| self.tool(id))
+    }
+
     /// `emitTool` of an agent's update.
     pub(super) fn emit_tool(&mut self, next: ToolState, update: &Value) -> Vec<Event> {
         let id = next.id.clone();
@@ -798,6 +902,9 @@ impl AcpTurn {
         if self.ctx.flavor == FlavorKind::Devin {
             acp_devin::normalize_tool(&mut merged);
         }
+        if self.ctx.flavor == FlavorKind::Antigravity {
+            antigravity::normalize_tool(&mut merged);
+        }
         let shown = tool.pace.shows(tool.state.as_ref(), &merged);
         // A failure racing Stop needs fx's own cancellation mark before it counts as stopped.
         let open = tool.state.as_ref().is_none_or(|before| !before.ended());
@@ -806,14 +913,13 @@ impl AcpTurn {
         }
         let status = merged.item_status(tool.stopped);
         let subagent = acp_subagents::update_of(self.ctx.flavor, &merged);
+        let is_provisional = acp_subagents::is_provisional(self.ctx.flavor, &merged);
         tool.state = Some(merged);
+        if is_provisional {
+            return Vec::new();
+        }
         if let Some(update) = subagent {
-            let mut events = Vec::new();
-            if self.starts_subagent(&update) {
-                events.extend(self.close_text_for_new_tool());
-            }
-            events.extend(self.emit_subagent(update, status == "interrupted"));
-            return events;
+            return self.launch_subagent(update, status == "interrupted");
         }
         if shown {
             self.write_tool(&id, status)
@@ -928,27 +1034,17 @@ impl AcpTurn {
         } else {
             call["kind"].as_str()
         };
-        let paths = acp_permission::changed_paths(call);
-        let paths = match tracked {
-            Some(tracked) => acp_permission::merge_paths(paths, tracked.changed_paths.clone()),
-            None => paths,
-        };
-        if acp_permission::disposition(
-            self.ctx.flavor,
-            &self.ctx.runtime_mode,
-            (&self.ctx.cwd, &self.ctx.extra_roots),
-            kind,
-            &paths,
-            &options,
-        ) == Disposition::Allow
-        {
+        if self.allows(params, tracked, kind, &options) {
             // Allow-always can persist beyond the session.
             return Err(select_option(&options, "allow_once")
                 .or_else(|| select_option(&options, "allow_always")));
         }
         let execute = kind == Some("execute");
         let mut events = self.close_all_text();
-        let card = acp_permission::card(self.ctx.flavor, params);
+        let mut card = acp_permission::card(self.ctx.flavor, params);
+        if self.ctx.flavor == FlavorKind::Antigravity {
+            antigravity::approval_card(params, &mut card, self.tool(tool_call_id));
+        }
         let request_kind = card.request_kind;
         let prompt = card.prompt;
         let ctx = self.ctx.clone();
@@ -1008,6 +1104,52 @@ impl AcpTurn {
         ))
     }
 
+    /// Whether policy answers a permission request, whose call has what the agent said of it before.
+    fn allows(
+        &self,
+        params: &Value,
+        tracked: Option<&ToolState>,
+        kind: Option<&str>,
+        options: &[Value],
+    ) -> bool {
+        let paths = acp_permission::changed_paths(&params["toolCall"]);
+        let paths = match tracked {
+            Some(tracked) => acp_permission::merge_paths(paths, tracked.changed_paths.clone()),
+            None => paths,
+        };
+        let allowed = acp_permission::disposition(
+            self.ctx.flavor,
+            &self.ctx.runtime_mode,
+            (&self.ctx.cwd, &self.ctx.extra_roots),
+            kind,
+            &paths,
+            options,
+        ) == Disposition::Allow;
+        if self.ctx.flavor == FlavorKind::Antigravity {
+            !antigravity::asks(&self.ctx.runtime_mode, params, allowed)
+        } else {
+            allowed
+        }
+    }
+
+    /// Whether an Antigravity permission request shows a card: a question, or an approval.
+    pub(super) fn needs_answer(&self, params: &Value) -> bool {
+        let tracked = self.tool(
+            params["toolCall"]["toolCallId"]
+                .as_str()
+                .unwrap_or_default(),
+        );
+        let params = acp_permission::with_tracked_call(params, tracked);
+        let options = params["options"].as_array().cloned().unwrap_or_default();
+        antigravity::question(&params).is_some()
+            || !self.allows(
+                &params,
+                tracked,
+                params["toolCall"]["kind"].as_str(),
+                &options,
+            )
+    }
+
     /// `elicitation/create` in form mode; `None` declines a form that cannot be asked.
     pub fn begin_question(
         &mut self,
@@ -1016,25 +1158,69 @@ impl AcpTurn {
         agent: &str,
     ) -> Option<(PendingRequest, Vec<Event>)> {
         let form = Form::of(agent, params)?;
-        let questions = form.questions.clone();
-        let mut events = self.close_all_text();
-        let ctx = self.ctx.clone();
+        let asked = (self.ctx.flavor == FlavorKind::Antigravity)
+            .then(|| antigravity::AskForm::of(params, &form.questions))
+            .flatten();
+        let questions = asked
+            .as_ref()
+            .map_or(&form.questions, |asked| &asked.questions)
+            .clone();
         let ordinal = {
             let mut work = super::lock(&self.work);
             work.elicitations += 1;
             work.elicitations - 1
         };
-        let native_item_id = format!("{}:elicitation:{ordinal}", ctx.native_turn_id);
-        let key = self.key(&native_item_id);
-        let request_id = ids::runtime_request(&ctx.driver, &ctx.provider_turn_id, &native_item_id);
+        let native_id = format!("{}:elicitation:{ordinal}", self.ctx.native_turn_id);
+        let kind = PendingKind::Question { form, asked };
+        Some(self.ask(transport_id, &native_id, &native_id, json!(questions), kind))
+    }
+
+    /// `extractPermissionQuestion`: a permission request that is a question, `None` otherwise.
+    pub(super) fn begin_choice(
+        &mut self,
+        transport_id: Value,
+        params: &Value,
+    ) -> Option<(PendingRequest, Vec<Event>)> {
+        let call = params["toolCall"]["toolCallId"]
+            .as_str()
+            .unwrap_or_default();
+        let params = acp_permission::with_tracked_call(params, self.tool(call));
+        let question = antigravity::question(&params)?;
+        let session = params["sessionId"].as_str().unwrap_or_default();
+        let native_item_id = format!("{session}:question:{call}");
+        let call = call.to_owned();
+        let kind = PendingKind::Choice { params };
+        Some(self.ask(
+            transport_id,
+            &native_item_id,
+            &call,
+            json!([question]),
+            kind,
+        ))
+    }
+
+    /// `beginUserInputRequest`.
+    fn ask(
+        &mut self,
+        transport_id: Value,
+        native_item_id: &str,
+        native_request_id: &str,
+        questions: Value,
+        kind: PendingKind,
+    ) -> (PendingRequest, Vec<Event>) {
+        let mut events = self.close_all_text();
+        let ctx = self.ctx.clone();
+        let key = self.key(native_item_id);
+        let request_id =
+            ids::runtime_request(&ctx.driver, &ctx.provider_turn_id, native_request_id);
         let node_id = ids::provider_node(&ctx.driver, &key);
-        let native_ref = self.native_ref(&native_item_id, "weak");
+        let native_ref = self.native_ref(native_item_id, "weak");
         let now = now_iso();
         let request = json!({
             "id": request_id,
             "nodeId": node_id,
             "providerTurnId": ctx.provider_turn_id,
-            "nativeRequestRef": native_ref,
+            "nativeRequestRef": self.native_ref(native_request_id, "weak"),
             "kind": "user_input",
             "status": "pending",
             "responseCapability": {"type": "live", "providerSessionId": ctx.provider_session_id},
@@ -1070,16 +1256,16 @@ impl AcpTurn {
         events.push(self.event("node.updated", Some(&node_id), node.clone()));
         events.push(self.event("runtime-request.updated", Some(&node_id), request.clone()));
         events.push(self.event("turn-item.updated", Some(&node_id), item.clone()));
-        Some((
+        (
             PendingRequest {
                 transport_id,
                 request,
                 node,
                 turn_item: item,
-                kind: PendingKind::Question { form },
+                kind,
             },
             events,
-        ))
+        )
     }
 
     fn request_node(
@@ -1139,7 +1325,15 @@ pub fn answer_result(
 ) -> Value {
     match &pending.kind {
         PendingKind::Approval { options, .. } => {
+            // A card that never offered "this thread" cannot be answered with it.
+            let offered = pending.turn_item["options"].as_array();
+            let for_session = offered.is_none_or(|offered| {
+                offered
+                    .iter()
+                    .any(|option| option["decision"] == "acceptForSession")
+            });
             let option = match decision {
+                Some("acceptForSession") if !for_session => select_option(options, "allow_once"),
                 Some("accept") => select_option(options, "allow_once"),
                 Some("acceptForSession") => select_option(options, "allow_always")
                     .or_else(|| select_option(options, "allow_once")),
@@ -1153,17 +1347,23 @@ pub fn answer_result(
                 None => json!({"outcome": {"outcome": "cancelled"}}),
             }
         }
-        PendingKind::Question { form } => answers.map_or_else(
-            || json!({"action": "cancel"}),
-            |answers| form.respond(answers),
-        ),
+        PendingKind::Question { form, asked } => match (answers, asked) {
+            (None, _) => json!({"action": "cancel"}),
+            (Some(answers), None) => form.respond(answers),
+            (Some(answers), Some(asked)) => form.respond(&asked.prepared(answers)),
+        },
+        PendingKind::Choice { params } => answers
+            .and_then(|answers| antigravity::question_answer(params, answers))
+            .unwrap_or_else(|| cancelled_result(pending)),
     }
 }
 
 /// The cancelled answer for a request a stopped turn leaves open.
 pub fn cancelled_result(pending: &PendingRequest) -> Value {
     match pending.kind {
-        PendingKind::Approval { .. } => json!({"outcome": {"outcome": "cancelled"}}),
+        PendingKind::Approval { .. } | PendingKind::Choice { .. } => {
+            json!({"outcome": {"outcome": "cancelled"}})
+        }
         PendingKind::Question { .. } => json!({"action": "cancel"}),
     }
 }
@@ -1360,6 +1560,7 @@ fn provider_failure(message: &str, code: Option<String>) -> Value {
 pub fn prompt_failure(kind: FlavorKind, error: &AcpError, exit_reason: &str) -> Value {
     match error {
         AcpError::Rpc { code, message, .. } => request_failure(kind, *code, message),
+        AcpError::SignInRequired => provider_failure(&error.to_string(), None),
         AcpError::Closed | AcpError::Spawn(_) => {
             provider_failure(&format!("The {exit_reason}"), None)
         }
@@ -1370,11 +1571,29 @@ pub fn prompt_failure(kind: FlavorKind, error: &AcpError, exit_reason: &str) -> 
 /// T3's own text, the sign-in hint for ACP's reserved `auth_required` (-32000).
 fn request_failure(kind: FlavorKind, code: i64, message: &str) -> Value {
     match kind {
-        FlavorKind::Kiro | FlavorKind::Generic | FlavorKind::Devin | FlavorKind::Copilot => {
-            provider_failure(message, Some(code.to_string()))
+        FlavorKind::Kiro
+        | FlavorKind::Generic
+        | FlavorKind::Claude
+        | FlavorKind::Devin
+        | FlavorKind::Copilot => provider_failure(message, Some(code.to_string())),
+        FlavorKind::Fx | FlavorKind::Antigravity if code == -32000 => {
+            provider_failure(super::failure::SIGN_IN, None)
         }
-        FlavorKind::Fx if code == -32000 => provider_failure(super::failure::SIGN_IN, None),
-        FlavorKind::Fx => provider_failure("", None),
+        FlavorKind::Fx | FlavorKind::Antigravity => provider_failure("", None),
+    }
+}
+
+/// `acpUnfinishedStopMessage`.
+pub fn unfinished_message(stop_reason: Option<&str>) -> Option<&'static str> {
+    match stop_reason? {
+        "refusal" => Some(
+            "The agent refused this request. The agent's next turn won't include this message or its reply.",
+        ),
+        "max_tokens" => Some("The agent stopped because its reply reached the output token limit."),
+        "max_turn_requests" => {
+            Some("The agent stopped because it reached its request limit for this turn.")
+        }
+        _ => None,
     }
 }
 
@@ -1388,26 +1607,20 @@ pub fn stop_reason_failure(kind: FlavorKind, result: &Value) -> Option<Value> {
             return Some(match kind {
                 FlavorKind::Kiro
                 | FlavorKind::Generic
+                | FlavorKind::Claude
                 | FlavorKind::Devin
                 | FlavorKind::Copilot => request_failure(
                     kind,
                     code.unwrap_or(-32603),
                     message.unwrap_or("Provider turn failed."),
                 ),
-                FlavorKind::Fx => provider_failure(
+                FlavorKind::Fx | FlavorKind::Antigravity => provider_failure(
                     message.unwrap_or_default(),
                     code.map(|code| code.to_string()),
                 ),
             });
         }
-        Some("refusal") => {
-            "The agent refused this request. The agent's next turn won't include this message or its reply."
-        }
-        Some("max_tokens") => "The agent stopped because its reply reached the output token limit.",
-        Some("max_turn_requests") => {
-            "The agent stopped because it reached its request limit for this turn."
-        }
-        _ => return None,
+        reason => unfinished_message(reason)?,
     };
     Some(provider_failure(
         message,

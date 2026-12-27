@@ -189,16 +189,18 @@ pub struct Progress {
     pub injected: HashSet<String>,
     /// The agent answered the prompt.
     pub settled: bool,
+    /// The user stopped the turn.
+    pub stopped: bool,
 }
 
-/// Queues a steer and waits, for a while, until the model reads it.
+/// Queues a steer and waits, for a while, until the model reads it. Answers whether it did.
 pub async fn steer(
     client: &AcpClient,
     session_id: &str,
     text: &str,
     mut progress: watch::Receiver<Progress>,
     provider_turn_id: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     // An agent that drops an early cancel drops an early steer too.
     let _ = tokio::time::timeout(START_HOLD, progress.wait_for(|progress| progress.started)).await;
     let result = client
@@ -224,7 +226,7 @@ pub async fn steer(
         Ok(Ok(progress)) if !progress.injected.contains(id) => Err(format!(
             "Provider turn {provider_turn_id} ended before it read the steering message."
         )),
-        _ => Ok(()),
+        read => Ok(read.is_ok()),
     }
 }
 

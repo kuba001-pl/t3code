@@ -22,6 +22,7 @@ use super::{
     ProviderError, Providers, RunStartContext, START_FAILED, SteerMessage, begin_run,
     canonical_session, failed, lock, record_failed_start, run_settled, session_events,
 };
+use crate::agent_scope::{self, Agent};
 use crate::host::local_servers::has_agent_server_for_threads;
 use crate::orchestration::engine::CommitError;
 use crate::orchestration::sink::Event;
@@ -38,6 +39,7 @@ pub(super) const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const SHORT_TIMEOUT: Duration = Duration::from_secs(2);
 /// `PI_IDLE_CACHE_WARMING_MS`: Pi stays up while its prompt cache is warm.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const KILL_TOLD_TIMEOUT: Duration = Duration::from_secs(5);
 /// `PI_INHERIT_MODEL_SLUG`: the model Pi itself defaults to.
 const INHERIT_MODEL: &str = "default";
 pub(super) const THINKING_LEVELS: &[&str] =
@@ -200,6 +202,9 @@ pub struct PiSession {
     pub(super) working: AtomicBool,
     /// T3 asked Pi to exit (`stopRequested`).
     pub(super) stop_requested: AtomicBool,
+    /// A force stop kills the process, and settles the run once `end_told` flips.
+    pub(super) killed: AtomicBool,
+    pub(super) end_told: tokio::sync::watch::Sender<bool>,
     pub(super) gone: AtomicBool,
     /// The exit is recorded.
     pub(super) ended: tokio::sync::watch::Sender<bool>,
@@ -211,6 +216,17 @@ pub struct Sessions {
 }
 
 impl Sessions {
+    /// The sessions with work that outlives its turn (`hasPendingBackgroundWork`).
+    pub async fn busy_ids(&self) -> Vec<String> {
+        self.by_session
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, session)| session.working.load(Ordering::SeqCst))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     pub async fn respond(
         &self,
         provider_session_id: &str,
@@ -382,6 +398,19 @@ impl Sessions {
         taken.into_iter().map(|(id, _)| id).collect()
     }
 
+    /// A force stop is about to kill these sessions' processes.
+    pub async fn expect_kill(&self, provider_session_ids: &[String]) -> Vec<Arc<PiSession>> {
+        let sessions = self.by_session.lock().await;
+        let taken: Vec<_> = provider_session_ids
+            .iter()
+            .filter_map(|id| sessions.get(id).cloned())
+            .collect();
+        for session in &taken {
+            session.killed.store(true, Ordering::SeqCst);
+        }
+        taken
+    }
+
     /// `provider-session.detach`: a Pi session serves one thread.
     pub async fn detach(&self, provider_session_id: &str) -> bool {
         let Some(session) = self.by_session.lock().await.remove(provider_session_id) else {
@@ -486,6 +515,17 @@ impl PiSession {
     async fn wait_ended(&self) {
         let mut ended = self.ended.subscribe();
         let _ = tokio::time::timeout(Duration::from_secs(10), ended.wait_for(|ended| *ended)).await;
+    }
+
+    /// Waits until the killed Pi told its end; its turn goes on once the force stop settled the
+    /// run.
+    pub(super) async fn after_kill(&self, killed: bool) {
+        if !killed {
+            self.killed.store(false, Ordering::SeqCst);
+            return;
+        }
+        let mut told = self.end_told.subscribe();
+        let _ = tokio::time::timeout(KILL_TOLD_TIMEOUT, told.wait_for(|told| *told)).await;
     }
 
     pub(super) async fn close(&self) {
@@ -664,9 +704,26 @@ impl PiSession {
             record["since"] = json!(since);
         }
         let listing = self.request(record, timeout).await.ok();
-        let refs = listing
+        let mut refs = listing
             .as_ref()
             .and_then(|listing| pi_adapter::tree_refs(listing, previous.as_deref(), stale));
+        if let (Some(listing), Some(previous)) = (listing, &previous)
+            && refs.as_ref().is_some_and(|refs| refs.is_rewound)
+        {
+            // What was read ends at the old leaf; the way back needs the whole tree.
+            let tree = if full {
+                Some(listing)
+            } else {
+                let record = json!({"type": "get_entries"});
+                self.request(record, timeout).await.ok()
+            };
+            match (&mut refs, tree) {
+                (Some(refs), Some(tree)) => {
+                    refs.retained = pi_adapter::retained_turns(&tree, previous);
+                }
+                _ => refs = None,
+            }
+        }
         match &refs {
             Some(refs) => *lock(&self.leaf) = (refs.leaf_id.clone(), false),
             None => lock(&self.leaf).1 = true,
@@ -843,6 +900,7 @@ async fn open_session(
     if start.interaction_mode == "plan" {
         return Err(failed("Pi does not support dedicated Plan mode"));
     }
+    let _installed = providers.installations.hold(start.instance_id()).await;
     if let Some(broken) = providers.status.refuse_broken(start.instance_id()).await {
         return Err(ProviderError::Known(broken));
     }
@@ -876,12 +934,18 @@ async fn open_session(
     let mut env = settings.env;
     env.push(("T3CODE_THREAD_ID".into(), start.thread_id.clone()));
     env.extend(built.env);
+    let agent = Agent {
+        thread_id: Some(&start.thread_id),
+        ..Agent::named("pi")
+    };
+    let launch = agent_scope::wrap(&agent, &settings.binary, &built.args, &env).await;
     let (client, inbound) = PiClient::spawn(
-        &settings.binary,
-        &built.args,
+        &launch.command,
+        &launch.args,
         &PathBuf::from(&start.cwd),
         &env,
         &built.env_remove,
+        launch.unit,
     )
     .map_err(|error| unopened(format!("Failed to start Pi: {error}")))?;
     let now = now_iso();
@@ -918,6 +982,8 @@ async fn open_session(
         registered: AtomicBool::new(false),
         working: AtomicBool::new(false),
         stop_requested: AtomicBool::new(false),
+        killed: AtomicBool::new(false),
+        end_told: tokio::sync::watch::Sender::new(false),
         gone: AtomicBool::new(false),
         ended: tokio::sync::watch::Sender::new(false),
     });

@@ -2,7 +2,8 @@
 //! (a wake after background work), dispatched by the orchestrator as they arrive.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -25,6 +26,46 @@ pub trait Waiting: Send + Sync {
     /// `onRunEndedWithoutStarting`: a queued run that is cancelled lets go of the work too.
     fn clears_unstarted(&self) -> bool {
         false
+    }
+}
+
+/// A wake its adapter holds. The run asked for it starts only while the adapter still does
+/// (`dispatchIfCurrent`).
+#[derive(Default)]
+pub struct Held(Arc<AtomicBool>);
+
+struct WhileHeld(Weak<AtomicBool>);
+
+impl Held {
+    pub fn offer(&self, command: Value) -> Offer {
+        Offer {
+            command,
+            work: Some(Arc::new(WhileHeld(Arc::downgrade(&self.0)))),
+        }
+    }
+
+    /// No run will take the wake (`clearIfCurrent`).
+    pub fn is_refused(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl Waiting for WhileHeld {
+    async fn dispatch(
+        &self,
+        dispatch: BoxFuture<'_, Result<i64, CommitError>>,
+    ) -> Option<Result<i64, CommitError>> {
+        if self.0.strong_count() == 0 {
+            return None;
+        }
+        Some(dispatch.await)
+    }
+
+    async fn clear(&self) {
+        if let Some(refused) = self.0.upgrade() {
+            refused.store(true, Ordering::SeqCst);
+        }
     }
 }
 

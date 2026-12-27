@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde_json::{Value, json};
 
+use crate::agent_scope::{self, ControlGroups};
+
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+pub(super) const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const MAX_REPORTED_DISKS: usize = 16;
 
 static CACHE: LazyLock<Mutex<Option<(Instant, Value)>>> = LazyLock::new(|| Mutex::new(None));
@@ -94,7 +97,7 @@ pub(super) fn server_cgroup() -> Option<String> {
         .as_str()
         .trim_end_matches('/')
         .to_owned();
-    Some(format!("/sys/fs/cgroup{path}"))
+    Some(format!("{CGROUP_ROOT}{path}"))
 }
 
 /// The CPUs a cgroup's `cpu.max` allows, and its `usage_usec`.
@@ -345,7 +348,7 @@ fn disk_rank(free: u64, total: u64) -> u8 {
     }
 }
 
-fn sample(t3_dirs: &[String]) -> Value {
+fn sample(t3_dirs: &[String], agents: Option<&ControlGroups>) -> Value {
     let linux = cfg!(target_os = "linux");
     let cgroup = if linux { server_cgroup() } else { None };
     let before = if linux {
@@ -394,7 +397,13 @@ fn sample(t3_dirs: &[String]) -> Value {
         .or_else(|| capture_number(&meminfo, r"(?m)^MemFree:\s+(\d+)\s+kB$"))
         .unwrap_or(0.0)
         * 1024.0;
-    if let Some(cgroup) = &cgroup {
+    // Agents in a slice outside the server's cgroup use host memory, not the server's memory.max.
+    let limited = cgroup.as_ref().filter(|cgroup| {
+        agents.is_none_or(|agents| {
+            format!("{CGROUP_ROOT}{}/", agents.slice).starts_with(&format!("{cgroup}/"))
+        })
+    });
+    if let Some(cgroup) = limited {
         let max = capture_number(&read(format!("{cgroup}/memory.max")), r"(?m)^(\d+)$");
         let current = max.and_then(|_| {
             capture_number(&read(format!("{cgroup}/memory.current")), r"(?m)^(\d+)$")
@@ -500,7 +509,8 @@ pub async fn read_snapshot(base_dir: &Path, worktrees_dir: &Path) -> Value {
     if !dirs.contains(&worktrees_dir.display().to_string()) {
         dirs.push(worktrees_dir.display().to_string());
     }
-    let snapshot = tokio::task::spawn_blocking(move || sample(&dirs))
+    let agents = agent_scope::control_groups().await;
+    let snapshot = tokio::task::spawn_blocking(move || sample(&dirs, agents.as_ref()))
         .await
         .unwrap_or(Value::Null);
     *CACHE.lock().expect("host cache") = Some((Instant::now(), snapshot.clone()));

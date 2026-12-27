@@ -78,7 +78,7 @@ pub(super) fn yaml_boolean(value: &Value) -> Option<bool> {
 
 /// `quoteColonPlainScalars`: quotes plain values with a `: ` in them, which Claude accepts and
 /// YAML refuses.
-fn quote_colons(frontmatter: &str) -> String {
+pub(super) fn quote_colons(frontmatter: &str) -> String {
     let quote = |line: &Captures| {
         let (prefix, value) = (&line[1], &line[2]);
         let end = value
