@@ -78,6 +78,8 @@ pub(crate) fn permission_profile(runtime_mode: &str) -> &'static str {
 pub(crate) struct MuseHost {
     pub client: Arc<AcpClient>,
     pub granted: Vec<String>,
+    /// The folder Muse keeps its sessions in.
+    pub home: Option<String>,
     pub inbound: mpsc::UnboundedReceiver<Inbound>,
 }
 
@@ -139,6 +141,9 @@ impl MuseHost {
         Ok(Self {
             client,
             granted,
+            home: str_field(&result, "museHome")
+                .filter(|home| !home.is_empty())
+                .map(str::to_owned),
             inbound,
         })
     }

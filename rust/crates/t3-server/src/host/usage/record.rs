@@ -12,6 +12,13 @@ pub struct Totals {
     pub reasoning: i64,
 }
 
+impl Totals {
+    /// Reasoning is part of the output.
+    pub fn is_empty(&self) -> bool {
+        self.uncached_input + self.cached_input + self.cache_creation + self.output == 0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Speed {
     Standard,
@@ -23,6 +30,9 @@ pub enum Speed {
 pub enum Provider {
     Claude,
     Codex,
+    Pi,
+    OpenCode,
+    Muse,
 }
 
 impl Provider {
@@ -30,7 +40,15 @@ impl Provider {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Pi => "pi",
+            Self::OpenCode => "opencode",
+            Self::Muse => "muse",
         }
+    }
+
+    /// The rate table's name for a model id of this provider, where the two differ.
+    pub fn rate_model(self, model: &str) -> Option<&str> {
+        (self == Self::Pi).then(|| model.split_once('/').map_or(model, |(_, name)| name))
     }
 
     /// Codex rollouts move between folders, so one session can sit in two files.

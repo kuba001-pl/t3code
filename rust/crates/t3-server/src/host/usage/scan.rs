@@ -169,7 +169,7 @@ fn scan_dir(cache: &FileCache, source: &Dir, window: &Window, formatter: &DayFor
     if std::fs::metadata(&source.dir).is_err() {
         return identity(None, None, None);
     }
-    let listing = reader::list_files(&source.dir, window.start_ms() as f64);
+    let listing = reader::list_files(&source.dir, source.provider, window.start_ms() as f64);
     let parsed = parse_all(cache, source.provider, &listing.files);
     let unread = listing.failed_paths + parsed.iter().filter(|file| file.is_none()).count();
     let in_window = timestamp_filter(
@@ -210,13 +210,52 @@ fn scan_dir(cache: &FileCache, source: &Dir, window: &Window, formatter: &DayFor
 pub fn scan_dirs(
     cache: &FileCache,
     settings: &Map<String, Value>,
+    muse_dirs: &[String],
     window: &Window,
 ) -> Vec<DirData> {
     let formatter = DayFormatter::new(&window.time_zone);
-    sources::transcript_dirs(settings)
+    sources::transcript_dirs(settings, muse_dirs)
         .iter()
         .map(|source| scan_dir(cache, source, window, &formatter))
+        .chain(
+            sources::opencode_dirs(settings)
+                .into_iter()
+                .map(|source| scan_opencode(source, window, &formatter)),
+        )
         .collect()
+}
+
+fn scan_opencode(source: Dir, window: &Window, formatter: &DayFormatter) -> DirData {
+    let scan = super::opencode::scan(&source.dir, window.start_ms());
+    let in_window = timestamp_filter(
+        formatter,
+        &window.since_day,
+        &window.until_day,
+        window.hourly,
+    );
+    let files = scan.files.map(|files| {
+        files
+            .into_iter()
+            .map(|parsed| FileData {
+                records: parsed
+                    .records
+                    .iter()
+                    .filter(|record| record.dedupe_key.is_some() || in_window(record.timestamp_ms))
+                    .cloned()
+                    .collect(),
+                parsed: Arc::new(parsed),
+                malformed: 0,
+            })
+            .collect()
+    });
+    DirData {
+        provider: source.provider,
+        dir: source.dir,
+        volume_id: source.volume_id,
+        files,
+        status: scan.message.is_some().then_some("partial"),
+        message: scan.message,
+    }
 }
 
 /// The rate-table names the scan will price, as `UsageAggregator` resolves them.
@@ -235,7 +274,11 @@ pub fn rate_models(
             }
             models.insert(match alias {
                 None => record.rate_model.as_deref().unwrap_or(model).to_owned(),
-                Some(_) => model.to_owned(),
+                Some(_) => record
+                    .provider
+                    .rate_model(model)
+                    .unwrap_or(model)
+                    .to_owned(),
             });
         }
     }

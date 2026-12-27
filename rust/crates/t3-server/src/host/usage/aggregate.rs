@@ -308,7 +308,7 @@ impl<'a> Aggregator<'a> {
         };
         let mut mapped = record.clone();
         mapped.model = Arc::from(model.as_str());
-        mapped.rate_model = None;
+        mapped.rate_model = record.provider.rate_model(model).map(Arc::from);
         mapped
     }
 

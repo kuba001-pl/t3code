@@ -2,14 +2,16 @@
 //! providers' own transcripts (`apps/server/src/usage/UsageService.ts`). Both need
 //! `diagnostics:read`.
 //!
-//! Not ported: providers other than Claude Code and Codex (Pi, Muse, OpenCode, Antigravity,
-//! Cursor, the retired Grok reader), zstd-compressed transcripts, the persisted scan and summary
+//! Not ported: Antigravity, Cursor and the retired Grok reader, zstd-compressed transcripts, the persisted scan and summary
 //! caches (parses are cached in memory only, so usage from deleted transcripts is not retained),
 //! and provisional/`awaitRefresh` answers (every read scans).
 
 mod aggregate;
 mod claude;
 mod codex;
+mod muse;
+mod opencode;
+mod pi;
 mod pricing;
 mod rates;
 mod reader;
@@ -349,9 +351,13 @@ async fn read_summary(
     });
     service.rates.ensure(false).await;
 
+    let mut muse_dirs = Vec::new();
+    for instance in sources::muse_instances(settings) {
+        muse_dirs.extend(muse::sessions_dir(&instance).await);
+    }
     let scanned = {
         let (files, window, settings) = (service.files.clone(), window.clone(), settings.clone());
-        tokio::task::spawn_blocking(move || scan::scan_dirs(&files, &settings, &window))
+        tokio::task::spawn_blocking(move || scan::scan_dirs(&files, &settings, &muse_dirs, &window))
             .await
             .map_err(|_| read_error("scanFailed", "The usage scan stopped unexpectedly."))?
     };
