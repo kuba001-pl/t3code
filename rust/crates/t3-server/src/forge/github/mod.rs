@@ -9,6 +9,7 @@ pub mod aliased;
 pub mod app;
 pub mod documents;
 pub mod listing;
+pub mod media;
 pub mod pulls;
 pub mod repository;
 

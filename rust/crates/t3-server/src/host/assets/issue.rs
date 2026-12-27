@@ -15,6 +15,7 @@ use super::mime::{
 };
 use super::{ASSET_ROUTE_PREFIX, favicon, signer, store};
 use crate::SharedState;
+use crate::forge::github::media;
 use crate::workspace::paths;
 use crate::workspace::wire::{io_defect, tagged_defect};
 
@@ -448,8 +449,27 @@ pub fn issue(state: &SharedState, input: IssueInput, now: i64) -> Result<Value, 
             file_revision: None,
             image_dimensions: None,
         },
-        // No source control drivers fetch media here, so clients load the original URL directly.
-        _ => return Err(json!({"_tag": "AssetGitHubMediaUrlValidationError"})),
+        _ => {
+            let Some(media) = str_of(resource, "url").and_then(media::media_url) else {
+                return Err(json!({"_tag": "AssetGitHubMediaUrlValidationError"}));
+            };
+            let mut claims = json!({
+                "version": 1,
+                "kind": "github-media",
+                "cwd": resource["cwd"],
+                "url": media.fetch_url,
+            });
+            if let Some(repository) = str_of(resource, "repository") {
+                claims["repository"] = json!(repository);
+            }
+            claims["expiresAt"] = json!(expires_at);
+            Finalized {
+                claims,
+                file_name: media.file_name,
+                file_revision: None,
+                image_dimensions: None,
+            }
+        }
     };
     let mut claims = finalized.claims;
     if tag == "project-favicon" {

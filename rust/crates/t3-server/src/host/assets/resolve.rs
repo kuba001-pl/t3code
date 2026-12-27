@@ -28,6 +28,13 @@ pub enum Resolved {
         bytes: Vec<u8>,
         mime_type: String,
     },
+    /// Media a pull request's text points at, still to be fetched from its host.
+    HostMedia {
+        url: String,
+        cwd: String,
+        repository: Option<String>,
+        expires_at: f64,
+    },
 }
 
 impl Resolved {
@@ -61,13 +68,16 @@ fn text<'a>(claims: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 /// `decodeURIComponent`, failing on malformed escapes.
-fn decode_uri_component(value: &str) -> Option<String> {
+pub fn decode_uri_component(value: &str) -> Option<String> {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' {
-            out.push(u8::from_str_radix(value.get(index + 1..index + 3)?, 16).ok()?);
+            let digits = value
+                .get(index + 1..index + 3)
+                .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))?;
+            out.push(u8::from_str_radix(digits, 16).ok()?);
             index += 3;
         } else {
             out.push(bytes[index]);
@@ -164,8 +174,16 @@ pub fn resolve(
             }
             return None;
         }
-        // Native app icons resolve only on macOS; source control media is never minted here.
-        "native-app-icon" | "github-media" => return None,
+        "github-media" => {
+            return Some(Resolved::HostMedia {
+                url: text(claims, "url")?.to_owned(),
+                cwd: text(claims, "cwd")?.to_owned(),
+                repository: text(claims, "repository").map(str::to_owned),
+                expires_at: claims.get("expiresAt")?.as_f64()?,
+            });
+        }
+        // Native app icons resolve only on macOS.
+        "native-app-icon" => return None,
         _ => {}
     }
     let decoded = decode_uri_component(relative_path)?;
