@@ -11,7 +11,9 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::Sender;
 use tokio::time::{sleep, timeout};
 
-use super::{GitHubError, Request, Source, app, credential, media, personal_credential, send};
+use super::{
+    GitHubError, Request, Source, app, credential, http_client, personal_credential, send, wire_url,
+};
 use crate::SharedState;
 use crate::time::now_ms;
 
@@ -216,8 +218,11 @@ async fn listen(
     let Ok(held) = held else {
         return (Ending::Reconnect, 0);
     };
-    let request = media::client()
-        .get(events_url)
+    let (client, over_socket) = http_client().await;
+    let request = client
+        .get(wire_url(events_url, *over_socket))
+        // A stream lasts; its silence is what ends it.
+        .timeout(Duration::from_secs(u64::from(u32::MAX)))
         .header("accept", "text/event-stream")
         .header("x-github-api-version", "2022-11-28")
         .header("user-agent", "t3code")

@@ -156,7 +156,7 @@ fn takes_credential(url: &Url) -> bool {
             .is_some_and(|host| is_web_host(host) || host == RAW_HOST || host == LFS_HOST)
 }
 
-pub(super) fn client() -> &'static reqwest::Client {
+fn client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         crate::http_client::builder()
