@@ -983,7 +983,9 @@ fn link_form(
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
     let hint = t("Already downloaded elsewhere? Paste the model file or folder path");
-    let field = view.unframed_field(PATH, "", hint, window, cx, |_, _, _| {});
+    let field = view
+        .unframed_field(PATH, "", hint, window, cx, |_, _, _| {})
+        .text_xs();
     let input = view.inputs[PATH].clone();
     let focused = input.read(cx).focus_handle(cx).is_focused(window);
     let path = input.read(cx).value().to_string();
@@ -994,7 +996,6 @@ fn link_form(
         // `Input size="compact"`.
         .h(dp(30.))
         .rounded(dp(6.))
-        .text_xs()
         .when(focused, |field| widgets::focus_ring(field, theme))
         .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
             if event.keystroke.key == "enter" {
