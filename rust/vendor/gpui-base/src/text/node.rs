@@ -87,7 +87,7 @@ fn bullet(depth: usize, color: Hsla, body: Pixels, line: Pixels) -> Div {
     let mark = div()
         .absolute()
         .right(across + px(8.) - size)
-        .top((text + above).round() + px(1.))
+        .top(text + above)
         .size(size);
     match depth {
         0 | 1 => mark.rounded_full().bg(color),
@@ -4310,7 +4310,7 @@ impl BlockNode {
                                         *checked,
                                         task_toggle.clone(),
                                         &node_cx.style,
-                                        window.line_height(),
+                                        super::inline_flow::exact_line_height(window),
                                         indent,
                                         body,
                                         window,
@@ -4358,7 +4358,7 @@ impl BlockNode {
                                             *checked,
                                             task_toggle.clone(),
                                             &node_cx.style,
-                                            window.line_height(),
+                                            super::inline_flow::exact_line_height(window),
                                             indent,
                                             body,
                                             window,

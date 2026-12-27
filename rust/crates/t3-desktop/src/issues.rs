@@ -3110,8 +3110,9 @@ impl IssuesView {
                     .child({
                         let framed = div()
                             .relative()
-                            // `min-h-[2lh]` with the padding in it.
-                            .min_h(dp(40.))
+                            // `min-h-[2lh]` with the padding in it, and the room a browser leaves
+                            // for descenders under a text area.
+                            .min_h(dp(44.))
                             .text_sm()
                             .line_height(dp(20.))
                             .when(hints, |parent| {

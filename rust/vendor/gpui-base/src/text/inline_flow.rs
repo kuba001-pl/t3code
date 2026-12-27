@@ -2538,6 +2538,11 @@ fn plain_line_height(text_style: &TextStyle, rem_size: Pixels) -> Pixels {
         .to_pixels(text_style.font_size, rem_size)
 }
 
+/// The line height around here as it is written, where [`Window::line_height`] rounds it.
+pub(super) fn exact_line_height(window: &Window) -> Pixels {
+    plain_line_height(&window.text_style(), window.rem_size())
+}
+
 /// Whether GPUI's own text layout would round the line height of `text_style`,
 /// so that a long paragraph drifts away from its place on a web page.
 pub(super) fn has_fractional_lines(text_style: &TextStyle, window: &Window) -> bool {
