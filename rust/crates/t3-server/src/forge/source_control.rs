@@ -216,6 +216,15 @@ pub async fn dispatch(
     })
 }
 
+/// The provider's own error behind a repository operation at GitLab.
+pub fn gitlab_failure(operation: &str, error: &super::gitlab::CliError) -> Value {
+    json!({
+        "name": "SourceControlProviderError",
+        "message": format!("Source control provider gitlab failed in {operation}: {}", error.detail),
+        "cause": error.defect(),
+    })
+}
+
 /// `SourceControlRepositoryService.lookupRepository`.
 pub async fn lookup(state: &SharedState, payload: &Value) -> Result<Value, Value> {
     let provider = payload["provider"].as_str().unwrap_or("unknown");
@@ -227,6 +236,30 @@ pub async fn lookup(state: &SharedState, payload: &Value) -> Result<Value, Value
             None,
         )),
         "github" => lookup_github(state, payload).await,
+        "gitlab" => {
+            let requested = payload["repository"].as_str().unwrap_or_default();
+            let own = std::env::current_dir().unwrap_or_default();
+            let own = own.to_string_lossy();
+            let cwd = payload["cwd"].as_str().unwrap_or(&own);
+            super::gitlab::merge_requests::repository_clone_urls(cwd, requested)
+                .await
+                .map(|mut found| {
+                    found["provider"] = json!(provider);
+                    found
+                })
+                .map_err(|error| {
+                    let detail = if error.is_not_found {
+                        format!(
+                            "Repository {} was not found. Check the owner and name and try again.",
+                            transport_safe(requested)
+                        )
+                    } else {
+                        super::repository::GENERIC_DETAIL.to_owned()
+                    };
+                    let cause = gitlab_failure("getRepositoryCloneUrls", &error);
+                    repository_error("lookupRepository", provider, &detail, Some(cause))
+                })
+        }
         // Other hosts' lookups run through their CLIs or APIs, which are not ported.
         other => Err(repository_error(
             "lookupRepository",

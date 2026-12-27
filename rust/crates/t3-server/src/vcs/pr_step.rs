@@ -1,7 +1,7 @@
 //! The pull request step of `git.runStackedAction` (`GitManager.openPrFromBranch` and
 //! `runPrStep`) and its check before anything is committed (`ensurePrHeadIsNotBase`), over the
-//! checkout's source control provider. Only GitHub runs here; other forges answer as T3 answers
-//! for a provider it has not registered.
+//! checkout's source control provider. GitHub and GitLab run here; other forges answer as T3
+//! answers for a provider it has not registered.
 
 use serde_json::{Value, json};
 
@@ -13,6 +13,7 @@ use crate::SharedState;
 use crate::forge::git_pull_requests::{context_host, provider_error, unsupported_provider};
 use crate::forge::github::pulls::{self, ListState, ReadFailure};
 use crate::forge::github::{self, repository};
+use crate::forge::gitlab::merge_requests;
 use crate::forge::identity::repository_path_from_remote;
 use crate::forge::kinds;
 use crate::orchestration::title_prompt::js_trim;
@@ -77,13 +78,17 @@ impl Forge {
         self.kind == "github"
     }
 
+    fn gitlab(&self) -> bool {
+        self.kind == "gitlab"
+    }
+
     fn failure(&self, operation: &str, cwd: &str, reference: &str, read: &ReadFailure) -> Failure {
         Failure {
             message: format!(
                 "Source control provider {} failed in {operation}: {}",
                 self.kind, read.detail
             ),
-            wire: provider_error(operation, cwd, reference, read),
+            wire: provider_error(self.kind, operation, cwd, reference, read),
         }
     }
 
@@ -123,6 +128,13 @@ impl Forge {
         limit: u64,
         repository: Option<&str>,
     ) -> Result<Vec<Value>, Failure> {
+        if self.gitlab() {
+            let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+            let listed = merge_requests::list(cwd, head_selector, state, limit, repository).await;
+            return listed.map_err(|error| {
+                self.failure("listChangeRequests", cwd, head_selector, &error.into())
+            });
+        }
         if !self.github() {
             return Ok(Vec::new());
         }
@@ -150,6 +162,9 @@ impl Forge {
 
     /// `getDefaultBranch`, with its failures read as no answer.
     async fn default_branch(&self, cwd: &str) -> Option<String> {
+        if self.gitlab() {
+            return merge_requests::default_branch(cwd).await.ok()?;
+        }
         if !self.github() {
             return None;
         }
@@ -170,16 +185,33 @@ impl Forge {
         (!branch.is_empty()).then(|| branch.to_owned())
     }
 
-    /// `createChangeRequest`.
+    /// `createChangeRequest`. GitLab opens one from a fork through `source_repository`.
+    #[allow(clippy::too_many_arguments)]
     async fn create(
         &self,
         cwd: &str,
         base: &str,
         head_selector: &str,
+        source_repository: Option<&str>,
         title: &str,
         body: &str,
         draft: bool,
     ) -> Result<(), Failure> {
+        if self.gitlab() {
+            let creation = merge_requests::Creation {
+                base,
+                head_selector,
+                source_repository,
+                title,
+                body,
+                draft,
+            };
+            return merge_requests::create(cwd, &creation)
+                .await
+                .map_err(|error| {
+                    self.failure("createChangeRequest", cwd, head_selector, &error.into())
+                });
+        }
         if !self.github() {
             let wire = unsupported_provider(self.kind, "createChangeRequest", cwd, head_selector);
             return Err(Failure {
@@ -252,6 +284,22 @@ impl Forge {
                 .cloned()
                 .collect();
             (bare, 100)
+        } else if self.gitlab() {
+            // GitLab lists by branch alone, so a page is read once per branch. The first selector
+            // names a fork's owner when there is one.
+            let mut branches: Vec<&str> = Vec::new();
+            let first = selectors.iter().filter(|selector| {
+                let branch = selector
+                    .split_once(':')
+                    .map_or(selector.as_str(), |(_, b)| b)
+                    .trim();
+                let is_new = !branches.contains(&branch);
+                if is_new {
+                    branches.push(branch);
+                }
+                is_new
+            });
+            (first.cloned().collect(), 100)
         } else {
             (selectors.to_vec(), if all { 20 } else { 1 })
         }
@@ -347,6 +395,10 @@ async fn targets_remote(cwd: &str, remote: &RemoteRepository) -> bool {
     let Some(provider) = kinds::recognize_remote(url) else {
         return true;
     };
+    if provider.kind == "gitlab" {
+        let repository = remote.name_with_owner.as_deref();
+        return merge_requests::creates_change_requests_in(cwd, repository).await;
+    }
     if provider.kind != "github" {
         return true;
     }
@@ -939,6 +991,32 @@ async fn read_template_blob(cwd: &str, id: &str) -> Result<Option<String>, ()> {
 }
 
 /// `GitHubChangeRequestTemplate.detect`: the repository's pull request template at `treeish`.
+/// `gitLabChangeRequestTemplate.detect`: the project's default template, as it was committed.
+async fn detect_gitlab_template(cwd: &str, treeish: &str) -> Option<String> {
+    const DIRECTORY: &str = ".gitlab/merge_request_templates/";
+    let listing = driver::exec(
+        "gitLabChangeRequestTemplate.listTemplates",
+        cwd,
+        &["ls-tree", "-z", "--full-tree", treeish, "--", DIRECTORY],
+        Opts {
+            max_output_bytes: Some(TREE_LIST_MAX_BYTES),
+            append_truncation_marker: true,
+            ..Opts::default()
+        },
+    )
+    .await
+    .ok()?;
+    if listing.stdout_truncated {
+        return None;
+    }
+    let default = format!("{DIRECTORY}default.md");
+    let entries = template_entries(&listing.stdout);
+    let (id, _) = entries
+        .iter()
+        .find(|(_, path)| path.to_lowercase() == default)?;
+    read_template_blob(cwd, id).await.ok()?
+}
+
 async fn detect_template(cwd: &str, treeish: &str) -> Option<String> {
     let mut grep_args: Vec<String> = [
         "grep",
@@ -1219,6 +1297,9 @@ pub async fn open_from_branch(
             cwd,
             &base_branch,
             &head.preferred_head_selector,
+            head.head_repository
+                .as_deref()
+                .filter(|_| head.is_cross_repository),
             &title,
             &body,
             opening.draft,
@@ -1275,6 +1356,8 @@ async fn generated_content(
     let (commit_summary, diff_summary, diff_patch) = read_range_context(cwd, &range_ref).await?;
     let template = if settings.follow_templates && forge.github() {
         detect_template(cwd, &range_ref).await
+    } else if settings.follow_templates && forge.gitlab() {
+        detect_gitlab_template(cwd, &range_ref).await
     } else {
         None
     };

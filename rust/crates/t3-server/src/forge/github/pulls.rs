@@ -17,6 +17,8 @@ pub struct ReadFailure {
     pub detail: String,
     /// `Schema.Defect` encoding of the cause.
     pub cause: Option<Value>,
+    /// The host's CLI, when the read went through one.
+    pub command: Option<&'static str>,
 }
 
 impl ReadFailure {
@@ -26,6 +28,7 @@ impl ReadFailure {
             reason: None,
             detail: detail.into(),
             cause: None,
+            command: None,
         }
     }
 
@@ -91,6 +94,7 @@ pub fn from_github_error(error: &GitHubError, not_found: &str) -> ReadFailure {
         reason,
         detail,
         cause: Some(error.defect()),
+        command: None,
     }
 }
 

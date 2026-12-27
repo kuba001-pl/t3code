@@ -897,6 +897,19 @@ pub async fn publish_repository(state: &SharedState, input: &Value) -> Result<Va
             create_github_repository(state, &cwd, requested, input["visibility"] == "private")
                 .await?
         }
+        "gitlab" => {
+            let visibility = input["visibility"].as_str().unwrap_or("private");
+            super::gitlab::merge_requests::create_repository(&cwd, requested, visibility)
+                .await
+                .map(|mut created| {
+                    created["provider"] = json!(provider);
+                    created
+                })
+                .map_err(|error| {
+                    let cause = super::source_control::gitlab_failure("createRepository", &error);
+                    publish_error(provider, GENERIC_DETAIL, Some(cause))
+                })?
+        }
         // Other hosts create repositories through their CLIs or APIs, which are not ported.
         other => return Err(publish_error(other, GENERIC_DETAIL, None)),
     };
