@@ -798,9 +798,11 @@ fn list_row(
     div()
         .id(SharedString::from(format!("provider-{}", row.id)))
         .group(group.clone())
+        .relative()
+        // The web's rows are 72px with the line between them on top.
         .when(!first, |row| {
-            row.border_t_1()
-                .border_color(widgets::fade(theme.border, 0.5))
+            let line = div().absolute().top_0().left_0().w_full().h(px(1.));
+            row.child(line.bg(widgets::fade(theme.border, 0.5)))
         })
         .flex()
         .flex_none()
@@ -885,12 +887,14 @@ fn list_row(
                                         div().flex().h(dp(17.4)).items_center().child(dot)
                                     }),
                                 )
-                                .child(div().min_w_0().line_clamp(2).child(match inline_detail {
-                                    Some(detail) if needs_attention => {
-                                        format!("{headline} · {detail}")
-                                    }
-                                    _ => headline,
-                                })),
+                                .child(div().min_w_0().line_clamp(2).text_ellipsis().child(
+                                    match inline_detail {
+                                        Some(detail) if needs_attention => {
+                                            format!("{headline} · {detail}")
+                                        }
+                                        _ => headline,
+                                    },
+                                )),
                         ),
                 ),
         )

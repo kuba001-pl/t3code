@@ -1355,7 +1355,6 @@ impl Composer {
                 ))
             })
             .when(!setups.is_empty(), |list| {
-                let ink = theme.foreground;
                 list.child(
                     div()
                         .id("model-setup")
@@ -1378,28 +1377,27 @@ impl Composer {
                                         .text_ellipsis()
                                         .child(status_message(provider)),
                                 )
-                                .child(
-                                    div()
-                                        .id(("model-setup", index))
-                                        .mt_1()
-                                        .text_color(ink)
-                                        .underline()
-                                        .cursor_pointer()
-                                        .child(if several {
-                                            tr!(
-                                                "Set up {provider}",
-                                                provider = provider_name(provider)
-                                            )
-                                        } else {
-                                            t("Open provider setup").to_owned()
-                                        })
-                                        .on_click(cx.listener(|this, _, window, cx| {
+                                .child(div().mt_1().flex().child({
+                                    let label = if several {
+                                        tr!("Set up {provider}", provider = provider_name(provider))
+                                    } else {
+                                        t("Open provider setup").to_owned()
+                                    };
+                                    crate::ui::link(
+                                        format!("model-setup-{index}"),
+                                        &label,
+                                        false,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
                                             this.set_picker_open(false, window, cx);
                                             this.session.update(cx, |_, cx| {
                                                 cx.emit(OpenSettings("/settings/providers"));
                                             });
-                                        })),
-                                )
+                                        },
+                                    ))
+                                }))
                         })),
                 )
             })

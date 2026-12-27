@@ -678,6 +678,10 @@ fn link_form(
     let submitted = path.clone();
     let field = widgets::field(theme, None)
         .w_full()
+        // `Input size="compact"`.
+        .h(dp(30.))
+        .rounded(dp(6.))
+        .text_xs()
         .when(focused, |field| widgets::focus_ring(field, theme))
         .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
             if event.keystroke.key == "enter" {

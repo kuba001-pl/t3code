@@ -1747,7 +1747,7 @@ pub(crate) fn markdown(id: impl Into<ElementId>, text: &str, theme: &Theme) -> A
         .w_full()
         .min_w_0()
         .text_sm()
-        .line_height(dp(23.))
+        .line_height(dp(22.75))
         .text_color(theme.foreground.opacity(0.9))
         .child(
             crate::thread_view::chat_markdown(id.into(), text.to_owned(), theme)
@@ -3111,21 +3111,22 @@ impl IssuesView {
                         let framed = div()
                             .relative()
                             // `min-h-[2lh]` with the padding in it, and the room a browser leaves
-                            // for descenders under a text area.
-                            .min_h(dp(44.))
+                            // for descenders under a text area. The web draws the box's outline
+                            // over it, so every inset here is a pixel less.
+                            .min_h(dp(45.))
                             .text_sm()
                             .line_height(dp(20.))
                             .when(hints, |parent| {
                                 let hint = t("Leave a comment");
-                                parent.child(crate::ui::textarea_hint(hint, 14., 12., theme))
+                                parent.child(crate::ui::textarea_hint(hint, 13., 11., theme))
                             })
                             .child(
                                 Textarea::new(&self.comment)
                                     .appearance(false)
                                     // With its own padding of 8 by 2px, the web's.
                                     .small()
-                                    .px(dp(6.))
-                                    .pt(dp(10.))
+                                    .px(dp(5.))
+                                    .pt(dp(9.))
                                     .pb(dp(2.)),
                             );
                         let framed = self.voice.cover(framed, 12., theme, cx);
@@ -3138,8 +3139,8 @@ impl IssuesView {
                             .items_center()
                             .justify_end()
                             .gap_2()
-                            .px(dp(10.))
-                            .pb(dp(10.))
+                            .px(dp(9.))
+                            .pb(dp(9.))
                             .children(self.voice.controls(self.sending, theme, cx))
                             .child(send),
                     ),

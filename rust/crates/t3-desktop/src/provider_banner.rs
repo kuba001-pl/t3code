@@ -355,6 +355,7 @@ impl State {
                 div()
                     .id("provider-status-text")
                     .line_clamp(3)
+                    .text_ellipsis()
                     .tip(says.clone())
                     .child(says),
             )

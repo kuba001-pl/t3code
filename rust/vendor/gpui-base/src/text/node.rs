@@ -86,7 +86,7 @@ fn bullet(depth: usize, color: Hsla, body: Pixels, line: Pixels) -> Div {
     let text = ((line - ascent - (body * 0.2412).round()) / 2.).floor();
     let mark = div()
         .absolute()
-        .right(across + px(8.) - size)
+        .right(across + px(7.) - size)
         .top(text + above)
         .size(size);
     match depth {

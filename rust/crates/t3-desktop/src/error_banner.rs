@@ -219,7 +219,9 @@ impl State {
         div()
             .child(
                 div()
-                    .when(expands && !expanded, |text| text.line_clamp(3))
+                    .when(expands && !expanded, |text| {
+                        text.line_clamp(3).text_ellipsis()
+                    })
                     .child(text),
             )
             .children(toggle)

@@ -1664,7 +1664,7 @@ fn cell(id: String, picked: bool, theme: &Theme) -> gpui_kit::Stateful<gpui_kit:
         .flex_none()
         .items_center()
         .justify_center()
-        .size(dp(42.2))
+        .size(dp(42.19))
         .rounded(dp(6.))
         .border_1()
         .border_color(if picked {
