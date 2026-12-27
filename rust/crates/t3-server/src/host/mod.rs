@@ -440,6 +440,14 @@ async fn handle(
         "server.getStorageCleanupReport" => cleanup::subscribe_reports(state),
         "server.runStorageCleanup" => success(cleanup::run_now(state).await),
         "server.upsertKeybinding" | "server.removeKeybinding" => {
+            if payload["key"]
+                .as_str()
+                .is_some_and(|key| key.trim().is_empty())
+            {
+                return Err(die(
+                    "Expected a value with a length of at least 1\n  at [\"key\"]",
+                ));
+            }
             let path = state.config.keybindings_path();
             let result = if tag == "server.upsertKeybinding" {
                 keybindings::upsert(&path, payload)

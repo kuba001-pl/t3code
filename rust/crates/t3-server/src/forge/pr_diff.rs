@@ -449,7 +449,7 @@ pub async fn diff_file_contents(
     };
     let files = changed_files(&settings, &project, reference.number, commit.as_deref())
         .await
-        .map_err(|e| github_failure(operation, "getDiff", &e))?;
+        .map_err(|e| github_failure("diff", "getDiff", &e))?;
     if !files
         .iter()
         .any(|(old, new)| old == old_path && new == new_path)

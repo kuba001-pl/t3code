@@ -1025,6 +1025,9 @@ async fn answer_request(
 ) -> Result<Value, (i64, String)> {
     match method {
         "ping" => Ok(json!({})),
+        "resources/list" => Ok(json!({"resources": []})),
+        "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
+        "prompts/list" => Ok(json!({"prompts": []})),
         "tools/list" => {
             let tools: Vec<Value> = tools_for(caller)
                 .filter(|tool| listed(state, caller, &tool.name))

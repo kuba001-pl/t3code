@@ -93,6 +93,9 @@ fn call<'a>(
     async move {
         Some(match name {
             "device_list" => list(state, caller, &args).await,
+            "device_open" | "device_close" if !owns_a_live_run(state, caller).await => Err(
+                unavailable("The calling provider no longer owns an active thread run."),
+            ),
             "device_open" => open(state, caller, &args).await,
             "device_screenshot" => screenshot(state, caller, &args).await,
             "device_close" => close(state, caller, &args).await,
@@ -100,6 +103,15 @@ fn call<'a>(
         })
     }
     .boxed()
+}
+
+/// `actsAsCaller`: an agent whose turn is over may look at devices but no longer hold them.
+async fn owns_a_live_run(state: &SharedState, caller: &Caller) -> bool {
+    use crate::mcp::tools::access;
+    match access::read_caller(state, caller).await {
+        Ok(context) => access::assert_live_caller(caller, &context).is_ok(),
+        Err(_) => true,
+    }
 }
 
 fn unavailable(reason: impl Into<String>) -> Value {
