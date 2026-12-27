@@ -826,6 +826,9 @@ pub fn start(
                 if let Some(thread_id) = input["threadId"].as_str() {
                     link_created_pull_request(&state, thread_id, &result["pr"]).await;
                 }
+                if result["push"]["status"] == "pushed" {
+                    crate::forge::pull_requests::refresh_project_state(true);
+                }
                 Exit::Success { value: Value::Null }
             }
             Err(error) => {

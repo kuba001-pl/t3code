@@ -846,6 +846,12 @@ pub fn start(state: &SharedState) {
                         ) =>
                     {
                         enqueue_thread(&events_queue, thread_id, true);
+                        // Its checkpoint updates the run once more.
+                        if !event.payload["startedAt"].is_null()
+                            && event.payload["checkpointId"].is_null()
+                        {
+                            super::pull_requests::refresh_project_state(false);
+                        }
                         let (state, id) = (events_state.clone(), thread_id.clone());
                         tokio::spawn(async move {
                             super::enrichment::refresh_missing(&state, &id).await;

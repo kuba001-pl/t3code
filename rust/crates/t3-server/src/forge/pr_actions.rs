@@ -656,7 +656,7 @@ async fn perform(
     .await?;
     if stack {
         let ran = super::pr_stack_actions::run(&settings, project, number, payload).await;
-        super::pull_requests::refresh_project_state();
+        super::pull_requests::refresh_project_state(false);
         return ran
             .map(|_| None)
             .map_err(|e| github_failure(operation, "runAction", &e));
